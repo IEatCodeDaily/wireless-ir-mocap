@@ -309,6 +309,18 @@ fn stop_tracking(state: State<'_, AppState>) -> Result<String, String> {
     Ok(format!("tracking stopped on {count} nodes"))
 }
 
+// ---- Phase 5: recording ----
+
+#[tauri::command]
+fn start_recording(path: String) -> Result<String, String> {
+    mocap_io::recording::start(&path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn stop_recording() -> Result<(String, u64), String> {
+    mocap_io::recording::stop().map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -360,6 +372,20 @@ pub fn run() {
                     match socket.recv_from(&mut buf) {
                         Ok((n, _addr)) => {
                             if let Some(pkt) = mocap_io::irp1::parse(&buf[..n]) {
+                                // Phase 5: log to recording if active.
+                                if mocap_io::recording::is_recording() {
+                                    let rec_markers: Vec<(f32, f32, u16, u8)> = pkt
+                                        .markers
+                                        .iter()
+                                        .map(|m| (m.x(), m.y(), m.area, m.peak))
+                                        .collect();
+                                    mocap_io::recording::log_centroids(
+                                        pkt.camera_id,
+                                        pkt.sequence,
+                                        pkt.capture_us,
+                                        &rec_markers,
+                                    );
+                                }
                                 let markers: Vec<MarkerDto> = pkt
                                     .markers
                                     .iter()
@@ -405,6 +431,8 @@ pub fn run() {
             calibrate_intrinsic,
             start_tracking,
             stop_tracking,
+            start_recording,
+            stop_recording,
             frame,
         ])
         .run(tauri::generate_context!())

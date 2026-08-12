@@ -14,6 +14,7 @@ pub mod calibration;
 pub mod irp1;
 pub mod net;
 pub mod node;
+pub mod recording;
 pub mod registry;
 pub mod scan;
 pub mod serial;
