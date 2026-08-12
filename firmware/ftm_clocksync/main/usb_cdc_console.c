@@ -192,3 +192,23 @@ void usb_cdc_console_stop(void)
 }
 
 bool usb_cdc_console_running(void) { return s_running; }
+
+void usb_cdc_console_emit(const char *s, size_t n)
+{
+    if (!tud_cdc_connected()) return;
+    size_t done = 0;
+    while (done < n) {
+        uint32_t avail = tud_cdc_write_available();
+        if (avail == 0) {
+            tud_cdc_write_flush();
+            avail = tud_cdc_write_available();
+            if (avail == 0) break;   /* host not draining: drop the rest */
+        }
+        uint32_t space = (uint32_t)(n - done);
+        if (space > avail) space = avail;
+        uint32_t w = tud_cdc_write((const uint8_t *)s + done, space);
+        if (w == 0) break;
+        done += w;
+    }
+    tud_cdc_write_flush();
+}

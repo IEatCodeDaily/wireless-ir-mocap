@@ -69,6 +69,12 @@ bool mode_ctrl_apply(strobe_mode_t mode, uint16_t value)
                 s_current = STROBE_OFF;
                 return false;
             }
+            /* Bring up the composite USB (CDC + idle UVC) on the OTG port so the
+             * per-frame FS CSV streams to the host over CDC -- the one-cable
+             * frame-sync path. arm_camera=false: the UVC interface stays idle
+             * and never touches the camera (sync_capture owns it). */
+            uvc_webcam_start(false);
+            usb_cdc_console_start();
             break;
         }
         case STROBE_1HZ:
@@ -79,7 +85,7 @@ bool mode_ctrl_apply(strobe_mode_t mode, uint16_t value)
              * uvc_webcam_start() runs uvc_device_init() -> tusb_init(), which
              * brings up BOTH interfaces (the descriptor is composite). The CDC
              * console task then services commands over the same cable. */
-            if (!uvc_webcam_start()) {
+            if (!uvc_webcam_start(true)) {
                 ESP_LOGE(TAG, "UVC start failed");
                 strobe_gpio_set_mode(STROBE_OFF);
                 s_current = STROBE_OFF;

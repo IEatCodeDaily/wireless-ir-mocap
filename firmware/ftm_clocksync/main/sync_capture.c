@@ -20,6 +20,7 @@
 #include "clock_model.h"
 #include "node_config.h"
 #include "strobe_gpio.h"
+#include "usb_cdc_console.h"
 #include "wifi_setup.h"
 
 static const char *TAG = "sync_capture";
@@ -125,12 +126,22 @@ static void scheduler_task(void *arg)
                 camera_release(jpg);
                 dropped++;
             }
-            /* Per-frame timing CSV on serial: FS,node_id,tick_us,cap_us,latency_us
-             * This is the USB-sync-test data path -- lightweight, no JPEG needed. */
-            printf("FS,%u,%lld,%lld,%lld\n",
-                   (unsigned)node_config_get_id(),
-                   (long long)tick_us, (long long)cap_us,
-                   (long long)(cap_us - tick_us));
+            /* Per-frame timing CSV: FS,node_id,tick_us,cap_us,latency_us.
+             * Emitted to BOTH UART (always) and the OTG composite CDC (when a
+             * host is connected) -- the CDC path is the USB frame-sync test's
+             * data channel when the node is on the OTG port. Lightweight, no
+             * JPEG needed. */
+            {
+                char fs[96];
+                int fsn = snprintf(fs, sizeof(fs), "FS,%u,%lld,%lld,%lld\n",
+                                   (unsigned)node_config_get_id(),
+                                   (long long)tick_us, (long long)cap_us,
+                                   (long long)(cap_us - tick_us));
+                if (fsn > 0) {
+                    fputs(fs, stdout);                 /* UART (existing path) */
+                    usb_cdc_console_emit(fs, (size_t)fsn);  /* OTG CDC (new) */
+                }
+            }
             if ((frame_seq % 30) == 0) {
                 ESP_LOGI(TAG, "frame %lu: tick=%lld cap=%lld latency=%lldus dropped=%lu",
                          (unsigned long)frame_seq,

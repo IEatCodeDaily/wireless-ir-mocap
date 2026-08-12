@@ -20,6 +20,7 @@ static const char *TAG = "uvc_webcam";
 #define UVC_BUFFER_SIZE (64 * 1024)   /* > one VGA JPEG (~10-30 KB) */
 
 static bool         s_running = false;
+static bool         s_arm_camera = true;  /* false = CDC-only (frame_sync owns the camera) */
 static uint8_t     *s_uvc_buf = NULL;
 static uvc_fb_t     s_last_fb;
 static camera_fb_t *s_current_fb = NULL;  /* tracked across get/return */
@@ -28,7 +29,12 @@ static camera_fb_t *s_current_fb = NULL;  /* tracked across get/return */
 
 static esp_err_t on_start(uvc_format_t fmt, int w, int h, int rate, void *ctx)
 {
-    ESP_LOGI(TAG, "host opened: %dx%d @%d fmt=%d", w, h, rate, fmt);
+    ESP_LOGI(TAG, "host opened: %dx%d @%d fmt=%d (arm_camera=%d)", w, h, rate, fmt, s_arm_camera);
+    if (!s_arm_camera) {
+        /* CDC-only mode (frame_sync owns the camera). Don't touch it; the UVC
+         * stream simply produces no frames. No host should open it in this mode. */
+        return ESP_OK;
+    }
     cam_res_t res = CAM_RES_VGA;
     if (!camera_start(res)) {
         ESP_LOGE(TAG, "camera_start failed");
@@ -42,6 +48,7 @@ static esp_err_t on_start(uvc_format_t fmt, int w, int h, int rate, void *ctx)
 
 static uvc_fb_t *on_fb_get(void *ctx)
 {
+    if (!s_arm_camera) return NULL;   /* CDC-only: don't compete for the camera */
     if (s_current_fb) { esp_camera_fb_return(s_current_fb); s_current_fb = NULL; }
     s_current_fb = esp_camera_fb_get();
     if (!s_current_fb) return NULL;
@@ -68,10 +75,11 @@ static void on_stop(void *ctx)
 
 /* ---- public API ---- */
 
-bool uvc_webcam_start(void)
+bool uvc_webcam_start(bool arm_camera)
 {
     if (s_running) return true;
 
+    s_arm_camera = arm_camera;
     s_uvc_buf = heap_caps_malloc(UVC_BUFFER_SIZE, MALLOC_CAP_SPIRAM);
     if (!s_uvc_buf) {
         ESP_LOGE(TAG, "alloc %d-byte UVC buffer failed", UVC_BUFFER_SIZE);

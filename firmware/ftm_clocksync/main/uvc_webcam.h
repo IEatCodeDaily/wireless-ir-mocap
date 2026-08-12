@@ -20,10 +20,14 @@
 extern "C" {
 #endif
 
-/* Start the UVC webcam: init TinyUSB + register camera callbacks.
- * Call once when entering UVC mode. The camera is NOT started until the
- * host (OpenCV) opens the webcam device. Returns true on success. */
-bool uvc_webcam_start(void);
+/* Start the composite USB device (CDC ACM + UVC) on the OTG port.
+ * arm_camera=true (UVC mode): the UVC interface arms the OV5640 and streams
+ *   JPEG frames when a host opens the webcam.
+ * arm_camera=false (frame_sync mode): bring up the composite ONLY for the CDC
+ *   serial channel (so the per-frame FS CSV can stream over CDC); the UVC
+ *   interface stays enumerated but idle and never touches the camera, which
+ *   sync_capture owns. Returns true on success. */
+bool uvc_webcam_start(bool arm_camera);
 
 /* Whether the UVC webcam is active. */
 bool uvc_webcam_running(void);
