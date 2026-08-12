@@ -10,6 +10,7 @@
 //! via the `io-probe` binary. The Tauri app wraps this (phase 4) and runs the
 //! long-lived listeners on a tokio runtime via spawn_blocking.
 
+pub mod irp1;
 pub mod net;
 pub mod node;
 pub mod registry;
@@ -17,6 +18,7 @@ pub mod scan;
 pub mod serial;
 pub mod tcp_stream;
 pub mod telemetry;
+pub mod tracking;
 
 pub use node::{discover_net, discover_usb, merge, Connection, NodeState};
 pub use registry::NodeRegistry;
