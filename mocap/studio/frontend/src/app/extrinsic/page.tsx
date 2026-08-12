@@ -1,55 +1,41 @@
 "use client";
 
-import { useState, useEffect, Suspense } from "react";
+import { useState, useEffect, useRef, Suspense } from "react";
 import { Canvas } from "@react-three/fiber";
-import { OrbitControls, Line, Html } from "@react-three/drei";
+import { OrbitControls, Html, Line } from "@react-three/drei";
 import * as THREE from "three";
 import { useStore } from "@/lib/store";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
-import { Boxes, Plus, Trash2, Play, LoaderCircle, RefreshCw } from "lucide-react";
+import { Boxes, Camera, LoaderCircle, Usb, Wifi } from "lucide-react";
 
-interface RigPoint { x: number; y: number; z: number; }
-interface ExtrinsicEntry { camera_id: number; R: number[][]; t: number[]; reproj_error?: number; }
-
-function RigMarkers({ points }: { points: RigPoint[] }) {
-  return (
-    <>
-      {points.map((p, i) => (
-        <group key={i} position={[p.x / 1000, p.y / 1000, p.z / 1000]}>
-          <mesh>
-            <sphereGeometry args={[0.015, 16, 16]} />
-            <meshStandardMaterial color="#fbbf24" emissive="#fbbf24" emissiveIntensity={0.5} />
-          </mesh>
-          <Html distanceFactor={8} occlude>
-            <div className="rounded bg-black/70 px-1 py-0.5 text-xs text-amber-300 font-mono">
-              {i}
-            </div>
-          </Html>
-        </group>
-      ))}
-    </>
-  );
+interface ExtrinsicEntry {
+  camera_id: number;
+  R: number[][];
+  t: number[];
+  reproj_error?: number;
 }
 
+// Renders a solved camera pose as a frustum + label. Unused until the Rust
+// extrinsic solver is ported (extrinsics is always [] today), but kept here so
+// the 3D scene lights up automatically once poses become available.
 function CameraFrustum({ ext, color }: { ext: ExtrinsicEntry; color: string }) {
   const scale = 0.001;
-  const pos = new THREE.Vector3(ext.t[0]*scale, ext.t[1]*scale, ext.t[2]*scale);
+  const pos = new THREE.Vector3(ext.t[0] * scale, ext.t[1] * scale, ext.t[2] * scale);
   const R = new THREE.Matrix3().set(
     ext.R[0][0], ext.R[0][1], ext.R[0][2],
     ext.R[1][0], ext.R[1][1], ext.R[1][2],
     ext.R[2][0], ext.R[2][1], ext.R[2][2]
   );
-  const fwd = new THREE.Vector3(0,0,-1).applyMatrix3(R.clone().transpose());
+  const fwd = new THREE.Vector3(0, 0, -1).applyMatrix3(R.clone().transpose());
   const tip = pos.clone().add(fwd.multiplyScalar(0.2));
   return (
     <group>
       <Line points={[pos, tip]} color={color} lineWidth={2} />
       <mesh position={pos}>
-        <boxGeometry args={[0.03,0.03,0.04]} />
+        <boxGeometry args={[0.03, 0.03, 0.04]} />
         <meshStandardMaterial color={color} />
       </mesh>
       <Html position={pos} distanceFactor={8} occlude>
@@ -61,75 +47,105 @@ function CameraFrustum({ ext, color }: { ext: ExtrinsicEntry; color: string }) {
   );
 }
 
+function ConnectionIcon({ connection }: { connection: string }) {
+  if (connection === "usb") return <Usb className="h-3 w-3" />;
+  if (connection === "both")
+    return (
+      <span className="flex gap-0.5">
+        <Usb className="h-3 w-3" />
+        <Wifi className="h-3 w-3" />
+      </span>
+    );
+  return <Wifi className="h-3 w-3" />;
+}
+
 export default function ExtrinsicPage() {
   const nodes = useStore((s) => s.nodes);
-  const cal = useStore((s) => s.calibration);
-  const [rigPoints, setRigPoints] = useState<RigPoint[]>([
-    { x: 0, y: 0, z: 0 },
-    { x: 100, y: 0, z: 0 },
-    { x: 0, y: 100, z: 0 },
-    { x: 100, y: 100, z: 0 },
-    { x: 50, y: 50, z: 50 },
-  ]);
   const [extrinsics, setExtrinsics] = useState<ExtrinsicEntry[]>([]);
-  const [running, setRunning] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [capturing, setCapturing] = useState(false);
+  const [frames, setFrames] = useState<Record<string, string>>({}); // port -> object URL
+  const [frameErrors, setFrameErrors] = useState<Record<string, string>>({});
+  const [cmdStatus, setCmdStatus] = useState<Record<string, string>>({}); // port -> last `mode frame` result
   const [error, setError] = useState("");
+  const framesRef = useRef<Record<string, string>>({});
 
-  const onlineCams = nodes.filter((n) => n.online && n.ip_address && n.node_id !== null);
+  const initiators = nodes.filter((n) => n.online && n.role === "INITIATOR");
+  const netCount = initiators.filter((n) => n.ip_address).length;
 
-  async function loadExtrinsics() {
-    setLoading(true);
-    try {
-      setExtrinsics(await api.getExtrinsics());
-    } catch (e: any) {
-      setError(e.message || "Failed to load extrinsics");
-    } finally {
-      setLoading(false);
-    }
-  }
-  useEffect(() => { loadExtrinsics(); }, []);
+  // Keep a ref of current frame URLs so we can revoke them on unmount / re-capture.
+  useEffect(() => {
+    framesRef.current = frames;
+  }, [frames]);
+  useEffect(() => {
+    return () => {
+      Object.values(framesRef.current).forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, []);
 
-  function addPoint() {
-    setRigPoints([...rigPoints, { x: 0, y: 0, z: 0 }]);
-  }
-  function removePoint(i: number) {
-    setRigPoints(rigPoints.filter((_, idx) => idx !== i));
-  }
-  function updatePoint(i: number, axis: "x"|"y"|"z", val: number) {
-    const pts = [...rigPoints];
-    pts[i] = { ...pts[i], [axis]: val };
-    setRigPoints(pts);
-  }
+  // Stubbed for now — api.getExtrinsics() resolves to []. Kept so that once the
+  // Rust backend exposes an extrinsics command, solved poses render immediately.
+  useEffect(() => {
+    let mounted = true;
+    api
+      .getExtrinsics()
+      .then((e: unknown) => {
+        if (mounted) setExtrinsics((e as ExtrinsicEntry[]) ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
-  async function calibrate() {
-    if (rigPoints.length < 4) {
-      setError("Need at least 4 non-coplanar rig points.");
+  async function captureFrames() {
+    if (initiators.length === 0) {
+      setError("No online initiator nodes. Assign INITIATOR roles and bring nodes online first.");
       return;
     }
-    if (onlineCams.length < 2) {
-      setError("Need at least 2 cameras online with IPs.");
-      return;
-    }
-    setRunning(true);
+    setCapturing(true);
     setError("");
-    const rig = rigPoints.map(p => [p.x, p.y, p.z]);
-    try {
-      const rigStr = encodeURIComponent(JSON.stringify(rig));
-      const resp = await fetch(`/api/extrinsic/calibrate?rig_points=${rigStr}&frames_per_cam=5`, {
-        method: "POST",
-      });
-      if (!resp.ok) {
-        const errText = await resp.text();
-        setError(`Calibration failed: ${errText}`);
-      } else {
-        await loadExtrinsics();
-      }
-    } catch (e: any) {
-      setError(e.message || String(e));
-    } finally {
-      setRunning(false);
-    }
+
+    // Revoke any previous frame URLs before refreshing.
+    Object.values(framesRef.current).forEach((u) => URL.revokeObjectURL(u));
+    setFrames({});
+    setFrameErrors({});
+    setCmdStatus({});
+
+    // 1. Put every initiator into frame_sync mode (`mode frame 100`) so each
+    //    captures ~100 synchronized frames and serves them on TCP:8080.
+    const cmdResults = await Promise.allSettled(
+      initiators.map((n) => api.rawCommand(n.port, "mode frame 100"))
+    );
+    const nextStatus: Record<string, string> = {};
+    cmdResults.forEach((r, i) => {
+      const n = initiators[i];
+      nextStatus[n.port] =
+        r.status === "fulfilled"
+          ? `frame_sync ok${r.value ? `: ${String(r.value).trim().slice(0, 40)}` : ""}`
+          : `cmd failed: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`;
+    });
+    setCmdStatus(nextStatus);
+
+    // 2. Give the firmware a beat to capture + start serving, then pull one
+    //    JPEG per initiator that has a Wi-Fi IP (via the Tauri `frame` command).
+    await new Promise((r) => setTimeout(r, 500));
+
+    const netNodes = initiators.filter((n) => n.ip_address);
+    const frameResults = await Promise.allSettled(
+      netNodes.map((n) => api.frameUrl(n.port, n.ip_address!))
+    );
+    const nextFrames: Record<string, string> = {};
+    const nextErrors: Record<string, string> = {};
+    frameResults.forEach((r, i) => {
+      const n = netNodes[i];
+      if (r.status === "fulfilled") nextFrames[n.port] = r.value;
+      else
+        nextErrors[n.port] =
+          r.reason instanceof Error ? r.reason.message : String(r.reason);
+    });
+    setFrames(nextFrames);
+    setFrameErrors(nextErrors);
+    setCapturing(false);
   }
 
   const colors = ["#5b9dff", "#4ade80", "#fbbf24", "#f87171", "#a78bfa"];
@@ -141,21 +157,18 @@ export default function ExtrinsicPage() {
           {error}
         </div>
       )}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Extrinsic Calibration</h1>
-          <p className="text-sm text-muted-foreground">
-            Define the calibration rig, capture from {onlineCams.length} cameras, solve poses.
-          </p>
-        </div>
-        <Button variant="outline" onClick={loadExtrinsics} disabled={loading}>
-          {loading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-          <span className="ml-2">Reload</span>
-        </Button>
+
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight">Extrinsic Calibration</h1>
+        <p className="text-sm text-muted-foreground">
+          Put initiator nodes into <code>frame_sync</code>, capture synchronized
+          frames, then solve for camera poses. {initiators.length} initiator
+          node{initiators.length === 1 ? "" : "s"} online ({netCount} on Wi-Fi).
+        </p>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        {/* 3D scene */}
+        {/* 3D scene — placeholder until the solver is ported. */}
         <div className="lg:col-span-2">
           <Card>
             <CardHeader>
@@ -168,12 +181,23 @@ export default function ExtrinsicPage() {
                 <Canvas camera={{ position: [2, 1.5, 2], fov: 50 }}>
                   <Suspense fallback={null}>
                     <ambientLight intensity={0.5} />
-                    <pointLight position={[2,2,2]} intensity={0.5} />
+                    <pointLight position={[2, 2, 2]} intensity={0.5} />
                     <gridHelper args={[4, 20, 0x333333, 0x222222]} />
-                    <RigMarkers points={rigPoints} />
                     {extrinsics.map((e, i) => (
-                      <CameraFrustum key={e.camera_id} ext={e} color={colors[i % colors.length]} />
+                      <CameraFrustum
+                        key={e.camera_id}
+                        ext={e}
+                        color={colors[i % colors.length]}
+                      />
                     ))}
+                    {extrinsics.length === 0 && (
+                      <Html center>
+                        <div className="max-w-xs rounded bg-black/70 px-3 py-2 text-center text-xs text-muted-foreground">
+                          Camera poses will appear here once the extrinsic
+                          solver is ported to Rust.
+                        </div>
+                      </Html>
+                    )}
                     <OrbitControls makeDefault />
                   </Suspense>
                 </Canvas>
@@ -182,69 +206,151 @@ export default function ExtrinsicPage() {
           </Card>
         </div>
 
-        {/* Rig editor + cameras */}
+        {/* Right column: nodes + capture + result. */}
         <div className="space-y-4">
           <Card>
             <CardHeader>
-              <CardTitle className="flex items-center justify-between">
-                Calibration Rig
-                <Button size="sm" variant="ghost" onClick={addPoint} aria-label="Add rig point" title="Add point">
-                  <Plus className="h-3 w-3" />
-                </Button>
-              </CardTitle>
+              <CardTitle>Initiator Nodes ({initiators.length})</CardTitle>
             </CardHeader>
             <CardContent className="space-y-2">
-              <p className="text-xs text-muted-foreground mb-2">
-                3D marker positions (mm) on the calibration wand/rig.
-              </p>
-              {rigPoints.map((p, i) => (
-                <div key={i} className="flex items-center gap-1">
-                  <span className="w-6 text-xs font-mono text-muted-foreground">{i}</span>
-                  <Input className="h-7 w-16 font-mono text-xs" type="number" value={p.x}
-                    onChange={(e) => updatePoint(i, "x", +e.target.value)} />
-                  <Input className="h-7 w-16 font-mono text-xs" type="number" value={p.y}
-                    onChange={(e) => updatePoint(i, "y", +e.target.value)} />
-                  <Input className="h-7 w-16 font-mono text-xs" type="number" value={p.z}
-                    onChange={(e) => updatePoint(i, "z", +e.target.value)} />
-                  <Button size="sm" variant="ghost" className="h-7 px-1" onClick={() => removePoint(i)}
-                    aria-label={`Remove point ${i}`} title={`Remove point ${i}`}>
-                    <Trash2 className="h-3 w-3" />
-                  </Button>
-                </div>
-              ))}
+              {initiators.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  No online initiator nodes. Assign INITIATOR roles and bring
+                  nodes online on the Nodes page.
+                </p>
+              ) : (
+                initiators.map((n) => (
+                  <div key={n.port} className="space-y-0.5">
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="font-mono">
+                        {n.port}{" "}
+                        <span className="text-muted-foreground">
+                          (id {n.node_id ?? "?"})
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-2 text-muted-foreground">
+                        {n.ip_address ? (
+                          <span className="font-mono text-[11px]">{n.ip_address}</span>
+                        ) : (
+                          <span className="text-[11px] text-amber-500">no IP</span>
+                        )}
+                        <ConnectionIcon connection={n.connection} />
+                      </span>
+                    </div>
+                    {cmdStatus[n.port] && (
+                      <div className="font-mono text-[10px] text-muted-foreground">
+                        {cmdStatus[n.port]}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
             </CardContent>
           </Card>
 
           <Card>
-            <CardHeader><CardTitle>Cameras ({onlineCams.length} online)</CardTitle></CardHeader>
-            <CardContent className="space-y-2">
-              {onlineCams.map((n) => {
-                const ext = extrinsics.find(e => e.camera_id === n.node_id);
-                return (
-                  <div key={n.port} className="flex items-center justify-between text-sm">
-                    <span className="font-mono">{n.port} (id {n.node_id})</span>
-                    {ext ? (
-                      <Badge className="bg-green-600">{ext.reproj_error?.toFixed(1) ?? "?"}px</Badge>
-                    ) : (
-                      <span className="text-xs text-amber-500">uncalibrated</span>
-                    )}
-                  </div>
-                );
-              })}
+            <CardHeader>
+              <CardTitle>Synchronized Capture</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <p className="text-xs text-muted-foreground">
+                Sends <code className="font-mono">mode frame 100</code> to every
+                initiator via <code className="font-mono">send_command</code>,
+                then pulls one JPEG from each node&apos;s TCP:8080 stream.
+              </p>
+              <Button
+                className="w-full"
+                onClick={captureFrames}
+                disabled={capturing || initiators.length === 0}
+              >
+                {capturing ? (
+                  <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <Camera className="mr-2 h-4 w-4" />
+                )}
+                Capture Synchronized Frames
+              </Button>
             </CardContent>
           </Card>
 
-          <Button className="w-full" onClick={calibrate} disabled={running || onlineCams.length < 2}>
-            {running ? <LoaderCircle className="mr-2 h-4 w-4 animate-spin" /> : <Play className="mr-2 h-4 w-4" />}
-            Calibrate Extrinsic ({onlineCams.length} cams)
-          </Button>
-          {cal?.phase?.startsWith("extrinsic") && (
-            <p className="text-center text-xs text-muted-foreground capitalize">
-              {cal.phase.replace(/_/g, " ")}…
-            </p>
-          )}
+          <Card>
+            <CardHeader>
+              <CardTitle>Extrinsic Result</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <div className="rounded-md border border-amber-600/30 bg-amber-600/10 p-3 text-sm text-amber-300">
+                Extrinsic calibration solver: pending Rust port
+              </div>
+              <p className="mt-2 text-xs text-muted-foreground">
+                Once ported, this will show each camera&apos;s rotation{" "}
+                <span className="font-mono">R</span>, translation{" "}
+                <span className="font-mono">t</span>, and per-camera reprojection
+                error.
+              </p>
+            </CardContent>
+          </Card>
         </div>
       </div>
+
+      {/* Captured frames */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Captured Frames</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {Object.keys(frames).length === 0 &&
+          Object.keys(frameErrors).length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              No frames captured yet. Press{" "}
+              <strong>Capture Synchronized Frames</strong> to put the initiators
+              into frame_sync and pull a still from each.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+              {initiators.map((n) => {
+                const url = frames[n.port];
+                const err = frameErrors[n.port];
+                return (
+                  <div key={n.port} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-mono">
+                        {n.port} (id {n.node_id ?? "?"})
+                      </span>
+                      {n.ip_address ? (
+                        <Badge variant="secondary" className="text-[10px]">
+                          cam {n.node_id ?? "?"}
+                        </Badge>
+                      ) : (
+                        <Badge variant="outline" className="text-[10px] text-amber-500">
+                          no Wi-Fi IP
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="aspect-[4/3] bg-black flex items-center justify-center rounded-md border border-border overflow-hidden">
+                      {url ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={url}
+                          alt={`frame ${n.port}`}
+                          className="w-full h-full object-contain"
+                        />
+                      ) : err ? (
+                        <span className="px-3 text-center text-xs text-red-400">
+                          {err}
+                        </span>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">
+                          waiting…
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }
