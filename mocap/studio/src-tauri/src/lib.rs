@@ -102,6 +102,24 @@ struct NodesEvent {
     nodes: Vec<NodeDto>,
 }
 
+// ---- Phase 3: IRP1 centroid events ----
+
+#[derive(Serialize, Clone)]
+struct MarkerDto {
+    x: f32,
+    y: f32,
+    area: u16,
+    peak: u8,
+}
+
+#[derive(Serialize, Clone)]
+struct CentroidsEvent {
+    camera_id: u8,
+    sequence: u32,
+    capture_us: u64,
+    markers: Vec<MarkerDto>,
+}
+
 // ---- Lock-free I/O helpers (review C1: never do I/O under the lock) ----
 
 /// Snapshot a node's channel info under the lock, then release. The caller
@@ -252,6 +270,45 @@ fn calibrate_intrinsic(
     })
 }
 
+// ---- Phase 3: tracking start/stop ----
+
+#[tauri::command]
+fn start_tracking(state: State<'_, AppState>) -> Result<String, String> {
+    let nodes: Vec<(String, Option<String>, Option<String>)> = {
+        let reg = state.registry.lock().unwrap();
+        reg.snapshot()
+            .iter()
+            .filter(|n| n.role == "INITIATOR" && n.ip.is_some())
+            .map(|n| (n.key.clone(), n.usb_port.clone(), n.ip.clone()))
+            .collect()
+    };
+    let mut count = 0;
+    for (_key, usb, ip) in &nodes {
+        let _ = send_cmd_lockfree(usb, ip, "collector 192.168.137.1 7778");
+        let _ = send_cmd_lockfree(usb, ip, "mode live 30");
+        count += 1;
+    }
+    Ok(format!("tracking started on {count} nodes"))
+}
+
+#[tauri::command]
+fn stop_tracking(state: State<'_, AppState>) -> Result<String, String> {
+    let nodes: Vec<(String, Option<String>, Option<String>)> = {
+        let reg = state.registry.lock().unwrap();
+        reg.snapshot()
+            .iter()
+            .filter(|n| n.role == "INITIATOR")
+            .map(|n| (n.key.clone(), n.usb_port.clone(), n.ip.clone()))
+            .collect()
+    };
+    let mut count = 0;
+    for (_key, usb, ip) in &nodes {
+        let _ = send_cmd_lockfree(usb, ip, "mode off");
+        count += 1;
+    }
+    Ok(format!("tracking stopped on {count} nodes"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -285,6 +342,56 @@ pub fn run() {
                 }
             });
 
+            // Phase 3: IRP1 centroid UDP listener (nodes in LIVE_TRACK mode send
+            // IRP1 packets here; we parse + emit `centroids` events to webview).
+            let centroid_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let socket = match std::net::UdpSocket::bind("0.0.0.0:7778") {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::warn!("UDP :7778 bind failed: {e}");
+                        return;
+                    }
+                };
+                let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+                log::info!("IRP1 centroid listener on :7778");
+                let mut buf = [0u8; 1024];
+                loop {
+                    match socket.recv_from(&mut buf) {
+                        Ok((n, _addr)) => {
+                            if let Some(pkt) = mocap_io::irp1::parse(&buf[..n]) {
+                                let markers: Vec<MarkerDto> = pkt
+                                    .markers
+                                    .iter()
+                                    .map(|m| MarkerDto {
+                                        x: m.x(),
+                                        y: m.y(),
+                                        area: m.area,
+                                        peak: m.peak,
+                                    })
+                                    .collect();
+                                let _ = centroid_handle.emit(
+                                    "centroids",
+                                    CentroidsEvent {
+                                        camera_id: pkt.camera_id,
+                                        sequence: pkt.sequence,
+                                        capture_us: pkt.capture_us,
+                                        markers,
+                                    },
+                                );
+                            }
+                        }
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::TimedOut
+                                || e.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -296,6 +403,8 @@ pub fn run() {
             restart_node,
             set_node_id,
             calibrate_intrinsic,
+            start_tracking,
+            stop_tracking,
             frame,
         ])
         .run(tauri::generate_context!())

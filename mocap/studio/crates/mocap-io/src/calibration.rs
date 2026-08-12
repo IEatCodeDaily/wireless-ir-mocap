@@ -6,8 +6,8 @@
 
 use anyhow::{anyhow, Result};
 use opencv::calib3d::{
-    calibrate_camera, find_chessboard_corners_sb, CALIB_CB_EXHAUSTIVE,
-    CALIB_CB_NORMALIZE_IMAGE,
+    calibrate_camera, find_chessboard_corners_sb, CALIB_CB_EXHAUSTIVE, CALIB_CB_NORMALIZE_IMAGE,
+    CALIB_USE_INTRINSIC_GUESS,
 };
 use opencv::core::{
     Mat, Point2f, Point3f, Size, TermCriteria, TermCriteria_EPS, TermCriteria_MAX_ITER, Vector,
@@ -133,7 +133,7 @@ pub fn calibrate(grays: &[Mat], cfg: &CalibrationConfig) -> Result<CalibrationRe
         &mut dist,
         &mut rvecs,
         &mut tvecs,
-        0,
+        CALIB_USE_INTRINSIC_GUESS,
         SUBPIX,
     )?;
 

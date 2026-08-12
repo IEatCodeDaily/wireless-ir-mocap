@@ -25,8 +25,11 @@ function CameraTile({
 
   useEffect(() => {
     let mounted = true;
-    let timer: ReturnType<typeof setInterval> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
     async function pull() {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const u = await api.frameUrl(port, ip ?? "");
         if (!mounted) {
@@ -40,13 +43,22 @@ function CameraTile({
         setErr("");
       } catch (e: any) {
         if (mounted) setErr(e.message || String(e));
+      } finally {
+        inFlight = false;
       }
     }
-    pull();
-    timer = setInterval(pull, 500);
+    async function loop() {
+      await pull();
+      if (mounted) timer = setTimeout(loop, 500);
+    }
+    loop();
     return () => {
       mounted = false;
-      if (timer) clearInterval(timer);
+      if (timer) clearTimeout(timer);
+      setUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
     };
   }, [port, ip]);
 
