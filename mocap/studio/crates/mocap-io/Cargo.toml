@@ -1,0 +1,21 @@
+[package]
+name = "mocap-io"
+version = "0.1.0"
+edition = "2021"
+description = "I/O layer for the ESP32-S3 IR mocap system: USB-CDC serial, Wi-Fi TCP command/frame streams, UDP telemetry, node discovery/registry. Studio-language-agnostic (used by the Rust+Tauri studio)."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serialport = "4.7"
+anyhow = "1.0"
+regex = "1.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+clap = { version = "4.5", features = ["derive"] }
+
+[[bin]]
+name = "io-probe"
+path = "src/bin/io_probe.rs"
