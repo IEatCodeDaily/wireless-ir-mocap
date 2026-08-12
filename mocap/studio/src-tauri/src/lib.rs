@@ -149,6 +149,69 @@ fn set_node_id(state: State<'_, AppState>, key: String, id: u8) -> Result<String
     send_command(state, key, format!("node_id {id}"))
 }
 
+/// Intrinsic calibration: grab N frames from a node, run OpenCV calibrateCamera,
+/// push the result to the node's NVS, and return it to the UI.
+#[derive(Serialize, Clone)]
+struct CalibrationResultDto {
+    rms: f64,
+    k: [[f64; 3]; 3],
+    dist: Vec<f64>,
+    image_size: (i32, i32),
+    n_images: usize,
+}
+
+#[tauri::command]
+fn calibrate_intrinsic(
+    state: State<'_, AppState>,
+    key: String,
+    cols: i32,
+    rows: i32,
+    square_mm: f64,
+    num_frames: usize,
+) -> Result<CalibrationResultDto, String> {
+    let ip = node_ip_for(&state, &key).ok_or_else(|| "node has no Wi-Fi IP".to_string())?;
+
+    let cfg = mocap_io::calibration::CalibrationConfig {
+        cols,
+        rows,
+        square_size_mm: square_mm,
+    };
+    let result = mocap_io::calibration::calibrate_from_host(&ip, num_frames, &cfg)
+        .map_err(|e| e.to_string())?;
+
+    // Push K/D to the node's NVS via `intrinsic set`.
+    let k_csv: String = result
+        .k
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let d_padded: Vec<String> = (0..8)
+        .map(|i| {
+            result
+                .dist
+                .get(i)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "0".into())
+        })
+        .collect();
+    let d_csv = d_padded.join(",");
+    let cmd = format!(
+        "intrinsic set vga {k_csv} {d_csv} {} {} 0 {}",
+        result.image_size.0, result.image_size.1, result.rms
+    );
+    let _ = state.registry.lock().unwrap().send_command(&key, &cmd);
+
+    Ok(CalibrationResultDto {
+        rms: result.rms,
+        k: result.k,
+        dist: result.dist,
+        image_size: result.image_size,
+        n_images: result.n_images,
+    })
+}
+
 /// Grab one JPEG from a node's TCP:8080 stream (polled by the camera view).
 /// Returns raw bytes via tauri::ipc::Response so the webview receives an
 /// ArrayBuffer (no JSON-number-array overhead).
@@ -208,6 +271,7 @@ pub fn run() {
             identify_node,
             restart_node,
             set_node_id,
+            calibrate_intrinsic,
             frame,
         ])
         .run(tauri::generate_context!())

@@ -60,6 +60,48 @@ pub fn grab_one_frame(host: &str) -> Result<Frame> {
     })
 }
 
+/// Grab multiple frames from a node's TCP:8080 stream (for calibration).
+pub fn grab_frames(host: &str, count: usize) -> Result<Vec<Frame>> {
+    let mut stream = TcpStream::connect((host, FRAME_PORT))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let header = read_line(&mut stream)?;
+    let header_str = String::from_utf8_lossy(&header);
+    let parts: Vec<&str> = header_str.split_whitespace().collect();
+    if parts.len() < 3 || parts[0] != "FTMCS1" {
+        return Err(anyhow!("bad stream header: {:?}", header_str));
+    }
+    let width: usize = parts[1].parse()?;
+    let height: usize = parts[2].parse()?;
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut hdr = [0u8; 21];
+        if stream.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        if hdr[0] != b'T' {
+            break;
+        }
+        let tick_us = u64::from_le_bytes(hdr[1..9].try_into().unwrap());
+        let cap_us = u64::from_le_bytes(hdr[9..17].try_into().unwrap());
+        let len = u32::from_be_bytes(hdr[17..21].try_into().unwrap()) as usize;
+        if len == 0 || len > 4_000_000 {
+            break;
+        }
+        let mut jpeg = vec![0u8; len];
+        if stream.read_exact(&mut jpeg).is_err() {
+            break;
+        }
+        frames.push(Frame {
+            width,
+            height,
+            tick_us,
+            cap_us,
+            jpeg,
+        });
+    }
+    Ok(frames)
+}
+
 fn read_line(stream: &mut TcpStream) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];

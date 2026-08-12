@@ -17,6 +17,22 @@ use opencv::imgproc::corner_sub_pix;
 use opencv::prelude::*;
 use serde::Serialize;
 
+/// Full calibration pipeline: grab N frames from a node's TCP:8080 stream,
+/// decode to grayscale, detect corners, run calibrateCamera. Encapsulates all
+/// opencv types so callers (Tauri commands) only deal with plain Rust types.
+pub fn calibrate_from_host(
+    host: &str,
+    num_frames: usize,
+    cfg: &CalibrationConfig,
+) -> Result<CalibrationResult> {
+    let frames = crate::tcp_stream::grab_frames(host, num_frames)?;
+    let grays: Vec<_> = frames
+        .iter()
+        .filter_map(|f| decode_gray(&f.jpeg).ok())
+        .collect();
+    calibrate(&grays, cfg)
+}
+
 const SUBPIX: TermCriteria = TermCriteria {
     typ: TermCriteria_EPS + TermCriteria_MAX_ITER,
     max_count: 100,
