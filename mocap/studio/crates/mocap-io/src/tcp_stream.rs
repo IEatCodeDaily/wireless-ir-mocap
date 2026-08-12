@@ -4,7 +4,7 @@
 //! `FTMCS1 <width> <height>\n`, then frames `[4-byte big-endian length][JPEG]`.
 
 use std::io::Read;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -21,7 +21,11 @@ pub struct Frame {
 
 /// Connect to `host:8080`, read the header, grab one length-prefixed JPEG.
 pub fn grab_one_frame(host: &str) -> Result<Frame> {
-    let mut stream = TcpStream::connect((host, FRAME_PORT))?;
+    let sa = (host, FRAME_PORT)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow!("resolve failed"))?;
+    let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(500))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
 
     let header = read_line(&mut stream)?;
@@ -62,7 +66,11 @@ pub fn grab_one_frame(host: &str) -> Result<Frame> {
 
 /// Grab multiple frames from a node's TCP:8080 stream (for calibration).
 pub fn grab_frames(host: &str, count: usize) -> Result<Vec<Frame>> {
-    let mut stream = TcpStream::connect((host, FRAME_PORT))?;
+    let sa = (host, FRAME_PORT)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow!("resolve failed"))?;
+    let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(500))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let header = read_line(&mut stream)?;
     let header_str = String::from_utf8_lossy(&header);

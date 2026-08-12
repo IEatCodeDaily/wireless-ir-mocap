@@ -21,6 +21,7 @@ pub mod tcp_stream;
 pub mod telemetry;
 pub mod tracking;
 
+pub use net::NetworkSession;
 pub use node::{discover_net, discover_usb, merge, Connection, NodeState};
 pub use registry::NodeRegistry;
 pub use scan::scan_subnet_port;

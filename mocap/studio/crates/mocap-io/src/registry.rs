@@ -21,18 +21,21 @@ impl NodeRegistry {
     }
 
     /// One discovery cycle: scan USB-CDC/UART, scan the Wi-Fi subnet, merge.
-    /// `wifi_base` is the first three octets (e.g. "192.168.137"); pass an
-    /// empty string to skip the Wi-Fi scan.
-    pub fn poll(&mut self, wifi_base: &str) -> Vec<NodeState> {
+    /// This is pure I/O — call it OUTSIDE any lock, then `update()` to swap.
+    pub fn discover(wifi_base: &str) -> Vec<NodeState> {
         let usb = discover_usb();
         let net = if wifi_base.is_empty() {
             Vec::new()
         } else {
             let hosts = scan_subnet_port(wifi_base, 8081, 250);
-            let host_strs: Vec<String> = hosts.into_iter().collect();
-            discover_net(&host_strs)
+            discover_net(&hosts)
         };
-        self.nodes = merge(usb, net);
+        merge(usb, net)
+    }
+
+    /// Quick swap of the node list (call under lock, no I/O).
+    pub fn update(&mut self, nodes: Vec<NodeState>) -> Vec<NodeState> {
+        self.nodes = nodes;
         self.nodes.clone()
     }
 
@@ -40,24 +43,34 @@ impl NodeRegistry {
         &self.nodes
     }
 
-    /// Send a console command to a node, looking it up by key, USB port, or IP.
-    /// Prefers USB-CDC; falls back to Wi-Fi TCP:8081.
-    pub fn send_command(&self, key: &str, cmd: &str) -> Result<String> {
+    /// Look up a node by key/usb_port/ip and return its channel info
+    /// (usb_port, ip) for the caller to do I/O lock-free.
+    pub fn channel_info(&self, key: &str) -> Option<(Option<String>, Option<String>)> {
         let node = self
             .nodes
             .iter()
             .find(|n| n.key == key)
             .or_else(|| self.nodes.iter().find(|n| n.usb_port.as_deref() == Some(key)))
-            .or_else(|| self.nodes.iter().find(|n| n.ip.as_deref() == Some(key)));
-        let node = node.ok_or_else(|| anyhow!("node not found: {key}"))?;
+            .or_else(|| self.nodes.iter().find(|n| n.ip.as_deref() == Some(key)))?;
+        Some((node.usb_port.clone(), node.ip.clone()))
+    }
 
-        if let Some(port) = &node.usb_port {
+    /// Send a console command (convenience — prefer channel_info + I/O outside
+    /// lock in performance-critical paths). Prefers USB-CDC; falls back to Wi-Fi.
+    pub fn send_command(&self, key: &str, cmd: &str) -> Result<String> {
+        let (usb_port, ip) = self
+            .channel_info(key)
+            .ok_or_else(|| anyhow!("node not found: {key}"))?;
+        if let Some(port) = &usb_port {
             if let Ok(mut s) = SerialSession::open(port) {
-                return s.command(cmd);
+                match s.command(cmd) {
+                    Ok(out) => return Ok(out),
+                    Err(_) => {} // fall through to Wi-Fi
+                }
             }
         }
-        if let Some(ip) = &node.ip {
-            return NetworkSession::new(ip.clone()).command(cmd);
+        if let Some(ip) = ip {
+            return NetworkSession::new(ip).command(cmd);
         }
         Err(anyhow!("no available channel for node {key}"))
     }

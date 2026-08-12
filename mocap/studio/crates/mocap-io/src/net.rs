@@ -5,7 +5,7 @@
 //! at a time, so we don't hold the connection open.
 
 use std::io::Read;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -25,7 +25,16 @@ impl NetworkSession {
     }
 
     pub fn command(&self, cmd: &str) -> Result<String> {
-        let mut stream = TcpStream::connect((self.host.as_str(), CMD_PORT))?;
+        // M1: reject injected newlines.
+        if cmd.contains('\n') || cmd.contains('\r') {
+            return Err(anyhow!("command contains newline"));
+        }
+        // H1: connect with a 500ms timeout (not the OS default ~21s).
+        let sa = (self.host.as_str(), CMD_PORT)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| anyhow!("resolve failed for {}", self.host))?;
+        let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(500))?;
         stream.set_read_timeout(Some(Duration::from_millis(500)))?;
         stream.set_write_timeout(Some(Duration::from_millis(500)))?;
 

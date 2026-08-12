@@ -84,6 +84,10 @@ impl SerialSession {
     /// Send a console command, read until the `ftmcs>` prompt, return the
     /// output with the echoed command line and prompt stripped.
     pub fn command(&mut self, cmd: &str) -> Result<String> {
+        // M1: reject injected newlines.
+        if cmd.contains('\n') || cmd.contains('\r') {
+            return Err(anyhow!("command contains newline"));
+        }
         // Drain leftover bytes from any prior command.
         let _ = self.read_drain(Duration::from_millis(40));
         self.port.write_all(format!("{}\n", cmd).as_bytes())?;
