@@ -1,0 +1,65 @@
+# --- Scope: code only. Heavy/data dirs are kept locally but NOT published. ---
+# Blender simulation: large .blend binaries + datasets + preview renders
+simulation/
+# Generated experiment outputs
+experiments/outputs/
+
+# --- ESP-IDF firmware build artifacts (regenerate via `idf.py build`) ---
+firmware/**/build/
+firmware/**/managed_components/
+firmware/**/sdkconfig
+firmware/**/sdkconfig.old
+firmware/**/dependencies.lock
+firmware/**/logs/
+firmware/**//*.bin
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# --- Node / frontend ---
+node_modules/
+.next/
+out/
+.npm/
+.pnpm-store/
+
+# --- opencv local build (kept out of VCS) ---
+**/opencv_build/
+
+# --- Large data / media (regenerable or not for VCS) ---
+*.mp4
+*.mov
+*.avi
+*.bag
+*.h5
+*.npz
+# (keep small calibration JSON / preview PNGs in sim if explicitly added later)
+
+# --- IDE / editor / OS ---
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# --- Credentials / local config ---
+.env
+.env.*
+!.env.example
+*.local

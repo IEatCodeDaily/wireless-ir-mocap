@@ -1,0 +1,50 @@
+"use client";
+
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { Camera, Cpu, Boxes, Activity, Grid3x3, Radar } from "lucide-react";
+import { cn } from "@/lib/utils";
+
+const NAV = [
+  { href: "/", label: "1. Nodes", icon: Cpu },
+  { href: "/pattern", label: "2. Pattern", icon: Grid3x3 },
+  { href: "/intrinsic", label: "3. Intrinsic", icon: Camera },
+  { href: "/extrinsic", label: "4. Extrinsic", icon: Boxes },
+  { href: "/tracking", label: "5. Tracking", icon: Radar },
+];
+
+export function Sidebar() {
+  const pathname = usePathname();
+  return (
+    <aside className="flex w-56 flex-col border-r border-border bg-card/50">
+      <div className="flex items-center gap-2 px-5 py-5">
+        <Activity className="h-5 w-5 text-primary" />
+        <span className="font-semibold tracking-tight">Mocap Studio</span>
+      </div>
+      <nav className="flex flex-col gap-1 px-3">
+        {NAV.map((item) => {
+          const active = pathname === item.href;
+          const Icon = item.icon;
+          return (
+            <Link
+              key={item.href}
+              href={item.href}
+              className={cn(
+                "flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors",
+                active
+                  ? "bg-primary/15 text-primary font-medium"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              )}
+            >
+              <Icon className="h-4 w-4" />
+              {item.label}
+            </Link>
+          );
+        })}
+      </nav>
+      <div className="mt-auto px-5 py-4 text-xs text-muted-foreground">
+        ESP32-S3 IR Mocap
+      </div>
+    </aside>
+  );
+}

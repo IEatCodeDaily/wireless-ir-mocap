@@ -1,0 +1,206 @@
+/*
+ * cmd_server.c -- see cmd_server.h.
+ *
+ * A TCP command server that mirrors the UART console over the network.
+ * Listens on CONFIG_FTMCS_CMD_PORT (8081), reads lines, dispatches them
+ * through esp_console_run(), and streams the output back to the client.
+ *
+ * Output redirection: ESP-IDF's newlib doesn't provide dup/dup2, so we
+ * redirect stdout by swapping the VFS: we register a tiny VFS driver whose
+ * write() sends to the socket, make it the stdout path, run the command,
+ * then restore the UART VFS. Single-client server → no concurrent stdout
+ * contention.
+ */
+#include "cmd_server.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/fcntl.h>
+
+#include "esp_console.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_vfs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "lwip/sockets.h"
+
+static const char *TAG = "cmd_server";
+
+#define CMD_BUF_LEN    512
+#define BACKLOG        1
+#define VFS_PREFIX     "/cmdsock"
+
+/* The current client socket, used by the VFS write hook. -1 = not redirecting. */
+static int s_redirect_sock = -1;
+
+static TaskHandle_t s_task = NULL;
+static volatile bool s_running = false;
+
+/* ---- minimal VFS that writes to the current client socket ---- */
+static ssize_t vfs_write_p(void *p, int fd, const void *data, size_t size)
+{
+    (void)p; (void)fd;
+    if (s_redirect_sock < 0) return size;
+    int sent = 0;
+    const char *buf = data;
+    while ((size_t)sent < size) {
+        int n = send(s_redirect_sock, buf + sent, size - sent, 0);
+        if (n <= 0) break;
+        sent += n;
+    }
+    return sent;
+}
+static int vfs_fsync_p(void *p, int fd)
+{
+    (void)p; (void)fd;
+    return 0;
+}
+static int vfs_open_p(void *p, const char *path, int flags, int mode)
+{
+    (void)p; (void)path; (void)flags; (void)mode;
+    return 1;  /* fake FD so freopen succeeds */
+}
+static int vfs_close_p(void *p, int fd)
+{
+    (void)p; (void)fd;
+    return 0;
+}
+
+static esp_vfs_t s_cmd_vfs = {
+    .flags = ESP_VFS_FLAG_CONTEXT_PTR,
+    .write_p = &vfs_write_p,
+    .open_p = &vfs_open_p,
+    .close_p = &vfs_close_p,
+    .fsync_p = &vfs_fsync_p,
+};
+
+/* Run one command line, redirecting stdout to the socket. */
+static void run_line_to_socket(int sock, char *line)
+{
+    fflush(stdout);
+    /* Swap stdout to our socket-backed VFS. */
+    s_redirect_sock = sock;
+    freopen("/cmdsock/1", "w", stdout);
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    int ret = 0;
+    esp_err_t err = esp_console_run(line, &ret);
+    if (err == ESP_ERR_NOT_FOUND) {
+        printf("Unrecognized command. Type 'help'.\n");
+    } else if (err != ESP_OK && err != ESP_ERR_INVALID_ARG) {
+        printf("Console error: %s\n", esp_err_to_name(err));
+    }
+    fflush(stdout);
+
+    /* Restore stdout to the UART console (FD 1, which the UART VFS owns). */
+    s_redirect_sock = -1;
+    freopen("/dev/uart/0", "w", stdout);   /* restore via the console UART VFS path */
+    setvbuf(stdout, NULL, _IONBF, 0);
+}
+
+static void server_task(void *arg)
+{
+    struct sockaddr_in srv = {0};
+    srv.sin_family = AF_INET;
+    srv.sin_port = htons(CONFIG_FTMCS_CMD_PORT);
+    srv.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    int listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listen_sock < 0) {
+        ESP_LOGE(TAG, "socket() failed");
+        s_running = false;
+        vTaskDelete(NULL);
+        return;
+    }
+    int opt = 1;
+    setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    if (bind(listen_sock, (struct sockaddr *)&srv, sizeof(srv)) != 0) {
+        ESP_LOGE(TAG, "bind(%d) failed", CONFIG_FTMCS_CMD_PORT);
+        close(listen_sock);
+        s_running = false;
+        vTaskDelete(NULL);
+        return;
+    }
+    if (listen(listen_sock, BACKLOG) != 0) {
+        ESP_LOGE(TAG, "listen() failed");
+        close(listen_sock);
+        s_running = false;
+        vTaskDelete(NULL);
+        return;
+    }
+    /* Register our socket-backed VFS once (path prefix /cmdsock). */
+    ESP_ERROR_CHECK(esp_vfs_register(VFS_PREFIX, &s_cmd_vfs, &s_cmd_vfs));
+    ESP_LOGI(TAG, "command TCP server listening on port %d", CONFIG_FTMCS_CMD_PORT);
+
+    while (s_running) {
+        struct sockaddr_in cli;
+        socklen_t clen = sizeof(cli);
+        int csock = accept(listen_sock, (struct sockaddr *)&cli, &clen);
+        if (csock < 0) {
+            if (s_running) ESP_LOGW(TAG, "accept() failed");
+            continue;
+        }
+        struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+        setsockopt(csock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(csock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        uint32_t ip = cli.sin_addr.s_addr;
+        ESP_LOGI(TAG, "cmd client: %d.%d.%d.%d",
+                 ip & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff, (ip >> 24) & 0xff);
+
+        send(csock, "ftmcs> ", 7, 0);
+
+        char buf[CMD_BUF_LEN];
+        int pos = 0;
+        while (s_running) {
+            char c;
+            int n = recv(csock, &c, 1, 0);
+            if (n <= 0) break;
+            if (c == '\r') continue;
+            if (c == '\n') {
+                buf[pos] = '\0';
+                if (pos > 0) {
+                    run_line_to_socket(csock, buf);
+                }
+                send(csock, "ftmcs> ", 7, 0);
+                pos = 0;
+            } else if (pos < CMD_BUF_LEN - 1) {
+                buf[pos++] = c;
+            }
+        }
+        close(csock);
+        ESP_LOGI(TAG, "cmd client disconnected");
+    }
+    esp_vfs_unregister(VFS_PREFIX);
+    close(listen_sock);
+    s_running = false;
+    s_task = NULL;
+    vTaskDelete(NULL);
+}
+
+bool cmd_server_start(void)
+{
+    if (s_running) return true;
+    s_running = true;
+    BaseType_t ok = xTaskCreate(server_task, "cmd_srv", 6144, NULL, 4, &s_task);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "failed to create cmd server task");
+        s_running = false;
+        return false;
+    }
+    return true;
+}
+
+void cmd_server_stop(void)
+{
+    s_running = false;
+    /* The accept() will return when the socket closes on stop. We just wait. */
+    for (int i = 0; i < 20 && s_task; i++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+bool cmd_server_running(void) { return s_running; }

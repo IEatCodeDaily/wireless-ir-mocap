@@ -1,0 +1,63 @@
+/*
+ * centroid_packet.h -- IRP1 wire protocol (one UDP datagram per frame).
+ *
+ * From ESP32_S3_LOW_LATENCY_MARKER_PIPELINE.md "Wire protocol":
+ *
+ *   Header (32 bytes):
+ *     magic "IRP1"           uint32  4
+ *     protocol version       uint8   1
+ *     camera id              uint8   1
+ *     flags                  uint8   1
+ *     marker count           uint8   1
+ *     sequence               uint32  4
+ *     capture timestamp      uint64  8   (esp_timer us, VSYNC-aligned)
+ *     frame-ready delta      uint16  2   (us)
+ *     detection delta        uint16  2   (us)
+ *     transmit-enqueue delta uint16  2   (us)
+ *     clock-model revision   uint16  2
+ *     clock uncertainty      uint16  2   (us)
+ *     reserved               uint16  2
+ *
+ *   Each marker (8 bytes):
+ *     x centroid (1/16 px)   uint16  2
+ *     y centroid (1/16 px)   uint16  2
+ *     component area         uint16  2
+ *     peak intensity         uint8   1
+ *     flags/confidence       uint8   1
+ *
+ * ~15 markers ~= 152 bytes. One UDP datagram per frame.
+ */
+#ifndef CENTROID_PACKET_H
+#define CENTROID_PACKET_H
+
+#include <stdint.h>
+
+#include "centroid_detector.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define IRP1_MAGIC          0x31505249u   /* 'IRP1' little-endian */
+#define IRP1_VERSION        1
+#define IRP1_HEADER_LEN     32
+#define IRP1_MARKER_LEN     8
+#define IRP1_MAX_MARKERS    31            /* keeps a datagram < 280 bytes */
+
+/* Open the UDP socket to the configured PC collector (CONFIG_FTMCS_TELEMETRY_UDP_HOST:PORT). */
+void centroid_packet_init(uint8_t camera_id);
+
+/* Re-target the UDP destination at runtime (e.g. after learning the PC's IP
+ * on the joined subnet). No-op if the socket isn't open. */
+void centroid_packet_set_host(const char *ip);
+
+/* Build + send one IRP1 datagram for a frame's detections. */
+void centroid_packet_send(const centroid_t *centroids, int count,
+                          uint64_t capture_us,
+                          uint16_t frame_ready_us, uint16_t detection_us,
+                          uint16_t clock_rev, uint16_t clock_uncertainty_us);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* CENTROID_PACKET_H */

@@ -1,0 +1,173 @@
+menu "FTM Clock Sync"
+
+# NOTE: there is no longer a build-time role choice. Every board runs the SAME
+# firmware image. Role is runtime: node_id 0 == FTM master (APSTA + SoftAP
+# responder), node_id != 0 == FTM initiator. Set node_id over the serial
+# console with `node_id N`.
+
+config FTMCS_NODE_ID
+    int "Node ID fallback default (0 = FTM master)"
+    default 0
+    range 0 15
+    help
+      FALLBACK only. The real node id is stored in NVS and assigned at runtime
+      with the `node_id <N>` console command, so the identical firmware image
+      can be flashed to every board. This Kconfig value seeds NVS on the very
+      first boot. 0 = FTM master; 1..N = FTM initiators.
+
+config FTMCS_STA_SSID
+    string "PC AP SSID (all nodes join this as STA)"
+    default "FTMCS-PC"
+    help
+      The PC's Wi-Fi access point that every node (master and initiators)
+      joins as a station. The PC reaches each node's IP directly on this
+      subnet. Use a real router AP + Ethernet backhaul for stability.
+
+config FTMCS_STA_PASS
+    string "PC AP password"
+    default "ftmcs-sync"
+    help
+      WPA2 password for the PC AP. Must be >= 8 chars when not OPEN.
+
+config FTMCS_STA_CHANNEL
+    int "PC AP primary channel (2.4 GHz)"
+    default 6
+    range 1 14
+    help
+      Fixed channel of the PC AP. The ESP32-S3 has a single 2.4 GHz radio, so
+      the master's SoftAP and ESP-NOW must ride this same channel.
+
+config FTMCS_MASTER_SOFTAP_SSID
+    string "Master SoftAP SSID (FTM responder)"
+    default "FTMCS-MASTER"
+    help
+      The master node (id 0) brings up a SoftAP purely so it can be the FTM
+      responder. Initiators FTM against this SoftAP's BSSID, learned via the
+      ESP-NOW mesh announce.
+
+config FTMCS_MASTER_CAPTURES
+    bool "FTM master (id 0) also runs the camera"
+    default y
+    help
+      Benchmark knob. If y, the master runs STA + SoftAP responder + FTM +
+      camera simultaneously. If residuals hold (~ns) over a 10-min soak with
+      JPEG streaming, keep y. If they degrade, set n so the master stays
+      radio-light as clock-master only and other nodes carry the camera.
+
+config FTMCS_FTM_FRM_COUNT
+    int "FTM frames per session"
+    default 32
+    range 0 64
+    help
+      Allowed values per the ESP-IDF API: 0 (no pref), 16, 24, 32, 64.
+
+config FTMCS_FTM_BURST_PERIOD
+    int "FTM burst period (units of 100 ms)"
+    default 0
+    range 0 100
+    help
+      Period between FTM bursts in 100 ms units. 0 = no preference.
+
+config FTMCS_FTM_SESSION_INTERVAL_MS
+    int "Interval between FTM sessions (ms)"
+    default 1000
+    range 100 60000
+
+config FTMCS_FTM_SLIDING_WINDOW
+    int "Sliding-window size (frames kept for regression)"
+    default 64
+    range 16 256
+
+config FTMCS_MESH_ENABLE
+    bool "ESP-NOW config mesh (announce + listen)"
+    default y
+    help
+      The master broadcasts its SoftAP BSSID + channel over ESP-NOW ~1/s;
+      initiators listen and re-target their FTM sessions. One-hop broadcast,
+      not ESP-WIFI-MESH. Disable for an isolated single-node test.
+
+config FTMCS_MESH_ANNOUNCE_MS
+    int "Master announce interval (ms)"
+    default 1000
+    range 100 10000
+    depends on FTMCS_MESH_ENABLE
+
+config FTMCS_TELEMETRY_PER_FRAME
+    bool "Print per-frame F,T1..T4 CSV rows to serial"
+    default n
+
+config FTMCS_TELEMETRY_UDP_ENABLE
+    bool "Send UDP model packets to PC"
+    default y
+    help
+      Initiators send one compact UDP packet per fitted model to the PC on the
+      PC-AP subnet. Shares the channel with FTM; disable for an A/B test.
+
+config FTMCS_TELEMETRY_UDP_HOST
+    string "UDP collector host (PC IP on the PC-AP subnet)"
+    default "192.168.1.10"
+
+config FTMCS_TELEMETRY_UDP_PORT
+    int "UDP collector port"
+    default 7777
+    range 1024 65535
+
+config FTMCS_STROBE_GPIO
+    int "Strobe / mode GPIO (shared by all modes)"
+    default 2
+    help
+      ONE GPIO shared by all three operating modes (switched at runtime via the
+      'mode' command): LIVE_TRACK pulses per-frame, 1HZ toggles once per global
+      second, FRAME_SYNC pulses per synced grab. Camera-safe on all presets
+      (GPIO 4 collides with the SCCB SDA on 3 of 4 presets). Safe: 1,2,3,41,42,45.
+
+config FTMCS_CAPTURE_TRIGGER_WIDTH_US
+    int "Default strobe pulse width (us)"
+    default 10
+    range 1 100000
+
+config FTMCS_SYNC_CAPTURE_DEFAULT_PERIOD_MS
+    int "Default sync-capture period (ms) for the 'mode frame' command"
+    default 100
+    range 10 10000
+
+#
+# --- Camera capture (intrinsic calibration path) ---
+#
+config FTMCS_CAMERA_ENABLE
+    bool "Enable esp32-camera capture + JPEG streaming"
+    default y
+    depends on SPIRAM
+
+config FTMCS_CAM_PORT
+    int "TCP port for the JPEG stream server"
+    default 8080
+    range 1024 65535
+    depends on FTMCS_CAMERA_ENABLE
+
+config FTMCS_CAM_PINSET
+    int "Camera pin preset (0 = auto-detect all)"
+    default 0
+    range 0 4
+    depends on FTMCS_CAMERA_ENABLE
+
+config FTMCS_CAM_XCLK_MHZ
+    int "Camera XCLK frequency (MHz)"
+    default 20
+    range 8 20
+    depends on FTMCS_CAMERA_ENABLE
+
+#
+# --- TCP command server (network console, enables UART-free operation) ---
+#
+config FTMCS_CMD_PORT
+    int "TCP port for the network command server"
+    default 8081
+    range 1024 65535
+    help
+        The command server mirrors the UART console over TCP so the laptop
+        can send any registered command (status, node_id, cam, intrinsic,
+        wifi, restart) to a node over Wi-Fi. Enables UART-free fleet
+        operation after the one-time master wifi setup.
+
+endmenu

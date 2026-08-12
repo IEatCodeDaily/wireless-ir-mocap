@@ -1,0 +1,11 @@
+# Build artifacts (per-role build dirs)
+build-hub/
+build-node/
+build-node*/
+sdkconfig.old
+dependencies.lock
+managed_components/
+
+# Collector output
+logs/*.csv
+logs/*.json

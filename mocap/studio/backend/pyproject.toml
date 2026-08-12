@@ -1,0 +1,36 @@
+[project]
+name = "mocap-studio"
+version = "0.1.0"
+description = "Mocap Studio backend — node management & calibration server for the ESP32-S3 IR mocap system"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
+    "pyserial>=3.5",
+    "opencv-python>=4.10.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "pydantic>=2.9.0",
+    "matplotlib>=3.10.9",
+    "rerun-sdk==0.35.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "httpx>=0.27.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mocap_studio"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

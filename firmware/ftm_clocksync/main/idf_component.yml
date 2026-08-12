@@ -1,0 +1,11 @@
+# Managed-component dependencies for the ftm_clocksync main component.
+# esp32-camera provides the DVP parallel camera driver (OV2640/OV3660/OV5640/...)
+# used by the intrinsic-calibration capture path on the node. Fetched automatically
+# into managed_components/ on the first build.
+dependencies:
+  espressif/esp32-camera: "^2.1.7"
+  # usb_device_uvc is vendored locally at components/usb_device_uvc/ (patched
+  # for composite CDC+UVC). We depend on tinyusb directly so main can include
+  # tusb.h (CDC API) for usb_cdc_console.c; the vendored component also pulls
+  # tinyusb transitively.
+  espressif/tinyusb: "^0.19.0~3"

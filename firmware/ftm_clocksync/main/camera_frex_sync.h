@@ -1,0 +1,48 @@
+/*
+ * camera_frex_sync.h -- OV5640 FREX Mode 2 software-triggered sync.
+ *
+ * The OV5640 supports a software-triggered frame exposure ("FREX Mode 2")
+ * via the I2C register 0x3B08[0]. Writing 1 to this bit starts a fresh
+ * exposure immediately -- no external FREX pin needed. Since all nodes share
+ * the same FTM clock model, they can all trigger at the same model-aligned
+ * tick, achieving sub-millisecond frame sync without any hardware modification.
+ *
+ * Register sequence (from the OV5640 datasheet + Linux kernel driver):
+ *   1. Configure pad output enable (0x3017=0x7F, 0x3018=0xFC) -- FREX is
+ *      already input by default in DVP mode.
+ *   2. Program FREX exposure time (0x3B01, 0x3B04, 0x3B05) in Tline units.
+ *   3. Set FREX mode (0x3B07=0x01 for strobe mode 1 / Mode 2 trigger).
+ *   4. At each sync tick: write 0x3B08 = 0x01 to trigger one frame.
+ *
+ * The SCCB/I2C latency (~50-100 us per write) is the limiting factor for
+ * cross-node alignment, but it's deterministic and far below a frame period.
+ */
+#ifndef CAMERA_FREX_SYNC_H
+#define CAMERA_FREX_SYNC_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Configure the OV5640 for FREX Mode 2 (software-triggered exposure).
+ * Call after camera_init / camera_start, before the sync loop begins.
+ * The exposure_lines parameter sets the integration time in row periods
+ * (Tline). 0 = use the sensor's current AE setting (auto-exposure stays on).
+ * Returns true on success. */
+bool frex_sync_enable(uint16_t exposure_lines);
+
+/* Trigger one frame exposure via I2C (write 0x3B08 = 0x01).
+ * Call at each scheduled sync tick. The OV5640 starts a fresh exposure
+ * immediately. fb_get() will then return the triggered frame. */
+void frex_sync_trigger(void);
+
+/* Disable FREX Mode 2: restore normal autonomous streaming. */
+void frex_sync_disable(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* CAMERA_FREX_SYNC_H */

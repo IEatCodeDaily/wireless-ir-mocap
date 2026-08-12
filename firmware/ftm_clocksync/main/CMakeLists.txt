@@ -1,0 +1,43 @@
+# Component CMakeLists for the ftm_clocksync main component.
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "console_cmd.c"
+        "ftm_sync.c"
+        "clock_model.c"
+        "node_config.c"
+        "telemetry.c"
+        "strobe_gpio.c"
+        "mode_ctrl.c"
+        "wifi_setup.c"
+        "wifi_config.c"
+        "mesh_link.c"
+        "mesh_cmd.c"
+        "camera_capture.c"
+        "camera_server.c"
+        "camera_frex_sync.c"
+        "camera_cmd.c"
+        "intrinsic_store.c"
+        "cmd_server.c"
+        "centroid_detector.c"
+        "centroid_packet.c"
+        "live_track.c"
+        "sync_capture.c"
+        "usb_detect.c"
+        "uvc_webcam.c"
+        "usb_cdc_console.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        console
+        driver
+        esp_driver_uart
+        esp_event
+        esp_timer
+        esp_wifi
+        lwip
+        nvs_flash
+        esp32-camera
+        usb_device_uvc
+        espressif__tinyusb
+)
