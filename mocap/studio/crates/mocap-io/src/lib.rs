@@ -12,9 +12,13 @@
 
 pub mod net;
 pub mod node;
+pub mod registry;
+pub mod scan;
 pub mod serial;
 pub mod tcp_stream;
 pub mod telemetry;
 
 pub use node::{discover_net, discover_usb, merge, Connection, NodeState};
+pub use registry::NodeRegistry;
+pub use scan::scan_subnet_port;
 pub use serial::{enumerate_node_ports, parse_status, SerialSession, StatusResponse};

@@ -2,15 +2,16 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Camera, Cpu, Boxes, Activity, Grid3x3, Radar } from "lucide-react";
+import { Camera, Cpu, Boxes, Activity, Grid3x3, Radar, Video } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const NAV = [
-  { href: "/", label: "1. Nodes", icon: Cpu },
-  { href: "/pattern", label: "2. Pattern", icon: Grid3x3 },
-  { href: "/intrinsic", label: "3. Intrinsic", icon: Camera },
-  { href: "/extrinsic", label: "4. Extrinsic", icon: Boxes },
-  { href: "/tracking", label: "5. Tracking", icon: Radar },
+  { href: "/", label: "Nodes", icon: Cpu },
+  { href: "/camera", label: "Camera", icon: Video },
+  { href: "/pattern", label: "Pattern", icon: Grid3x3 },
+  { href: "/intrinsic", label: "Intrinsic", icon: Camera },
+  { href: "/extrinsic", label: "Extrinsic", icon: Boxes },
+  { href: "/tracking", label: "Tracking", icon: Radar },
 ];
 
 export function Sidebar() {

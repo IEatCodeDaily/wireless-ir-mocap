@@ -9,7 +9,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
 import {
-  Usb, Wifi, RefreshCw, Camera, CircleAlert, CircleCheckBig, Radar,
+  Usb, Wifi, RefreshCw, Camera, CircleAlert, CircleCheckBig, Radar, Lightbulb,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -35,6 +35,7 @@ function ConnectionIcon({ node }: { node: NodeState }) {
 
 export function NodeTable() {
   const nodes = useStore((s) => s.nodes);
+  const setNodes = useStore((s) => s.setNodes);
   const [busy, setBusy] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [cmdOut, setCmdOut] = useState<Record<string, string>>({});
@@ -44,8 +45,10 @@ export function NodeTable() {
     setScanning(true);
     setScanError("");
     try {
-      const resp = await fetch("/api/scan", { method: "POST" });
-      if (!resp.ok) setScanError(`Scan failed: ${await resp.text()}`);
+      // Rust backend auto-polls every 5s; this forces a manual refresh of the
+      // current snapshot (list_nodes reads the live registry).
+      const fresh = await api.getNodes();
+      setNodes(fresh);
     } catch (e: any) {
       setScanError(e.message || String(e));
     } finally {
@@ -68,7 +71,7 @@ export function NodeTable() {
     setBusy(port);
     try {
       const r = await api.rawCommand(port, cmd);
-      setCmdOut((p) => ({ ...p, [port]: r.output }));
+      setCmdOut((p) => ({ ...p, [port]: r }));
     } catch (e: any) {
       setCmdOut((p) => ({ ...p, [port]: `Error: ${e.message}` }));
     } finally {
@@ -155,6 +158,19 @@ export function NodeTable() {
                 </TableCell>
                 <TableCell>
                   <div className="flex flex-wrap gap-1">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 text-xs"
+                      disabled={busy === node.port}
+                      aria-label={`Identify ${node.port}`}
+                      title="Blink the onboard LED"
+                      onClick={() =>
+                        doAction(node.port, () => api.identify(node.port))
+                      }
+                    >
+                      <Lightbulb className="h-3 w-3" />
+                    </Button>
                     <Button
                       size="sm"
                       variant="outline"
