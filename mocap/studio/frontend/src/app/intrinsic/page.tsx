@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { useStore } from "@/lib/store";
 import { api } from "@/lib/api";
@@ -12,18 +12,27 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Camera, Play, LoaderCircle, Usb, Wifi, RefreshCw } from "lucide-react";
+import { Camera, Play, LoaderCircle, Usb, Wifi, Info } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-type CalibMode = "usb" | "tcp";
+// Mirror of the Rust `calibrate_intrinsic` payload (see api.ts).
+type IntrinsicResult = Awaited<ReturnType<typeof api.calibrateIntrinsic>>;
+
+function ConnectionTag({ conn }: { conn: string }) {
+  const isWifi = conn === "wifi";
+  const label = conn === "both" ? "USB+WiFi" : conn === "wifi" ? "WiFi" : "USB";
+  return (
+    <Badge variant="outline" className="gap-1 text-xs font-normal">
+      {isWifi ? <Wifi className="h-3 w-3" /> : <Usb className="h-3 w-3" />}
+      {label}
+    </Badge>
+  );
+}
 
 export default function IntrinsicPage() {
   const nodes = useStore((s) => s.nodes);
   const cal = useStore((s) => s.calibration);
-  const [mode, setMode] = useState<CalibMode>("usb");
   const [selected, setSelected] = useState<string>("");
-  const [usbDevices, setUsbDevices] = useState<any[]>([]);
-  const [usbDevice, setUsbDevice] = useState<number>(0);
   const [cols, setCols] = useState(7);
   const [rows, setRows] = useState(5);
   const [squareMm, setSquareMm] = useState(27.0);
@@ -31,83 +40,94 @@ export default function IntrinsicPage() {
   const [numFrames, setNumFrames] = useState(20);
   const [running, setRunning] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string>("");
-  const [result, setResult] = useState<any>(null);
+  const [result, setResult] = useState<IntrinsicResult | null>(null);
   const [error, setError] = useState("");
-  const previewTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  // Track the live blob URL so we can revoke it when the next frame lands and
+  // on unmount — otherwise every preview pull leaks an object URL.
+  const blobUrlRef = useRef<string>("");
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelledRef = useRef(false);
+
+  // Camera selector: only online nodes with a known IP can be streamed.
+  const onlineNodes = nodes.filter((n) => n.online && n.ip_address);
   const node = nodes.find((n) => n.port === selected);
-  const onlineNodes = nodes.filter((n) => n.online);
 
   useEffect(() => {
     if (!selected && onlineNodes.length > 0) setSelected(onlineNodes[0].port);
   }, [onlineNodes, selected]);
 
-  // Refresh USB devices on mount.
-  async function refreshUsbDevices() {
-    try {
-      const res = await fetch("/api/intrinsic/usb/devices");
-      const data = await res.json();
-      setUsbDevices(data.devices || []);
-      if (data.devices?.length > 0) setUsbDevice(data.devices[0].index);
-    } catch {}
-  }
-  useEffect(() => { refreshUsbDevices(); }, []);
+  const swapBlob = useCallback((url: string) => {
+    if (blobUrlRef.current && blobUrlRef.current !== url) {
+      URL.revokeObjectURL(blobUrlRef.current);
+    }
+    blobUrlRef.current = url;
+    setPreviewUrl(url);
+  }, []);
 
-  // Live preview — paused while calibrating to avoid camera conflict.
+  // Live preview: one JPEG per pull via api.frameUrl (which now returns an
+  // awaited blob URL). Self-rescheduling setTimeout — not setInterval — so a
+  // slow pull can't stack overlapping requests. Paused while calibrating to
+  // avoid contending for the camera stream.
   useEffect(() => {
-    setPreviewUrl("");
-    if (previewTimer.current) clearInterval(previewTimer.current);
-    if (running) return; // don't poll during calibration
-
-    if (mode === "usb" && usbDevices.length > 0 && usbDevice !== undefined) {
-      const update = () => {
-        setPreviewUrl(`/api/intrinsic/usb/preview?device_index=${usbDevice}&t=${Date.now()}`);
-      };
-      update();
-      previewTimer.current = setInterval(update, 500);
-    } else if (mode === "tcp" && selected && node?.ip_address) {
-      const update = () => {
-        setPreviewUrl(`${api.frameUrl(selected, node.ip_address!)}&t=${Date.now()}`);
-      };
-      update();
-      previewTimer.current = setInterval(update, 600);
+    cancelledRef.current = false;
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
 
-    return () => {
-      if (previewTimer.current) clearInterval(previewTimer.current);
+    const ip = node?.ip_address;
+    const online = node?.online ?? false;
+    if (running || !selected || !ip || !online) {
+      swapBlob("");
+      return;
+    }
+
+    const tick = async () => {
+      if (cancelledRef.current) return;
+      try {
+        const url = await api.frameUrl(selected, ip);
+        if (cancelledRef.current) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        swapBlob(url);
+      } catch {
+        // Transient pull failure (camera off, network blip) — next tick retries.
+      }
+      if (!cancelledRef.current) {
+        timerRef.current = setTimeout(tick, 600);
+      }
     };
-  }, [mode, usbDevice, selected, node?.ip_address, running]);
+    tick();
+
+    return () => {
+      cancelledRef.current = true;
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = "";
+        setPreviewUrl("");
+      }
+    };
+  }, [selected, node?.ip_address, node?.online, running, swapBlob]);
 
   async function calibrate() {
     setRunning(true);
     setError("");
     setResult(null);
     try {
-      let r;
-      if (mode === "usb") {
-        // USB calibration — capture from UVC webcam, write to node via UART.
-        const params = new URLSearchParams({
-          device_index: String(usbDevice),
-          port: selected,
-          cols: String(cols), rows: String(rows),
-          square_size_mm: String(squareMm),
-          resolution: res, num_frames: String(numFrames),
-        });
-        const resp = await fetch(`/api/intrinsic/calibrate_usb?${params}`, { method: "POST" });
-        if (!resp.ok) throw new Error(await resp.text());
-        r = await resp.json();
-      } else {
-        // TCP calibration — existing path.
-        if (!node?.ip_address) {
-          setError("Node not on network. Use USB mode or set its IP.");
-          setRunning(false);
-          return;
-        }
-        r = await api.calibrateIntrinsic(selected, {
-          cols, rows, square_size_mm: squareMm,
-          resolution: res, num_frames: numFrames, ip: node.ip_address,
-        });
+      if (!node?.ip_address) {
+        setError("Selected node has no IP address; cannot stream frames.");
+        return;
       }
+      const r = await api.calibrateIntrinsic(selected, {
+        cols, rows, square_size_mm: squareMm,
+        resolution: res, num_frames: numFrames, ip: node.ip_address,
+      });
       setResult(r);
     } catch (e: any) {
       setError(e.message || String(e));
@@ -117,6 +137,7 @@ export default function IntrinsicPage() {
   }
 
   const phase = cal?.port === selected ? cal.phase : null;
+  const selectedConn = node?.connection ?? "";
 
   return (
     <div className="space-y-6">
@@ -140,87 +161,43 @@ export default function IntrinsicPage() {
               <CardTitle>Setup</CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              {/* Mode toggle */}
-              <div className="flex gap-2">
-                <Button
-                  size="sm" variant={mode === "usb" ? "default" : "outline"}
-                  onClick={() => setMode("usb")}
-                >
-                  <Usb className="mr-2 h-4 w-4" /> USB UVC
-                </Button>
-                <Button
-                  size="sm" variant={mode === "tcp" ? "default" : "outline"}
-                  onClick={() => setMode("tcp")}
-                >
-                  <Wifi className="mr-2 h-4 w-4" /> TCP Stream
-                </Button>
-              </div>
-
-              {/* USB device selector */}
-              {mode === "usb" && (
-                <div>
-                  <div className="flex items-center justify-between">
-                    <Label>USB Camera</Label>
-                    <Button size="sm" variant="ghost" onClick={refreshUsbDevices}
-                      aria-label="Refresh USB devices" title="Refresh">
-                      <RefreshCw className="h-3 w-3" />
-                    </Button>
-                  </div>
-                  <Select value={String(usbDevice)} onValueChange={(v: string | null) => v && setUsbDevice(+v)}>
-                    <SelectTrigger>
-                      <SelectValue placeholder="Select USB camera…" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {usbDevices.map((d) => (
-                        <SelectItem key={d.index} value={String(d.index)}>
-                          {d.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  {usbDevices.length === 0 && (
-                    <p className="mt-1 text-xs text-amber-500">
-                      No USB cameras found. Connect the node in UVC mode.
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {/* Node selector (for UART write-back) */}
+              {/* Camera node selector — online, IP-bearing nodes only. */}
               <div>
-                <Label>Node (UART port for NVS write-back)</Label>
+                <Label>Camera node</Label>
                 <Select value={selected} onValueChange={(v: string | null) => v && setSelected(v)}>
                   <SelectTrigger>
-                    <SelectValue placeholder="Select a node…" />
+                    <SelectValue placeholder="Select an online node…" />
                   </SelectTrigger>
                   <SelectContent>
-                    {nodes.map((n) => (
+                    {onlineNodes.map((n) => (
                       <SelectItem key={n.port} value={n.port}>
-                        {n.port} · id {n.node_id} · {n.role}
+                        <span className="flex items-center gap-2">
+                          <span>{n.port} · id {n.node_id} · {n.ip_address}</span>
+                          <ConnectionTag conn={n.connection} />
+                        </span>
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
+                {onlineNodes.length === 0 && (
+                  <p className="mt-1 text-xs text-amber-500">
+                    No online nodes with an IP address. Connect a node and wait for it to join the network.
+                  </p>
+                )}
+                {selected ? (
+                  <p className="mt-1.5 flex items-center gap-2 text-xs text-muted-foreground">
+                    <ConnectionTag conn={selectedConn} />
+                    {selectedConn === "wifi"
+                      ? "WiFi only — USB connection preferred for stable capture."
+                      : "USB connection preferred for stable capture."}
+                  </p>
+                ) : (
+                  <p className="mt-1.5 flex items-center gap-1 text-xs text-muted-foreground">
+                    <Info className="h-3 w-3" />
+                    USB connection preferred for stable capture.
+                  </p>
+                )}
               </div>
-
-              {/* TCP node selector */}
-              {mode === "tcp" && (
-                <div>
-                  <Label>Network node (for TCP stream)</Label>
-                  <Select value={selected} onValueChange={(v: string | null) => v && setSelected(v)}>
-                    <SelectTrigger>
-                      <SelectValue placeholder="Select a node…" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {onlineNodes.filter(n => n.ip_address).map((n) => (
-                        <SelectItem key={n.port} value={n.port}>
-                          {n.port} · {n.ip_address}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
 
               {/* Pattern config */}
               <div className="grid grid-cols-2 gap-3">
@@ -260,13 +237,12 @@ export default function IntrinsicPage() {
               </div>
 
               <div className="flex gap-2 pt-2">
-                {mode === "tcp" && (
-                  <Button variant="outline" onClick={() => selected && api.camOn(selected, res)}
-                    disabled={!selected || running}>
-                    <Camera className="mr-2 h-4 w-4" /> Start camera
-                  </Button>
-                )}
-                <Button onClick={calibrate} disabled={running || (mode === "usb" && (usbDevices.length === 0 || !selected))}>
+                <Button variant="outline"
+                  onClick={() => selected && api.camOn(selected, res)}
+                  disabled={!selected || running}>
+                  <Camera className="mr-2 h-4 w-4" /> Start camera
+                </Button>
+                <Button onClick={calibrate} disabled={running || !selected}>
                   {running ? <LoaderCircle className="mr-2 h-4 w-4 animate-spin" /> : <Play className="mr-2 h-4 w-4" />}
                   Capture &amp; Calibrate
                 </Button>
@@ -277,7 +253,7 @@ export default function IntrinsicPage() {
 
           <Card>
             <CardHeader>
-              <CardTitle>Live preview {mode === "usb" ? "(USB)" : "(TCP)"}</CardTitle>
+              <CardTitle>Live preview</CardTitle>
             </CardHeader>
             <CardContent>
               {previewUrl ? (
@@ -289,9 +265,7 @@ export default function IntrinsicPage() {
                 />
               ) : (
                 <div className="flex aspect-video items-center justify-center rounded-md border border-border bg-muted/30 text-sm text-muted-foreground">
-                  {mode === "usb"
-                    ? "Select a USB camera to preview."
-                    : "Select a network node to preview."}
+                  {running ? "Preview paused during calibration…" : "Select an online node to preview."}
                 </div>
               )}
             </CardContent>
@@ -347,48 +321,33 @@ export default function IntrinsicPage() {
                   <span className="text-xs text-muted-foreground">px</span>
                 </div>
 
+                {/* k is the 3×3 camera matrix [[fx,0,cx],[0,fy,cy],[0,0,1]]. */}
                 <div className="grid grid-cols-2 gap-2 font-mono text-sm">
-                  <div>fx: <span className="text-primary">{result.K[0][0].toFixed(2)}</span></div>
-                  <div>fy: <span className="text-primary">{result.K[1][1].toFixed(2)}</span></div>
-                  <div>cx: <span className="text-primary">{result.K[0][2].toFixed(2)}</span></div>
-                  <div>cy: <span className="text-primary">{result.K[1][2].toFixed(2)}</span></div>
+                  <div>fx: <span className="text-primary">{result.k[0][0].toFixed(2)}</span></div>
+                  <div>fy: <span className="text-primary">{result.k[1][1].toFixed(2)}</span></div>
+                  <div>cx: <span className="text-primary">{result.k[0][2].toFixed(2)}</span></div>
+                  <div>cy: <span className="text-primary">{result.k[1][2].toFixed(2)}</span></div>
                 </div>
 
                 <div>
                   <div className="mb-1 text-xs text-muted-foreground">Distortion</div>
                   <div className="font-mono text-xs text-muted-foreground">
-                    [{result.dist.map((d: number) => d.toFixed(4)).join(", ")}]
+                    [{result.dist.map((d) => d.toFixed(4)).join(", ")}]
                   </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 font-mono text-xs text-muted-foreground">
+                  <div>image size: {result.image_size[0]}×{result.image_size[1]}</div>
+                  <div>images used: {result.n_images}</div>
                 </div>
 
                 <div className="flex gap-2">
-                  {result.pushed_to_node && <Badge className="bg-green-600">pushed to node NVS</Badge>}
-                  {result.saved_to_config && <Badge className="bg-blue-600">saved to config</Badge>}
-                  {!result.pushed_to_node && !result.saved_to_config && (
+                  {result.pushed_to_node ? (
+                    <Badge className="bg-green-600">pushed to node NVS</Badge>
+                  ) : (
                     <Badge variant="secondary">calibration only</Badge>
                   )}
                 </div>
-
-                {result.per_image_errors?.length > 0 && (
-                  <div>
-                    <div className="mb-1 text-xs text-muted-foreground">
-                      Per-image RMS ({result.n_images} images)
-                    </div>
-                    <div className="flex h-16 items-end gap-0.5">
-                      {result.per_image_errors.map((e: number, i: number) => {
-                        const max = Math.max(...result.per_image_errors, 0.5);
-                        return (
-                          <div key={i}
-                            className={cn("flex-1 rounded-t",
-                              e < 0.5 ? "bg-green-500" : e < 1.0 ? "bg-amber-500" : "bg-red-500")}
-                            style={{ height: `${(e / max) * 100}%` }}
-                            title={`image ${i}: ${e.toFixed(3)}px`}
-                          />
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
               </CardContent>
             </Card>
           )}
