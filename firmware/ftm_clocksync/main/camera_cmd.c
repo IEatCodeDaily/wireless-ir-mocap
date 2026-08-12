@@ -25,6 +25,7 @@
 #include "argtable3/argtable3.h"
 #include "esp_console.h"
 #include "esp_log.h"
+#include "esp_wifi.h"
 
 #include "camera_capture.h"
 #include "camera_server.h"
@@ -187,6 +188,21 @@ static int cmd_collector(int argc, char **argv)
         return 0;
     }
     centroid_packet_set_host(collector_args.ip->sval[0]);
+    return 0;
+}
+
+/* ---- rssi command: print current STA RSSI to the joined AP (antenna/link diagnostic) ---- */
+static int cmd_rssi(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        printf("rssi=%d dBm  bssid=%02x:%02x:%02x:%02x:%02x:%02x  ch=%d\n",
+               (int)ap.rssi, ap.bssid[0], ap.bssid[1], ap.bssid[2],
+               ap.bssid[3], ap.bssid[4], ap.bssid[5], (int)ap.primary);
+    } else {
+        printf("rssi: STA not associated\n");
+    }
     return 0;
 }
 
@@ -394,4 +410,12 @@ void camera_cmd_register_commands(void)
     };
     esp_err_t e5 = esp_console_cmd_register(&coll_cmd);
     ESP_LOGI(TAG, "collector register: %s", e5 == ESP_OK ? "OK" : esp_err_to_name(e5));
+
+    const esp_console_cmd_t rssi_cmd = {
+        .command = "rssi",
+        .help = "Print current STA RSSI (dBm), BSSID, channel to the joined AP.",
+        .func = &cmd_rssi,
+    };
+    esp_err_t e6 = esp_console_cmd_register(&rssi_cmd);
+    ESP_LOGI(TAG, "rssi register: %s", e6 == ESP_OK ? "OK" : esp_err_to_name(e6));
 }

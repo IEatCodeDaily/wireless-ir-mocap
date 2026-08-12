@@ -137,21 +137,20 @@ static clock_model_t process_report(uint32_t session)
 }
 
 /* Resolve the FTM target: the master's SoftAP BSSID learned via the mesh.
- * Falls back to the PC-AP BSSID (last resort) if no announce received yet. */
-static void resolve_master_target(uint8_t bssid_out[6], uint8_t *channel_out)
+ * Returns true if the master announce has been received (bssid_out / channel_out
+ * valid). Returns false if we're still waiting: the caller must NOT initiate
+ * against the PC-AP in that case -- the PC hotspot is not an FTM responder, so
+ * initiating against its BSSID just produces endless status=3 failures. Wait
+ * for the real announce instead. */
+static bool resolve_master_target(uint8_t bssid_out[6], uint8_t *channel_out)
 {
     mesh_announce_t ann;
     if (mesh_link_get_master(&ann)) {
         memcpy(bssid_out, ann.master_bssid, 6);
         if (channel_out) *channel_out = ann.channel;
-    } else {
-        /* No announce yet: FTM against the joined PC-AP BSSID as a fallback
-         * (works only if the PC AP happens to be an FTM responder, which it
-         * usually isn't -- the initiator will wait for the real master announce). */
-        uint8_t ch;
-        wifi_get_joined(bssid_out, &ch);
-        if (channel_out) *channel_out = ch;
+        return true;
     }
+    return false;
 }
 
 static void initiator_loop(void)
@@ -173,7 +172,18 @@ static void initiator_loop(void)
 
         uint8_t bssid[6];
         uint8_t channel = 0;
-        resolve_master_target(bssid, &channel);
+        if (!resolve_master_target(bssid, &channel)) {
+            /* No master announce yet (master unreachable, or ESP-NOW mesh not
+             * delivered -- common when a peer's antenna / RF path is degraded,
+             * e.g. metal close to the antenna). Don't FTM the PC-AP; wait. */
+            static int wait_n = 0;
+            if (++wait_n % 5 == 1) {
+                ESP_LOGI(TAG, "initiator %u: waiting for master announce...",
+                         node_config_get_id());
+            }
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
 
         wifi_ftm_initiator_cfg_t cfg = {0};
         memcpy(cfg.resp_mac, bssid, 6);
