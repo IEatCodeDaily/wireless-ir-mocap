@@ -21,6 +21,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 mod calibration;
+mod extrinsic;
 mod lan_coord;
 mod ota_flash;
 mod uart_flash;
@@ -2725,6 +2726,42 @@ async fn stop_tracking(State(s): State<AppState>) -> ApiResult<String> {
     set_tracking(s, false).await
 }
 
+#[derive(Deserialize)]
+struct SolveExtrinsicsBody {
+    cols: i32,
+    rows: i32,
+    square_size_mm: f64,
+    frames: Vec<extrinsic::ExtrinsicFrame>,
+}
+
+async fn solve_extrinsics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SolveExtrinsicsBody>,
+) -> ApiResult<Json<extrinsic::ExtrinsicSolution>> {
+    require_studio_mutation(&headers)?;
+    let request = extrinsic::ExtrinsicRequest {
+        cols: body.cols,
+        rows: body.rows,
+        square_size_mm: body.square_size_mm,
+        frames: body.frames,
+    };
+    let solution = tokio::task::spawn_blocking(move || extrinsic::solve(&request))
+        .await
+        .map_err(|error| ApiError(format!("extrinsic solver worker failed: {error}")))?
+        .map_err(ApiError)?;
+    publish(
+        &state,
+        "calibration",
+        serde_json::json!({
+            "phase": "extrinsics-solved",
+            "n_images": solution.n_images,
+            "message": "extrinsic solve complete",
+        }),
+    );
+    Ok(Json(solution))
+}
+
 async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| ws_client(socket, state))
 }
@@ -3023,6 +3060,7 @@ async fn main() {
         .route("/api/tracking/start", post(start_tracking))
         .route("/api/tracking/stop", post(stop_tracking))
         .route("/api/tracking/status", get(tracking_status))
+        .route("/api/extrinsics/solve", post(solve_extrinsics))
         .route("/api/firmware/uart", post(flash_uart))
         .route("/api/firmware/ota", post(flash_ota))
         .route("/ws", get(ws_upgrade))

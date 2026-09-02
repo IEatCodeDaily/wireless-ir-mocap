@@ -7,6 +7,7 @@ import * as THREE from "three";
 import { useStore } from "@/lib/store";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Boxes, Camera, LoaderCircle, Usb, Wifi } from "lucide-react";
@@ -15,12 +16,10 @@ interface ExtrinsicEntry {
   camera_id: number;
   R: number[][];
   t: number[];
-  reproj_error?: number;
+  reproj_error: number;
 }
 
-// Renders a solved camera pose as a frustum + label. Unused until the Rust
-// extrinsic solver is ported (extrinsics is always [] today), but kept here so
-// the 3D scene lights up automatically once poses become available.
+// Renders a solved camera pose as a frustum + label.
 function CameraFrustum({ ext, color }: { ext: ExtrinsicEntry; color: string }) {
   const scale = 0.001;
   const pos = new THREE.Vector3(ext.t[0] * scale, ext.t[1] * scale, ext.t[2] * scale);
@@ -63,11 +62,18 @@ export default function ExtrinsicPage() {
   const nodes = useStore((s) => s.nodes);
   const [extrinsics, setExtrinsics] = useState<ExtrinsicEntry[]>([]);
   const [capturing, setCapturing] = useState(false);
+  const [solving, setSolving] = useState(false);
+  const [cols, setCols] = useState(9);
+  const [rows, setRows] = useState(7);
+  const [squareMm, setSquareMm] = useState(30);
+  const [solveError, setSolveError] = useState("");
   const [frames, setFrames] = useState<Record<string, string>>({}); // port -> object URL
   const [frameErrors, setFrameErrors] = useState<Record<string, string>>({});
   const [cmdStatus, setCmdStatus] = useState<Record<string, string>>({}); // port -> last `mode frame` result
   const [error, setError] = useState("");
   const framesRef = useRef<Record<string, string>>({});
+  // Raw JPEG bytes of the latest captured frame per node id, for the solver.
+  const jpegRef = useRef<Record<number, Uint8Array>>({});
 
   const initiators = nodes.filter((n) => n.online && n.role === "INITIATOR");
   const netCount = initiators.filter((n) => n.ip_address).length;
@@ -82,20 +88,10 @@ export default function ExtrinsicPage() {
     };
   }, []);
 
-  // Stubbed for now — api.getExtrinsics() resolves to []. Kept so that once the
-  // Rust backend exposes an extrinsics command, solved poses render immediately.
+  // Solved poses render in the 3D scene above as soon as solve succeeds.
   useEffect(() => {
-    let mounted = true;
-    api
-      .getExtrinsics()
-      .then((e: unknown) => {
-        if (mounted) setExtrinsics((e as ExtrinsicEntry[]) ?? []);
-      })
-      .catch(() => {});
-    return () => {
-      mounted = false;
-    };
-  }, []);
+    if (extrinsics.length === 0) return;
+  }, [extrinsics]);
 
   async function captureFrames() {
     if (initiators.length === 0) {
@@ -133,20 +129,66 @@ export default function ExtrinsicPage() {
     const netNodes = initiators.filter((n) => n.ip_address);
     const { session } = await api.startCameraSession();
     const frameResults = await Promise.allSettled(
-      netNodes.map((n) => api.frameUrl(n.port, n.ip_address!, session))
+      netNodes.map((n) => api.frame(n.port, n.ip_address!, session, true))
     );
     const nextFrames: Record<string, string> = {};
     const nextErrors: Record<string, string> = {};
+    const nextJpeg: Record<number, Uint8Array> = {};
     frameResults.forEach((r, i) => {
       const n = netNodes[i];
-      if (r.status === "fulfilled") nextFrames[n.port] = r.value;
-      else
+      if (r.status === "fulfilled") {
+        const f = r.value;
+        if (f.format === "jpeg") {
+          nextJpeg[n.node_id ?? 0] = f.data;
+          nextFrames[n.port] = URL.createObjectURL(
+            new Blob([f.data.slice().buffer as ArrayBuffer], { type: "image/jpeg" })
+          );
+        } else {
+          nextErrors[n.port] = "frame is grayscale; solve needs JPEG (prefer_jpeg)";
+        }
+      } else {
         nextErrors[n.port] =
           r.reason instanceof Error ? r.reason.message : String(r.reason);
+      }
     });
+    jpegRef.current = nextJpeg;
     setFrames(nextFrames);
     setFrameErrors(nextErrors);
     setCapturing(false);
+  }
+
+  async function solveExtrinsics() {
+    const entries = Object.entries(jpegRef.current);
+    if (entries.length < 2) {
+      setSolveError("Capture synchronized frames from at least 2 cameras first.");
+      return;
+    }
+    setSolving(true);
+    setSolveError("");
+    try {
+      const frames = entries.map(([id, data]) => ({
+        camera_id: Number(id),
+        jpeg_base64: btoa(String.fromCharCode(...data)),
+      }));
+      const result = await api.solveExtrinsics({
+        cols,
+        rows,
+        square_size_mm: squareMm,
+        frames,
+      });
+      setExtrinsics(
+        result.extrinsics.map((e) => ({
+          camera_id: e.camera_id,
+          R: e.R,
+          t: e.t,
+          reproj_error: e.reproj_error,
+        })),
+      );
+    } catch (error: unknown) {
+      setSolveError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSolving(false);
+    }
   }
 
   const colors = ["#5b9dff", "#4ade80", "#fbbf24", "#f87171", "#a78bfa"];
@@ -194,8 +236,9 @@ export default function ExtrinsicPage() {
                     {extrinsics.length === 0 && (
                       <Html center>
                         <div className="max-w-xs rounded bg-black/70 px-3 py-2 text-center text-xs text-muted-foreground">
-                          Camera poses will appear here once the extrinsic
-                          solver is ported to Rust.
+                          Capture synchronized frames of a shared checkerboard
+                          and press <strong>Solve Extrinsics</strong> to place
+                          the cameras here.
                         </div>
                       </Html>
                     )}
@@ -278,16 +321,91 @@ export default function ExtrinsicPage() {
             <CardHeader>
               <CardTitle>Extrinsic Result</CardTitle>
             </CardHeader>
-            <CardContent>
-              <div className="rounded-md border border-amber-600/30 bg-amber-600/10 p-3 text-sm text-amber-300">
-                Extrinsic calibration solver: pending Rust port
+            <CardContent className="space-y-3">
+              <div className="grid grid-cols-3 gap-2">
+                <label className="text-xs text-muted-foreground">
+                  Cols
+                  <Input
+                    type="number"
+                    min={3}
+                    max={20}
+                    value={cols}
+                    onChange={(e) => setCols(Number(e.target.value))}
+                    className="mt-1"
+                  />
+                </label>
+                <label className="text-xs text-muted-foreground">
+                  Rows
+                  <Input
+                    type="number"
+                    min={3}
+                    max={16}
+                    value={rows}
+                    onChange={(e) => setRows(Number(e.target.value))}
+                    className="mt-1"
+                  />
+                </label>
+                <label className="text-xs text-muted-foreground">
+                  Square (mm)
+                  <Input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={squareMm}
+                    onChange={(e) => setSquareMm(Number(e.target.value))}
+                    className="mt-1"
+                  />
+                </label>
               </div>
-              <p className="mt-2 text-xs text-muted-foreground">
-                Once ported, this will show each camera&apos;s rotation{" "}
-                <span className="font-mono">R</span>, translation{" "}
-                <span className="font-mono">t</span>, and per-camera reprojection
-                error.
-              </p>
+              <Button
+                className="w-full"
+                onClick={solveExtrinsics}
+                disabled={solving || capturing}
+              >
+                {solving ? (
+                  <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <Boxes className="mr-2 h-4 w-4" />
+                )}
+                Solve Extrinsics
+              </Button>
+              {solveError && (
+                <div className="rounded-md border border-red-600/30 bg-red-600/10 p-2 text-xs text-red-400">
+                  {solveError}
+                </div>
+              )}
+              {extrinsics.length > 0 && (
+                <div className="space-y-1">
+                  {extrinsics.map((e) => (
+                    <div
+                      key={e.camera_id}
+                      className="flex items-center justify-between rounded-md border border-border px-2 py-1 text-xs"
+                    >
+                      <span className="font-mono">cam {e.camera_id}</span>
+                      <span className="font-mono text-muted-foreground">
+                        t=[{e.t.map((v) => v.toFixed(0)).join(", ")}] mm
+                      </span>
+                      <Badge
+                        variant={e.reproj_error < 1 ? "secondary" : "outline"}
+                        className="text-[10px]"
+                      >
+                        {e.reproj_error.toFixed(2)} px
+                      </Badge>
+                    </div>
+                  ))}
+                  <p className="text-[10px] text-muted-foreground">
+                    Poses are in the board frame (world origin = checkerboard).
+                  </p>
+                </div>
+              )}
+              {extrinsics.length === 0 && !solveError && (
+                <p className="text-xs text-muted-foreground">
+                  Point every camera at the <strong>same static
+                  checkerboard</strong>, capture synchronized frames, then solve.
+                  Each camera needs the board fully in view. Poses are computed
+                  in the board&apos;s frame.
+                </p>
+              )}
             </CardContent>
           </Card>
         </div>

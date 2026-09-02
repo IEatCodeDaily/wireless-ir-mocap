@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 futures-util = "0.3"
 mocap-io = { path = "../crates/mocap-io" }
 parking_lot = "0.12"

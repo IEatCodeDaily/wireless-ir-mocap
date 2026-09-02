@@ -494,4 +494,27 @@ export const api = {
     ),
   getIntrinsics: () => Promise.resolve([] as IntrinsicEntry[]),
   getExtrinsics: () => Promise.resolve([]),
+  solveExtrinsics: async (payload: {
+    cols: number;
+    rows: number;
+    square_size_mm: number;
+    frames: { camera_id: number; jpeg_base64: string }[];
+  }) => {
+    const response = await fetch("/api/extrinsics/solve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error(await response.text());
+    return response.json() as Promise<{
+      world: string;
+      n_images: number;
+      extrinsics: {
+        camera_id: number;
+        R: number[][];
+        t: number[];
+        reproj_error: number;
+      }[];
+    }>;
+  },
 };
