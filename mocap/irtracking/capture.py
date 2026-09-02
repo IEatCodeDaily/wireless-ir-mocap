@@ -174,13 +174,20 @@ class PointDetector:
 
         # Process image to find points
         filtered = cv2.filter2D(gray, -1, self.point_kernel)
-        
+
         binary = cv2.threshold(filtered, 255*0.8, 255, cv2.THRESH_BINARY)[1]
         morph = cv2.erode(binary, self.morph_kernel, iterations=1)
-        
-        # Find contours
+
         contours, _ = cv2.findContours(morph, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-        
+        if len(contours) == 0:
+            # ponytail: fixed 0.8 cut can come up empty on gain/exposure drift;
+            # one Otsu retry keeps detection alive instead of silently dropping
+            # the frame. Replace with a proper adaptive scheme if scenes demand.
+            _, binary = cv2.threshold(filtered, 0, 255,
+                                      cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            morph = cv2.erode(binary, self.morph_kernel, iterations=1)
+            contours, _ = cv2.findContours(morph, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+
         # Process contours to find points
         points = []
         confidences = []

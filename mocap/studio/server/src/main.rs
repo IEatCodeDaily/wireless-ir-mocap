@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -279,7 +280,6 @@ fn snapshot(state: &AppState) -> Vec<NodeDto> {
     state
         .registry
         .lock()
-        .unwrap()
         .snapshot()
         .iter()
         .map(to_dto)
@@ -402,7 +402,6 @@ fn node_channels(
     state
         .registry
         .lock()
-        .unwrap()
         .snapshot()
         .iter()
         .find(|n| {
@@ -422,7 +421,6 @@ fn node_channels_by_id(
     state
         .registry
         .lock()
-        .unwrap()
         .snapshot()
         .iter()
         .find(|node| node.node_id == Some(node_id))
@@ -437,11 +435,7 @@ async fn health() -> &'static str {
 async fn prometheus_metrics(State(state): State<AppState>) -> Response {
     let metrics = &state.metrics;
     let recording = mocap_io::recording::status();
-    let tracking = state
-        .tracking_status
-        .lock()
-        .map(|status| status.running)
-        .unwrap_or(false);
+    let tracking = { let status = state.tracking_status.lock(); status.running };
     let mut body = format!(
         concat!(
             "# HELP mocap_tracking_active Whether Studio owns an active tracking run.\n",
@@ -549,7 +543,6 @@ fn discover(state: &AppState) -> Vec<NodeDto> {
     let nodes: Vec<NodeDto> = state
         .registry
         .lock()
-        .unwrap()
         .update(found)
         .iter()
         .map(to_dto)
@@ -577,8 +570,7 @@ async fn command(
     tokio::task::spawn_blocking(move || {
         let _gate = worker
             .discovery
-            .lock()
-            .map_err(|_| "control gate unavailable".to_string())?;
+            .lock();
         let (usb, ip, _) = node_channels(&worker, &key)?;
         send_cmd_lockfree(&usb, &ip, &body.cmd)
     })
@@ -627,12 +619,10 @@ async fn camera_off(State(state): State<AppState>, Path(key): Path<String>) -> A
         state
             .usb_cameras
             .lock()
-            .map_err(|_| ApiError("USB camera manager unavailable".into()))?
             .stop_node(id);
         state
             .udp_sessions
             .lock()
-            .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?
             .remove(&id);
     }
     command(
@@ -650,18 +640,15 @@ async fn stop_previews(State(state): State<AppState>) -> ApiResult<String> {
     let stopping_config = state
         .preview_config
         .lock()
-        .map_err(|_| ApiError("preview configuration unavailable".into()))?
         .as_ref()
         .map(|(_, config)| config.clone());
     *state
         .preview_config
-        .lock()
-        .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+        .lock() = None;
     {
         let mut cameras = state
             .usb_cameras
-            .lock()
-            .map_err(|_| ApiError("USB camera manager unavailable".into()))?;
+            .lock();
         match stopping_config.as_ref() {
             Some(config) if !config.target_node_ids.is_empty() => {
                 for id in &config.target_node_ids {
@@ -674,16 +661,14 @@ async fn stop_previews(State(state): State<AppState>) -> ApiResult<String> {
     let stopped_tcp = {
         let mut streams = state
             .tcp_cameras
-            .lock()
-            .map_err(|_| ApiError("TCP camera manager unavailable".into()))?;
+            .lock();
         std::mem::take(&mut *streams)
     };
     drop(stopped_tcp);
     {
         let mut sessions = state
             .udp_sessions
-            .lock()
-            .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?;
+            .lock();
         match stopping_config.as_ref() {
             Some(config) if !config.target_node_ids.is_empty() => {
                 sessions.retain(|id, _| !config.target_node_ids.contains(id));
@@ -701,7 +686,6 @@ async fn stop_previews(State(state): State<AppState>) -> ApiResult<String> {
         let nodes: Vec<_> = state
             .registry
             .lock()
-            .map_err(|_| ApiError("node registry unavailable".into()))?
             .snapshot()
             .iter()
             .filter(|node| {
@@ -736,13 +720,11 @@ async fn shutdown_server(State(state): State<AppState>) -> ApiResult<String> {
     state
         .usb_cameras
         .lock()
-        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
         .stop_all();
     let stopped_tcp = {
         let mut streams = state
             .tcp_cameras
-            .lock()
-            .map_err(|_| ApiError("TCP camera manager unavailable".into()))?;
+            .lock();
         std::mem::take(&mut *streams)
     };
     drop(stopped_tcp);
@@ -835,7 +817,6 @@ async fn configure_previews(
     let channels: Vec<_> = state
         .registry
         .lock()
-        .map_err(|_| ApiError("node registry unavailable".into()))?
         .snapshot()
         .iter()
         .filter(|node| {
@@ -867,8 +848,7 @@ async fn configure_previews(
     let control_gate = state.discovery.clone();
     tokio::task::spawn_blocking(move || {
         let _control = control_gate
-            .lock()
-            .map_err(|_| "camera control gate unavailable".to_string())?;
+            .lock();
         for (usb, ip, id) in channels {
             send_idempotent_cmd_with_retry(&usb, &ip, &tuning)
                 .map_err(|error| format!("node {id} rejected camera tuning: {error}"))?;
@@ -880,8 +860,7 @@ async fn configure_previews(
     .map_err(ApiError)?;
     let mut configured = state
         .preview_config
-        .lock()
-        .map_err(|_| ApiError("preview configuration unavailable".into()))?;
+        .lock();
     if let Some((session, current)) = configured.as_ref() {
         if *session == state.preview_epoch.load(Ordering::SeqCst) && current == &config {
             return Ok(Json(PreviewSession { session: *session }));
@@ -891,8 +870,7 @@ async fn configure_previews(
     {
         let mut sessions = state
             .udp_sessions
-            .lock()
-            .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?;
+            .lock();
         if config.target_node_ids.is_empty() {
             sessions.clear();
         } else {
@@ -905,8 +883,7 @@ async fn configure_previews(
     let stopped_tcp = {
         let mut streams = state
             .tcp_cameras
-            .lock()
-            .map_err(|_| ApiError("TCP camera manager unavailable".into()))?;
+            .lock();
         std::mem::take(&mut *streams)
     };
     drop(stopped_tcp);
@@ -917,8 +894,7 @@ async fn configure_previews(
     let usb_profile = preview_usb_profile(&config)?;
     let mut cameras = state
         .usb_cameras
-        .lock()
-        .map_err(|_| ApiError("USB camera manager unavailable".into()))?;
+        .lock();
     if let Some((format, width, height, synchronized, capture_fps)) = usb_profile {
         if config.target_node_ids.is_empty() {
             cameras.retain_compatible(format, width, height, synchronized, capture_fps);
@@ -1009,23 +985,19 @@ async fn start_intrinsic_calibration(
     let session = state.preview_epoch.fetch_add(1, Ordering::SeqCst) + 1;
     *state
         .preview_config
-        .lock()
-        .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+        .lock() = None;
     state
         .udp_sessions
         .lock()
-        .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?
         .remove(&node_id);
     state
         .usb_cameras
         .lock()
-        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
         .stop_node(node_id);
     let transition_lock = {
         let mut transitions = state
             .camera_transitions
-            .lock()
-            .map_err(|_| ApiError("camera transition registry unavailable".into()))?;
+            .lock();
         transitions
             .entry(node_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -1036,11 +1008,9 @@ async fn start_intrinsic_calibration(
     let control_ip = ip.clone();
     let sensor_pid = tokio::task::spawn_blocking(move || {
         let _transition = transition_lock
-            .lock()
-            .map_err(|_| "camera transition lock unavailable".to_string())?;
+            .lock();
         let _control = gate
-            .lock()
-            .map_err(|_| "camera control gate unavailable".to_string())?;
+            .lock();
         send_cmd_lockfree(&control_usb, &control_ip, "mode off --nomesh")?;
         let detected = send_cmd_lockfree(&control_usb, &control_ip, "cam detect")?;
         let marker = detected
@@ -1072,18 +1042,15 @@ async fn start_intrinsic_calibration(
     state
         .usb_cameras
         .lock()
-        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
         .retain_compatible(profile.0, profile.1, profile.2, profile.3, profile.4);
     *state
         .preview_config
-        .lock()
-        .map_err(|_| ApiError("preview configuration unavailable".into()))? =
+        .lock() =
         Some((session, config));
 
     let started = state
         .calibrations
         .lock()
-        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
         .start(
             key.clone(),
             node_id,
@@ -1117,8 +1084,7 @@ async fn record_intrinsic_frame(
     let (preview_session, expected_node_id, prefer_jpeg, capture_fps, resolution, width, height) = {
         let calibrations = state
             .calibrations
-            .lock()
-            .map_err(|_| ApiError("calibration session registry unavailable".into()))?;
+            .lock();
         let session = calibrations
             .session(calibration_id, &key)
             .map_err(ApiError)?;
@@ -1190,8 +1156,7 @@ async fn record_intrinsic_frame(
     let recorded = {
         let mut calibrations = state
             .calibrations
-            .lock()
-            .map_err(|_| ApiError("calibration session registry unavailable".into()))?;
+            .lock();
         match payload[0] {
             b'T' | b't' => calibrations.record_jpeg(calibration_id, &key, &payload[25..]),
             b'G' | b'g' => calibrations.record_gray(calibration_id, &key, &payload[25..]),
@@ -1225,7 +1190,6 @@ async fn solve_intrinsic_calibration(
     let (manifest, solver, generation) = state
         .calibrations
         .lock()
-        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
         .prepare_solve(calibration_id, &key)
         .map_err(ApiError)?;
     publish(
@@ -1239,9 +1203,7 @@ async fn solve_intrinsic_calibration(
     let solution = match solved {
         Ok(solution) => solution,
         Err(error) => {
-            state.calibrations.lock().ok().map(|mut sessions| {
-                sessions.solve_failed(calibration_id, &key, generation);
-            });
+            state.calibrations.lock().solve_failed(calibration_id, &key, generation);
             publish(
                 &state,
                 "calibration",
@@ -1253,7 +1215,6 @@ async fn solve_intrinsic_calibration(
     state
         .calibrations
         .lock()
-        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
         .set_solution(calibration_id, &key, generation, solution.clone())
         .map_err(ApiError)?;
     publish(
@@ -1280,27 +1241,23 @@ async fn cancel_intrinsic_calibration(
     let (node_id, preview_session) = state
         .calibrations
         .lock()
-        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
         .cancel(calibration_id, &key)
         .map_err(ApiError)?;
     if state.preview_epoch.load(Ordering::SeqCst) == preview_session {
         state.preview_epoch.fetch_add(1, Ordering::SeqCst);
         *state
             .preview_config
-            .lock()
-            .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+            .lock() = None;
         state
             .usb_cameras
             .lock()
-            .map_err(|_| ApiError("USB camera manager unavailable".into()))?
             .stop_node(node_id);
         let (usb, ip, current_id) = node_channels_by_id(&state, node_id)?;
         if current_id == Some(node_id) {
             let gate = state.discovery.clone();
             tokio::task::spawn_blocking(move || {
                 let _control = gate
-                    .lock()
-                    .map_err(|_| "camera control gate unavailable".to_string())?;
+                    .lock();
                 send_cmd_lockfree(&usb, &ip, "mode off --nomesh")
             })
             .await
@@ -1325,8 +1282,7 @@ async fn save_intrinsic_calibration(
     let (solution, resolution, hmirror, vflip, expected_node_id, sensor_pid) = {
         let calibrations = state
             .calibrations
-            .lock()
-            .map_err(|_| ApiError("calibration session registry unavailable".into()))?;
+            .lock();
         let session = calibrations
             .session(calibration_id, &key)
             .map_err(ApiError)?;
@@ -1354,8 +1310,7 @@ async fn save_intrinsic_calibration(
     let verify_resolution = resolution.clone();
     let node_crc = tokio::task::spawn_blocking(move || {
         let _control = gate
-            .lock()
-            .map_err(|_| "camera control gate unavailable".to_string())?;
+            .lock();
         let save_reply = send_cmd_lockfree(&usb, &ip, &command)?;
         let reply = send_cmd_lockfree(&usb, &ip, &format!("intrinsic get {verify_resolution}"))?;
         verify_intrinsic_readback(&save_reply, &reply, solution.image_size, sensor_pid)
@@ -1366,7 +1321,6 @@ async fn save_intrinsic_calibration(
     let saved = state
         .calibrations
         .lock()
-        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
         .mark_saved(calibration_id, &key)
         .map_err(ApiError)?;
     calibration::persist_host_solution(
@@ -1469,17 +1423,14 @@ async fn flash_uart(
     state.preview_epoch.fetch_add(1, Ordering::SeqCst);
     *state
         .preview_config
-        .lock()
-        .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+        .lock() = None;
     state
         .usb_cameras
         .lock()
-        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
         .stop_all();
     state
         .udp_sessions
         .lock()
-        .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?
         .clear();
     tokio::task::spawn_blocking(move || uart_flash::flash(query.port, body.to_vec()))
         .await
@@ -1511,23 +1462,19 @@ async fn flash_ota(
     state.preview_epoch.fetch_add(1, Ordering::SeqCst);
     *state
         .preview_config
-        .lock()
-        .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+        .lock() = None;
     state
         .usb_cameras
         .lock()
-        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
         .stop_all();
     state
         .udp_sessions
         .lock()
-        .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?
         .clear();
     let transition_lock = {
         let mut transitions = state
             .camera_transitions
-            .lock()
-            .map_err(|_| ApiError("camera transition registry unavailable".into()))?;
+            .lock();
         transitions
             .entry(node_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -1536,11 +1483,9 @@ async fn flash_ota(
     let control_gate = state.discovery.clone();
     tokio::task::spawn_blocking(move || {
         let _transition = transition_lock
-            .lock()
-            .map_err(|_| "camera transition lock unavailable".to_string())?;
+            .lock();
         let _control = control_gate
-            .lock()
-            .map_err(|_| "control gate unavailable".to_string())?;
+            .lock();
         /* Persist a low-workload boot before upload. A successful OTA reboots
          * before verification, and auto-starting UVC during that probation
          * window can contend with Wi-Fi/flash strongly enough to reset the
@@ -1784,7 +1729,6 @@ async fn frame(
     let configured = state
         .preview_config
         .lock()
-        .map_err(|_| ApiError("preview configuration unavailable".into()))?
         .clone()
         .ok_or_else(|| ApiError("camera preview is not configured".into()))?;
     if configured.0 != q.session {
@@ -1901,8 +1845,7 @@ fn frame_blocking(
             .map_err(|_| format!("invalid UDP camera source address `{ip}`"))?;
         let transition_lock = {
             let mut locks = transitions
-                .lock()
-                .map_err(|_| "camera transition registry unavailable")?;
+                .lock();
             locks
                 .entry(id)
                 .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -1915,12 +1858,10 @@ fn frame_blocking(
         };
         let (observed_generation, observed_phase) = {
             let _transition = transition_lock
-                .lock()
-                .map_err(|_| "camera transition lock unavailable")?;
+                .lock();
             current()?;
             let existing = udp_sessions
                 .lock()
-                .map_err(|_| "UDP camera session registry unavailable")?
                 .get(&id)
                 .copied();
             if let Some(state) = existing.filter(|state| {
@@ -1945,9 +1886,8 @@ fn frame_blocking(
                 }
                 cameras
                     .lock()
-                    .map_err(|_| "USB camera manager unavailable")?
                     .stop_node(id);
-                let _control = gate.lock().map_err(|_| "camera control gate unavailable")?;
+                let _control = gate.lock();
                 current()?;
                 udp_camera.reset_stream(id, source)?;
                 let collector = collector_ip_for_node(&ip)?;
@@ -1972,7 +1912,6 @@ fn frame_blocking(
                 };
                 udp_sessions
                     .lock()
-                    .map_err(|_| "UDP camera session registry unavailable")?
                     .insert(
                         id,
                         UdpSessionState {
@@ -2008,7 +1947,7 @@ fn frame_blocking(
         );
         let frame = match first_frame {
             Ok(frame) => {
-                if let Ok(mut sessions) = udp_sessions.lock() {
+                { let mut sessions = udp_sessions.lock();
                     if let Some(state) = sessions.get_mut(&id) {
                         if state.session == session
                             && state.source == source
@@ -2030,12 +1969,10 @@ fn frame_blocking(
                  * re-check the generation on both sides of the commands. */
                 let recovery_generation = {
                     let _transition = transition_lock
-                        .lock()
-                        .map_err(|_| "camera transition lock unavailable")?;
+                        .lock();
                     current()?;
                     let state = udp_sessions
                         .lock()
-                        .map_err(|_| "UDP camera session registry unavailable")?
                         .get(&id)
                         .copied()
                         .ok_or_else(|| "UDP camera session ownership disappeared".to_string())?;
@@ -2051,7 +1988,6 @@ fn frame_blocking(
                     } else {
                         udp_sessions
                             .lock()
-                            .map_err(|_| "UDP camera session registry unavailable")?
                             .insert(
                                 id,
                                 UdpSessionState {
@@ -2063,7 +1999,7 @@ fn frame_blocking(
                             );
                         let command_result = (|| -> Result<(), String> {
                             let _control =
-                                gate.lock().map_err(|_| "camera control gate unavailable")?;
+                                gate.lock();
                             current()?;
                             send_idempotent_cmd_with_retry(
                                 &None,
@@ -2086,7 +2022,7 @@ fn frame_blocking(
                             current()
                         })();
                         if let Err(error) = command_result {
-                            if let Ok(mut sessions) = udp_sessions.lock() {
+                            { let mut sessions = udp_sessions.lock();
                                 if let Some(session_state) = sessions.get_mut(&id) {
                                     if session_state.session == session
                                         && session_state.source == source
@@ -2106,7 +2042,7 @@ fn frame_blocking(
                 };
                 match udp_camera.wait_next(id, source, Duration::from_secs(20)) {
                     Ok(frame) => {
-                        if let Ok(mut sessions) = udp_sessions.lock() {
+                        { let mut sessions = udp_sessions.lock();
                             if let Some(state) = sessions.get_mut(&id) {
                                 if state.session == session
                                     && state.source == source
@@ -2119,7 +2055,7 @@ fn frame_blocking(
                         frame
                     }
                     Err(recovery_error) => {
-                        if let Ok(mut sessions) = udp_sessions.lock() {
+                        { let mut sessions = udp_sessions.lock();
                             if let Some(state) = sessions.get_mut(&id) {
                                 if state.session == session
                                     && state.source == source
@@ -2182,20 +2118,17 @@ fn frame_blocking(
              * transitions so a superseded request cannot reopen it afterward. */
             let transition_lock = {
                 let mut locks = transitions
-                    .lock()
-                    .map_err(|_| "camera transition registry unavailable")?;
+                    .lock();
                 locks
                     .entry(id)
                     .or_insert_with(|| Arc::new(Mutex::new(())))
                     .clone()
             };
             let _transition = transition_lock
-                .lock()
-                .map_err(|_| "camera transition lock unavailable")?;
+                .lock();
             current()?;
             cameras
                 .lock()
-                .map_err(|_| "USB camera manager unavailable")?
                 .stop_node(id);
         }
     }
@@ -2208,16 +2141,14 @@ fn frame_blocking(
          * inspect, command, enumerate, or reopen that same DirectShow device. */
         let transition_lock = {
             let mut locks = transitions
-                .lock()
-                .map_err(|_| "camera transition registry unavailable")?;
+                .lock();
             locks
                 .entry(id)
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
         let _transition = transition_lock
-            .lock()
-            .map_err(|_| "camera transition lock unavailable")?;
+            .lock();
         current()?;
         let uvc_cmd = format!(
             "mode uvc {width} {}{} --nomesh",
@@ -2230,8 +2161,7 @@ fn frame_blocking(
         );
         let (active, retry, present, timing) = {
             let mut c = cameras
-                .lock()
-                .map_err(|_| "USB camera manager unavailable")?;
+                .lock();
             let a = c.is_active(id, format, width, height, synchronized, fps);
             if a {
                 (true, true, true, false)
@@ -2249,10 +2179,9 @@ fn frame_blocking(
             current()?;
             cameras
                 .lock()
-                .map_err(|_| "USB camera manager unavailable")?
                 .stop_node(id);
             let transition = {
-                let _g = gate.lock().map_err(|_| "camera control gate unavailable")?;
+                let _g = gate.lock();
                 if ip.is_some() {
                     send_cmd_lockfree(&None, &ip, &uvc_cmd)
                 } else {
@@ -2262,7 +2191,6 @@ fn frame_blocking(
             if let Err(error) = transition {
                 cameras
                     .lock()
-                    .map_err(|_| "USB camera manager unavailable")?
                     .note_failure(id);
                 return Err(format!("could not arm UVC for node {id}: {error}"));
             }
@@ -2274,12 +2202,10 @@ fn frame_blocking(
             if enumerated {
                 cameras
                     .lock()
-                    .map_err(|_| "USB camera manager unavailable")?
                     .note_timing(id, synchronized, fps);
             } else {
                 cameras
                     .lock()
-                    .map_err(|_| "USB camera manager unavailable")?
                     .note_failure(id);
                 return Err(format!(
                     "UVC device for node {id} did not enumerate after `{uvc_cmd}`"
@@ -2290,7 +2216,6 @@ fn frame_blocking(
             current()?;
             let active_pipe = cameras
                 .lock()
-                .map_err(|_| "USB camera manager unavailable")?
                 .active_pipe(id, format, width, height, synchronized, fps);
             let camera = match active_pipe {
                 Some(pipe) => Ok(pipe),
@@ -2301,7 +2226,6 @@ fn frame_blocking(
                      * firmware/USB recovery cycle. */
                     cameras
                         .lock()
-                        .map_err(|_| "USB camera manager unavailable")?
                         .stop_node(id);
                     current()?;
                     match open_camera(id, format, width, height, synchronized, fps) {
@@ -2309,7 +2233,6 @@ fn frame_blocking(
                             current()?;
                             Ok(cameras
                                 .lock()
-                                .map_err(|_| "USB camera manager unavailable")?
                                 .install_pipe(id, pipe))
                         }
                         Err(first_error) if ip.is_some() => {
@@ -2322,11 +2245,10 @@ fn frame_blocking(
                             current()?;
                             cameras
                                 .lock()
-                                .map_err(|_| "USB camera manager unavailable")?
                                 .stop_node(id);
                             {
                                 let _g =
-                                    gate.lock().map_err(|_| "camera control gate unavailable")?;
+                                    gate.lock();
                                 send_cmd_lockfree(&None, &ip, "mode off --nomesh").map_err(
                                     |recovery_error| {
                                         format!(
@@ -2346,7 +2268,7 @@ fn frame_blocking(
                             current()?;
                             {
                                 let _g =
-                                    gate.lock().map_err(|_| "camera control gate unavailable")?;
+                                    gate.lock();
                                 send_cmd_lockfree(&None, &ip, &uvc_cmd).map_err(
                                     |recovery_error| {
                                         format!(
@@ -2370,8 +2292,7 @@ fn frame_blocking(
                                 current()?;
                                 {
                                     let _g = gate
-                                        .lock()
-                                        .map_err(|_| "camera control gate unavailable")?;
+                                        .lock();
                                     send_cmd_lockfree(&None, &ip, &uvc_cmd).map_err(
                                     |recovery_error| {
                                         format!(
@@ -2396,8 +2317,7 @@ fn frame_blocking(
                                 open_camera(id, format, width, height, synchronized, fps)?;
                             current()?;
                             let mut manager = cameras
-                                .lock()
-                                .map_err(|_| "USB camera manager unavailable")?;
+                                .lock();
                             manager.note_timing(id, synchronized, fps);
                             Ok(manager.install_pipe(id, recovered))
                         }
@@ -2431,7 +2351,6 @@ fn frame_blocking(
                         usb_error = Some(e);
                         cameras
                             .lock()
-                            .map_err(|_| "USB camera manager unavailable")?
                             .invalidate_if(id, &pipe);
                     }
                 },
@@ -2439,7 +2358,6 @@ fn frame_blocking(
                     usb_error = Some(e);
                     cameras
                         .lock()
-                        .map_err(|_| "USB camera manager unavailable")?
                         .note_failure(id);
                 }
             }
@@ -2480,10 +2398,9 @@ fn frame_blocking(
     {
         let removed = tcp_cameras
             .lock()
-            .map_err(|_| "TCP camera manager unavailable")?
             .remove(&ip);
         drop(removed);
-        let _g = gate.lock().map_err(|_| "camera control gate unavailable")?;
+        let _g = gate.lock();
         current()?;
         let _ = send_cmd_lockfree(&usb, &Some(ip.clone()), "mode off --nomesh");
         let cmd = if synchronized {
@@ -2530,7 +2447,6 @@ fn next_tcp_frame(
 ) -> Result<mocap_io::tcp_stream::Frame, String> {
     let existing = streams
         .lock()
-        .map_err(|_| "TCP camera manager unavailable".to_string())?
         .get(ip)
         .cloned();
     let stream = if let Some(existing) = existing {
@@ -2540,13 +2456,11 @@ fn next_tcp_frame(
         let gate = CONNECT_GATES
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
-            .map_err(|_| "TCP camera connection gates unavailable".to_string())?
             .entry(ip.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
         let _creating = gate
-            .lock()
-            .map_err(|_| "TCP camera connection gate poisoned".to_string())?;
+            .lock();
         /* Another request for this same node may have completed the connect
          * while we waited; reuse it instead of becoming a second firmware
          * client that blocks on the one-client listener. */
@@ -2556,8 +2470,7 @@ fn next_tcp_frame(
          * immediately after a camera has connected. */
         let raced = {
             let registry = streams
-                .lock()
-                .map_err(|_| "TCP camera manager unavailable".to_string())?;
+                .lock();
             registry.get(ip).cloned()
         };
         if let Some(existing) = raced {
@@ -2574,8 +2487,7 @@ fn next_tcp_frame(
              * from being inserted after the registry was deliberately
              * cleared. */
             let mut registry = streams
-                .lock()
-                .map_err(|_| "TCP camera manager unavailable".to_string())?;
+                .lock();
             /* Keep the freshness check and insertion in the same registry
              * critical section. Stop/configure increments the epoch before
              * taking this lock to clear streams, so it either wins before
@@ -2591,11 +2503,10 @@ fn next_tcp_frame(
     };
     let result = stream
         .lock()
-        .map_err(|_| "TCP camera stream lock poisoned".to_string())?
         .next_frame()
         .map_err(|error| error.to_string());
     if result.is_err() {
-        if let Ok(mut registry) = streams.lock() {
+        { let mut registry = streams.lock();
             if registry
                 .get(ip)
                 .is_some_and(|current| Arc::ptr_eq(current, &stream))
@@ -2626,7 +2537,6 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
         && !state
             .registry
             .lock()
-            .map_err(|_| ApiError("node registry unavailable".into()))?
             .snapshot()
             .iter()
             .any(|node| node.node_id.is_some())
@@ -2643,14 +2553,12 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
     let previous_active = state
         .tracking_status
         .lock()
-        .map_err(|_| ApiError("tracking status unavailable".into()))?
         .active_node_ids
         .clone();
     {
         let mut status = state
             .tracking_status
-            .lock()
-            .map_err(|_| ApiError("tracking status unavailable".into()))?;
+            .lock();
         status.phase = if enabled { "starting" } else { "stopping" }.into();
         status.last_error = None;
     }
@@ -2660,7 +2568,6 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
         let nodes: Vec<_> = state
             .registry
             .lock()
-            .unwrap()
             .snapshot()
             .iter()
             .filter(|n| n.node_id.is_some())
@@ -2775,8 +2682,7 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
 
     let mut status = status_state
         .tracking_status
-        .lock()
-        .map_err(|_| ApiError("tracking status unavailable".into()))?;
+        .lock();
     status.generation = status.generation.wrapping_add(1);
     status.recording = recording;
     match outcome {
@@ -2809,7 +2715,6 @@ async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<Tracki
     let status = state
         .tracking_status
         .lock()
-        .map_err(|_| ApiError("tracking status unavailable".into()))?
         .clone();
     Ok(Json(status))
 }
@@ -2879,7 +2784,7 @@ fn start_background(state: AppState) {
             if let Ok((n, source)) = socket.recv_from(&mut buf) {
                 if sources_refreshed.elapsed() >= Duration::from_secs(1) {
                     expected_sources.clear();
-                    if let Ok(registry) = state.registry.lock() {
+                    { let registry = state.registry.lock();
                         for node in registry.snapshot() {
                             if let (Some(id), Some(ip)) = (
                                 node.node_id,

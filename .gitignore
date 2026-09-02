@@ -71,3 +71,6 @@ test-output/
 mocap/studio/target-staged/
 mocap/studio/frontend/dist/
 /.reference-esp32-vtx/
+
+# --- Windows native libs kept local, fetched per machine ---
+mocap/studio/src-tauri/libs/*.dll

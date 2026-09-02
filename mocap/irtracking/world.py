@@ -539,8 +539,8 @@ def triangulate_correspondences(
         # Try all possible pairs of views
         for i in range(len(valid_points)):
             for j in range(i+1, len(valid_points)):
-                pts1 = np.array([valid_points[i]]).T
-                pts2 = np.array([valid_points[j]]).T
+                pts1 = np.array([valid_points[i]], dtype=np.float32).T
+                pts2 = np.array([valid_points[j]], dtype=np.float32).T
                 
                 RT1 = np.c_[valid_camera_poses[i]["R"], valid_camera_poses[i]["t"]]
                 RT2 = np.c_[valid_camera_poses[j]["R"], valid_camera_poses[j]["t"]]
@@ -573,7 +573,7 @@ def triangulate_correspondences(
                     print(f"Error triangulating points {i} and {j}: {str(e)}")
                     continue
         
-        if best_error < reproj_thresh:
+        if best_error < reproj_thresh and best_point is not None:
             world_points.append(Point3D(
                 x=float(best_point[0]),
                 y=float(best_point[1]),

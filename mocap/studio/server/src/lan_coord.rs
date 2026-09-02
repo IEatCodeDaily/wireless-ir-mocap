@@ -7,8 +7,9 @@
 //! any conforming relay implementation.
 
 use mocap_io::NodeRegistry;
+use parking_lot::Mutex;
 use std::net::{IpAddr, UdpSocket};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const PORT: u16 = 7779;
@@ -91,16 +92,14 @@ pub fn start_relay(registry: Arc<Mutex<NodeRegistry>>) {
                 continue;
             };
 
-            let peers: Vec<(u8, IpAddr)> = registry
-                .lock()
-                .map(|registry| {
-                    registry
-                        .snapshot()
-                        .iter()
-                        .filter_map(|node| Some((node.node_id?, node.ip.as_deref()?.parse().ok()?)))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let peers: Vec<(u8, IpAddr)> = {
+                let registry = registry.lock();
+                registry
+                    .snapshot()
+                    .iter()
+                    .filter_map(|node| Some((node.node_id?, node.ip.as_deref()?.parse().ok()?)))
+                    .collect()
+            };
             if !peers
                 .iter()
                 .any(|(id, ip)| *id == sender_id && *ip == source.ip())

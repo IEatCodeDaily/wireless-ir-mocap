@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mocap/studio
+      # server embeds firmware binaries via include_bytes!; CI has no build-lan
+      # outputs, so generate placeholders to satisfy the compiler.
+      - name: Stub firmware artifacts
+        run: |
+          mkdir -p firmware/ftm_clocksync/build-lan/bootloader \
+                   firmware/ftm_clocksync/build-lan/partition_table
+          echo ci-stub > firmware/ftm_clocksync/build-lan/ftm_clocksync.bin
+          echo ci-stub > firmware/ftm_clocksync/build-lan/ota_data_initial.bin
+          echo ci-stub > firmware/ftm_clocksync/build-lan/bootloader/bootloader.bin
+          echo ci-stub > firmware/ftm_clocksync/build-lan/partition_table/partition-table.bin
+      - name: Tests (mocap-io)
+        run: cargo test -p mocap-io
+        working-directory: mocap/studio
+      - name: Check (studio-server)
+        run: cargo check -p studio-server
+        working-directory: mocap/studio
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mocap/studio/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: mocap/studio/frontend/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm build
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Deps
+        run: pip install numpy opencv-python-headless scipy
+      - name: Triangulation regression
+        run: python tests/test_triangulation_noneguard.py
+        working-directory: mocap
