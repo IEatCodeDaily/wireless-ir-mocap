@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mocap_io::{Connection, NodeRegistry, NodeState};
+use mocap_io::tracking::{Estimator, Observation, Rig, TrackedMarker};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Notify};
 use tower_http::cors::CorsLayer;
@@ -72,6 +73,7 @@ struct AppState {
     calibrations: Arc<Mutex<CalibrationManager>>,
     shutdown: Arc<Notify>,
     events: broadcast::Sender<String>,
+    estimator: Arc<Mutex<Option<Estimator>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2750,6 +2752,8 @@ async fn solve_extrinsics(
         .await
         .map_err(|error| ApiError(format!("extrinsic solver worker failed: {error}")))?
         .map_err(ApiError)?;
+    // New calibration -> drop the cached 3D estimator so it reloads.
+    *state.estimator.lock() = None;
     publish(
         &state,
         "calibration",
@@ -2794,6 +2798,25 @@ async fn ws_client(mut socket: WebSocket, state: AppState) {
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
+}
+
+/// Build the 3D estimator from the host calibration artifacts: saved
+/// intrinsics (calibrations/node-*.json) + the last extrinsic solve
+/// (extrinsic-frames/last-solution.json). Missing files mean "not calibrated
+/// yet" — the estimator stays off until both exist.
+fn load_estimator() -> Result<Estimator, String> {
+    let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "Studio directory is unavailable".to_string())?
+        .to_path_buf();
+    let intrinsics = extrinsic::load_saved_intrinsics_for_tracking(&studio)?;
+    let extrinsics_path = studio.join("extrinsic-frames").join("last-solution.json");
+    let bytes = std::fs::read(&extrinsics_path)
+        .map_err(|_| "no extrinsic solution saved yet; solve extrinsics first".to_string())?;
+    let solution: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse {}: {error}", extrinsics_path.display()))?;
+    let rig = Rig::from_json(&intrinsics, &solution)?;
+    Ok(Estimator::new(rig))
 }
 
 fn start_background(state: AppState) {
@@ -2934,6 +2957,44 @@ fn start_background(state: AppState) {
                         .collect();
                     let intrinsic_corrected = !pkt.markers.is_empty()
                         && pkt.markers.iter().all(|marker| marker.flags & 0x02 != 0);
+
+                    // 3D estimator: feed this camera's markers, publish pose3d
+                    // on a synchronized-window flush.
+                    let host_s = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let observations: Vec<Observation> = pkt
+                        .markers
+                        .iter()
+                        .take(1) // ponytail: single-marker wand; multi-marker needs association
+                        .map(|m| Observation {
+                            camera_id: pkt.camera_id,
+                            pixel: (f64::from(m.x()), f64::from(m.y())),
+                        })
+                        .collect();
+                    let pose3d: Option<TrackedMarker> = {
+                        let mut guard = state.estimator.lock();
+                        if guard.is_none() {
+                            *guard = load_estimator().ok();
+                        }
+                        match guard.as_mut() {
+                            Some(est) => est.ingest(host_s, &observations).last().copied(),
+                            None => None,
+                        }
+                    };
+                    if let Some(tm) = pose3d {
+                        publish(
+                            &state,
+                            "pose3d",
+                            serde_json::json!({
+                                "id": tm.id,
+                                "position": tm.position,
+                                "hits": tm.hits,
+                            }),
+                        );
+                    }
+
                     publish(
                         &state,
                         "centroids",
@@ -3007,6 +3068,7 @@ async fn main() {
         calibrations: Arc::new(Mutex::new(CalibrationManager::default())),
         shutdown: Arc::new(Notify::new()),
         events,
+        estimator: Arc::new(Mutex::new(None)),
     };
     let shutdown = state.shutdown.clone();
     start_background(state.clone());

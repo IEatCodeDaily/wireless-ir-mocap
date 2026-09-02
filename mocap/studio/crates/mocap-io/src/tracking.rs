@@ -9,6 +9,76 @@
 
 use nalgebra::{Matrix3, Matrix3x6, Matrix6, Vector3, Vector6};
 
+/// Pinheld intrinsics (fx, fy, cx, cy + simple radial model placeholder).
+/// Distortion is already applied on-node (`intrinsic_corrected` flag), so the
+/// host back-projection uses the plain pinhole model.
+#[derive(Debug, Clone, Copy)]
+pub struct Intrinsics {
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+}
+
+/// Camera pose: world-from-camera. `R`/`t` follow the OpenCV convention used
+/// by camera-extrinsic.json (column-major world = R * camera + t).
+#[derive(Debug, Clone, Copy)]
+pub struct CameraPose {
+    pub r: Matrix3<f64>,
+    pub t: Vector3<f64>,
+}
+
+impl CameraPose {
+    pub fn from_rows(r: [[f64; 3]; 3], t: [f64; 3]) -> Self {
+        Self {
+            r: Matrix3::new(
+                r[0][0], r[0][1], r[0][2], //
+                r[1][0], r[1][1], r[1][2], //
+                r[2][0], r[2][1], r[2][2],
+            ),
+            t: Vector3::new(t[0], t[1], t[2]),
+        }
+    }
+
+    /// Optical center in world coordinates: C = -R^T t.
+    pub fn center(&self) -> Vector3<f64> {
+        -self.r.transpose() * self.t
+    }
+}
+
+/// Back-project a pixel to a world ray for one camera.
+///
+/// `pixel` is (x, y) in pixels, undistorted (nodes apply distortion
+/// correction before sending, `intrinsic_corrected` flag). With the OpenCV
+/// convention world = R * camera + t (what solve_extrinsics.py emits), a
+/// camera-frame direction maps to world via R^T:
+/// dir_camera = [(u-cx)/fx, (v-cy)/fy, 1], dir_world = R^T dir_camera.
+pub fn backproject(intr: &Intrinsics, pose: &CameraPose, pixel: (f64, f64)) -> Ray {
+    let dir_cam = Vector3::new(
+        (pixel.0 - intr.cx) / intr.fx,
+        (pixel.1 - intr.cy) / intr.fy,
+        1.0,
+    );
+    let dir_world = pose.r.transpose() * dir_cam;
+    Ray {
+        origin: pose.center(),
+        dir: dir_world.normalize(),
+    }
+}
+
+/// Project a world point to pixel coordinates. `None` when the point is
+/// behind the camera.
+pub fn project(intr: &Intrinsics, pose: &CameraPose, world: &Vector3<f64>) -> Option<(f64, f64)> {
+    let p_cam = pose.r * (world - pose.center());
+    if p_cam.z <= 1.0e-6 {
+        return None;
+    }
+    Some((
+        intr.fx * p_cam.x / p_cam.z + intr.cx,
+        intr.fy * p_cam.y / p_cam.z + intr.cy,
+    ))
+}
+
 /// A back-projected camera ray (origin + unit direction).
 #[derive(Debug, Clone, Copy)]
 pub struct Ray {
@@ -91,5 +161,439 @@ impl KalmanMarker3D {
 
     pub fn position(&self) -> Vector3<f64> {
         self.x.fixed_view::<3, 1>(0, 0).into_owned()
+    }
+}
+/// The calibrated rig: intrinsics + extrinsics per camera, loaded from the
+/// studio host `calibrations/` directory (node-N.json intrinsics written by
+/// persist_host_solution, extrinsics.json written after a successful solve).
+#[derive(Clone)]
+pub struct Rig {
+    pub cameras: Vec<(u8, Intrinsics, CameraPose)>,
+}
+
+impl Rig {
+    /// `intrinsics_json`: { "node_id": { "k": [[..]] } } as the server's
+    /// load_saved_intrinsics emits. `extrinsics_json`: an ExtrinsicSolution
+    /// as solved. Plain serde_json so the server passes its own values verbatim.
+    pub fn from_json(
+        intrinsics_json: &serde_json::Value,
+        extrinsics_json: &serde_json::Value,
+    ) -> Result<Self, String> {
+        let entries = extrinsics_json
+            .get("extrinsics")
+            .and_then(|v| v.as_array())
+            .ok_or("extrinsics missing `extrinsics` array")?;
+        if entries.len() < 2 {
+            return Err("extrinsics has fewer than 2 cameras".into());
+        }
+        let mut cameras = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry
+                .get("camera_id")
+                .and_then(|v| v.as_u64())
+                .ok_or("extrinsic entry missing camera_id")? as u8;
+            let r = entry
+                .get("R")
+                .and_then(json_matrix3)
+                .ok_or_else(|| format!("camera {id}: missing/short R"))?;
+            let t = entry
+                .get("t")
+                .and_then(json_vec3)
+                .ok_or_else(|| format!("camera {id}: missing/short t"))?;
+            let k = intrinsics_json
+                .get(id.to_string())
+                .and_then(|n| n.get("k"))
+                .ok_or_else(|| format!("camera {id}: no saved intrinsics"))?;
+            let get = |r: usize, c: usize| {
+                k.get(r).and_then(|row| row.get(c)).and_then(|v| v.as_f64())
+            };
+            let (Some(fx), Some(fy), Some(cx), Some(cy)) = (get(0, 0), get(1, 1), get(0, 2), get(1, 2)) else {
+                return Err(format!("camera {id}: intrinsics K matrix malformed"));
+            };
+            cameras.push((id, Intrinsics { fx, fy, cx, cy }, CameraPose { r, t }));
+        }
+        cameras.sort_by_key(|(id, _, _)| *id);
+        Ok(Self { cameras })
+    }
+
+    pub fn pose(&self, camera_id: u8) -> Option<&CameraPose> {
+        self.cameras
+            .iter()
+            .find(|(id, _, _)| *id == camera_id)
+            .map(|(_, _, p)| p)
+    }
+
+    pub fn intrinsics(&self, camera_id: u8) -> Option<&Intrinsics> {
+        self.cameras
+            .iter()
+            .find(|(id, _, _)| *id == camera_id)
+            .map(|(_, i, _)| i)
+    }
+}
+
+fn json_matrix3(v: &serde_json::Value) -> Option<Matrix3<f64>> {
+    let rows = v.as_array()?;
+    if rows.len() != 3 {
+        return None;
+    }
+    let mut m = Matrix3::zeros();
+    for (r, row) in rows.iter().enumerate() {
+        let cells = row.as_array()?;
+        if cells.len() != 3 {
+            return None;
+        }
+        for (c, cell) in cells.iter().enumerate() {
+            m[(r, c)] = cell.as_f64()?;
+        }
+    }
+    Some(m)
+}
+
+fn json_vec3(v: &serde_json::Value) -> Option<Vector3<f64>> {
+    let cells = v.as_array()?;
+    if cells.len() != 3 {
+        return None;
+    }
+    Some(Vector3::new(
+        cells[0].as_f64()?,
+        cells[1].as_f64()?,
+        cells[2].as_f64()?,
+    ))
+}
+
+use serde::Serialize;
+
+/// One observed 2D marker, ready for association.
+#[derive(Debug, Clone, Copy)]
+pub struct Observation {
+    pub camera_id: u8,
+    pub pixel: (f64, f64),
+}
+
+/// A published 3D marker estimate.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct TrackedMarker {
+    pub id: u64,
+    /// Millimetres, world (board) frame.
+    pub position: [f64; 3],
+    pub hits: u64,
+}
+
+struct Track {
+    id: u64,
+    kalman: KalmanMarker3D,
+    last_seen: f64,
+    hits: u64,
+    misses: u64,
+}
+
+/// Sync-window 3D estimator for a single-marker wand (thesis baseline).
+///
+/// accumulate per-camera observations -> when all rig cameras have fresh
+/// data (or the window goes stale), triangulate the one marker from every
+/// camera's newest pixel, gate on worst per-ray residual, then feed a
+/// constant-velocity Kalman filter. Track = the marker; id survives gaps up
+/// to `max_misses` flushes.
+///
+/// ponytail: single marker per view. Multi-marker association is the
+/// documented upgrade path (greedy reprojection matching per marker).
+pub struct Estimator {
+    pub rig: Rig,
+    tracks: Vec<Track>,
+    next_id: u64,
+    sync_window_s: f64,
+    gate_mm: f64,
+    max_misses: u64,
+    min_cameras: usize,
+    pending: Vec<(f64, Observation)>,
+    last_flush: Option<f64>,
+}
+
+impl Estimator {
+    pub fn new(rig: Rig) -> Self {
+        Self {
+            rig,
+            tracks: Vec::new(),
+            next_id: 1,
+            sync_window_s: 0.02,
+            gate_mm: 100.0,  // worst per-ray miss distance to accept a triangulation
+            max_misses: 5,   // flushes without a hit before the track dies
+            min_cameras: 2,
+            pending: Vec::new(),
+            last_flush: None,
+        }
+    }
+
+    /// Add one camera packet's observations at host time `t_s`. Returns
+    /// tracked markers when a synchronized window flushes, else empty.
+    /// Empty `observations` (cameras see nothing) ages all tracks.
+    pub fn ingest(&mut self, t_s: f64, observations: &[Observation]) -> Vec<TrackedMarker> {
+        if observations.is_empty() {
+            if self.last_flush.map_or(false, |f| t_s - f > 0.05) {
+                for track in &mut self.tracks {
+                    track.misses += 1;
+                }
+                self.tracks.retain(|t| t.misses < self.max_misses);
+                self.last_flush = Some(t_s);
+            }
+            return self.snapshot();
+        }
+        for o in observations {
+            if self.rig.pose(o.camera_id).is_some() {
+                self.pending.push((t_s, *o));
+            }
+        }
+        let covered = self
+            .rig
+            .cameras
+            .iter()
+            .all(|(id, _, _)| self.pending.iter().any(|(_, o)| o.camera_id == *id));
+        let stale = !self.pending.is_empty()
+            && self.pending.iter().all(|(t, _)| t_s - t > 0.5);
+        if covered || stale {
+            self.flush(t_s)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn flush(&mut self, now_s: f64) -> Vec<TrackedMarker> {
+        self.last_flush = Some(now_s);
+        // Newest observation per camera, windowed.
+        let mut rays = Vec::new();
+        for (id, intr, pose) in &self.rig.cameras {
+            if let Some((_t, o)) = self
+                .pending
+                .iter()
+                .rev()
+                .find(|(_t, o)| o.camera_id == *id && now_s - _t <= self.sync_window_s + 0.5)
+            {
+                rays.push(backproject(intr, pose, o.pixel));
+            }
+        }
+        self.pending.clear();
+
+        let mut out = Vec::new();
+        if rays.len() >= self.min_cameras {
+            if let Some(point) = intersect_rays(&rays) {
+                if self.max_ray_residual(&point, &rays) <= self.gate_mm {
+                    out.push(point);
+                }
+            }
+        }
+
+        // Single-marker: at most one measurement per flush. Track follows it.
+        if let Some(point) = out.first() {
+            if let Some(track) = self.tracks.last_mut() {
+                track.kalman.predict(now_s - track.last_seen);
+                let jump = (point - track.kalman.position()).norm();
+                if jump.is_finite() && jump < 500.0 {
+                    track.kalman.update(point);
+                } else {
+                    track.kalman = KalmanMarker3D::new(*point, 50.0, 3.0);
+                }
+                track.last_seen = now_s;
+                track.hits += 1;
+                track.misses = 0;
+            } else {
+                self.tracks.push(Track {
+                    id: self.next_id,
+                    kalman: KalmanMarker3D::new(*point, 50.0, 3.0),
+                    last_seen: now_s,
+                    hits: 1,
+                    misses: 0,
+                });
+                self.next_id += 1;
+            }
+        } else {
+            for track in &mut self.tracks {
+                track.kalman.predict(now_s - track.last_seen);
+                track.misses += 1;
+            }
+        }
+        self.tracks.retain(|t| t.misses < self.max_misses);
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> Vec<TrackedMarker> {
+        self.tracks
+            .iter()
+            .map(|t| TrackedMarker {
+                id: t.id,
+                position: *t.kalman.position().as_ref(),
+                hits: t.hits,
+            })
+            .collect()
+    }
+
+    fn max_ray_residual(&self, point: &Vector3<f64>, rays: &[Ray]) -> f64 {
+        rays.iter()
+            .map(|r| {
+                let v = point - r.origin;
+                let along = v.dot(&r.dir);
+                (v - along * r.dir).norm()
+            })
+            .fold(0.0, f64::max)
+    }
+}
+
+#[cfg(test)]
+mod estimator_tests {
+    use super::*;
+
+    /// Canonical two-camera rig: cameras at x = +/-500 mm, 1000 mm from the
+    /// origin, looking at it. fx = fy = 500 px, 320x240 sensor.
+    fn test_rig() -> Rig {
+        let look_at = |eye: [f64; 3]| {
+            // OpenCV camera frame: z forward, x right, y down.
+            let z = nalgebra::Vector3::new(-eye[0], -eye[1], -eye[2]).normalize();
+            let x = nalgebra::Vector3::new(0.0, 1.0, 0.0).cross(&z).normalize();
+            let y = z.cross(&x);
+            // OpenCV world->camera: camera axes as ROWS.
+            let r = Matrix3::new(x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z);
+            CameraPose {
+                r,
+                // OpenCV: X_cam = R*X_world + t, camera center C = -R^T t,
+                // so t = -R*C puts the camera at `eye`.
+                t: -r * nalgebra::Vector3::new(eye[0], eye[1], eye[2]),
+            }
+        };
+        Rig {
+            cameras: vec![
+                (1, Intrinsics { fx: 500.0, fy: 500.0, cx: 160.0, cy: 120.0 }, look_at([500.0, 0.0, 1000.0])),
+                (2, Intrinsics { fx: 500.0, fy: 500.0, cx: 160.0, cy: 120.0 }, look_at([-500.0, 0.0, 1000.0])),
+            ],
+        }
+    }
+
+    #[test]
+    fn rig_from_json_matches_server_artifacts() {
+        // Exact shapes the server passes: load_saved_intrinsics (per-node
+        // "k" matrices keyed by node id) and ExtrinsicSolution.
+        let intrinsics: serde_json::Value = serde_json::from_str(
+            r#"{"1": {"k": [[500.0, 0.0, 160.0], [0.0, 500.0, 120.0], [0.0, 0.0, 1.0]]},
+                 "2": {"k": [[500.0, 0.0, 160.0], [0.0, 500.0, 120.0], [0.0, 0.0, 1.0]]}}"#,
+        )
+        .unwrap();
+        let extrinsics: serde_json::Value = serde_json::from_str(
+            r#"{"world": "board", "n_images": 2,
+                 "extrinsics": [
+                   {"camera_id": 1, "R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "t": [0.0, 0.0, -1000.0], "reproj_error": 0.1},
+                   {"camera_id": 2, "R": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "t": [0.0, 0.0, -1000.0], "reproj_error": 0.2}
+                 ]}"#,
+        )
+        .unwrap();
+        let rig = Rig::from_json(&intrinsics, &extrinsics).unwrap();
+        assert_eq!(rig.cameras.len(), 2);
+        assert_eq!(rig.cameras[0].0, 1);
+        assert!((rig.cameras[0].1.fx - 500.0).abs() < 1.0e-9);
+        // Missing intrinsics for a solved camera must error, not silently skip.
+        let mut broken = intrinsics.clone();
+        broken.as_object_mut().unwrap().remove("2");
+        assert!(Rig::from_json(&broken, &extrinsics).is_err());
+        // A one-camera solve must error.
+        let one: serde_json::Value = serde_json::from_str(
+            r#"{"extrinsics": [{"camera_id": 1, "R": [[1,0,0],[0,1,0],[0,0,1]], "t": [0,0,-1], "reproj_error": 0.0}]}"#,
+        )
+        .unwrap();
+        assert!(Rig::from_json(&intrinsics, &one).is_err());
+    }
+
+    #[test]
+    fn project_backproject_roundtrip() {
+        let rig = test_rig();
+        let (id, intr, pose) = &rig.cameras[0];
+        let world = nalgebra::Vector3::new(30.0, -20.0, 50.0);
+        let px = project(intr, pose, &world).expect("in front");
+        let ray = backproject(intr, pose, px);
+        // The ray must pass through the world point.
+        let v = world - ray.origin;
+        let along = v.dot(&ray.dir);
+        let perp = (v - along * ray.dir).norm();
+        assert!(perp < 1.0e-6, "residual {perp}");
+        assert_eq!(*id, 1);
+    }
+
+    #[test]
+    fn two_camera_triangulation_recovers_marker() {
+        let rig = test_rig();
+        let world = nalgebra::Vector3::new(30.0, -20.0, 50.0);
+        let obs: Vec<Observation> = rig
+            .cameras
+            .iter()
+            .map(|(id, intr, pose)| Observation {
+                camera_id: *id,
+                pixel: project(intr, pose, &world).unwrap(),
+            })
+            .collect();
+let mut est = Estimator::new(rig.clone());
+        let out = est.ingest(0.0, &obs);
+        assert_eq!(out.len(), 1, "first flush triangulates and creates a track");
+        let got = nalgebra::Vector3::new(out[0].position[0], out[0].position[1], out[0].position[2]);
+        assert!((got - world).norm() < 1.0, "error {} mm", (got - world).norm());
+        assert_eq!(out[0].hits, 1);
+    }
+
+    #[test]
+    fn moving_marker_smooths_and_keeps_id() {
+        let rig = test_rig();
+let mut est = Estimator::new(rig.clone());
+        let mut last_id = 0;
+        for k in 0..20i32 {
+            let t = f64::from(k) / 120.0;
+            let world = nalgebra::Vector3::new(f64::from(k) * 5.0, 0.0, 0.0); // 600 mm/s
+            let obs: Vec<Observation> = rig
+                .cameras
+                .iter()
+                .map(|(id, intr, pose)| Observation {
+                    camera_id: *id,
+                    pixel: project(intr, pose, &world).unwrap(),
+                })
+                .collect();
+            let out = est.ingest(t, &obs);
+            if !out.is_empty() {
+                if last_id == 0 {
+                    last_id = out[0].id;
+                }
+                assert_eq!(out[0].id, last_id, "track id must survive");
+            }
+        }
+        assert!(last_id != 0, "never produced an estimate");
+    }
+
+    #[test]
+    fn gated_wild_rays_are_rejected() {
+        let rig = test_rig();
+        let mut est = Estimator::new(rig.clone());
+        // Camera 2 sees a wildly different pixel -> rays nearly skew -> big residual.
+        let obs = vec![
+            Observation { camera_id: 1, pixel: (160.0, 120.0) },
+            Observation { camera_id: 2, pixel: (310.0, 30.0) },
+        ];
+        let out = est.ingest(0.0, &obs);
+        assert!(out.is_empty(), "skew rays must be gated, got {out:?}");
+    }
+
+    #[test]
+    fn track_dies_after_max_misses() {
+        let rig = test_rig();
+        let mut est = Estimator::new(rig.clone());
+        let world = nalgebra::Vector3::new(0.0, 0.0, 0.0);
+        let obs: Vec<Observation> = rig
+            .cameras
+            .iter()
+            .map(|(id, intr, pose)| Observation {
+                camera_id: *id,
+                pixel: project(intr, pose, &world).unwrap(),
+            })
+            .collect();
+        assert!(!est.ingest(0.0, &obs).is_empty());
+        // Marker disappears: stale flush with nothing new but time passing.
+        let _ = est.ingest(1.0, &[]);
+        let _ = est.ingest(2.0, &[]);
+        let _ = est.ingest(3.0, &[]);
+        let _ = est.ingest(4.0, &[]);
+        let _ = est.ingest(5.0, &[]);
+        assert!(est.tracks.is_empty(), "track must retire after 5 misses");
     }
 }

@@ -51,8 +51,15 @@ interface CamState {
   clock_uncertainty_us: number;
 }
 
+interface Pose3D {
+  id: number;
+  position: [number, number, number];
+  hits: number;
+}
+
 export default function TrackingPage() {
   const nodes = useStore((s) => s.nodes);
+  const [pose, setPose] = useState<Pose3D | null>(null);
   const [running, setRunning] = useState(false);
   const [phase, setPhase] = useState("stopped");
   const [busy, setBusy] = useState(true);
@@ -77,6 +84,12 @@ export default function TrackingPage() {
       if (event.event === "ws_lag") {
         const skipped = Number((event.payload as unknown as { skipped?: number }).skipped ?? 0);
         setStreamWarning(`Studio dropped ${skipped} WebSocket events; measurements may be incomplete.`);
+        return;
+      }
+      if (event.event === "pose3d") {
+        const p = event.payload as unknown as Pose3D;
+        if (!runningRef.current) return;
+        setPose({ id: p.id, position: p.position, hits: p.hits });
         return;
       }
       if (event.event !== "centroids") return;
@@ -224,6 +237,7 @@ export default function TrackingPage() {
       setStreamWarning(null);
       setCams({});
       setTotalFrames(0);
+      setPose(null);
       setRunning(true);
       setPhase("running");
       setRecording((await api.trackingStatus()).recording);
@@ -259,6 +273,7 @@ export default function TrackingPage() {
       }
       pendingRef.current = {};
       pendingFramesRef.current = 0;
+      setPose(null);
       setRunning(false);
       setPhase("stopped");
       setRecording((await api.trackingStatus()).recording);
@@ -320,6 +335,19 @@ export default function TrackingPage() {
         <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
           {controlError}
         </div>
+      )}
+
+      {pose && (
+        <Card className="px-4 py-3">
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
+            <Badge>3D marker #{pose.id}</Badge>
+            <span className="font-mono text-sm tabular-nums">
+              X {pose.position[0].toFixed(1)} · Y {pose.position[1].toFixed(1)} · Z{" "}
+              {pose.position[2].toFixed(1)} mm
+            </span>
+            <span className="text-xs text-muted-foreground">{pose.hits} estimates</span>
+          </div>
+        </Card>
       )}
 
       {!running && camList.length === 0 ? (

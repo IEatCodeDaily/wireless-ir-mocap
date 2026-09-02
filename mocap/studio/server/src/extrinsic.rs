@@ -88,10 +88,18 @@ pub struct ExtrinsicSolution {
 /// Saved per-node intrinsics, in the shape persist_host_solution writes:
 /// { "node_id": N, "resolution": "vga", "solution": { "k": [[..]], "dist": [..] } }.
 fn load_saved_intrinsics() -> Result<serde_json::Value, String> {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let studio = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or_else(|| "Studio directory is unavailable".to_string())?
-        .join("calibrations");
+        .to_path_buf();
+    load_saved_intrinsics_for_tracking(&studio)
+}
+
+/// Same, for an explicit studio root (used by the live 3D tracker).
+pub fn load_saved_intrinsics_for_tracking(
+    studio: &Path,
+) -> Result<serde_json::Value, String> {
+    let directory = studio.join("calibrations");
     let mut per_node: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let entries = fs::read_dir(&directory)
         .map_err(|error| format!("read host calibrations directory: {error}"))?;
