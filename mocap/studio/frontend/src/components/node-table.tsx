@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/table";
 import {
   Usb, Wifi, RefreshCw, Camera, CircleAlert, CircleCheckBig, Radar, Lightbulb,
-  Play, Square, Upload, LoaderCircle,
+  Play, Square, Upload, LoaderCircle, Timer,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -116,6 +116,23 @@ export function NodeTable() {
     }
   }
 
+  // GPIO timesync test: mode is broadcast over MLAN, so sending it to one
+  // online node switches the whole fleet. GPIO 2 toggles once per predicted
+  // global second (50 ms high / 50 ms low) while the clock model is valid.
+  const fleetNode = nodes.find((n) => n.online)?.port;
+  async function fleetMode(cmd: string, label: string) {
+    if (!fleetNode || busy) return;
+    setBusy(fleetNode);
+    try {
+      const r = await api.rawCommand(fleetNode, cmd);
+      setCmdOut((p) => ({ ...p, [fleetNode]: `fleet ${label}\n${r}` }));
+    } catch (error: unknown) {
+      setCmdOut((p) => ({ ...p, [fleetNode]: `Error: ${errorMessage(error)}` }));
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
@@ -125,10 +142,28 @@ export function NodeTable() {
             {nodes.filter((n) => n.online).length} online · {nodes.length} detected
           </p>
         </div>
-        <Button variant="outline" onClick={scanNetwork} disabled={scanning}>
-          <Radar className="mr-2 h-4 w-4" />
-          {scanning ? "Scanning…" : "Refresh devices"}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={!fleetNode || busy !== null}
+            title="Broadcast mode timesync: every node toggles the strobe GPIO once per predicted global second (logic-analyzer clock-skew test)"
+            onClick={() => fleetMode("mode timesync", "mode timesync")}
+          >
+            <Timer className="mr-2 h-4 w-4" /> Timesync 1 Hz
+          </Button>
+          <Button
+            variant="outline"
+            disabled={!fleetNode || busy !== null}
+            title="Broadcast mode off: stop all GPIO activity and idle the fleet"
+            onClick={() => fleetMode("mode off", "mode off")}
+          >
+            <Square className="mr-2 h-4 w-4" /> Idle fleet
+          </Button>
+          <Button variant="outline" onClick={scanNetwork} disabled={scanning}>
+            <Radar className="mr-2 h-4 w-4" />
+            {scanning ? "Scanning…" : "Refresh devices"}
+          </Button>
+        </div>
       </div>
 
       <div className="rounded-lg border border-border">
