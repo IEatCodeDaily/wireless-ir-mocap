@@ -1,0 +1,60 @@
+diff --git a/managed_components/espressif__esp32-camera/driver/cam_hal.c b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -586,6 +586,13 @@ esp_err_t cam_config(const camera_config_t *config, framesize_t frame_size, uint
+     if(cam_obj->jpeg_mode){
+ #ifdef CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_AUTO
+         cam_obj->recv_size = cam_obj->width * cam_obj->height / 5;
++        /* The upstream heuristic allocates only 15 KiB at QVGA. OV5640
++         * quality-15 calibration frames regularly exceed that, so DMA drops
++         * every frame and fb_get only reports timeouts. Keep the resolution
++         * scaling for HD/FHD, but enforce enough headroom at QVGA/VGA. */
++        if (cam_obj->recv_size < 64 * 1024) {
++            cam_obj->recv_size = 64 * 1024;
++        }
+ #else
+         cam_obj->recv_size = CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE;
+ #endif
+diff --git a/managed_components/espressif__esp32-camera/driver/esp_camera.c b/managed_components/espressif__esp32-camera/driver/esp_camera.c
+--- a/managed_components/espressif__esp32-camera/driver/esp_camera.c
++++ b/managed_components/espressif__esp32-camera/driver/esp_camera.c
+@@ -386,12 +386,12 @@ esp_err_t esp_camera_deinit()
+ 
+ #define FB_GET_TIMEOUT (4000 / portTICK_PERIOD_MS)
+ 
+-camera_fb_t *esp_camera_fb_get()
++camera_fb_t *esp_camera_fb_get_timeout(uint32_t timeout_ms)
+ {
+     if (s_state == NULL) {
+         return NULL;
+     }
+-    camera_fb_t *fb = cam_take(FB_GET_TIMEOUT);
++    camera_fb_t *fb = cam_take(pdMS_TO_TICKS(timeout_ms));
+     //set the frame properties
+     if (fb) {
+         fb->width = resolution[s_state->sensor.status.framesize].width;
+@@ -401,6 +406,11 @@ camera_fb_t *esp_camera_fb_get()
+     return fb;
+ }
+ 
++camera_fb_t *esp_camera_fb_get()
++{
++    return esp_camera_fb_get_timeout(4000);
++}
++
+ void esp_camera_fb_return(camera_fb_t *fb)
+ {
+     if (s_state == NULL) {
+diff --git a/managed_components/espressif__esp32-camera/driver/include/esp_camera.h b/managed_components/espressif__esp32-camera/driver/include/esp_camera.h
+--- a/managed_components/espressif__esp32-camera/driver/include/esp_camera.h
++++ b/managed_components/espressif__esp32-camera/driver/include/esp_camera.h
+@@ -207,6 +207,9 @@ esp_err_t esp_camera_deinit(void);
+  */
+ camera_fb_t* esp_camera_fb_get(void);
+ 
++/** Obtain a frame buffer with a caller-selected timeout. */
++camera_fb_t* esp_camera_fb_get_timeout(uint32_t timeout_ms);
++
+ /**
+  * @brief Return the frame buffer to be reused again.
+  *

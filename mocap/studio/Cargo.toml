@@ -1,3 +1,4 @@
 [workspace]
-members = ["src-tauri", "crates/mocap-io"]
+members = ["src-tauri", "crates/mocap-io", "server"]
+default-members = ["crates/mocap-io", "server"]
 resolver = "2"

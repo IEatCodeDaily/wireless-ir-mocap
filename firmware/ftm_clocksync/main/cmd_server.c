@@ -26,11 +26,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include "task_cores.h"
 
 static const char *TAG = "cmd_server";
 
-#define CMD_BUF_LEN    512
-#define BACKLOG        1
+#define CMD_BUF_LEN    768
+#define BACKLOG        4
+#define CLIENT_IDLE_TIMEOUT_MS 1000
 #define VFS_PREFIX     "/cmdsock"
 
 /* The current client socket, used by the VFS write hook. -1 = not redirecting. */
@@ -90,7 +92,9 @@ static void run_line_to_socket(int sock, char *line)
     esp_err_t err = esp_console_run(line, &ret);
     if (err == ESP_ERR_NOT_FOUND) {
         printf("Unrecognized command. Type 'help'.\n");
-    } else if (err != ESP_OK && err != ESP_ERR_INVALID_ARG) {
+    } else if (err == ESP_ERR_INVALID_ARG) {
+        printf("Console error: invalid arguments or command line too long\n");
+    } else if (err != ESP_OK) {
         printf("Console error: %s\n", esp_err_to_name(err));
     }
     fflush(stdout);
@@ -143,9 +147,18 @@ static void server_task(void *arg)
             if (s_running) ESP_LOGW(TAG, "accept() failed");
             continue;
         }
-        struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
-        setsockopt(csock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(csock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        /* A connect-only probe or abandoned browser request must not occupy
+         * the node's deliberately single-command stdout redirect for five
+         * seconds. Real clients write their one-line command immediately;
+         * retire an idle client after one second and retain a small accept
+         * backlog so control reconnects survive transient discovery races. */
+        struct timeval recv_tv = {
+            .tv_sec = CLIENT_IDLE_TIMEOUT_MS / 1000,
+            .tv_usec = (CLIENT_IDLE_TIMEOUT_MS % 1000) * 1000,
+        };
+        struct timeval send_tv = { .tv_sec = 5, .tv_usec = 0 };
+        setsockopt(csock, SOL_SOCKET, SO_RCVTIMEO, &recv_tv, sizeof(recv_tv));
+        setsockopt(csock, SOL_SOCKET, SO_SNDTIMEO, &send_tv, sizeof(send_tv));
 
         uint32_t ip = cli.sin_addr.s_addr;
         ESP_LOGI(TAG, "cmd client: %d.%d.%d.%d",
@@ -185,7 +198,12 @@ bool cmd_server_start(void)
 {
     if (s_running) return true;
     s_running = true;
-    BaseType_t ok = xTaskCreate(server_task, "cmd_srv", 6144, NULL, 4, &s_task);
+    /* Keep control responsive when the camera producer/decoder saturate core
+     * 1 at high frame rates. Wi-Fi's core-0 tasks run at much higher
+     * priorities, so this low-priority command task remains cooperative. */
+    BaseType_t ok = xTaskCreatePinnedToCore(server_task, "cmd_srv", 6144,
+                                            NULL, 4, &s_task,
+                                            FTMCS_CONTROL_CORE);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "failed to create cmd server task");
         s_running = false;

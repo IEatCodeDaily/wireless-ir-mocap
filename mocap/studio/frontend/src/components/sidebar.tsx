@@ -1,13 +1,13 @@
 "use client";
 
-import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { Camera, Cpu, Boxes, Activity, Grid3x3, Radar, Video } from "lucide-react";
+import { Link, useRouterState } from "@tanstack/react-router";
+import { Camera, Cpu, Boxes, Activity, Grid3x3, HardDriveUpload, Radar, Video } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const NAV = [
   { href: "/", label: "Nodes", icon: Cpu },
   { href: "/camera", label: "Camera", icon: Video },
+  { href: "/firmware", label: "Firmware", icon: HardDriveUpload },
   { href: "/pattern", label: "Pattern", icon: Grid3x3 },
   { href: "/intrinsic", label: "Intrinsic", icon: Camera },
   { href: "/extrinsic", label: "Extrinsic", icon: Boxes },
@@ -15,7 +15,7 @@ const NAV = [
 ];
 
 export function Sidebar() {
-  const pathname = usePathname();
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
   return (
     <aside className="flex w-56 flex-col border-r border-border bg-card/50">
       <div className="flex items-center gap-2 px-5 py-5">
@@ -29,7 +29,7 @@ export function Sidebar() {
           return (
             <Link
               key={item.href}
-              href={item.href}
+              to={item.href}
               className={cn(
                 "flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors",
                 active

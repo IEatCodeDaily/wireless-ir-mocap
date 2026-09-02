@@ -14,6 +14,12 @@ dist/
 eggs/
 lib/
 lib64/
+# The legacy Python packaging rule above must not hide the Tauri frontend's
+# source helpers.
+!studio/frontend/src/lib/
+!studio/frontend/src/lib/**
+!studio/crates/mocap-io/src/bin/
+!studio/crates/mocap-io/src/bin/**
 parts/
 sdist/
 var/
@@ -46,3 +52,4 @@ footage_calibration
 
 # Poetry
 poetry.lock
+studio/calibrations/

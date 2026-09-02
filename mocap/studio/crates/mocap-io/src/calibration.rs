@@ -28,7 +28,13 @@ pub fn calibrate_from_host(
     let frames = crate::tcp_stream::grab_frames(host, num_frames)?;
     let grays: Vec<_> = frames
         .iter()
-        .filter_map(|f| decode_gray(&f.jpeg).ok())
+        .filter_map(|f| {
+            if f.is_gray {
+                gray_bytes_to_mat(&f.data, f.width, f.height).ok()
+            } else {
+                decode_gray(&f.data).ok()
+            }
+        })
         .collect();
     calibrate(&grays, cfg)
 }
@@ -59,6 +65,23 @@ pub struct CalibrationResult {
 pub fn decode_gray(jpeg: &[u8]) -> Result<Mat> {
     let buf = Mat::from_slice(jpeg)?;
     Ok(imdecode(&buf, IMREAD_GRAYSCALE)?)
+}
+
+/// Copy packed 8-bit grayscale pixels into an owned OpenCV matrix.
+pub fn gray_bytes_to_mat(gray: &[u8], width: usize, height: usize) -> Result<Mat> {
+    let expected = width
+        .checked_mul(height)
+        .ok_or_else(|| anyhow::anyhow!("frame dimensions overflow"))?;
+    if gray.len() != expected {
+        return Err(anyhow::anyhow!(
+            "gray frame length {} does not match {}x{}",
+            gray.len(),
+            width,
+            height
+        ));
+    }
+    let flat = Mat::from_slice(gray)?;
+    Ok(flat.reshape(1, height as i32)?.try_clone()?)
 }
 
 /// Detect + sub-pixel-refine chessboard corners. None if no board.

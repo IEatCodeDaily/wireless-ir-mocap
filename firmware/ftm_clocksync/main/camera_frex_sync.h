@@ -11,7 +11,7 @@
  *   1. Configure pad output enable (0x3017=0x7F, 0x3018=0xFC) -- FREX is
  *      already input by default in DVP mode.
  *   2. Program FREX exposure time (0x3B01, 0x3B04, 0x3B05) in Tline units.
- *   3. Set FREX mode (0x3B07=0x01 for strobe mode 1 / Mode 2 trigger).
+ *   3. Set FREX mode (0x3B07=0x09 for strobe mode 1 / Mode 2 trigger).
  *   4. At each sync tick: write 0x3B08 = 0x01 to trigger one frame.
  *
  * The SCCB/I2C latency (~50-100 us per write) is the limiting factor for
@@ -37,7 +37,13 @@ bool frex_sync_enable(uint16_t exposure_lines);
 /* Trigger one frame exposure via I2C (write 0x3B08 = 0x01).
  * Call at each scheduled sync tick. The OV5640 starts a fresh exposure
  * immediately. fb_get() will then return the triggered frame. */
-void frex_sync_trigger(void);
+/* Returns true when the SCCB request was accepted. */
+bool frex_sync_trigger(void);
+
+/* True while grabs are externally scheduled. Used to ensure each capture
+ * emits exactly one GPIO pulse at the exposure trigger rather than a second
+ * pulse when the completed framebuffer is collected. */
+bool frex_sync_active(void);
 
 /* Disable FREX Mode 2: restore normal autonomous streaming. */
 void frex_sync_disable(void);

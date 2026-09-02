@@ -74,3 +74,14 @@ static const struct {
 
 #define UVC_FRAME_NUM (sizeof(UVC_FRAMES_INFO[0]) / sizeof(UVC_FRAMES_INFO[0][0]))
 _Static_assert(UVC_FRAME_NUM == 4, "UVC_FRAME_NUM must be 4");
+_Static_assert(UVC_CAM1_FRAME_WIDTH == 640 && UVC_CAM1_FRAME_HEIGHT == 480,
+               "FTMCS MJPEG frame index 1 must be VGA");
+_Static_assert(CONFIG_UVC_MULTI_FRAME_WIDTH_1 == 320 &&
+               CONFIG_UVC_MULTI_FRAME_HEIGHT_1 == 240,
+               "FTMCS MJPEG frame index 2 must be QVGA");
+_Static_assert(CONFIG_UVC_MULTI_FRAME_WIDTH_2 == 1280 &&
+               CONFIG_UVC_MULTI_FRAME_HEIGHT_2 == 720,
+               "FTMCS MJPEG frame index 3 must be HD");
+_Static_assert(CONFIG_UVC_MULTI_FRAME_WIDTH_3 == 1920 &&
+               CONFIG_UVC_MULTI_FRAME_HEIGHT_3 == 1080,
+               "FTMCS MJPEG frame index 4 must be FHD");

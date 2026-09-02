@@ -5,13 +5,23 @@ import { useStore } from "@/lib/store";
 import { api, type NodeState } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
 import {
   Usb, Wifi, RefreshCw, Camera, CircleAlert, CircleCheckBig, Radar, Lightbulb,
+  Play, Square, Upload, LoaderCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
 
 function syncBadge(node: NodeState) {
   if (node.role === "MASTER") return <Badge variant="outline">hub</Badge>;
@@ -25,12 +35,12 @@ function syncBadge(node: NodeState) {
   return <Badge className="bg-red-600">±{ppm.toFixed(0)}ppm</Badge>;
 }
 
-function ConnectionIcon({ node }: { node: NodeState }) {
+function ConnectionBadge({ node }: { node: NodeState }) {
   if (node.connection === "both")
-    return <span className="flex gap-1"><Usb className="h-3.5 w-3.5" /><Wifi className="h-3.5 w-3.5" /></span>;
-  if (node.connection === "usb") return <Usb className="h-3.5 w-3.5" />;
-  if (node.connection === "wifi") return <Wifi className="h-3.5 w-3.5" />;
-  return <CircleAlert className="h-3.5 w-3.5 text-muted-foreground" />;
+    return <Badge variant="outline" title="Commands prefer USB and fall back to Wi-Fi"><Usb /> USB + Wi-Fi</Badge>;
+  if (node.connection === "usb") return <Badge variant="outline"><Usb /> USB</Badge>;
+  if (node.connection === "wifi") return <Badge variant="secondary"><Wifi /> Wi-Fi only</Badge>;
+  return <Badge variant="secondary"><CircleAlert /> unavailable</Badge>;
 }
 
 export function NodeTable() {
@@ -40,28 +50,55 @@ export function NodeTable() {
   const [scanning, setScanning] = useState(false);
   const [cmdOut, setCmdOut] = useState<Record<string, string>>({});
   const [scanError, setScanError] = useState("");
+  const [otaNode, setOtaNode] = useState<NodeState | null>(null);
+  const [otaFile, setOtaFile] = useState<File | null>(null);
+  const [otaToken, setOtaToken] = useState("");
+  const [otaError, setOtaError] = useState("");
 
   async function scanNetwork() {
     setScanning(true);
     setScanError("");
     try {
-      // Rust backend auto-polls every 5s; this forces a manual refresh of the
-      // current snapshot (list_nodes reads the live registry).
-      const fresh = await api.getNodes();
+      const fresh = await api.refreshNodes();
       setNodes(fresh);
-    } catch (e: any) {
-      setScanError(e.message || String(e));
+    } catch (error: unknown) {
+      setScanError(errorMessage(error));
     } finally {
       setScanning(false);
     }
   }
 
-  async function doAction(port: string, fn: () => Promise<any>) {
+  async function doAction(port: string, fn: () => Promise<string>) {
     setBusy(port);
     try {
-      await fn();
-    } catch (e: any) {
-      setCmdOut((p) => ({ ...p, [port]: `Error: ${e.message}` }));
+      const result = await fn();
+      setCmdOut((p) => ({ ...p, [port]: result }));
+    } catch (error: unknown) {
+      setCmdOut((p) => ({ ...p, [port]: `Error: ${errorMessage(error)}` }));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function uploadFirmware() {
+    if (!otaNode?.ip_address || !otaFile) return;
+    setBusy(otaNode.port);
+    setOtaError("");
+    try {
+      const result = await api.otaFirmware(
+        otaNode.ip_address,
+        otaFile,
+        otaToken,
+        otaNode.node_id,
+      );
+      setCmdOut((p) => ({
+        ...p,
+        [otaNode.port]: `via Wi-Fi ${otaNode.ip_address}\n${result}`,
+      }));
+      setOtaNode(null);
+      setOtaFile(null);
+    } catch (error: unknown) {
+      setOtaError(errorMessage(error));
     } finally {
       setBusy(null);
     }
@@ -72,8 +109,8 @@ export function NodeTable() {
     try {
       const r = await api.rawCommand(port, cmd);
       setCmdOut((p) => ({ ...p, [port]: r }));
-    } catch (e: any) {
-      setCmdOut((p) => ({ ...p, [port]: `Error: ${e.message}` }));
+    } catch (error: unknown) {
+      setCmdOut((p) => ({ ...p, [port]: `Error: ${errorMessage(error)}` }));
     } finally {
       setBusy(null);
     }
@@ -90,7 +127,7 @@ export function NodeTable() {
         </div>
         <Button variant="outline" onClick={scanNetwork} disabled={scanning}>
           <Radar className="mr-2 h-4 w-4" />
-          {scanning ? "Scanning…" : "Scan network"}
+          {scanning ? "Scanning…" : "Refresh devices"}
         </Button>
       </div>
 
@@ -101,11 +138,11 @@ export function NodeTable() {
               <TableHead className="w-24">Port</TableHead>
               <TableHead className="w-16">ID</TableHead>
               <TableHead>Role</TableHead>
-              <TableHead className="w-20">Conn</TableHead>
+              <TableHead className="w-36">Connection</TableHead>
               <TableHead>Sync</TableHead>
               <TableHead>IP Address</TableHead>
               <TableHead className="w-32">Camera</TableHead>
-              <TableHead className="w-48">Actions</TableHead>
+              <TableHead>Actions</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -126,16 +163,21 @@ export function NodeTable() {
                   {node.node_id ?? "—"}
                 </TableCell>
                 <TableCell>
-                  <Badge
-                    variant={node.role === "MASTER" ? "default" : "secondary"}
-                  >
-                    {node.role}
-                  </Badge>
+                  <div className="flex flex-col items-start gap-1">
+                    <Badge
+                      variant={node.role === "MASTER" ? "default" : "secondary"}
+                    >
+                      {node.role}
+                    </Badge>
+                    {node.firmware_protocol === null && (
+                      <Badge variant="outline" className="text-[10px] text-amber-500">
+                        legacy firmware
+                      </Badge>
+                    )}
+                  </div>
                 </TableCell>
                 <TableCell>
-                  <div className="flex items-center gap-1">
-                    <ConnectionIcon node={node} />
-                  </div>
+                  <ConnectionBadge node={node} />
                 </TableCell>
                 <TableCell>{syncBadge(node)}</TableCell>
                 <TableCell>
@@ -157,54 +199,50 @@ export function NodeTable() {
                   )}
                 </TableCell>
                 <TableCell>
-                  <div className="flex flex-wrap gap-1">
+                  <div className="flex min-w-[430px] flex-wrap gap-1.5">
                     <Button
                       size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs"
+                      variant="outline"
                       disabled={busy === node.port}
                       aria-label={`Identify ${node.port}`}
-                      title="Blink the onboard LED"
+                      title="Blink the configured identify/strobe output"
                       onClick={() =>
                         doAction(node.port, () => api.identify(node.port))
                       }
                     >
-                      <Lightbulb className="h-3 w-3" />
+                      <Lightbulb /> Identify
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      className="h-7 text-xs"
                       disabled={busy === node.port}
                       aria-label={`Detect camera on ${node.port}`}
                       onClick={() => runCommand(node.port, "cam detect")}
                     >
-                      detect
+                      <Camera /> Detect camera
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      className="h-7 text-xs"
                       disabled={busy === node.port}
-                      aria-label={`Start camera on ${node.port}`}
-                      onClick={() => runCommand(node.port, "cam on vga")}
+                      aria-label={`Start TCP grayscale camera on ${node.port}`}
+                      title="TCP supports raw grayscale only; the Camera page prefers native USB"
+                      onClick={() => runCommand(node.port, "cam on vga gray")}
                     >
-                      cam on
+                      <Play /> TCP gray
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      className="h-7 text-xs"
                       disabled={busy === node.port}
                       aria-label={`Stop camera on ${node.port}`}
                       onClick={() => runCommand(node.port, "cam off")}
                     >
-                      cam off
+                      <Square /> Stop camera
                     </Button>
                     <Button
                       size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs"
+                      variant="outline"
                       disabled={busy === node.port}
                       aria-label={`Restart ${node.port}`}
                       title={`Restart ${node.port}`}
@@ -212,7 +250,26 @@ export function NodeTable() {
                         doAction(node.port, () => api.restartNode(node.port))
                       }
                     >
-                      <RefreshCw className="h-3 w-3" />
+                      <RefreshCw /> Restart
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy === node.port || !node.ip_address || node.firmware_protocol !== 1}
+                      title={
+                        node.firmware_protocol !== 1
+                          ? "Current firmware protocol v1 is required for OTA"
+                          : node.ip_address
+                            ? "Upload firmware directly over Wi-Fi"
+                            : "Wi-Fi IP required for OTA"
+                      }
+                      onClick={() => {
+                        setOtaError("");
+                        setOtaFile(null);
+                        setOtaNode(node);
+                      }}
+                    >
+                      <Upload /> Wi-Fi update
                     </Button>
                   </div>
                 </TableCell>
@@ -256,6 +313,54 @@ export function NodeTable() {
           ))}
         </div>
       )}
+
+      <Dialog open={otaNode !== null} onOpenChange={(open) => !open && setOtaNode(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Update {otaNode?.port} over Wi-Fi</DialogTitle>
+            <DialogDescription>
+              Upload an ESP-IDF application binary directly to {otaNode?.ip_address}:8082.
+              The node validates it, switches OTA slots, and restarts.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="ota-firmware">Application binary</Label>
+              <Input
+                id="ota-firmware"
+                type="file"
+                accept=".bin,application/octet-stream"
+                onChange={(event) => setOtaFile(event.target.files?.[0] ?? null)}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="ota-token">OTA token</Label>
+              <Input
+                id="ota-token"
+                type="password"
+                autoComplete="off"
+                placeholder="Enter the provisioned OTA token"
+                value={otaToken}
+                onChange={(event) => setOtaToken(event.target.value)}
+              />
+            </div>
+            {otaError && (
+              <div className="rounded-md border border-red-600/30 bg-red-600/10 p-2 text-sm text-red-400">
+                {otaError}
+              </div>
+            )}
+          </div>
+          <DialogFooter showCloseButton>
+            <Button
+              onClick={uploadFirmware}
+              disabled={!otaFile || !otaToken || busy === otaNode?.port}
+            >
+              {busy === otaNode?.port ? <LoaderCircle className="animate-spin" /> : <Upload />}
+              {busy === otaNode?.port ? "Uploading…" : "Upload and restart"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

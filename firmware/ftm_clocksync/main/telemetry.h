@@ -27,7 +27,8 @@ extern "C" {
 #endif
 
 /* Initialise telemetry. Call once after Wi-Fi is up (UDP needs the link).
- * node_id and role_name ("HUB"/"NODE") are baked into every emitted row. */
+ * node_id is fixed; role_name is only the initial label because elected role
+ * is queried dynamically for every emitted row. */
 void telemetry_init(uint8_t node_id, const char *role_name);
 
 /* Emit a per-frame CSV row (serial only). Called from the FTM report handler. */

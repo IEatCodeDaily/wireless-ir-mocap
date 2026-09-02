@@ -67,6 +67,9 @@ typedef struct {
  * capacity <= 0 selects a sane default (64). Must be called once before use. */
 void clock_model_init(int window);
 
+/* Drop samples/model when the elected time reference changes. */
+void clock_model_reset(void);
+
 /* Map a node (local) timestamp, in picoseconds, into the hub time domain using
  * the current model. Returns 0 (and logs once) if the model is not yet valid. */
 uint64_t clock_model_to_hub(uint64_t local_ps);

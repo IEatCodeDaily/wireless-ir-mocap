@@ -31,9 +31,7 @@ pub fn parse_row(line: &str) -> Option<TelemetryRow> {
     if parts.len() < 7 {
         return None;
     }
-    let node_id = parts
-        .get(2)
-        .and_then(|s| s.trim().parse::<u32>().ok());
+    let node_id = parts.get(2).and_then(|s| s.trim().parse::<u32>().ok());
     Some(TelemetryRow {
         kind: kind.to_string(),
         node_id,

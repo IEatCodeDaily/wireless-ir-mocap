@@ -22,8 +22,11 @@ extern "C" {
 
 /* Calibration resolutions we store intrinsics for. */
 typedef enum {
-    CAM_RES_VGA = 0,    /* 640 x 480  -- main tracking baseline  */
-    CAM_RES_SXGA = 1,   /* 1280 x 1024 -- high-accuracy calib    */
+    CAM_RES_QVGA = 0,   /* 320 x 240  -- fastest preview          */
+    CAM_RES_VGA = 1,    /* 640 x 480  -- main tracking baseline  */
+    CAM_RES_SXGA = 2,   /* 1280 x 1024 -- high-accuracy calib    */
+    CAM_RES_HD = 3,     /* 1280 x 720  -- widescreen preview      */
+    CAM_RES_FHD = 4,    /* 1920 x 1080 -- maximum OV5640 video    */
     CAM_RES_COUNT
 } cam_res_t;
 
@@ -77,27 +80,86 @@ void camera_release(const uint8_t *buf);
  * exposure to beat display refresh banding. */
 void camera_set_exposure(int level);
 
-/* Switch the camera to YUV422 pixel format (for LIVE_TRACK centroid detection).
- * The detector reads only the Y (luminance) bytes. After this, use
+/* Temporarily override the per-resolution persisted mount orientation. The
+ * calibration workflow uses this before capture, then stores the same bits in
+ * the solved intrinsic blob. Clearing the override restores NVS/default use. */
+bool camera_set_orientation_override(bool hmirror, bool vflip);
+void camera_clear_orientation_override(void);
+uint16_t camera_sensor_pid(void);
+bool camera_get_effective_orientation(bool *hmirror, bool *vflip);
+
+/* Apply a short, fixed exposure for high-rate illuminated-marker tracking. */
+bool camera_set_tracking_exposure(uint16_t lines);
+
+/* Change OV5640 sensor-side JPEG compression while capture is running.
+ * Larger values produce smaller/faster frames (valid range 0..63). */
+bool camera_set_jpeg_quality(uint8_t quality);
+
+/* Sensor tuning shared by preview, synchronized capture, and tracking.
+ * exposure_lines/gain use -1 for automatic control. white_balance is
+ * 0=auto, 1=sunny, 2=cloudy, 3=office, 4=home, 5=disabled. */
+typedef struct {
+    uint8_t jpeg_quality;
+    int16_t exposure_lines;
+    int8_t gain;
+    uint8_t white_balance;
+    int8_t brightness;
+    int8_t contrast;
+    int8_t saturation;
+    int8_t sharpness;
+} camera_tuning_t;
+
+bool camera_set_tuning(const camera_tuning_t *tuning, bool persist);
+void camera_get_tuning(camera_tuning_t *out);
+bool camera_apply_tuning(void);
+
+/* Apply the OV5640 vendor 30 FPS QVGA timing profile used by tracking. */
+bool camera_enable_fast_tracking(void);
+
+/* Change only the native-Y8 QVGA sensor DVP pixel clock while the tracking
+ * profile is active. Values are clamped to the ESP32-S3's documented 40 MHz
+ * camera-interface limit. Intended for qualified runtime throughput sweeps. */
+bool camera_set_tracking_pclk(uint32_t requested_mhz, uint32_t *actual_mhz);
+
+/* Select the OV5640 sensor sampling envelope for QVGA Y8. 2 preserves the
+ * vendor 2x-binned/scaled path; 4 uses full-FOV 4x subsampling and a smaller
+ * timing envelope while still outputting every 320x240 detector pixel. */
+bool camera_set_tracking_subsample(uint8_t factor);
+
+/* Raise the OV5640 JPEG pixel clock without changing geometry. QVGA uses the
+ * fully tuned profile above; larger modes retain their driver crop/scaling. */
+bool camera_enable_high_rate_stream(uint32_t requested_fps);
+
+
+/* Switch the camera to native Y8 pixel format (for LIVE_TRACK and preview).
+ * The sensor emits luminance only, avoiding JPEG and YUV chroma work. Use
  * camera_grab_gray() instead of camera_grab_jpeg(). */
 bool camera_start_grayscale(cam_res_t res);
 
-/* Grab one grayscale (YUV422) frame and return a pointer to the Y plane.
- * In YUV422 the buffer is packed Y0,U0,Y1,V0,Y2,U1,... so Y is every other
- * byte starting at offset 0. *out_y_stride receives the byte stride between
- * consecutive Y samples (= 2 for packed YUV422). *out_capture_us receives the
+/* Grab one native grayscale frame. The buffer is tightly packed Y8 and
+ * *out_y_stride is 1. *out_capture_us receives the
  * VSYNC-aligned capture timestamp. The caller MUST release via camera_release().
  * Returns NULL on failure / not running. */
 const uint8_t *camera_grab_gray(size_t *out_len, int *out_y_stride,
                                 int64_t *out_capture_us);
 
-/* Whether the camera is currently in YUV422 (grayscale) mode vs JPEG. */
+/* Producer variant used by LIVE_TRACK's RTOS ring. The consumer emits the
+ * GPIO pulse only for frames actually selected for telemetry. */
+const uint8_t *camera_grab_gray_quiet(size_t *out_len, int *out_y_stride,
+                                      int64_t *out_capture_us);
+
+/* Whether the camera is currently in native Y8 mode vs JPEG. */
 bool camera_is_grayscale(void);
 
 /* Reconfigure for synchronous capture: fb_count=1, GRAB_WHEN_EMPTY so fb_get()
  * blocks tightly on the next VSYNC. Call before FRAME_SYNC mode. Returns to
  * the default (fb_count=2, GRAB_LATEST) via camera_start(). */
 bool camera_config_sync_mode(void);
+
+/* Restore the normal two-buffer JPEG producer after a synchronized session.
+ * Native grayscale remains one-buffer because continuous raw multi-buffer
+ * capture is not reliable in esp32-camera. */
+bool camera_config_continuous_mode(void);
 
 #ifdef __cplusplus
 }

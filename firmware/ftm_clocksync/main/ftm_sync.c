@@ -19,8 +19,9 @@
 #include "freertos/task.h"
 
 #include "clock_model.h"
-#include "mesh_link.h"
+#include "lan_coord.h"
 #include "node_config.h"
+#include "ota_server.h"
 #include "telemetry.h"
 #include "wifi_setup.h"
 
@@ -136,7 +137,7 @@ static clock_model_t process_report(uint32_t session)
     return m;
 }
 
-/* Resolve the FTM target: the master's SoftAP BSSID learned via the mesh.
+/* Resolve the FTM target: the master's SoftAP BSSID learned via LAN UDP.
  * Returns true if the master announce has been received (bssid_out / channel_out
  * valid). Returns false if we're still waiting: the caller must NOT initiate
  * against the PC-AP in that case -- the PC hotspot is not an FTM responder, so
@@ -144,8 +145,8 @@ static clock_model_t process_report(uint32_t session)
  * for the real announce instead. */
 static bool resolve_master_target(uint8_t bssid_out[6], uint8_t *channel_out)
 {
-    mesh_announce_t ann;
-    if (mesh_link_get_master(&ann)) {
+    lan_announce_t ann;
+    if (lan_coord_get_master(&ann)) {
         memcpy(bssid_out, ann.master_bssid, 6);
         if (channel_out) *channel_out = ann.channel;
         return true;
@@ -166,16 +167,20 @@ static void initiator_loop(void)
 
     uint32_t session = 0;
     uint8_t  last_target[6] = {0};
-    while (1) {
+    while (!wifi_is_master()) {
+        if (ota_server_uploading()) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+            continue;
+        }
         session++;
         xEventGroupClearBits(s_eg, BIT_REPORT | BIT_FAIL);
 
         uint8_t bssid[6];
         uint8_t channel = 0;
         if (!resolve_master_target(bssid, &channel)) {
-            /* No master announce yet (master unreachable, or ESP-NOW mesh not
-             * delivered -- common when a peer's antenna / RF path is degraded,
-             * e.g. metal close to the antenna). Don't FTM the PC-AP; wait. */
+            /* No master announce yet. It may be unreachable or the AP may be
+             * isolating clients while Studio's relay is offline. Never FTM
+             * the PC hotspot itself; wait for the real responder. */
             static int wait_n = 0;
             if (++wait_n % 5 == 1) {
                 ESP_LOGI(TAG, "initiator %u: waiting for master announce...",
@@ -234,17 +239,16 @@ static void master_loop(void)
              CONFIG_FTMCS_MASTER_SOFTAP_SSID);
     /* The responder is driven entirely by the Wi-Fi layer responding to
      * initiators; nothing for us to do but keep the task alive. */
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(10000));
+    while (wifi_is_master()) {
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
 void ftm_sync_loop(void)
 {
-    if (wifi_is_master()) {
-        master_loop();
-    } else {
-        initiator_loop();
+    while (1) {
+        if (wifi_is_master()) master_loop();
+        else initiator_loop();
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
-    /* unreachable */
 }

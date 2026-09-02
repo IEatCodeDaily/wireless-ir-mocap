@@ -17,6 +17,10 @@
 #include "nvs.h"
 
 #include "clock_model.h"
+#include "firmware_protocol.h"
+#include "strobe_gpio.h"
+#include "wifi_setup.h"
+#include "lan_coord.h"
 
 static const char *TAG = "node_config";
 #define NVS_NAMESPACE "ftmcs"
@@ -25,7 +29,10 @@ static const char *TAG = "node_config";
 #define NVS_KEY_BOOT_VAL  "boot_val"
 
 static uint8_t  s_node_id;
-static uint8_t  s_boot_mode = 0;   /* 0=OFF (no auto-start) */
+/* 0 is an explicit OFF selection. 0xff means no persisted preference, which
+ * permits USB auto-detection. Keeping these states distinct is essential for
+ * OTA probation: `boot_mode off` must not silently re-arm UVC on reboot. */
+static uint8_t  s_boot_mode = 0xff;
 static uint16_t s_boot_value = 0;  /* fps or period_ms */
 
 void node_config_init(void)
@@ -121,7 +128,7 @@ static int cmd_node_id(int argc, char **argv)
     int nerrors = arg_parse(argc, argv, (void **)&s_node_id_args);
     if (nerrors != 0) {
         /* no arg: just print */
-        printf("node_id = %u  (hub=0)\n", node_config_get_id());
+        printf("node_id = %u  (lowest live id is elected hub)\n", node_config_get_id());
         return 0;
     }
     int v = s_node_id_args.id->ival[0];
@@ -135,9 +142,10 @@ static int cmd_node_id(int argc, char **argv)
 static int cmd_status(int argc, char **argv)
 {
     (void)argc; (void)argv;
-    bool master = (node_config_get_id() == 0);
-    printf("role=%s node_id=%u\n", master ? "MASTER" : "INITIATOR",
-           node_config_get_id());
+    bool master = wifi_is_master();
+    printf("role=%s node_id=%u leader_id=%u fw_proto=%u\n",
+           master ? "MASTER" : "INITIATOR", node_config_get_id(),
+           lan_coord_leader_id(), FTMCS_FIRMWARE_PROTOCOL);
     if (!master) {
         clock_model_t m = clock_model_get();
         printf("model: valid=%d rev=%u inliers=%lu/%lu drift_ppm=%.3f resid_ns_std=%.2f resid_ns_max=%.2f r2=%.6f rtt_med_ns=%.1f\n",
@@ -156,6 +164,19 @@ static int cmd_restart(int argc, char **argv)
     return 0;   /* unreachable */
 }
 
+static int cmd_identify(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    printf("identify: blinking GPIO%d\n", CONFIG_FTMCS_STROBE_GPIO);
+    fflush(stdout);
+    if (!strobe_gpio_identify()) {
+        printf("identify failed: output disabled\n");
+        return 1;
+    }
+    printf("identify complete\n");
+    return 0;
+}
+
 /* ---- boot_mode command ---- */
 static struct {
     struct arg_str *mode;
@@ -166,16 +187,17 @@ static struct {
 static int cmd_boot_mode(int argc, char **argv)
 {
     int nerr = arg_parse(argc, argv, (void **)&boot_mode_args);
-    const char *names[] = {"off", "live", "frame", "1hz"};
-    uint8_t modes[] = {0, 1, 2, 3};
+    const char *names[] = {"off", "live", "frame", "1hz", "auto"};
+    uint8_t modes[] = {0, 1, 2, 3, 0xff};
     if (nerr != 0 || boot_mode_args.mode->count == 0) {
         uint8_t bm = node_config_get_boot_mode();
         printf("boot_mode = %s (value=%u)\n",
-               bm < 4 ? names[bm] : "?", node_config_get_boot_value());
+               bm < 4 ? names[bm] : (bm == 0xff ? "auto" : "?"),
+               node_config_get_boot_value());
         return 0;
     }
     const char *s = boot_mode_args.mode->sval[0];
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (strcmp(s, names[i]) == 0) {
             uint16_t val = boot_mode_args.value->count
                          ? (uint16_t)boot_mode_args.value->ival[0] : 0;
@@ -184,13 +206,13 @@ static int cmd_boot_mode(int argc, char **argv)
             return 0;
         }
     }
-    printf("usage: boot_mode <off|live [fps]|frame [ms]|1hz>\n");
+    printf("usage: boot_mode <off|live [fps]|frame [ms]|1hz|auto>\n");
     return 1;
 }
 
 void node_config_register_commands(void)
 {
-    s_node_id_args.id = arg_int0(NULL, NULL, "<id>", "new node id (0..15; hub=0)");
+    s_node_id_args.id = arg_int0(NULL, NULL, "<id>", "new unique node id (0..15)");
     s_node_id_args.end = arg_end(2);
 
     const esp_console_cmd_t node_id_cmd = {
@@ -218,7 +240,15 @@ void node_config_register_commands(void)
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&restart_cmd));
 
-    boot_mode_args.mode  = arg_str0(NULL, NULL, "<off|live|frame|1hz>", "auto-start mode");
+    const esp_console_cmd_t identify_cmd = {
+        .command = "identify",
+        .help = "Blink the configured strobe/identify output four times.",
+        .hint = NULL,
+        .func = &cmd_identify,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&identify_cmd));
+
+    boot_mode_args.mode  = arg_str0(NULL, NULL, "<off|live|frame|1hz|auto>", "auto-start mode");
     boot_mode_args.value = arg_int0(NULL, NULL, "<fps|period_ms>", "value for the mode");
     boot_mode_args.end   = arg_end(3);
     const esp_console_cmd_t boot_mode_cmd = {

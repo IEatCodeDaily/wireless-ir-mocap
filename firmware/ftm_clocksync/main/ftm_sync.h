@@ -4,7 +4,7 @@
  *   master (node_id 0): the SoftAP is already an FTM responder. This module
  *          runs the master loop (responder offset + idle, clock reference).
  *   initiator (node_id != 0): repeatedly initiates an FTM session against the
- *          master's SoftAP BSSID (learned via mesh_link), receives the report,
+ *          master's SoftAP BSSID (learned via LAN UDP), receives the report,
  *          fits the affine model, emits telemetry.
  *
  * Role is runtime; there is one firmware image for all boards.

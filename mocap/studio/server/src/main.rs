@@ -1,0 +1,3424 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use mocap_io::{Connection, NodeRegistry, NodeState};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, Notify};
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
+
+mod calibration;
+mod lan_coord;
+mod ota_flash;
+mod uart_flash;
+mod udp_camera;
+mod usb_camera;
+use calibration::{CalibrationManager, CalibrationSolution, StartCalibration};
+use udp_camera::UdpCameraHub;
+use usb_camera::{
+    open_camera, wait_for_device, wait_for_device_absent, UsbCameraManager, UsbFormat,
+};
+
+const WIFI_BASE: &str = "192.168.137";
+const SERVER_ADDR: &str = "127.0.0.1:3001";
+
+fn collector_ip_for_node(node_ip: &str) -> Result<String, String> {
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|error| format!("could not open collector route probe: {error}"))?;
+    socket
+        .connect((node_ip, 3030))
+        .map_err(|error| format!("no local route to node {node_ip}: {error}"))?;
+    let local = socket
+        .local_addr()
+        .map_err(|error| format!("could not resolve collector address: {error}"))?
+        .ip();
+    if local.is_unspecified() || local.is_loopback() {
+        return Err(format!(
+            "invalid collector route {local} for node {node_ip}"
+        ));
+    }
+    Ok(local.to_string())
+}
+
+#[derive(Clone)]
+struct AppState {
+    registry: Arc<Mutex<NodeRegistry>>,
+    discovery: Arc<Mutex<()>>,
+    usb_cameras: Arc<Mutex<UsbCameraManager>>,
+    tcp_cameras: Arc<Mutex<HashMap<String, Arc<Mutex<mocap_io::tcp_stream::LatestFrameStream>>>>>,
+    camera_transitions: Arc<Mutex<HashMap<u8, Arc<Mutex<()>>>>>,
+    preview_transition: Arc<tokio::sync::Mutex<()>>,
+    tracking_transition: Arc<tokio::sync::Mutex<()>>,
+    tracking_status: Arc<Mutex<TrackingStatus>>,
+    metrics: Arc<ServerMetrics>,
+    preview_epoch: Arc<AtomicU64>,
+    preview_config: Arc<Mutex<Option<(u64, PreviewConfigSpec)>>>,
+    udp_camera: Arc<UdpCameraHub>,
+    udp_sessions: Arc<Mutex<HashMap<u8, UdpSessionState>>>,
+    calibrations: Arc<Mutex<CalibrationManager>>,
+    shutdown: Arc<Notify>,
+    events: broadcast::Sender<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct TrackingStatus {
+    running: bool,
+    phase: String,
+    generation: u64,
+    active_node_ids: Vec<u8>,
+    last_error: Option<String>,
+    recording: mocap_io::recording::RecordingStatus,
+}
+
+impl Default for TrackingStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            phase: "stopped".into(),
+            generation: 0,
+            active_node_ids: Vec::new(),
+            last_error: None,
+            recording: mocap_io::recording::RecordingStatus::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ServerMetrics {
+    centroid_received: AtomicU64,
+    centroid_rejected: AtomicU64,
+    centroid_invalid: AtomicU64,
+    centroid_wrong_source: AtomicU64,
+    centroid_sequence_gaps: AtomicU64,
+    centroid_received_by_node: [AtomicU64; 16],
+    centroid_rejected_by_node: [AtomicU64; 16],
+    centroid_sequence_gaps_by_node: [AtomicU64; 16],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UdpSessionPhase {
+    Starting,
+    Ready,
+    Recovering,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UdpSessionState {
+    session: u64,
+    source: IpAddr,
+    generation: u64,
+    phase: UdpSessionPhase,
+    attempt_started: Instant,
+}
+
+fn plan_udp_recovery(state: UdpSessionState, observed_generation: u64) -> (u64, bool) {
+    if state.generation != observed_generation || state.phase == UdpSessionPhase::Recovering {
+        (state.generation, false)
+    } else {
+        (state.generation.wrapping_add(1), true)
+    }
+}
+
+fn newer_sequence_delta(sequence: u32, previous: u32) -> Option<u32> {
+    let delta = sequence.wrapping_sub(previous);
+    (delta != 0 && delta < 0x8000_0000).then_some(delta)
+}
+
+#[derive(Default)]
+struct TrackingRxStream {
+    boot_nonce: Option<u32>,
+    retired_boot_nonces: Vec<u32>,
+    generation: u64,
+    restarts: u64,
+    stale_boot_packets: u64,
+    last_sequence: Option<u32>,
+    received: u64,
+    gaps: u64,
+    reordered: u64,
+}
+
+impl TrackingRxStream {
+    fn accept(&mut self, boot_nonce: u32, sequence: u32) -> bool {
+        if self.boot_nonce != Some(boot_nonce) {
+            if self.retired_boot_nonces.contains(&boot_nonce) {
+                self.stale_boot_packets += 1;
+                return false;
+            }
+            if self.boot_nonce.is_some() {
+                let retired = self.boot_nonce.unwrap();
+                self.retired_boot_nonces.push(retired);
+                if self.retired_boot_nonces.len() > 8 {
+                    self.retired_boot_nonces.remove(0);
+                }
+                self.generation = self.generation.wrapping_add(1);
+                self.restarts += 1;
+            }
+            self.boot_nonce = Some(boot_nonce);
+            self.last_sequence = None;
+        }
+        if let Some(previous) = self.last_sequence {
+            let Some(delta) = newer_sequence_delta(sequence, previous) else {
+                self.reordered += 1;
+                return false;
+            };
+            self.gaps += u64::from(delta - 1);
+        }
+        self.last_sequence = Some(sequence);
+        self.received += 1;
+        true
+    }
+}
+
+#[derive(Debug)]
+struct ApiError(String);
+
+impl From<String> for ApiError {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (StatusCode::BAD_REQUEST, self.0).into_response()
+    }
+}
+
+fn require_studio_mutation(headers: &HeaderMap) -> ApiResult<()> {
+    if headers
+        .get("x-mocap-studio")
+        .and_then(|value| value.to_str().ok())
+        == Some("1")
+    {
+        Ok(())
+    } else {
+        Err(ApiError("missing Studio mutation token".into()))
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+#[derive(Serialize, Clone)]
+struct NodeDto {
+    port: String,
+    usb_serial: String,
+    vid: u16,
+    pid: u16,
+    description: String,
+    role: String,
+    node_id: Option<u8>,
+    leader_id: Option<u8>,
+    firmware_protocol: Option<u16>,
+    is_ftmcs: bool,
+    online: bool,
+    ip_address: Option<String>,
+    connection: String,
+    camera_running: bool,
+    sync_valid: bool,
+    drift_ppm: Option<f64>,
+    resid_ns_std: Option<f64>,
+    resid_ns_max: Option<f64>,
+    r2: Option<f64>,
+    rtt_med_ns: Option<f64>,
+    last_status_at: Option<u64>,
+    last_error: Option<String>,
+}
+
+fn to_dto(n: &NodeState) -> NodeDto {
+    let st = n.status.as_ref();
+    NodeDto {
+        port: n.key.clone(),
+        usb_serial: String::new(),
+        vid: 0,
+        pid: 0,
+        description: n.usb_port.clone().unwrap_or_else(|| n.key.clone()),
+        role: n.role.clone(),
+        node_id: n.node_id,
+        leader_id: st.and_then(|s| s.leader_id),
+        firmware_protocol: st.and_then(|s| s.firmware_protocol),
+        is_ftmcs: true,
+        online: true,
+        ip_address: n.ip.clone(),
+        connection: match n.connection {
+            Connection::Usb => "usb",
+            Connection::Wifi => "wifi",
+            Connection::Both => "both",
+        }
+        .into(),
+        camera_running: false,
+        sync_valid: st.map(|s| s.model_valid).unwrap_or(false),
+        drift_ppm: st.and_then(|s| s.drift_ppm),
+        resid_ns_std: st.and_then(|s| s.resid_ns_std),
+        resid_ns_max: st.and_then(|s| s.resid_ns_max),
+        r2: st.and_then(|s| s.r2),
+        rtt_med_ns: st.and_then(|s| s.rtt_med_ns),
+        last_status_at: Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        ),
+        last_error: None,
+    }
+}
+
+fn snapshot(state: &AppState) -> Vec<NodeDto> {
+    state
+        .registry
+        .lock()
+        .unwrap()
+        .snapshot()
+        .iter()
+        .map(to_dto)
+        .collect()
+}
+
+fn publish<T: Serialize>(state: &AppState, event: &str, payload: T) {
+    if let Ok(message) =
+        serde_json::to_string(&serde_json::json!({ "event": event, "payload": payload }))
+    {
+        let _ = state.events.send(message);
+    }
+}
+
+fn sanitize(cmd: &str) -> Result<(), String> {
+    if cmd.contains(['\n', '\r']) {
+        Err("command contains newline character".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn checked_reply(cmd: &str, out: String) -> Result<String, String> {
+    let lower = out.to_ascii_lowercase();
+    if lower.contains("unrecognized command") || lower.contains("unknown command") {
+        return Err(format!(
+            "device does not support `{cmd}`; update its firmware\n{out}"
+        ));
+    }
+    if lower
+        .lines()
+        .any(|line| line.trim_start().starts_with("usage:"))
+    {
+        return Err(format!("device rejected `{cmd}`\n{out}"));
+    }
+    let command_failed = lower.lines().any(|line| {
+        let line = line.trim_start();
+        /* ESP-IDF may interleave asynchronous E/W/I log records with a valid
+         * console reply.  In particular, stopping UVC can print
+         * `E (...) ... Failed to capture picture` while mode teardown still
+         * succeeds.  Only interpret non-log response lines as command errors. */
+        let esp_log = line.len() > 3
+            && matches!(line.as_bytes()[0], b'e' | b'w' | b'i' | b'd' | b'v')
+            && line.as_bytes()[1] == b' '
+            && line.as_bytes()[2] == b'(';
+        !esp_log
+            && (line.starts_with("error:")
+                || line.starts_with("failed")
+                || line.contains(" failed"))
+    });
+    if command_failed {
+        return Err(out);
+    }
+    Ok(out)
+}
+
+fn send_cmd_lockfree(
+    usb: &Option<String>,
+    ip: &Option<String>,
+    cmd: &str,
+) -> Result<String, String> {
+    let mut usb_error = None;
+    if let Some(port) = usb {
+        match mocap_io::SerialSession::open(port).and_then(|mut s| s.command(cmd)) {
+            Ok(out) => return checked_reply(cmd, out).map(|out| format!("via USB {port}\n{out}")),
+            Err(error) => usb_error = Some(error.to_string()),
+        }
+    }
+    if let Some(ip) = ip {
+        let out =
+            mocap_io::NetworkSession::new(ip)
+                .command(cmd)
+                .map_err(|error| match &usb_error {
+                    Some(usb) => format!("USB failed ({usb}); Wi-Fi failed ({error})"),
+                    None => error.to_string(),
+                })?;
+        return checked_reply(cmd, out).map(|out| format!("via Wi-Fi {ip}\n{out}"));
+    }
+    Err(usb_error
+        .map(|e| format!("USB unavailable: {e}; no Wi-Fi channel"))
+        .unwrap_or_else(|| "no available channel".into()))
+}
+
+/* Descriptor-changing UVC teardown can briefly remove CDC and keep the
+ * command task busy while Windows releases the old graph. Tuning and OFF are
+ * idempotent, so callers at those lifecycle boundaries should ride through
+ * that bounded gap instead of turning a healthy Stop -> Start into a sticky
+ * UI error. Ordinary commands remain single-shot. */
+fn send_idempotent_cmd_with_retry(
+    usb: &Option<String>,
+    ip: &Option<String>,
+    cmd: &str,
+) -> Result<String, String> {
+    /* Old firmware can keep its single TCP console occupied for five seconds
+     * after an abandoned probe. Span that entire retirement window even when
+     * the first few reconnects also fill the one-entry backlog. Hardened
+     * firmware recovers in one second, so healthy nodes normally never pay
+     * this worst-case bound. */
+    const ATTEMPTS: usize = 8;
+    let mut failures = Vec::new();
+    for attempt in 1..=ATTEMPTS {
+        match send_cmd_lockfree(usb, ip, cmd) {
+            Ok(reply) => return Ok(reply),
+            Err(error) => failures.push(format!("attempt {attempt}: {error}")),
+        }
+        if attempt < ATTEMPTS {
+            std::thread::sleep(Duration::from_millis(1250));
+        }
+    }
+    Err(failures.join("; "))
+}
+
+fn node_channels(
+    state: &AppState,
+    key: &str,
+) -> Result<(Option<String>, Option<String>, Option<u8>), String> {
+    let stable_id = key
+        .strip_prefix("id:")
+        .and_then(|value| value.parse::<u8>().ok());
+    state
+        .registry
+        .lock()
+        .unwrap()
+        .snapshot()
+        .iter()
+        .find(|n| {
+            stable_id.is_some_and(|id| n.node_id == Some(id))
+                || n.key == key
+                || n.usb_port.as_deref() == Some(key)
+                || n.ip.as_deref() == Some(key)
+        })
+        .map(|n| (n.usb_port.clone(), n.ip.clone(), n.node_id))
+        .ok_or_else(|| format!("node not found: {key}"))
+}
+
+fn node_channels_by_id(
+    state: &AppState,
+    node_id: u8,
+) -> Result<(Option<String>, Option<String>, Option<u8>), String> {
+    state
+        .registry
+        .lock()
+        .unwrap()
+        .snapshot()
+        .iter()
+        .find(|node| node.node_id == Some(node_id))
+        .map(|node| (node.usb_port.clone(), node.ip.clone(), node.node_id))
+        .ok_or_else(|| format!("node ID {node_id} is not currently available"))
+}
+
+async fn health() -> &'static str {
+    "ok"
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let metrics = &state.metrics;
+    let recording = mocap_io::recording::status();
+    let tracking = state
+        .tracking_status
+        .lock()
+        .map(|status| status.running)
+        .unwrap_or(false);
+    let mut body = format!(
+        concat!(
+            "# HELP mocap_tracking_active Whether Studio owns an active tracking run.\n",
+            "# TYPE mocap_tracking_active gauge\n",
+            "mocap_tracking_active {}\n",
+            "# HELP mocap_centroid_packets_total Accepted centroid packets.\n",
+            "# TYPE mocap_centroid_packets_total counter\n",
+            "mocap_centroid_packets_total {}\n",
+            "# HELP mocap_centroid_rejected_total Valid packets rejected as stale or reordered.\n",
+            "# TYPE mocap_centroid_rejected_total counter\n",
+            "mocap_centroid_rejected_total {}\n",
+            "# HELP mocap_centroid_invalid_total Malformed IRP1 datagrams.\n",
+            "# TYPE mocap_centroid_invalid_total counter\n",
+            "mocap_centroid_invalid_total {}\n",
+            "# HELP mocap_centroid_wrong_source_total Packets failing node/address binding.\n",
+            "# TYPE mocap_centroid_wrong_source_total counter\n",
+            "mocap_centroid_wrong_source_total {}\n",
+            "# HELP mocap_centroid_sequence_gaps_total Missing node sequence numbers.\n",
+            "# TYPE mocap_centroid_sequence_gaps_total counter\n",
+            "mocap_centroid_sequence_gaps_total {}\n",
+            "# HELP mocap_recording_active Whether an MCAP writer is active.\n",
+            "# TYPE mocap_recording_active gauge\n",
+            "mocap_recording_active {}\n",
+            "# HELP mocap_recording_frames Frames written to the current MCAP.\n",
+            "# TYPE mocap_recording_frames gauge\n",
+            "mocap_recording_frames {}\n",
+            "# HELP mocap_recording_dropped Frames dropped from the current MCAP writer queue.\n",
+            "# TYPE mocap_recording_dropped gauge\n",
+            "mocap_recording_dropped {}\n",
+            "# HELP mocap_recording_write_errors MCAP serialization or I/O failures in the current recording.\n",
+            "# TYPE mocap_recording_write_errors gauge\n",
+            "mocap_recording_write_errors {}\n"
+        ),
+        u8::from(tracking),
+        metrics.centroid_received.load(Ordering::Relaxed),
+        metrics.centroid_rejected.load(Ordering::Relaxed),
+        metrics.centroid_invalid.load(Ordering::Relaxed),
+        metrics.centroid_wrong_source.load(Ordering::Relaxed),
+        metrics.centroid_sequence_gaps.load(Ordering::Relaxed),
+        u8::from(recording.active),
+        recording.written,
+        recording.dropped,
+        recording.write_errors,
+    );
+    body.push_str(
+        "# HELP mocap_centroid_node_packets_total Accepted centroid packets by bounded node ID.\n\
+# TYPE mocap_centroid_node_packets_total counter\n",
+    );
+    for (node_id, counter) in metrics.centroid_received_by_node.iter().enumerate() {
+        body.push_str(&format!(
+            "mocap_centroid_node_packets_total{{node_id=\"{node_id}\"}} {}\n",
+            counter.load(Ordering::Relaxed)
+        ));
+    }
+    body.push_str(
+        "# HELP mocap_centroid_node_rejected_total Valid packets rejected as stale or reordered by bounded node ID.\n\
+# TYPE mocap_centroid_node_rejected_total counter\n",
+    );
+    for (node_id, counter) in metrics.centroid_rejected_by_node.iter().enumerate() {
+        body.push_str(&format!(
+            "mocap_centroid_node_rejected_total{{node_id=\"{node_id}\"}} {}\n",
+            counter.load(Ordering::Relaxed)
+        ));
+    }
+    body.push_str(
+        "# HELP mocap_centroid_node_sequence_gaps_total Missing sequence numbers by bounded node ID.\n\
+# TYPE mocap_centroid_node_sequence_gaps_total counter\n",
+    );
+    for (node_id, counter) in metrics.centroid_sequence_gaps_by_node.iter().enumerate() {
+        body.push_str(&format!(
+            "mocap_centroid_node_sequence_gaps_total{{node_id=\"{node_id}\"}} {}\n",
+            counter.load(Ordering::Relaxed)
+        ));
+    }
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+async fn list_nodes(State(state): State<AppState>) -> Json<Vec<NodeDto>> {
+    Json(snapshot(&state))
+}
+
+async fn refresh_nodes(State(state): State<AppState>) -> Json<Vec<NodeDto>> {
+    let worker = state.clone();
+    let nodes = tokio::task::spawn_blocking(move || discover(&worker))
+        .await
+        .unwrap_or_default();
+    Json(nodes)
+}
+
+fn discover(state: &AppState) -> Vec<NodeDto> {
+    /* Discovery can include slow or temporarily wedged USB/UART probes and a
+     * subnet fallback. It must never hold the camera-control gate: doing so
+     * starved frame startup/stop behind a background scan and made a healthy
+     * server look dead for tens of seconds. The registry swap below remains
+     * independently serialized, while command transports retain their short
+     * control gate to prevent two mode changes from interleaving. */
+    let found = NodeRegistry::discover(WIFI_BASE);
+    let nodes: Vec<NodeDto> = state
+        .registry
+        .lock()
+        .unwrap()
+        .update(found)
+        .iter()
+        .map(to_dto)
+        .collect();
+    publish(state, "nodes", serde_json::json!({ "nodes": nodes }));
+    nodes
+}
+
+#[derive(Deserialize)]
+struct CommandBody {
+    cmd: String,
+}
+#[derive(Deserialize)]
+struct IdBody {
+    id: u8,
+}
+
+async fn command(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(body): Json<CommandBody>,
+) -> ApiResult<String> {
+    sanitize(&body.cmd)?;
+    let worker = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _gate = worker
+            .discovery
+            .lock()
+            .map_err(|_| "control gate unavailable".to_string())?;
+        let (usb, ip, _) = node_channels(&worker, &key)?;
+        send_cmd_lockfree(&usb, &ip, &body.cmd)
+    })
+    .await
+    .map_err(|e| ApiError(e.to_string()))?
+    .map_err(ApiError)
+}
+
+async fn identify(State(state): State<AppState>, Path(key): Path<String>) -> ApiResult<String> {
+    command(
+        State(state),
+        Path(key),
+        Json(CommandBody {
+            cmd: "identify".into(),
+        }),
+    )
+    .await
+}
+async fn restart(State(state): State<AppState>, Path(key): Path<String>) -> ApiResult<String> {
+    command(
+        State(state),
+        Path(key),
+        Json(CommandBody {
+            cmd: "restart".into(),
+        }),
+    )
+    .await
+}
+async fn assign_id(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(body): Json<IdBody>,
+) -> ApiResult<String> {
+    command(
+        State(state),
+        Path(key),
+        Json(CommandBody {
+            cmd: format!("node_id {}", body.id),
+        }),
+    )
+    .await
+}
+async fn camera_off(State(state): State<AppState>, Path(key): Path<String>) -> ApiResult<String> {
+    let (_, _, node_id) = node_channels(&state, &key)?;
+    if let Some(id) = node_id {
+        state
+            .usb_cameras
+            .lock()
+            .map_err(|_| ApiError("USB camera manager unavailable".into()))?
+            .stop_node(id);
+        state
+            .udp_sessions
+            .lock()
+            .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?
+            .remove(&id);
+    }
+    command(
+        State(state),
+        Path(key),
+        Json(CommandBody {
+            cmd: "mode off --nomesh".into(),
+        }),
+    )
+    .await
+}
+async fn stop_previews(State(state): State<AppState>) -> ApiResult<String> {
+    let _transition = state.preview_transition.lock().await;
+    state.preview_epoch.fetch_add(1, Ordering::SeqCst);
+    let stopping_config = state
+        .preview_config
+        .lock()
+        .map_err(|_| ApiError("preview configuration unavailable".into()))?
+        .as_ref()
+        .map(|(_, config)| config.clone());
+    *state
+        .preview_config
+        .lock()
+        .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+    {
+        let mut cameras = state
+            .usb_cameras
+            .lock()
+            .map_err(|_| ApiError("USB camera manager unavailable".into()))?;
+        match stopping_config.as_ref() {
+            Some(config) if !config.target_node_ids.is_empty() => {
+                for id in &config.target_node_ids {
+                    cameras.stop_node(*id);
+                }
+            }
+            _ => cameras.stop_all(),
+        }
+    }
+    let stopped_tcp = {
+        let mut streams = state
+            .tcp_cameras
+            .lock()
+            .map_err(|_| ApiError("TCP camera manager unavailable".into()))?;
+        std::mem::take(&mut *streams)
+    };
+    drop(stopped_tcp);
+    {
+        let mut sessions = state
+            .udp_sessions
+            .lock()
+            .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?;
+        match stopping_config.as_ref() {
+            Some(config) if !config.target_node_ids.is_empty() => {
+                sessions.retain(|id, _| !config.target_node_ids.contains(id));
+            }
+            _ => sessions.clear(),
+        }
+    }
+    /* Closing the DirectShow graph already stops USB streaming. Keep the
+     * firmware UVC function enumerated so Stop -> Start does not tear down
+     * TinyUSB, reboot a slow node, or invalidate its clock model. The video
+     * task does not request camera frames while the host is not streaming.
+     * Network preview modes have no host-side graph to provide that ownership
+     * boundary, so they still receive an explicit mode-off command. */
+    if let Some(config) = stopping_config.filter(preview_stop_needs_firmware_off) {
+        let nodes: Vec<_> = state
+            .registry
+            .lock()
+            .map_err(|_| ApiError("node registry unavailable".into()))?
+            .snapshot()
+            .iter()
+            .filter(|node| {
+                config.target_node_ids.is_empty()
+                    || node
+                        .node_id
+                        .is_some_and(|id| config.target_node_ids.contains(&id))
+            })
+            .map(|node| (node.usb_port.clone(), node.ip.clone(), node.node_id))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            for (usb, ip, id) in nodes {
+                if let Err(error) = send_idempotent_cmd_with_retry(&usb, &ip, "mode off --nomesh") {
+                    eprintln!("node {id:?} preview stop failed: {error}");
+                }
+            }
+        })
+        .await
+        .map_err(|error| ApiError(format!("stop preview worker failed: {error}")))?;
+    }
+    Ok("camera preview stopped".into())
+}
+
+async fn shutdown_server(State(state): State<AppState>) -> ApiResult<String> {
+    /* Tracking is server-owned. A clean Studio replacement must not leave
+     * nodes producing telemetry for a process that no longer exists. */
+    if let Err(error) = set_tracking(state.clone(), false).await {
+        tracing::warn!(error = %error.0, "tracking did not stop cleanly during shutdown");
+    }
+    let _transition = state.preview_transition.lock().await;
+    state.preview_epoch.fetch_add(1, Ordering::SeqCst);
+    state
+        .usb_cameras
+        .lock()
+        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
+        .stop_all();
+    let stopped_tcp = {
+        let mut streams = state
+            .tcp_cameras
+            .lock()
+            .map_err(|_| ApiError("TCP camera manager unavailable".into()))?;
+        std::mem::take(&mut *streams)
+    };
+    drop(stopped_tcp);
+    let shutdown = state.shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shutdown.notify_waiters();
+    });
+    Ok("Studio server is shutting down".into())
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct PreviewConfigSpec {
+    /// Empty means every discovered node. Tests and canary tools can select a
+    /// strict subset without changing or stopping the rest of the fleet.
+    #[serde(default)]
+    target_node_ids: Vec<u8>,
+    #[serde(default)]
+    prefer_jpeg: bool,
+    #[serde(default = "default_res")]
+    resolution: String,
+    #[serde(default = "default_transport")]
+    transport: String,
+    #[serde(default)]
+    synchronized: bool,
+    #[serde(default)]
+    capture_fps: u32,
+    #[serde(default = "default_jpeg_quality")]
+    jpeg_quality: u8,
+    #[serde(default = "default_auto_control")]
+    exposure_lines: i32,
+    #[serde(default = "default_auto_control")]
+    gain: i32,
+    #[serde(default)]
+    white_balance: u8,
+    #[serde(default)]
+    brightness: i8,
+    #[serde(default)]
+    contrast: i8,
+    #[serde(default)]
+    saturation: i8,
+    #[serde(default)]
+    sharpness: i8,
+}
+
+fn preview_stop_needs_firmware_off(config: &PreviewConfigSpec) -> bool {
+    !config.transport.eq_ignore_ascii_case("usb")
+}
+
+fn default_jpeg_quality() -> u8 {
+    20
+}
+fn default_auto_control() -> i32 {
+    -1
+}
+
+fn tuning_command(config: &PreviewConfigSpec) -> String {
+    format!(
+        "cam tune set {},{},{},{},{},{},{},{}",
+        config.jpeg_quality,
+        config.exposure_lines,
+        config.gain,
+        config.white_balance,
+        config.brightness,
+        config.contrast,
+        config.saturation,
+        config.sharpness
+    )
+}
+
+#[derive(Serialize)]
+struct PreviewSession {
+    session: u64,
+}
+async fn configure_previews(
+    State(state): State<AppState>,
+    Json(mut config): Json<PreviewConfigSpec>,
+) -> ApiResult<Json<PreviewSession>> {
+    config.resolution = config.resolution.to_ascii_lowercase();
+    config.transport = config.transport.to_ascii_lowercase();
+    validate_preview_config(&config)?;
+    /* Tuning commands and the published epoch/config are one transaction.
+     * Without this lease concurrent Apply/Stop requests could leave sensors
+     * in one profile while the session advertised another. */
+    let _transition = state.preview_transition.lock().await;
+    /* Tuning is sensor state shared by UVC, UDP preview, and native-Y8
+     * tracking. Apply and persist it before starting a new session; changing
+     * only tuning keeps compatible host graphs alive. */
+    let tuning = tuning_command(&config);
+    let channels: Vec<_> = state
+        .registry
+        .lock()
+        .map_err(|_| ApiError("node registry unavailable".into()))?
+        .snapshot()
+        .iter()
+        .filter(|node| {
+            node.node_id.is_some_and(|id| {
+                config.target_node_ids.is_empty() || config.target_node_ids.contains(&id)
+            })
+        })
+        .map(|node| {
+            (
+                node.usb_port.clone(),
+                node.ip.clone(),
+                node.node_id.unwrap(),
+            )
+        })
+        .collect();
+    if !config.target_node_ids.is_empty() {
+        let missing: Vec<u8> = config
+            .target_node_ids
+            .iter()
+            .copied()
+            .filter(|wanted| !channels.iter().any(|(_, _, found)| wanted == found))
+            .collect();
+        if !missing.is_empty() {
+            return Err(ApiError(format!(
+                "camera preview target nodes are not online: {missing:?}"
+            )));
+        }
+    }
+    let control_gate = state.discovery.clone();
+    tokio::task::spawn_blocking(move || {
+        let _control = control_gate
+            .lock()
+            .map_err(|_| "camera control gate unavailable".to_string())?;
+        for (usb, ip, id) in channels {
+            send_idempotent_cmd_with_retry(&usb, &ip, &tuning)
+                .map_err(|error| format!("node {id} rejected camera tuning: {error}"))?;
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|error| ApiError(format!("camera tuning worker failed: {error}")))?
+    .map_err(ApiError)?;
+    let mut configured = state
+        .preview_config
+        .lock()
+        .map_err(|_| ApiError("preview configuration unavailable".into()))?;
+    if let Some((session, current)) = configured.as_ref() {
+        if *session == state.preview_epoch.load(Ordering::SeqCst) && current == &config {
+            return Ok(Json(PreviewSession { session: *session }));
+        }
+    }
+    let session = state.preview_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    {
+        let mut sessions = state
+            .udp_sessions
+            .lock()
+            .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?;
+        if config.target_node_ids.is_empty() {
+            sessions.clear();
+        } else {
+            sessions.retain(|id, _| !config.target_node_ids.contains(id));
+        }
+    }
+    /* TCP carries no session/config generation. A compatible socket can
+     * still contain a frame captured before this new configuration, so every
+     * epoch transition closes its continuously drained reader. */
+    let stopped_tcp = {
+        let mut streams = state
+            .tcp_cameras
+            .lock()
+            .map_err(|_| ApiError("TCP camera manager unavailable".into()))?;
+        std::mem::take(&mut *streams)
+    };
+    drop(stopped_tcp);
+    /* Advancing the generation cancels obsolete frame work. Keep every graph
+     * whose actual media profile remains usable by the new session; close only
+     * incompatible nodes, and keep USB graphs out of an explicitly Wi-Fi-only
+     * session. This avoids a destructive close/open for Auto <-> USB changes. */
+    let usb_profile = preview_usb_profile(&config)?;
+    let mut cameras = state
+        .usb_cameras
+        .lock()
+        .map_err(|_| ApiError("USB camera manager unavailable".into()))?;
+    if let Some((format, width, height, synchronized, capture_fps)) = usb_profile {
+        if config.target_node_ids.is_empty() {
+            cameras.retain_compatible(format, width, height, synchronized, capture_fps);
+        } else {
+            cameras.retain_compatible_nodes(
+                &config.target_node_ids,
+                format,
+                width,
+                height,
+                synchronized,
+                capture_fps,
+            );
+        }
+    } else {
+        if config.target_node_ids.is_empty() {
+            cameras.stop_all();
+        } else {
+            for id in &config.target_node_ids {
+                cameras.stop_node(*id);
+            }
+        }
+    }
+    drop(cameras);
+    *configured = Some((session, config));
+    Ok(Json(PreviewSession { session }))
+}
+
+fn calibration_capture_fps(resolution: &str) -> u32 {
+    if resolution == "qvga" {
+        0
+    } else {
+        15
+    }
+}
+
+async fn start_intrinsic_calibration(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Json(mut request): Json<StartCalibration>,
+) -> ApiResult<Json<calibration::StartCalibrationResult>> {
+    require_studio_mutation(&headers)?;
+    request.validate().map_err(ApiError)?;
+    let (resolution, width, height) = geometry(&request.resolution)?;
+    if !matches!(resolution, "qvga" | "vga" | "fhd") {
+        return Err(ApiError(
+            "intrinsic calibration currently supports QVGA, VGA, and FHD; HD framebuffer capture is disabled and SXGA is not exposed by UVC".into(),
+        ));
+    }
+    let (usb, ip, node_id) = node_channels(&state, &key)?;
+    let node_id = node_id.ok_or_else(|| ApiError("calibration target has no node ID".into()))?;
+    if usb.is_none() {
+        return Err(ApiError(
+            "intrinsic calibration requires the node's USB control connection and UVC camera"
+                .into(),
+        ));
+    }
+
+    let config = PreviewConfigSpec {
+        target_node_ids: vec![node_id],
+        /* QVGA tracking uses the native Y8 sensor profile. Calibrate that
+         * exact geometry rather than a differently cropped JPEG preview. */
+        prefer_jpeg: resolution != "qvga",
+        resolution: resolution.into(),
+        transport: "auto".into(),
+        synchronized: false,
+        /* Calibration values quality and geometry over advertised peak FPS. */
+        /* Raw Y8 has a transport-defined cadence. A zero request means
+         * "native" and preview_usb_profile resolves that to the descriptor's
+         * 6 FPS; passing 6 here violates the public raw-frame contract. */
+        capture_fps: calibration_capture_fps(resolution),
+        jpeg_quality: request.jpeg_quality,
+        exposure_lines: request.exposure_lines,
+        gain: request.gain,
+        white_balance: 0,
+        brightness: 0,
+        contrast: 0,
+        saturation: 0,
+        sharpness: 0,
+    };
+    validate_preview_config(&config)?;
+    let orientation = format!(
+        "cam orient {} {}",
+        u8::from(request.hmirror),
+        u8::from(request.vflip)
+    );
+    let tuning = tuning_command(&config);
+    let session = state.preview_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    *state
+        .preview_config
+        .lock()
+        .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+    state
+        .udp_sessions
+        .lock()
+        .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?
+        .remove(&node_id);
+    state
+        .usb_cameras
+        .lock()
+        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
+        .stop_node(node_id);
+    let transition_lock = {
+        let mut transitions = state
+            .camera_transitions
+            .lock()
+            .map_err(|_| ApiError("camera transition registry unavailable".into()))?;
+        transitions
+            .entry(node_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let gate = state.discovery.clone();
+    let control_usb = usb.clone();
+    let control_ip = ip.clone();
+    let sensor_pid = tokio::task::spawn_blocking(move || {
+        let _transition = transition_lock
+            .lock()
+            .map_err(|_| "camera transition lock unavailable".to_string())?;
+        let _control = gate
+            .lock()
+            .map_err(|_| "camera control gate unavailable".to_string())?;
+        send_cmd_lockfree(&control_usb, &control_ip, "mode off --nomesh")?;
+        let detected = send_cmd_lockfree(&control_usb, &control_ip, "cam detect")?;
+        let marker = detected
+            .find("pid=0x")
+            .ok_or_else(|| format!("camera detection did not report a sensor PID: {detected}"))?;
+        let pid_text = detected[marker + 6..]
+            .split(|character: char| !character.is_ascii_hexdigit())
+            .next()
+            .unwrap_or("");
+        let sensor_pid = u16::from_str_radix(pid_text, 16)
+            .map_err(|_| format!("invalid sensor PID in camera detection: {detected}"))?;
+        if sensor_pid == 0 {
+            return Err("camera detection returned sensor PID zero".to_string());
+        }
+        send_cmd_lockfree(&control_usb, &control_ip, &orientation)?;
+        send_cmd_lockfree(&control_usb, &control_ip, &tuning)?;
+        Ok::<u16, String>(sensor_pid)
+    })
+    .await
+    .map_err(|error| ApiError(format!("calibration setup worker failed: {error}")))?
+    .map_err(ApiError)?;
+    if state.preview_epoch.load(Ordering::SeqCst) != session {
+        return Err(ApiError(
+            "calibration setup was superseded by a newer camera request".into(),
+        ));
+    }
+    let profile = preview_usb_profile(&config)?
+        .ok_or_else(|| ApiError("calibration did not produce a USB media profile".into()))?;
+    state
+        .usb_cameras
+        .lock()
+        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
+        .retain_compatible(profile.0, profile.1, profile.2, profile.3, profile.4);
+    *state
+        .preview_config
+        .lock()
+        .map_err(|_| ApiError("preview configuration unavailable".into()))? =
+        Some((session, config));
+
+    let started = state
+        .calibrations
+        .lock()
+        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
+        .start(
+            key.clone(),
+            node_id,
+            sensor_pid,
+            session,
+            request,
+            width,
+            height,
+        )
+        .map_err(ApiError)?;
+    publish(
+        &state,
+        "calibration",
+        serde_json::json!({
+            "port": key,
+            "calibration_id": started.calibration_id,
+            "phase": "recording",
+            "done": 0,
+            "total": started.target_frames,
+        }),
+    );
+    Ok(Json(started))
+}
+
+async fn record_intrinsic_frame(
+    State(state): State<AppState>,
+    Path((key, calibration_id)): Path<(String, u64)>,
+    headers: HeaderMap,
+) -> ApiResult<Json<calibration::RecordResult>> {
+    require_studio_mutation(&headers)?;
+    let (preview_session, expected_node_id, prefer_jpeg, capture_fps, resolution, width, height) = {
+        let calibrations = state
+            .calibrations
+            .lock()
+            .map_err(|_| ApiError("calibration session registry unavailable".into()))?;
+        let session = calibrations
+            .session(calibration_id, &key)
+            .map_err(ApiError)?;
+        (
+            session.preview_session,
+            session.node_id,
+            session.config.resolution != "qvga",
+            calibration_capture_fps(&session.config.resolution),
+            session.config.resolution.clone(),
+            session.width,
+            session.height,
+        )
+    };
+    if preview_session != state.preview_epoch.load(Ordering::SeqCst) {
+        return Err(ApiError(
+            "calibration preview was superseded; restart this calibration".into(),
+        ));
+    }
+    let (resolution_name, _, _) = geometry(&resolution)?;
+    /* UVC descriptor changes can give the CDC interface a new COM number.
+     * The calibration session is bound to the immutable node ID, so resolve
+     * its current transport identity instead of the original route key. */
+    let (usb, ip, node_id) = node_channels_by_id(&state, expected_node_id)?;
+    if node_id != Some(expected_node_id) {
+        return Err(ApiError(
+            "calibration target identity changed; restart calibration".into(),
+        ));
+    }
+    let payload = tokio::task::spawn_blocking({
+        let cameras = state.usb_cameras.clone();
+        let tcp_cameras = state.tcp_cameras.clone();
+        let transitions = state.camera_transitions.clone();
+        let udp_camera = state.udp_camera.clone();
+        let udp_sessions = state.udp_sessions.clone();
+        let gate = state.discovery.clone();
+        let epoch = state.preview_epoch.clone();
+        move || {
+            frame_blocking(
+                cameras,
+                tcp_cameras,
+                transitions,
+                udp_camera,
+                udp_sessions,
+                gate,
+                epoch,
+                preview_session,
+                usb,
+                ip,
+                node_id,
+                prefer_jpeg,
+                PreviewTransport::Auto,
+                false,
+                capture_fps,
+                resolution_name,
+                width,
+                height,
+            )
+        }
+    })
+    .await
+    .map_err(|error| ApiError(format!("calibration capture worker failed: {error}")))?
+    .map_err(ApiError)?;
+    let payload = payload.payload;
+    if payload.len() < 26 {
+        return Err(ApiError(
+            "calibration capture returned an empty frame".into(),
+        ));
+    }
+    let recorded = {
+        let mut calibrations = state
+            .calibrations
+            .lock()
+            .map_err(|_| ApiError("calibration session registry unavailable".into()))?;
+        match payload[0] {
+            b'T' | b't' => calibrations.record_jpeg(calibration_id, &key, &payload[25..]),
+            b'G' | b'g' => calibrations.record_gray(calibration_id, &key, &payload[25..]),
+            marker => Err(format!(
+                "unsupported calibration frame marker 0x{marker:02x}"
+            )),
+        }
+        .map_err(ApiError)?
+    };
+    publish(
+        &state,
+        "calibration",
+        serde_json::json!({
+            "port": key,
+            "calibration_id": calibration_id,
+            "phase": "recording",
+            "done": recorded.recorded,
+            "total": recorded.target_frames,
+            "message": if recorded.duplicate { "exact duplicate ignored" } else { "view recorded" },
+        }),
+    );
+    Ok(Json(recorded))
+}
+
+async fn solve_intrinsic_calibration(
+    State(state): State<AppState>,
+    Path((key, calibration_id)): Path<(String, u64)>,
+    headers: HeaderMap,
+) -> ApiResult<Json<CalibrationSolution>> {
+    require_studio_mutation(&headers)?;
+    let (manifest, solver, generation) = state
+        .calibrations
+        .lock()
+        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
+        .prepare_solve(calibration_id, &key)
+        .map_err(ApiError)?;
+    publish(
+        &state,
+        "calibration",
+        serde_json::json!({ "port": key, "calibration_id": calibration_id, "phase": "solving" }),
+    );
+    let solved = tokio::task::spawn_blocking(move || calibration::run_solver(&manifest, &solver))
+        .await
+        .map_err(|error| ApiError(format!("calibration solver worker failed: {error}")))?;
+    let solution = match solved {
+        Ok(solution) => solution,
+        Err(error) => {
+            state.calibrations.lock().ok().map(|mut sessions| {
+                sessions.solve_failed(calibration_id, &key, generation);
+            });
+            publish(
+                &state,
+                "calibration",
+                serde_json::json!({ "port": key, "calibration_id": calibration_id, "phase": "failed", "message": error }),
+            );
+            return Err(ApiError(error));
+        }
+    };
+    state
+        .calibrations
+        .lock()
+        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
+        .set_solution(calibration_id, &key, generation, solution.clone())
+        .map_err(ApiError)?;
+    publish(
+        &state,
+        "calibration",
+        serde_json::json!({
+            "port": key,
+            "calibration_id": calibration_id,
+            "phase": "solved",
+            "rms": solution.rms,
+            "n_images": solution.n_images,
+            "per_image_errors": solution.per_image_errors,
+        }),
+    );
+    Ok(Json(solution))
+}
+
+async fn cancel_intrinsic_calibration(
+    State(state): State<AppState>,
+    Path((key, calibration_id)): Path<(String, u64)>,
+    headers: HeaderMap,
+) -> ApiResult<String> {
+    require_studio_mutation(&headers)?;
+    let (node_id, preview_session) = state
+        .calibrations
+        .lock()
+        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
+        .cancel(calibration_id, &key)
+        .map_err(ApiError)?;
+    if state.preview_epoch.load(Ordering::SeqCst) == preview_session {
+        state.preview_epoch.fetch_add(1, Ordering::SeqCst);
+        *state
+            .preview_config
+            .lock()
+            .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+        state
+            .usb_cameras
+            .lock()
+            .map_err(|_| ApiError("USB camera manager unavailable".into()))?
+            .stop_node(node_id);
+        let (usb, ip, current_id) = node_channels_by_id(&state, node_id)?;
+        if current_id == Some(node_id) {
+            let gate = state.discovery.clone();
+            tokio::task::spawn_blocking(move || {
+                let _control = gate
+                    .lock()
+                    .map_err(|_| "camera control gate unavailable".to_string())?;
+                send_cmd_lockfree(&usb, &ip, "mode off --nomesh")
+            })
+            .await
+            .map_err(|error| ApiError(format!("calibration cancel worker failed: {error}")))?
+            .map_err(ApiError)?;
+        }
+    }
+    publish(
+        &state,
+        "calibration",
+        serde_json::json!({ "port": key, "calibration_id": calibration_id, "phase": "cancelled" }),
+    );
+    Ok("calibration cancelled".into())
+}
+
+async fn save_intrinsic_calibration(
+    State(state): State<AppState>,
+    Path((key, calibration_id)): Path<(String, u64)>,
+    headers: HeaderMap,
+) -> ApiResult<Json<CalibrationSolution>> {
+    require_studio_mutation(&headers)?;
+    let (solution, resolution, hmirror, vflip, expected_node_id, sensor_pid) = {
+        let calibrations = state
+            .calibrations
+            .lock()
+            .map_err(|_| ApiError("calibration session registry unavailable".into()))?;
+        let session = calibrations
+            .session(calibration_id, &key)
+            .map_err(ApiError)?;
+        (
+            session
+                .solution
+                .clone()
+                .ok_or_else(|| ApiError("solve calibration before saving".into()))?,
+            session.config.resolution.clone(),
+            session.config.hmirror,
+            session.config.vflip,
+            session.node_id,
+            session.sensor_pid,
+        )
+    };
+    let (usb, ip, node_id) = node_channels_by_id(&state, expected_node_id)?;
+    if node_id != Some(expected_node_id) {
+        return Err(ApiError(
+            "calibration target identity changed; refusing to save".into(),
+        ));
+    }
+    let command = intrinsic_set_command(&resolution, &solution, sensor_pid, hmirror, vflip)
+        .map_err(ApiError)?;
+    let gate = state.discovery.clone();
+    let verify_resolution = resolution.clone();
+    let node_crc = tokio::task::spawn_blocking(move || {
+        let _control = gate
+            .lock()
+            .map_err(|_| "camera control gate unavailable".to_string())?;
+        let save_reply = send_cmd_lockfree(&usb, &ip, &command)?;
+        let reply = send_cmd_lockfree(&usb, &ip, &format!("intrinsic get {verify_resolution}"))?;
+        verify_intrinsic_readback(&save_reply, &reply, solution.image_size, sensor_pid)
+    })
+    .await
+    .map_err(|error| ApiError(format!("save intrinsic worker failed: {error}")))?
+    .map_err(ApiError)?;
+    let saved = state
+        .calibrations
+        .lock()
+        .map_err(|_| ApiError("calibration session registry unavailable".into()))?
+        .mark_saved(calibration_id, &key)
+        .map_err(ApiError)?;
+    calibration::persist_host_solution(
+        expected_node_id,
+        sensor_pid,
+        &resolution,
+        hmirror,
+        vflip,
+        &node_crc,
+        &saved,
+    )
+    .map_err(ApiError)?;
+    publish(
+        &state,
+        "calibration",
+        serde_json::json!({
+            "port": key,
+            "calibration_id": calibration_id,
+            "phase": "saved",
+            "rms": saved.rms,
+            "n_images": saved.n_images,
+            "message": "verified in node NVS",
+        }),
+    );
+    Ok(Json(saved))
+}
+
+fn intrinsic_set_command(
+    resolution: &str,
+    solution: &CalibrationSolution,
+    sensor_pid: u16,
+    hmirror: bool,
+    vflip: bool,
+) -> Result<String, String> {
+    let k_csv = solution
+        .k
+        .iter()
+        .flatten()
+        .map(|value| format!("{value:.17}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let d_csv = (0..8)
+        .map(|index| format!("{:.17}", solution.dist.get(index).copied().unwrap_or(0.0)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let command = format!(
+        "intrinsic set {resolution} {k_csv} {d_csv} {} {} {} {:.17} {} {}",
+        solution.image_size[0],
+        solution.image_size[1],
+        sensor_pid,
+        solution.rms,
+        u8::from(hmirror),
+        u8::from(vflip)
+    );
+    let arguments = command.split_whitespace().count();
+    if command.len() >= 768 || arguments > 16 {
+        return Err(format!(
+            "intrinsic save command exceeds firmware console limits: {} bytes, {arguments} arguments",
+            command.len()
+        ));
+    }
+    Ok(command)
+}
+
+fn verify_intrinsic_readback(
+    save_reply: &str,
+    read_reply: &str,
+    image_size: [usize; 2],
+    sensor_pid: u16,
+) -> Result<String, String> {
+    let saved_crc = save_reply
+        .split("crc=")
+        .nth(1)
+        .and_then(|tail| tail.split_whitespace().next())
+        .ok_or_else(|| format!("node did not acknowledge intrinsic write: {save_reply}"))?;
+    let crc_is_hex = saved_crc.len() == 8 && saved_crc.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let expected_size = format!("{}x{}", image_size[0], image_size[1]);
+    if !crc_is_hex
+        || !read_reply.contains("intrinsic:")
+        || !read_reply.contains(&expected_size)
+        || !read_reply.contains(&format!("sensor_pid=0x{sensor_pid:04x}"))
+        || !read_reply.contains(&format!("crc={saved_crc}"))
+    {
+        return Err(format!(
+            "node did not verify the newly saved intrinsic; reply was: {read_reply}"
+        ));
+    }
+    Ok(saved_crc.to_ascii_lowercase())
+}
+
+#[derive(Deserialize)]
+struct UartQuery {
+    port: String,
+}
+async fn flash_uart(
+    State(state): State<AppState>,
+    Query(query): Query<UartQuery>,
+    body: Bytes,
+) -> ApiResult<String> {
+    state.preview_epoch.fetch_add(1, Ordering::SeqCst);
+    *state
+        .preview_config
+        .lock()
+        .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+    state
+        .usb_cameras
+        .lock()
+        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
+        .stop_all();
+    state
+        .udp_sessions
+        .lock()
+        .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?
+        .clear();
+    tokio::task::spawn_blocking(move || uart_flash::flash(query.port, body.to_vec()))
+        .await
+        .map_err(|e| ApiError(format!("UART flash worker failed: {e}")))?
+        .map_err(ApiError)
+}
+
+#[derive(Deserialize)]
+struct OtaQuery {
+    ip: String,
+}
+async fn flash_ota(
+    State(state): State<AppState>,
+    Query(query): Query<OtaQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<String> {
+    let token = headers
+        .get("x-ota-token")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError("missing X-OTA-Token header".into()))?
+        .to_string();
+    let (_, _, node_id) = node_channels(&state, &query.ip)?;
+    let node_id = node_id.ok_or_else(|| ApiError("OTA target has no node ID".into()))?;
+
+    /* Enter a global preview generation boundary before quiescing the target.
+     * Otherwise an already-open browser request can re-arm UVC immediately
+     * after `mode off` and make flash/Wi-Fi contend with camera DMA again. */
+    state.preview_epoch.fetch_add(1, Ordering::SeqCst);
+    *state
+        .preview_config
+        .lock()
+        .map_err(|_| ApiError("preview configuration unavailable".into()))? = None;
+    state
+        .usb_cameras
+        .lock()
+        .map_err(|_| ApiError("USB camera manager unavailable".into()))?
+        .stop_all();
+    state
+        .udp_sessions
+        .lock()
+        .map_err(|_| ApiError("UDP camera session registry unavailable".into()))?
+        .clear();
+    let transition_lock = {
+        let mut transitions = state
+            .camera_transitions
+            .lock()
+            .map_err(|_| ApiError("camera transition registry unavailable".into()))?;
+        transitions
+            .entry(node_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let control_gate = state.discovery.clone();
+    tokio::task::spawn_blocking(move || {
+        let _transition = transition_lock
+            .lock()
+            .map_err(|_| "camera transition lock unavailable".to_string())?;
+        let _control = control_gate
+            .lock()
+            .map_err(|_| "control gate unavailable".to_string())?;
+        /* Persist a low-workload boot before upload. A successful OTA reboots
+         * before verification, and auto-starting UVC during that probation
+         * window can contend with Wi-Fi/flash strongly enough to reset the
+         * board. 1 Hz is understood by both the migration image and current
+         * firmware; restore `auto` after either success or failure. */
+        let ip_channel = Some(query.ip.clone());
+        let safe_boot = send_cmd_lockfree(&None, &ip_channel, "boot_mode 1hz")
+            .and_then(|_| send_cmd_lockfree(&None, &ip_channel, "restart"))
+            .is_ok();
+        if safe_boot {
+            std::thread::sleep(Duration::from_secs(8));
+        } else {
+            match send_cmd_lockfree(&None, &ip_channel, "mode off --nomesh") {
+                Ok(_) => std::thread::sleep(Duration::from_secs(1)),
+                Err(error) => eprintln!(
+                    "OTA pre-quiesce failed for {} (continuing with fail-closed OTA handler): {error}",
+                    query.ip
+                ),
+            }
+        }
+        let upload = ota_flash::upload(&query.ip, &token, &body);
+        if safe_boot {
+            for _ in 0..15 {
+                if send_cmd_lockfree(&None, &ip_channel, "boot_mode auto").is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        upload
+    })
+    .await
+    .map_err(|error| ApiError(format!("OTA worker failed: {error}")))?
+    .map_err(ApiError)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PreviewTransport {
+    Auto,
+    Usb,
+    Wifi,
+    Udp,
+}
+impl PreviewTransport {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "usb" => Ok(Self::Usb),
+            "wifi" | "tcp" => Ok(Self::Wifi),
+            "udp" => Ok(Self::Udp),
+            _ => Err(format!("unsupported camera transport `{value}`")),
+        }
+    }
+}
+fn geometry(res: &str) -> Result<(&'static str, usize, usize), String> {
+    match res.to_ascii_lowercase().as_str() {
+        "qvga" => Ok(("qvga", 320, 240)),
+        "vga" => Ok(("vga", 640, 480)),
+        "hd" => Ok(("hd", 1280, 720)),
+        "fhd" => Ok(("fhd", 1920, 1080)),
+        "sxga" => Ok(("sxga", 1280, 1024)),
+        _ => Err(format!("unsupported resolution `{res}`")),
+    }
+}
+fn max_mjpeg_fps(w: usize, h: usize) -> u32 {
+    match (w, h) {
+        (320, 240) => 120,
+        (640, 480) => 90,
+        (1280, 720) => 60,
+        (1920, 1080) => 30,
+        _ => 30,
+    }
+}
+fn mjpeg_fps_options(w: usize, h: usize) -> &'static [u32] {
+    match (w, h) {
+        (320, 240) => &[120, 100, 90, 60, 50, 30, 25, 20, 15, 10, 5],
+        (640, 480) => &[90, 60, 50, 30, 25, 20, 15, 10, 5],
+        (1280, 720) => &[60, 50, 30, 25, 20, 15, 10, 5],
+        (1920, 1080) => &[30, 25, 20, 15, 10, 5],
+        _ => &[30, 25, 20, 15, 10, 5],
+    }
+}
+fn select_mjpeg_fps(w: usize, h: usize, requested: u32, synchronized: bool) -> u32 {
+    /* QVGA has a dedicated full-field 4x-sampling sensor profile whose timing
+     * envelope is small enough for 60/90/100/120-Hz FREX opportunities. Larger
+     * modes retain the conservative synchronized ceiling. */
+    let sync_ceiling = if (w, h) == (320, 240) { 120 } else { 60 };
+    let ceiling = max_mjpeg_fps(w, h).min(if synchronized { sync_ceiling } else { u32::MAX });
+    let target = if requested == 0 {
+        /* "Max" must be the fastest qualified profile, not the largest number
+         * the register experiment can accept. All three installed cameras
+         * produced structurally and visually valid synchronized QVGA at 60
+         * Hz; one module produced invalid JPEG entropy at 120 Hz. Preserve the
+         * 90/100/120 choices for explicit lab sweeps, but never select them
+         * implicitly. A slow sensor still drops busy absolute opportunities. */
+        if synchronized && (w, h) == (320, 240) {
+            60
+        } else {
+            ceiling
+        }
+    } else {
+        requested.min(ceiling)
+    };
+    mjpeg_fps_options(w, h)
+        .iter()
+        .copied()
+        .find(|fps| *fps <= target)
+        .unwrap_or(5)
+}
+
+type UsbPreviewProfile = (UsbFormat, usize, usize, bool, u32);
+
+fn preview_usb_profile(config: &PreviewConfigSpec) -> Result<Option<UsbPreviewProfile>, String> {
+    let transport = PreviewTransport::parse(&config.transport)?;
+    let (_, width, height) = geometry(&config.resolution)?;
+    let native = config.prefer_jpeg || (width == 320 && height == 240);
+    if matches!(transport, PreviewTransport::Wifi | PreviewTransport::Udp) || !native {
+        return Ok(None);
+    }
+    let format = if config.prefer_jpeg {
+        UsbFormat::Jpeg
+    } else {
+        UsbFormat::Gray
+    };
+    let capture_fps = if config.prefer_jpeg {
+        select_mjpeg_fps(width, height, config.capture_fps, config.synchronized)
+    } else {
+        6
+    };
+    Ok(Some((
+        format,
+        width,
+        height,
+        config.synchronized,
+        capture_fps,
+    )))
+}
+
+fn validate_preview_config(config: &PreviewConfigSpec) -> Result<(), String> {
+    let mut targets = config.target_node_ids.clone();
+    targets.sort_unstable();
+    if targets.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("camera preview target node IDs must be unique".into());
+    }
+    let transport = PreviewTransport::parse(&config.transport)?;
+    let (_, width, height) = geometry(&config.resolution)?;
+    if config.jpeg_quality > 63 {
+        return Err("JPEG quality register must be between 0 (best) and 63 (smallest)".into());
+    }
+    if config.exposure_lines != -1 && !(1..=1200).contains(&config.exposure_lines) {
+        return Err("manual exposure must be 1..1200 lines, or -1 for auto".into());
+    }
+    if config.gain != -1 && !(0..=64).contains(&config.gain) {
+        return Err("manual gain must be 0..64, or -1 for auto".into());
+    }
+    if config.white_balance > 5
+        || !(-3..=3).contains(&config.brightness)
+        || !(-3..=3).contains(&config.contrast)
+        || !(-4..=4).contains(&config.saturation)
+        || !(-3..=3).contains(&config.sharpness)
+    {
+        return Err("one or more sensor tuning values are out of range".into());
+    }
+    if width == 1280 && height == 720 {
+        return Err("HD preview is temporarily disabled: the installed OV5640 modules stop producing framebuffers at 1280x720".into());
+    }
+    if transport == PreviewTransport::Wifi && config.prefer_jpeg {
+        return Err("Wi-Fi preview is grayscale-only".into());
+    }
+    if transport == PreviewTransport::Udp {
+        if !config.synchronized || !config.prefer_jpeg {
+            return Err("UDP camera preview requires synchronized MJPEG".into());
+        }
+        if width != 320 || height != 240 {
+            return Err("synchronized UDP preview is initially limited to QVGA".into());
+        }
+        if !mjpeg_fps_options(width, height).contains(&config.capture_fps)
+            && config.capture_fps != 0
+        {
+            return Err("synchronized UDP preview supports the listed QVGA MJPEG rates from 5 through 120 FPS".into());
+        }
+    }
+    if transport == PreviewTransport::Usb && !config.prefer_jpeg && (width != 320 || height != 240)
+    {
+        return Err("USB grayscale supports QVGA only".into());
+    }
+    if config.synchronized && !config.prefer_jpeg {
+        return Err("synchronized preview requires MJPEG".into());
+    }
+    if config.synchronized
+        && (config.exposure_lines < 0 || config.gain < 0 || config.white_balance == 0)
+    {
+        return Err(
+            "synchronized preview requires manual exposure, manual gain, and a fixed white-balance preset"
+                .into(),
+        );
+    }
+    if transport != PreviewTransport::Udp && config.prefer_jpeg && config.capture_fps != 0 {
+        let selected = select_mjpeg_fps(width, height, config.capture_fps, config.synchronized);
+        if selected != config.capture_fps {
+            return Err(format!(
+                "unsupported MJPEG rate {} FPS for {}x{}; supported: {:?}",
+                config.capture_fps,
+                width,
+                height,
+                mjpeg_fps_options(width, height)
+            ));
+        }
+    } else if !config.prefer_jpeg && config.capture_fps != 0 {
+        return Err("raw grayscale capture rate is fixed by its transport".into());
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct FrameQuery {
+    session: u64,
+}
+
+struct DeliveredFrame {
+    payload: Vec<u8>,
+    source_sequence: u64,
+    source_replaced: u64,
+    arrival_unix_us: u64,
+}
+fn default_res() -> String {
+    "vga".into()
+}
+fn default_transport() -> String {
+    "auto".into()
+}
+
+async fn frame(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Query(q): Query<FrameQuery>,
+) -> ApiResult<Response> {
+    if q.session != state.preview_epoch.load(Ordering::SeqCst) {
+        return Err(ApiError("stale camera preview session".into()));
+    }
+    let configured = state
+        .preview_config
+        .lock()
+        .map_err(|_| ApiError("preview configuration unavailable".into()))?
+        .clone()
+        .ok_or_else(|| ApiError("camera preview is not configured".into()))?;
+    if configured.0 != q.session {
+        return Err(ApiError("stale camera preview session".into()));
+    }
+    /* The POSTed session owns one immutable desired configuration. Frame GETs
+     * are read-only and cannot smuggle a conflicting format or tuning profile
+     * back into the device. Legacy query fields remain accepted but ignored. */
+    let request = configured.1;
+    let transport = PreviewTransport::parse(&request.transport)?;
+    let (res, w, h) = geometry(&request.resolution)?;
+    let (usb, ip, node_id) = node_channels(&state, &key)?;
+    if let Some(id) = node_id {
+        if !request.target_node_ids.is_empty() && !request.target_node_ids.contains(&id) {
+            return Err(ApiError(format!(
+                "node {id} is outside camera preview session {} target set",
+                q.session
+            )));
+        }
+    }
+    let cameras = state.usb_cameras.clone();
+    let tcp_cameras = state.tcp_cameras.clone();
+    let transitions = state.camera_transitions.clone();
+    let udp_camera = state.udp_camera.clone();
+    let udp_sessions = state.udp_sessions.clone();
+    let gate = state.discovery.clone();
+    let epoch = state.preview_epoch.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        frame_blocking(
+            cameras,
+            tcp_cameras,
+            transitions,
+            udp_camera,
+            udp_sessions,
+            gate,
+            epoch,
+            q.session,
+            usb,
+            ip,
+            node_id,
+            request.prefer_jpeg,
+            transport,
+            request.synchronized,
+            request.capture_fps,
+            res,
+            w,
+            h,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(e.to_string()))??;
+    let mut response = (
+        [
+            (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        payload.payload,
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-ftmcs-stream-generation",
+        HeaderValue::from_str(&q.session.to_string()).unwrap(),
+    );
+    headers.insert(
+        "x-ftmcs-source-sequence",
+        HeaderValue::from_str(&payload.source_sequence.to_string()).unwrap(),
+    );
+    headers.insert(
+        "x-ftmcs-source-replaced",
+        HeaderValue::from_str(&payload.source_replaced.to_string()).unwrap(),
+    );
+    headers.insert(
+        "x-ftmcs-source-arrival-us",
+        HeaderValue::from_str(&payload.arrival_unix_us.to_string()).unwrap(),
+    );
+    Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_blocking(
+    cameras: Arc<Mutex<UsbCameraManager>>,
+    tcp_cameras: Arc<Mutex<HashMap<String, Arc<Mutex<mocap_io::tcp_stream::LatestFrameStream>>>>>,
+    transitions: Arc<Mutex<HashMap<u8, Arc<Mutex<()>>>>>,
+    udp_camera: Arc<UdpCameraHub>,
+    udp_sessions: Arc<Mutex<HashMap<u8, UdpSessionState>>>,
+    gate: Arc<Mutex<()>>,
+    epoch: Arc<AtomicU64>,
+    session: u64,
+    usb: Option<String>,
+    ip: Option<String>,
+    node_id: Option<u8>,
+    jpeg: bool,
+    transport: PreviewTransport,
+    synchronized: bool,
+    requested_fps: u32,
+    resolution: &'static str,
+    width: usize,
+    height: usize,
+) -> Result<DeliveredFrame, String> {
+    let current = || {
+        if epoch.load(Ordering::SeqCst) == session {
+            Ok(())
+        } else {
+            Err("stale camera preview session".to_string())
+        }
+    };
+    current()?;
+    if transport == PreviewTransport::Udp {
+        let id = node_id.ok_or_else(|| "UDP camera target has no node ID".to_string())?;
+        let ip = ip.ok_or_else(|| "UDP camera target has no Wi-Fi address".to_string())?;
+        let source = ip
+            .parse()
+            .map_err(|_| format!("invalid UDP camera source address `{ip}`"))?;
+        let transition_lock = {
+            let mut locks = transitions
+                .lock()
+                .map_err(|_| "camera transition registry unavailable")?;
+            locks
+                .entry(id)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let fps = if requested_fps == 0 {
+            60
+        } else {
+            requested_fps.min(120)
+        };
+        let (observed_generation, observed_phase) = {
+            let _transition = transition_lock
+                .lock()
+                .map_err(|_| "camera transition lock unavailable")?;
+            current()?;
+            let existing = udp_sessions
+                .lock()
+                .map_err(|_| "UDP camera session registry unavailable")?
+                .get(&id)
+                .copied();
+            if let Some(state) = existing.filter(|state| {
+                state.session == session
+                    && state.source == source
+                    && state.phase != UdpSessionPhase::Failed
+            }) {
+                (state.generation, state.phase)
+            } else {
+                if let Some(state) = existing.filter(|state| {
+                    state.session == session
+                        && state.source == source
+                        && state.phase == UdpSessionPhase::Failed
+                        && state.attempt_started.elapsed() < Duration::from_secs(5)
+                }) {
+                    return Err(format!(
+                        "synchronized UDP recovery for node {id} is cooling down ({} ms remaining)",
+                        Duration::from_secs(5)
+                            .saturating_sub(state.attempt_started.elapsed())
+                            .as_millis()
+                    ));
+                }
+                cameras
+                    .lock()
+                    .map_err(|_| "USB camera manager unavailable")?
+                    .stop_node(id);
+                let _control = gate.lock().map_err(|_| "camera control gate unavailable")?;
+                current()?;
+                udp_camera.reset_stream(id, source)?;
+                let collector = collector_ip_for_node(&ip)?;
+                send_idempotent_cmd_with_retry(
+                    &None,
+                    &Some(ip.clone()),
+                    &format!("collector {collector}"),
+                )?;
+                send_idempotent_cmd_with_retry(
+                    &None,
+                    &Some(ip.clone()),
+                    &format!("mode udp {fps} {resolution} --nomesh"),
+                )?;
+                current()?;
+                let generation = existing
+                    .map(|state| state.generation.wrapping_add(1))
+                    .unwrap_or(1);
+                let phase = if existing.is_some() {
+                    UdpSessionPhase::Recovering
+                } else {
+                    UdpSessionPhase::Starting
+                };
+                udp_sessions
+                    .lock()
+                    .map_err(|_| "UDP camera session registry unavailable")?
+                    .insert(
+                        id,
+                        UdpSessionState {
+                            session,
+                            source,
+                            generation,
+                            phase,
+                            attempt_started: Instant::now(),
+                        },
+                    );
+                (generation, phase)
+            }
+        };
+        current()?;
+        /* First-frame startup includes sensor init and one bounded firmware
+         * phase-recovery pass. Steady-state pulls stay short so a dead stream
+         * still surfaces promptly. */
+        let first_frame = udp_camera.wait_next(
+            id,
+            source,
+            if observed_phase == UdpSessionPhase::Ready {
+                /* A running node can occasionally perform a bounded sensor
+                 * phase recovery. Do not turn that self-healing pause into a
+                 * reconnect storm; the returned frame must still be fresh. */
+                Duration::from_secs(8)
+            } else {
+                /* Some OV5640 modules need several bounded phase-recovery
+                 * cycles after a cold JPEG reinit. Keep this first-frame
+                 * allowance wider than the firmware recovery window; once a
+                 * frame arrives, ordinary pulls still fail fast in 3 s. */
+                Duration::from_secs(20)
+            },
+        );
+        let frame = match first_frame {
+            Ok(frame) => {
+                if let Ok(mut sessions) = udp_sessions.lock() {
+                    if let Some(state) = sessions.get_mut(&id) {
+                        if state.session == session
+                            && state.source == source
+                            && state.generation == observed_generation
+                        {
+                            state.phase = UdpSessionPhase::Ready;
+                        }
+                    }
+                }
+                frame
+            }
+            Err(first_error) => {
+                /* A session token only proves what Studio last requested; a
+                 * node can reboot, be changed through another control port,
+                 * or lose its capture task afterward. Reconcile the desired
+                 * UDP mode once instead of timing out forever while the
+                 * receiver continues seeing healthy traffic from other
+                 * nodes. Serialize this with every UVC/UDP transition and
+                 * re-check the generation on both sides of the commands. */
+                let recovery_generation = {
+                    let _transition = transition_lock
+                        .lock()
+                        .map_err(|_| "camera transition lock unavailable")?;
+                    current()?;
+                    let state = udp_sessions
+                        .lock()
+                        .map_err(|_| "UDP camera session registry unavailable")?
+                        .get(&id)
+                        .copied()
+                        .ok_or_else(|| "UDP camera session ownership disappeared".to_string())?;
+                    if state.session != session || state.source != source {
+                        return Err("UDP camera session ownership changed during recovery".into());
+                    }
+                    let (generation, owns_recovery) = plan_udp_recovery(state, observed_generation);
+                    if !owns_recovery {
+                        /* Another waiter already owns this recovery attempt.
+                         * Share its receiver generation instead of tearing
+                         * down the stream a second time. */
+                        generation
+                    } else {
+                        udp_sessions
+                            .lock()
+                            .map_err(|_| "UDP camera session registry unavailable")?
+                            .insert(
+                                id,
+                                UdpSessionState {
+                                    generation,
+                                    phase: UdpSessionPhase::Recovering,
+                                    attempt_started: Instant::now(),
+                                    ..state
+                                },
+                            );
+                        let command_result = (|| -> Result<(), String> {
+                            let _control =
+                                gate.lock().map_err(|_| "camera control gate unavailable")?;
+                            current()?;
+                            send_idempotent_cmd_with_retry(
+                                &None,
+                                &Some(ip.clone()),
+                                "mode off --nomesh",
+                            )?;
+                            current()?;
+                            udp_camera.reset_stream(id, source)?;
+                            let collector = collector_ip_for_node(&ip)?;
+                            send_idempotent_cmd_with_retry(
+                                &None,
+                                &Some(ip.clone()),
+                                &format!("collector {collector}"),
+                            )?;
+                            send_idempotent_cmd_with_retry(
+                                &None,
+                                &Some(ip.clone()),
+                                &format!("mode udp {fps} {resolution} --nomesh"),
+                            )?;
+                            current()
+                        })();
+                        if let Err(error) = command_result {
+                            if let Ok(mut sessions) = udp_sessions.lock() {
+                                if let Some(session_state) = sessions.get_mut(&id) {
+                                    if session_state.session == session
+                                        && session_state.source == source
+                                        && session_state.generation == generation
+                                    {
+                                        session_state.phase = UdpSessionPhase::Failed;
+                                        session_state.attempt_started = Instant::now();
+                                    }
+                                }
+                            }
+                            return Err(format!(
+                                "{first_error}; UDP mode reconciliation command failed for node {id}: {error}"
+                            ));
+                        }
+                        generation
+                    }
+                };
+                match udp_camera.wait_next(id, source, Duration::from_secs(20)) {
+                    Ok(frame) => {
+                        if let Ok(mut sessions) = udp_sessions.lock() {
+                            if let Some(state) = sessions.get_mut(&id) {
+                                if state.session == session
+                                    && state.source == source
+                                    && state.generation == recovery_generation
+                                {
+                                    state.phase = UdpSessionPhase::Ready;
+                                }
+                            }
+                        }
+                        frame
+                    }
+                    Err(recovery_error) => {
+                        if let Ok(mut sessions) = udp_sessions.lock() {
+                            if let Some(state) = sessions.get_mut(&id) {
+                                if state.session == session
+                                    && state.source == source
+                                    && state.generation == recovery_generation
+                                {
+                                    state.phase = UdpSessionPhase::Failed;
+                                    state.attempt_started = Instant::now();
+                                }
+                            }
+                        }
+                        return Err(format!(
+                            "{first_error}; UDP mode reconciliation did not recover node {id}: {recovery_error}"
+                        ));
+                    }
+                }
+            }
+        };
+        current()?;
+        if frame.width != width || frame.height != height {
+            return Err(format!(
+                "node {id} sent UDP {}x{} while {}x{} was configured",
+                frame.width, frame.height, width, height
+            ));
+        }
+        let mut payload = Vec::with_capacity(frame.data.len() + 25);
+        payload.push(b'U');
+        payload.extend_from_slice(&(frame.width as u32).to_le_bytes());
+        payload.extend_from_slice(&(frame.height as u32).to_le_bytes());
+        payload.extend_from_slice(&frame.tick_us.to_le_bytes());
+        payload.extend_from_slice(&frame.capture_us.to_le_bytes());
+        payload.extend_from_slice(&frame.data);
+        return Ok(DeliveredFrame {
+            payload,
+            source_sequence: frame.sequence as u64,
+            source_replaced: 0,
+            arrival_unix_us: frame.arrival_unix_us,
+        });
+    }
+    let format = if jpeg {
+        UsbFormat::Jpeg
+    } else {
+        UsbFormat::Gray
+    };
+    let native = jpeg || (width == 320 && height == 240);
+    let fps = if jpeg {
+        select_mjpeg_fps(width, height, requested_fps, synchronized)
+    } else {
+        6
+    };
+    if transport == PreviewTransport::Wifi && jpeg {
+        return Err("Wi-Fi preview is grayscale-only".into());
+    }
+    if transport == PreviewTransport::Usb && !native {
+        return Err("USB grayscale supports QVGA only".into());
+    }
+    if transport == PreviewTransport::Wifi {
+        if let Some(id) = node_id {
+            /* A Wi-Fi-only session must release a graph left by the previous
+             * USB/auto session, but only for this node. Serialize with UVC
+             * transitions so a superseded request cannot reopen it afterward. */
+            let transition_lock = {
+                let mut locks = transitions
+                    .lock()
+                    .map_err(|_| "camera transition registry unavailable")?;
+                locks
+                    .entry(id)
+                    .or_insert_with(|| Arc::new(Mutex::new(())))
+                    .clone()
+            };
+            let _transition = transition_lock
+                .lock()
+                .map_err(|_| "camera transition lock unavailable")?;
+            current()?;
+            cameras
+                .lock()
+                .map_err(|_| "USB camera manager unavailable")?
+                .stop_node(id);
+        }
+    }
+    let mut usb_error = None;
+    if let Some(id) = node_id
+        .filter(|_| !matches!(transport, PreviewTransport::Wifi | PreviewTransport::Udp) && native)
+    {
+        /* One node owns exactly one desired UVC transition at a time. A stale
+         * request must release this lock before the replacement session may
+         * inspect, command, enumerate, or reopen that same DirectShow device. */
+        let transition_lock = {
+            let mut locks = transitions
+                .lock()
+                .map_err(|_| "camera transition registry unavailable")?;
+            locks
+                .entry(id)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _transition = transition_lock
+            .lock()
+            .map_err(|_| "camera transition lock unavailable")?;
+        current()?;
+        let uvc_cmd = format!(
+            "mode uvc {width} {}{} --nomesh",
+            if jpeg { "jpeg" } else { "gray" },
+            if synchronized {
+                format!(" sync {fps}")
+            } else {
+                String::new()
+            }
+        );
+        let (active, retry, present, timing) = {
+            let mut c = cameras
+                .lock()
+                .map_err(|_| "USB camera manager unavailable")?;
+            let a = c.is_active(id, format, width, height, synchronized, fps);
+            if a {
+                (true, true, true, false)
+            } else {
+                (
+                    false,
+                    c.can_retry(id),
+                    c.device_available(id, format),
+                    c.timing_needs_update(id, synchronized, fps),
+                )
+            }
+        };
+        let mut enumerated = false;
+        if !active && retry && (!present || timing) && (ip.is_some() || usb.is_some()) {
+            current()?;
+            cameras
+                .lock()
+                .map_err(|_| "USB camera manager unavailable")?
+                .stop_node(id);
+            let transition = {
+                let _g = gate.lock().map_err(|_| "camera control gate unavailable")?;
+                if ip.is_some() {
+                    send_cmd_lockfree(&None, &ip, &uvc_cmd)
+                } else {
+                    send_cmd_lockfree(&usb, &None, &uvc_cmd)
+                }
+            };
+            if let Err(error) = transition {
+                cameras
+                    .lock()
+                    .map_err(|_| "USB camera manager unavailable")?
+                    .note_failure(id);
+                return Err(format!("could not arm UVC for node {id}: {error}"));
+            }
+            current()?;
+            enumerated = wait_for_device(id, format, Duration::from_secs(8), || {
+                epoch.load(Ordering::SeqCst) != session
+            });
+            current()?;
+            if enumerated {
+                cameras
+                    .lock()
+                    .map_err(|_| "USB camera manager unavailable")?
+                    .note_timing(id, synchronized, fps);
+            } else {
+                cameras
+                    .lock()
+                    .map_err(|_| "USB camera manager unavailable")?
+                    .note_failure(id);
+                return Err(format!(
+                    "UVC device for node {id} did not enumerate after `{uvc_cmd}`"
+                ));
+            }
+        }
+        if active || enumerated || (retry && present) {
+            current()?;
+            let active_pipe = cameras
+                .lock()
+                .map_err(|_| "USB camera manager unavailable")?
+                .active_pipe(id, format, width, height, synchronized, fps);
+            let camera = match active_pipe {
+                Some(pipe) => Ok(pipe),
+                None => {
+                    /* A different media graph may still own this node. Reap
+                     * that one graph before opening the replacement; opening
+                     * first reports DEVICE_BUSY and needlessly escalates to a
+                     * firmware/USB recovery cycle. */
+                    cameras
+                        .lock()
+                        .map_err(|_| "USB camera manager unavailable")?
+                        .stop_node(id);
+                    current()?;
+                    match open_camera(id, format, width, height, synchronized, fps) {
+                        Ok(pipe) => {
+                            current()?;
+                            Ok(cameras
+                                .lock()
+                                .map_err(|_| "USB camera manager unavailable")?
+                                .install_pipe(id, pipe))
+                        }
+                        Err(first_error) if ip.is_some() => {
+                            /* A cleanly reaped DirectShow graph can still leave an
+                             * ESP32-S3 bulk transfer orphaned. Keep normal opens
+                             * fast, but recover a genuinely failed replacement by
+                             * cycling firmware UVC over Wi-Fi and requiring an
+                             * observed PnP removal before accepting the new device.
+                             * This replaces the user's manual unplug/replug. */
+                            current()?;
+                            cameras
+                                .lock()
+                                .map_err(|_| "USB camera manager unavailable")?
+                                .stop_node(id);
+                            {
+                                let _g =
+                                    gate.lock().map_err(|_| "camera control gate unavailable")?;
+                                send_cmd_lockfree(&None, &ip, "mode off --nomesh").map_err(
+                                    |recovery_error| {
+                                        format!(
+                                        "{first_error}; automatic UVC stop failed: {recovery_error}"
+                                    )
+                                    },
+                                )?;
+                            }
+                            current()?;
+                            if !wait_for_device_absent(id, format, Duration::from_secs(5), || {
+                                epoch.load(Ordering::SeqCst) != session
+                            }) {
+                                return Err(format!(
+                                "{first_error}; stale UVC device for node {id} did not leave Windows PnP"
+                            ));
+                            }
+                            current()?;
+                            {
+                                let _g =
+                                    gate.lock().map_err(|_| "camera control gate unavailable")?;
+                                send_cmd_lockfree(&None, &ip, &uvc_cmd).map_err(
+                                    |recovery_error| {
+                                        format!(
+                                    "{first_error}; automatic UVC restart failed: {recovery_error}"
+                                )
+                                    },
+                                )?;
+                            }
+                            current()?;
+                            let mut recovered_enumeration =
+                                wait_for_device(id, format, Duration::from_secs(8), || {
+                                    epoch.load(Ordering::SeqCst) != session
+                                });
+                            if !recovered_enumeration {
+                                /* A failed UVC teardown deliberately reboots the
+                                 * node instead of leaving TinyUSB half-alive. The
+                                 * first re-arm can be accepted just before that
+                                 * reboot and therefore be lost. Give Wi-Fi one
+                                 * bounded boot interval, then re-arm once. */
+                                thread::sleep(Duration::from_secs(2));
+                                current()?;
+                                {
+                                    let _g = gate
+                                        .lock()
+                                        .map_err(|_| "camera control gate unavailable")?;
+                                    send_cmd_lockfree(&None, &ip, &uvc_cmd).map_err(
+                                    |recovery_error| {
+                                        format!(
+                                            "{first_error}; post-reboot UVC re-arm failed: {recovery_error}"
+                                        )
+                                    },
+                                )?;
+                                }
+                                current()?;
+                                recovered_enumeration =
+                                    wait_for_device(id, format, Duration::from_secs(8), || {
+                                        epoch.load(Ordering::SeqCst) != session
+                                    });
+                            }
+                            if !recovered_enumeration {
+                                return Err(format!(
+                                "{first_error}; node {id} did not re-enumerate after automatic UVC recovery and one post-reboot re-arm"
+                            ));
+                            }
+                            current()?;
+                            let recovered =
+                                open_camera(id, format, width, height, synchronized, fps)?;
+                            current()?;
+                            let mut manager = cameras
+                                .lock()
+                                .map_err(|_| "USB camera manager unavailable")?;
+                            manager.note_timing(id, synchronized, fps);
+                            Ok(manager.install_pipe(id, recovered))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            match camera {
+                Ok(pipe) => match pipe.next_frame() {
+                    Ok(frame) => {
+                        current()?;
+                        let mut p = Vec::with_capacity(frame.data.len() + 25);
+                        p.push(if frame.format == UsbFormat::Gray {
+                            b'g'
+                        } else {
+                            b't'
+                        });
+                        p.extend_from_slice(&(frame.width as u32).to_le_bytes());
+                        p.extend_from_slice(&(frame.height as u32).to_le_bytes());
+                        p.extend_from_slice(&frame.tick_us.to_le_bytes());
+                        p.extend_from_slice(&frame.capture_us.to_le_bytes());
+                        p.extend_from_slice(&frame.data);
+                        return Ok(DeliveredFrame {
+                            payload: p,
+                            source_sequence: frame.source_sequence,
+                            source_replaced: frame.source_replaced,
+                            arrival_unix_us: frame.arrival_unix_us,
+                        });
+                    }
+                    Err(e) => {
+                        usb_error = Some(e);
+                        cameras
+                            .lock()
+                            .map_err(|_| "USB camera manager unavailable")?
+                            .invalidate_if(id, &pipe);
+                    }
+                },
+                Err(e) => {
+                    usb_error = Some(e);
+                    cameras
+                        .lock()
+                        .map_err(|_| "USB camera manager unavailable")?
+                        .note_failure(id);
+                }
+            }
+        }
+        if transport == PreviewTransport::Usb {
+            return Err(usb_error.unwrap_or_else(|| {
+                format!("native OTG/UVC camera for node {id} is not available")
+            }));
+        }
+    }
+    if jpeg {
+        return Err(
+            "USB JPEG requested, but no native USB camera is available; TCP JPEG is disabled"
+                .into(),
+        );
+    }
+    let ip =
+        ip.ok_or_else(|| "native USB camera unavailable and node has no Wi-Fi IP".to_string())?;
+    current()?;
+    let wifi_fps = if synchronized {
+        if requested_fps == 0 {
+            30
+        } else {
+            requested_fps.clamp(1, 30)
+        }
+    } else {
+        0
+    };
+    let mut f = next_tcp_frame(&tcp_cameras, &ip, &epoch, session);
+    if f.as_ref()
+        .map(|x| {
+            !x.is_gray
+                || x.width as usize != width
+                || x.height as usize != height
+                || synchronized != (x.tick_us != 0)
+        })
+        .unwrap_or(true)
+    {
+        let removed = tcp_cameras
+            .lock()
+            .map_err(|_| "TCP camera manager unavailable")?
+            .remove(&ip);
+        drop(removed);
+        let _g = gate.lock().map_err(|_| "camera control gate unavailable")?;
+        current()?;
+        let _ = send_cmd_lockfree(&usb, &Some(ip.clone()), "mode off --nomesh");
+        let cmd = if synchronized {
+            format!(
+                "sync_cap on {} {resolution}",
+                (1000 / wifi_fps.max(1)).max(10)
+            )
+        } else {
+            format!("cam on {resolution} gray")
+        };
+        send_cmd_lockfree(&usb, &Some(ip.clone()), &cmd)?;
+        std::thread::sleep(Duration::from_millis(if synchronized {
+            (1000 / wifi_fps.max(1)).max(10) as u64 + 250
+        } else {
+            250
+        }));
+        f = next_tcp_frame(&tcp_cameras, &ip, &epoch, session);
+    }
+    current()?;
+    let f = f.map_err(|e| e.to_string())?;
+    if !f.is_gray {
+        return Err("node attempted TCP JPEG; network JPEG is blocked".into());
+    }
+    let mut p = Vec::with_capacity(f.data.len() + 25);
+    p.push(b'G');
+    p.extend_from_slice(&(f.width as u32).to_le_bytes());
+    p.extend_from_slice(&(f.height as u32).to_le_bytes());
+    p.extend_from_slice(&f.tick_us.to_le_bytes());
+    p.extend_from_slice(&f.cap_us.to_le_bytes());
+    p.extend_from_slice(&f.data);
+    Ok(DeliveredFrame {
+        payload: p,
+        source_sequence: f.source_sequence,
+        source_replaced: f.source_replaced,
+        arrival_unix_us: f.arrival_unix_us,
+    })
+}
+
+fn next_tcp_frame(
+    streams: &Arc<Mutex<HashMap<String, Arc<Mutex<mocap_io::tcp_stream::LatestFrameStream>>>>>,
+    ip: &str,
+    epoch: &Arc<AtomicU64>,
+    session: u64,
+) -> Result<mocap_io::tcp_stream::Frame, String> {
+    let existing = streams
+        .lock()
+        .map_err(|_| "TCP camera manager unavailable".to_string())?
+        .get(ip)
+        .cloned();
+    let stream = if let Some(existing) = existing {
+        existing
+    } else {
+        static CONNECT_GATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+        let gate = CONNECT_GATES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|_| "TCP camera connection gates unavailable".to_string())?
+            .entry(ip.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let _creating = gate
+            .lock()
+            .map_err(|_| "TCP camera connection gate poisoned".to_string())?;
+        /* Another request for this same node may have completed the connect
+         * while we waited; reuse it instead of becoming a second firmware
+         * client that blocks on the one-client listener. */
+        /* Bind the registry guard to this small scope. An `if let` scrutinee
+         * temporary can otherwise live through its `else` block; the success
+         * path below then re-locks the same non-reentrant mutex and deadlocks
+         * immediately after a camera has connected. */
+        let raced = {
+            let registry = streams
+                .lock()
+                .map_err(|_| "TCP camera manager unavailable".to_string())?;
+            registry.get(ip).cloned()
+        };
+        if let Some(existing) = raced {
+            existing
+        } else {
+            /* DNS/connect/banner waits are per-node and must not block an unrelated
+             * healthy camera behind the global registry mutex. */
+            let connected = Arc::new(Mutex::new(
+                mocap_io::tcp_stream::LatestFrameStream::connect(ip)
+                    .map_err(|error| error.to_string())?,
+            ));
+            /* Stop/configure can advance the epoch while connect/banner
+             * negotiation is blocked. Dropping here prevents a stale reader
+             * from being inserted after the registry was deliberately
+             * cleared. */
+            let mut registry = streams
+                .lock()
+                .map_err(|_| "TCP camera manager unavailable".to_string())?;
+            /* Keep the freshness check and insertion in the same registry
+             * critical section. Stop/configure increments the epoch before
+             * taking this lock to clear streams, so it either wins before
+             * this check or removes the insertion immediately afterward. */
+            if epoch.load(Ordering::SeqCst) != session {
+                return Err("stale camera preview session".to_string());
+            }
+            registry
+                .entry(ip.to_string())
+                .or_insert_with(|| connected.clone())
+                .clone()
+        }
+    };
+    let result = stream
+        .lock()
+        .map_err(|_| "TCP camera stream lock poisoned".to_string())?
+        .next_frame()
+        .map_err(|error| error.to_string());
+    if result.is_err() {
+        if let Ok(mut registry) = streams.lock() {
+            if registry
+                .get(ip)
+                .is_some_and(|current| Arc::ptr_eq(current, &stream))
+            {
+                registry.remove(ip);
+            }
+        }
+    }
+    result
+}
+
+fn next_recording_path() -> String {
+    let root = std::env::var_os("MOCAP_RECORDING_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("recordings"));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    root.join(format!("tracking-{stamp}.mcap"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
+    let _transition = state.tracking_transition.lock().await;
+    if enabled
+        && !state
+            .registry
+            .lock()
+            .map_err(|_| ApiError("node registry unavailable".into()))?
+            .snapshot()
+            .iter()
+            .any(|node| node.node_id.is_some())
+    {
+        return Err(ApiError("no camera nodes are currently available".into()));
+    }
+    let started_recording = if enabled && !mocap_io::recording::is_recording() {
+        mocap_io::recording::start(&next_recording_path())
+            .map_err(|error| ApiError(format!("could not start MCAP recording: {error}")))?;
+        true
+    } else {
+        false
+    };
+    let previous_active = state
+        .tracking_status
+        .lock()
+        .map_err(|_| ApiError("tracking status unavailable".into()))?
+        .active_node_ids
+        .clone();
+    {
+        let mut status = state
+            .tracking_status
+            .lock()
+            .map_err(|_| ApiError("tracking status unavailable".into()))?;
+        status.phase = if enabled { "starting" } else { "stopping" }.into();
+        status.last_error = None;
+    }
+
+    let status_state = state.clone();
+    let mut outcome = tokio::task::spawn_blocking(move || {
+        let nodes: Vec<_> = state
+            .registry
+            .lock()
+            .unwrap()
+            .snapshot()
+            .iter()
+            .filter(|n| n.node_id.is_some())
+            .map(|n| {
+                (
+                    n.node_id.unwrap(),
+                    n.key.clone(),
+                    n.usb_port.clone(),
+                    n.ip.clone(),
+                )
+            })
+            .collect();
+        if enabled && nodes.is_empty() {
+            return Err((
+                "no camera nodes are currently available".to_string(),
+                Vec::new(),
+            ));
+        }
+
+        let mut active = Vec::new();
+        let mut failures = Vec::new();
+        for (node_id, key, usb, ip) in &nodes {
+            let result = if enabled {
+                ip.as_deref()
+                    .ok_or_else(|| "tracking requires a current Wi-Fi address".to_string())
+                    .and_then(collector_ip_for_node)
+                    .and_then(|collector| {
+                        send_idempotent_cmd_with_retry(usb, ip, &format!("collector {collector}"))
+                    })
+                    .and_then(|_| send_idempotent_cmd_with_retry(usb, ip, "mode live 0 --nomesh"))
+            } else {
+                send_idempotent_cmd_with_retry(usb, ip, "mode off --nomesh")
+            };
+            match result {
+                Ok(_) if enabled => active.push(*node_id),
+                Ok(_) => {}
+                Err(e) => failures.push(format!("{key}: {e}")),
+            }
+        }
+
+        if !enabled {
+            for missing in previous_active
+                .iter()
+                .filter(|id| !nodes.iter().any(|(node_id, ..)| node_id == *id))
+            {
+                failures.push(format!(
+                    "node {missing}: no current USB or Wi-Fi route; stop could not be verified"
+                ));
+            }
+        }
+
+        if failures.is_empty() {
+            Ok((active, nodes.len()))
+        } else if enabled {
+            /* Start is transactional. If one node fails, unwind every node
+             * already started instead of leaving an invisible mixed mode. */
+            let mut rollback_failed = Vec::new();
+            active.retain(|started_id| {
+                let (_, key, usb, ip) = nodes
+                    .iter()
+                    .find(|(node_id, ..)| node_id == started_id)
+                    .expect("started node came from snapshot");
+                match send_idempotent_cmd_with_retry(usb, ip, "mode off --nomesh") {
+                    Ok(_) => false,
+                    Err(error) => {
+                        rollback_failed.push(format!("{key} rollback: {error}"));
+                        true
+                    }
+                }
+            });
+            failures.extend(rollback_failed);
+            Err((failures.join("\n"), active))
+        } else {
+            let failed_ids = nodes
+                .iter()
+                .filter(|(_, key, _, _)| failures.iter().any(|failure| failure.starts_with(key)))
+                .map(|(node_id, ..)| *node_id)
+                .chain(
+                    previous_active
+                        .iter()
+                        .copied()
+                        .filter(|id| !nodes.iter().any(|(node_id, ..)| node_id == id)),
+                )
+                .collect();
+            Err((failures.join("\n"), failed_ids))
+        }
+    })
+    .await
+    .map_err(|e| ApiError(e.to_string()))?;
+
+    /* Recording ownership follows tracking ownership. Never leave an orphan
+     * writer after a failed transactional start, and keep recording during a
+     * degraded stop while any node may still be emitting packets. */
+    let mut recording = mocap_io::recording::status();
+    if (enabled && outcome.is_err() && started_recording) || (!enabled && outcome.is_ok()) {
+        if mocap_io::recording::is_recording() {
+            match mocap_io::recording::stop() {
+                Ok(final_status) => recording = final_status,
+                Err(error) => {
+                    let text = format!("MCAP recording finalization failed: {error}");
+                    match &mut outcome {
+                        Ok(_) => outcome = Err((text, Vec::new())),
+                        Err((message, _)) => {
+                            message.push('\n');
+                            message.push_str(&text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut status = status_state
+        .tracking_status
+        .lock()
+        .map_err(|_| ApiError("tracking status unavailable".into()))?;
+    status.generation = status.generation.wrapping_add(1);
+    status.recording = recording;
+    match outcome {
+        Ok((active, total)) => {
+            status.active_node_ids = active;
+            status.running = enabled;
+            status.phase = if enabled { "running" } else { "stopped" }.into();
+            status.last_error = None;
+            Ok(format!(
+                "tracking {} on {total} nodes",
+                if enabled { "started" } else { "stopped" }
+            ))
+        }
+        Err((error, active)) => {
+            status.running = !active.is_empty();
+            status.active_node_ids = active;
+            status.phase = if status.running {
+                "degraded"
+            } else {
+                "stopped"
+            }
+            .into();
+            status.last_error = Some(error.clone());
+            Err(ApiError(error))
+        }
+    }
+}
+
+async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<TrackingStatus>> {
+    let status = state
+        .tracking_status
+        .lock()
+        .map_err(|_| ApiError("tracking status unavailable".into()))?
+        .clone();
+    Ok(Json(status))
+}
+async fn start_tracking(State(s): State<AppState>) -> ApiResult<String> {
+    set_tracking(s, true).await
+}
+async fn stop_tracking(State(s): State<AppState>) -> ApiResult<String> {
+    set_tracking(s, false).await
+}
+
+async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| ws_client(socket, state))
+}
+async fn ws_client(mut socket: WebSocket, state: AppState) {
+    let initial = serde_json::to_string(
+        &serde_json::json!({"event":"nodes","payload":{"nodes":snapshot(&state)}}),
+    )
+    .unwrap();
+    if socket.send(Message::Text(initial.into())).await.is_err() {
+        return;
+    }
+    let mut rx = state.events.subscribe();
+    loop {
+        match rx.recv().await {
+            Ok(message) => {
+                if socket.send(Message::Text(message.into())).await.is_err() {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                let warning = serde_json::to_string(&serde_json::json!({
+                    "event": "ws_lag",
+                    "payload": { "skipped": skipped }
+                }))
+                .unwrap();
+                if socket.send(Message::Text(warning.into())).await.is_err() {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+fn start_background(state: AppState) {
+    lan_coord::start_relay(state.registry.clone());
+    let discovery = state.clone();
+    std::thread::spawn(move || loop {
+        discover(&discovery);
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    std::thread::spawn(move || {
+        let socket = match std::net::UdpSocket::bind("0.0.0.0:7777") {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("centroid UDP bind failed: {e}");
+                return;
+            }
+        };
+        let mut buf = [0u8; 1024];
+        let mut expected_sources = HashMap::<u8, IpAddr>::new();
+        let mut sources_refreshed = Instant::now() - Duration::from_secs(2);
+        let mut streams = HashMap::<(u8, IpAddr), TrackingRxStream>::new();
+        let mut invalid_packets = 0u64;
+        let mut wrong_sources = 0u64;
+        loop {
+            if let Ok((n, source)) = socket.recv_from(&mut buf) {
+                if sources_refreshed.elapsed() >= Duration::from_secs(1) {
+                    expected_sources.clear();
+                    if let Ok(registry) = state.registry.lock() {
+                        for node in registry.snapshot() {
+                            if let (Some(id), Some(ip)) = (
+                                node.node_id,
+                                node.ip.as_deref().and_then(|ip| ip.parse().ok()),
+                            ) {
+                                expected_sources.insert(id, ip);
+                            }
+                        }
+                    }
+                    sources_refreshed = Instant::now();
+                }
+                if let Some(pkt) = mocap_io::irp1::parse(&buf[..n]) {
+                    if expected_sources.get(&pkt.camera_id) != Some(&source.ip()) {
+                        state
+                            .metrics
+                            .centroid_wrong_source
+                            .fetch_add(1, Ordering::Relaxed);
+                        wrong_sources += 1;
+                        if wrong_sources.is_power_of_two() {
+                            tracing::warn!(
+                                camera_id = pkt.camera_id,
+                                source = %source.ip(),
+                                wrong_sources,
+                                "discarding centroid packet from an unregistered source"
+                            );
+                        }
+                        continue;
+                    }
+                    let stream = streams.entry((pkt.camera_id, source.ip())).or_default();
+                    let gaps_before = stream.gaps;
+                    if !stream.accept(pkt.boot_nonce, pkt.sequence) {
+                        state
+                            .metrics
+                            .centroid_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(counter) = state
+                            .metrics
+                            .centroid_rejected_by_node
+                            .get(usize::from(pkt.camera_id))
+                        {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    let sequence_gaps = stream.gaps.saturating_sub(gaps_before);
+                    state
+                        .metrics
+                        .centroid_received
+                        .fetch_add(1, Ordering::Relaxed);
+                    state
+                        .metrics
+                        .centroid_sequence_gaps
+                        .fetch_add(sequence_gaps, Ordering::Relaxed);
+                    if let Some(counter) = state
+                        .metrics
+                        .centroid_received_by_node
+                        .get(usize::from(pkt.camera_id))
+                    {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(counter) = state
+                        .metrics
+                        .centroid_sequence_gaps_by_node
+                        .get(usize::from(pkt.camera_id))
+                    {
+                        counter.fetch_add(sequence_gaps, Ordering::Relaxed);
+                    }
+                    if mocap_io::recording::is_recording() {
+                        mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
+                            host_time_ns: mocap_io::recording::CentroidRecord::now_ns(),
+                            camera_id: pkt.camera_id,
+                            source_ip: source.ip().to_string(),
+                            sequence: pkt.sequence,
+                            boot_nonce: pkt.boot_nonce,
+                            capture_us: pkt.capture_us,
+                            width: 320,
+                            height: 240,
+                            frame_ready_us: pkt.frame_ready_us,
+                            detection_us: pkt.detection_us,
+                            preprocess_us: pkt.preprocess_us,
+                            flags: pkt.flags,
+                            clock_rev: pkt.clock_rev,
+                            clock_uncertainty_us: pkt.clock_uncertainty_us,
+                            markers: pkt
+                                .markers
+                                .iter()
+                                .map(|marker| mocap_io::recording::RecordedMarker {
+                                    x: marker.x(),
+                                    y: marker.y(),
+                                    area: marker.area,
+                                    peak: marker.peak,
+                                    flags: marker.flags,
+                                })
+                                .collect(),
+                        });
+                    }
+                    let markers: Vec<_> = pkt
+                        .markers
+                        .iter()
+                        .map(|marker| {
+                            serde_json::json!({
+                                "x": marker.x(),
+                                "y": marker.y(),
+                                "area": marker.area,
+                                "peak": marker.peak,
+                                "flags": marker.flags,
+                                "intrinsic_corrected": marker.flags & 0x02 != 0,
+                            })
+                        })
+                        .collect();
+                    let intrinsic_corrected = !pkt.markers.is_empty()
+                        && pkt.markers.iter().all(|marker| marker.flags & 0x02 != 0);
+                    publish(
+                        &state,
+                        "centroids",
+                        serde_json::json!({
+                            "camera_id": pkt.camera_id,
+                            "source_ip": source.ip().to_string(),
+                            "sequence": pkt.sequence,
+                            "capture_us": pkt.capture_us,
+                            "width": 320,
+                            "height": 240,
+                            "frame_ready_us": pkt.frame_ready_us,
+                            "detection_us": pkt.detection_us,
+                            "preprocess_us": pkt.preprocess_us,
+                            "flags": pkt.flags,
+                            "clock_rev": pkt.clock_rev,
+                            "clock_uncertainty_us": pkt.clock_uncertainty_us,
+                            "boot_nonce": pkt.boot_nonce,
+                            "host_stream_generation": stream.generation,
+                            "host_restarts": stream.restarts,
+                            "host_stale_boot_packets": stream.stale_boot_packets,
+                            "host_received": stream.received,
+                            "host_sequence_gaps": stream.gaps,
+                            "host_reordered": stream.reordered,
+                            "intrinsic_corrected": intrinsic_corrected,
+                            "markers": markers,
+                        }),
+                    );
+                } else {
+                    state
+                        .metrics
+                        .centroid_invalid
+                        .fetch_add(1, Ordering::Relaxed);
+                    invalid_packets += 1;
+                    if invalid_packets.is_power_of_two() {
+                        tracing::warn!(
+                            invalid_packets,
+                            source = %source,
+                            "discarding invalid IRP1 packet"
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("studio_server=info".parse().unwrap()),
+        )
+        .init();
+    let (events, _) = broadcast::channel(256);
+    let udp_camera = Arc::new(UdpCameraHub::bind().expect("bind synchronized camera UDP receiver"));
+    let state = AppState {
+        registry: Arc::new(Mutex::new(NodeRegistry::new())),
+        discovery: Arc::new(Mutex::new(())),
+        usb_cameras: Arc::new(Mutex::new(UsbCameraManager::new())),
+        tcp_cameras: Arc::new(Mutex::new(HashMap::new())),
+        camera_transitions: Arc::new(Mutex::new(HashMap::new())),
+        preview_transition: Arc::new(tokio::sync::Mutex::new(())),
+        tracking_transition: Arc::new(tokio::sync::Mutex::new(())),
+        tracking_status: Arc::new(Mutex::new(TrackingStatus::default())),
+        metrics: Arc::new(ServerMetrics::default()),
+        preview_epoch: Arc::new(AtomicU64::new(0)),
+        preview_config: Arc::new(Mutex::new(None)),
+        udp_camera,
+        udp_sessions: Arc::new(Mutex::new(HashMap::new())),
+        calibrations: Arc::new(Mutex::new(CalibrationManager::default())),
+        shutdown: Arc::new(Notify::new()),
+        events,
+    };
+    let shutdown = state.shutdown.clone();
+    start_background(state.clone());
+    let cors = CorsLayer::new()
+        .allow_origin([
+            "http://127.0.0.1:3002".parse::<HeaderValue>().unwrap(),
+            "http://localhost:3002".parse().unwrap(),
+        ])
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderName::from_static("x-mocap-studio"),
+        ]);
+    let frontend = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frontend/dist");
+    let static_files =
+        ServeDir::new(&frontend).fallback(ServeFile::new(frontend.join("index.html")));
+    let app = Router::new()
+        .route("/api/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
+        .route("/api/nodes", get(list_nodes))
+        .route("/api/nodes/refresh", post(refresh_nodes))
+        .route("/api/nodes/{key}/command", post(command))
+        .route("/api/nodes/{key}/id", post(assign_id))
+        .route("/api/nodes/{key}/identify", post(identify))
+        .route("/api/nodes/{key}/restart", post(restart))
+        .route("/api/nodes/{key}/camera/off", post(camera_off))
+        .route("/api/nodes/{key}/frame", get(frame))
+        .route(
+            "/api/nodes/{key}/calibration/start",
+            post(start_intrinsic_calibration),
+        )
+        .route(
+            "/api/nodes/{key}/calibration/{calibration_id}/record",
+            post(record_intrinsic_frame),
+        )
+        .route(
+            "/api/nodes/{key}/calibration/{calibration_id}/solve",
+            post(solve_intrinsic_calibration),
+        )
+        .route(
+            "/api/nodes/{key}/calibration/{calibration_id}/cancel",
+            post(cancel_intrinsic_calibration),
+        )
+        .route(
+            "/api/nodes/{key}/calibration/{calibration_id}/save",
+            post(save_intrinsic_calibration),
+        )
+        .route("/api/camera/configure", post(configure_previews))
+        .route("/api/camera/stop", post(stop_previews))
+        .route("/api/server/shutdown", post(shutdown_server))
+        .route("/api/tracking/start", post(start_tracking))
+        .route("/api/tracking/stop", post(stop_tracking))
+        .route("/api/tracking/status", get(tracking_status))
+        .route("/api/firmware/uart", post(flash_uart))
+        .route("/api/firmware/ota", post(flash_ota))
+        .route("/ws", get(ws_upgrade))
+        .fallback_service(static_files)
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind(SERVER_ADDR)
+        .await
+        .expect("bind Studio server");
+    tracing::info!("Mocap Studio backend listening on http://{SERVER_ADDR}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { shutdown.notified().await })
+        .await
+        .expect("serve Studio backend");
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::{
+        calibration_capture_fps, checked_reply, intrinsic_set_command, newer_sequence_delta,
+        plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
+        validate_preview_config, verify_intrinsic_readback, CalibrationSolution, PreviewConfigSpec,
+        TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
+    };
+    use crate::calibration::CalibrationQuality;
+    use std::time::Instant;
+
+    #[test]
+    fn ignores_interleaved_esp_error_logs_when_command_succeeds() {
+        let reply =
+            "E (1234) usbd_uvc: Failed to capture picture\nI (1240) mode_ctrl: applied mode OFF\n";
+        assert!(checked_reply("mode off --nomesh", reply.to_string()).is_ok());
+    }
+
+    #[test]
+    fn rejects_actual_command_error_lines() {
+        let reply = "Error: camera start failed\n";
+        assert!(checked_reply("mode uvc", reply.to_string()).is_err());
+    }
+
+    fn calibration_solution() -> CalibrationSolution {
+        CalibrationSolution {
+            rms: 0.479_767_493_651_688_1,
+            k: [
+                [822.046_905_502_348_3, 0.0, 475.535_358_813_245_8],
+                [0.0, 837.293_004_095_546_5, 356.441_220_821_577_76],
+                [0.0, 0.0, 1.0],
+            ],
+            dist: vec![-0.1, -0.0986, 0.00013, -0.00187, 0.19254, 0.0, 0.0, 0.0],
+            image_size: [640, 480],
+            n_images: 14,
+            per_image_errors: vec![0.4; 14],
+            accepted_indices: (0..14).collect(),
+            rejected_indices: vec![],
+            quality: CalibrationQuality {
+                recorded: 16,
+                detected: 16,
+                diverse: 14,
+                coverage_bins: 4,
+                scale_ratio: 2.6,
+                angle_span_deg: 46.0,
+                outliers_rejected: 0,
+            },
+            fov_x_deg: 60.5,
+            fov_y_deg: 46.5,
+            pushed_to_node: false,
+            verified_on_node: false,
+        }
+    }
+
+    #[test]
+    fn qvga_calibration_uses_transport_defined_gray_cadence() {
+        let config = PreviewConfigSpec {
+            target_node_ids: vec![],
+            prefer_jpeg: false,
+            resolution: "qvga".into(),
+            transport: "auto".into(),
+            synchronized: false,
+            capture_fps: calibration_capture_fps("qvga"),
+            jpeg_quality: 12,
+            exposure_lines: -1,
+            gain: -1,
+            white_balance: 0,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            sharpness: 0,
+        };
+
+        assert_eq!(config.capture_fps, 0);
+        assert!(validate_preview_config(&config).is_ok());
+        assert_eq!(
+            preview_usb_profile(&config).unwrap(),
+            Some((UsbFormat::Gray, 320, 240, false, 6))
+        );
+    }
+
+    #[test]
+    fn intrinsic_save_command_fits_the_firmware_console_contract() {
+        let command =
+            intrinsic_set_command("vga", &calibration_solution(), 0x5640, true, true).unwrap();
+        assert!(command.len() < 768, "{} bytes", command.len());
+        assert_eq!(command.split_whitespace().count(), 11);
+    }
+
+    #[test]
+    fn intrinsic_readback_requires_the_new_crc_and_sensor_identity() {
+        let saved = "intrinsic saved: crc=12ab34cd\n";
+        let current = "VGA intrinsic: 640x480 sensor_pid=0x5640 profile=1 hmirror=1 vflip=1 reproj=0.4798px crc=12ab34cd\n";
+        assert_eq!(
+            verify_intrinsic_readback(saved, current, [640, 480], 0x5640).unwrap(),
+            "12ab34cd"
+        );
+        assert!(verify_intrinsic_readback(
+            saved,
+            &current.replace("12ab34cd", "ffffffff"),
+            [640, 480],
+            0x5640,
+        )
+        .is_err());
+        assert!(verify_intrinsic_readback(saved, current, [640, 480], 0x2642).is_err());
+    }
+
+    #[test]
+    fn snaps_capture_rate_to_descriptor_intervals() {
+        assert_eq!(select_mjpeg_fps(320, 240, 0, false), 120);
+        assert_eq!(select_mjpeg_fps(320, 240, 0, true), 60);
+        assert_eq!(select_mjpeg_fps(320, 240, 20, true), 20);
+        assert_eq!(select_mjpeg_fps(320, 240, 6, true), 5);
+        assert_eq!(select_mjpeg_fps(640, 480, 55, false), 50);
+        assert_eq!(select_mjpeg_fps(1920, 1080, 120, false), 30);
+        assert_eq!(select_mjpeg_fps(320, 240, 120, true), 120);
+    }
+
+    #[test]
+    fn synchronized_preview_rejects_pumping_auto_controls() {
+        let mut config = PreviewConfigSpec {
+            target_node_ids: vec![],
+            prefer_jpeg: true,
+            resolution: "qvga".into(),
+            transport: "usb".into(),
+            synchronized: true,
+            capture_fps: 0,
+            jpeg_quality: 20,
+            exposure_lines: -1,
+            gain: -1,
+            white_balance: 0,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            sharpness: 0,
+        };
+        assert!(validate_preview_config(&config).is_err());
+        config.exposure_lines = 64;
+        config.gain = 8;
+        config.white_balance = 3;
+        assert!(validate_preview_config(&config).is_ok());
+        assert_eq!(preview_usb_profile(&config).unwrap().unwrap().4, 60);
+        assert!(!preview_stop_needs_firmware_off(&config));
+        config.transport = "udp".into();
+        assert!(preview_stop_needs_firmware_off(&config));
+    }
+
+    #[test]
+    fn usb_policy_changes_keep_the_same_directshow_profile() {
+        let auto = PreviewConfigSpec {
+            target_node_ids: vec![],
+            prefer_jpeg: true,
+            resolution: "vga".into(),
+            transport: "auto".into(),
+            synchronized: false,
+            capture_fps: 0,
+            jpeg_quality: 20,
+            exposure_lines: -1,
+            gain: -1,
+            white_balance: 0,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            sharpness: 0,
+        };
+        let usb = PreviewConfigSpec {
+            transport: "usb".into(),
+            ..auto.clone()
+        };
+
+        assert_eq!(
+            preview_usb_profile(&auto).unwrap(),
+            Some((UsbFormat::Jpeg, 640, 480, false, 90))
+        );
+        assert_eq!(preview_usb_profile(&auto), preview_usb_profile(&usb));
+    }
+
+    #[test]
+    fn wifi_only_session_has_no_persistent_usb_profile() {
+        let wifi = PreviewConfigSpec {
+            target_node_ids: vec![],
+            prefer_jpeg: false,
+            resolution: "vga".into(),
+            transport: "wifi".into(),
+            synchronized: false,
+            capture_fps: 0,
+            jpeg_quality: 20,
+            exposure_lines: -1,
+            gain: -1,
+            white_balance: 0,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            sharpness: 0,
+        };
+
+        assert_eq!(preview_usb_profile(&wifi).unwrap(), None);
+    }
+
+    #[test]
+    fn preview_target_ids_must_be_unique() {
+        let targeted = PreviewConfigSpec {
+            target_node_ids: vec![2, 2],
+            prefer_jpeg: false,
+            resolution: "qvga".into(),
+            transport: "wifi".into(),
+            synchronized: false,
+            capture_fps: 0,
+            jpeg_quality: 20,
+            exposure_lines: -1,
+            gain: -1,
+            white_balance: 0,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            sharpness: 0,
+        };
+
+        assert_eq!(
+            validate_preview_config(&targeted).unwrap_err(),
+            "camera preview target node IDs must be unique"
+        );
+    }
+
+    #[test]
+    fn concurrent_udp_timeouts_elect_exactly_one_recovery_owner() {
+        let source = "192.168.137.20".parse().unwrap();
+        let ready = UdpSessionState {
+            session: 9,
+            source,
+            generation: 4,
+            phase: UdpSessionPhase::Ready,
+            attempt_started: Instant::now(),
+        };
+        let (next_generation, owns) = plan_udp_recovery(ready, 4);
+        assert!(owns);
+        assert_eq!(next_generation, 5);
+
+        let recovering = UdpSessionState {
+            generation: next_generation,
+            phase: UdpSessionPhase::Recovering,
+            ..ready
+        };
+        for _ in 0..8 {
+            assert_eq!(plan_udp_recovery(recovering, 4), (5, false));
+            assert_eq!(plan_udp_recovery(recovering, 5), (5, false));
+        }
+    }
+
+    #[test]
+    fn tracking_sequence_order_accepts_wrap_and_rejects_old_packets() {
+        assert_eq!(newer_sequence_delta(11, 10), Some(1));
+        assert_eq!(newer_sequence_delta(15, 10), Some(5));
+        assert_eq!(newer_sequence_delta(0, u32::MAX), Some(1));
+        assert_eq!(newer_sequence_delta(10, 10), None);
+        assert_eq!(newer_sequence_delta(9, 10), None);
+    }
+
+    #[test]
+    fn tracking_boot_nonce_allows_sequence_restart_without_false_gap() {
+        let mut stream = TrackingRxStream::default();
+        assert!(stream.accept(7, 10_000));
+        assert!(!stream.accept(7, 0));
+        assert_eq!(stream.reordered, 1);
+
+        assert!(stream.accept(8, 0));
+        assert!(stream.accept(8, 1));
+        assert_eq!(stream.generation, 1);
+        assert_eq!(stream.restarts, 1);
+        assert_eq!(stream.gaps, 0);
+        assert_eq!(stream.last_sequence, Some(1));
+    }
+
+    #[test]
+    fn tracking_boot_nonce_rejects_delayed_packets_from_retired_boot() {
+        let mut stream = TrackingRxStream::default();
+        assert!(stream.accept(7, 100));
+        assert!(stream.accept(8, 0));
+        assert!(!stream.accept(7, 101));
+        assert!(stream.accept(8, 1));
+        assert_eq!(stream.generation, 1);
+        assert_eq!(stream.restarts, 1);
+        assert_eq!(stream.stale_boot_packets, 1);
+        assert_eq!(stream.last_sequence, Some(1));
+    }
+}

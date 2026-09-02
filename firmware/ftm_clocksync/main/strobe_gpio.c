@@ -2,7 +2,7 @@
  * strobe_gpio.c -- see strobe_gpio.h.
  *
  * Owns one GPIO exclusively. The three modes share the pin:
- *   LIVE_TRACK / FRAME_SYNC : the grab path calls strobe_gpio_fire() -> a short
+ *   Camera capture modes    : the grab path calls strobe_gpio_fire() -> a short
  *                             high pulse of s_width_us via busy-wait.
  *   1HZ                     : an internal task toggles the pin once per
  *                             predicted global second (master = own clock,
@@ -15,6 +15,7 @@
 #include "strobe_gpio.h"
 
 #include "driver/gpio.h"
+#include "task_cores.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include <math.h>
@@ -35,8 +36,8 @@ static TaskHandle_t  s_hz_task = NULL;
 static volatile bool s_hz_running = false;
 
 /* ---- us <-> ps helpers for the 1 Hz model-mapped edge ---- */
-static inline uint64_t us_to_ps(uint64_t us) { return us * 1000ULL; }
-static inline uint64_t ps_to_us(uint64_t ps) { return ps / 1000ULL; }
+static inline uint64_t us_to_ps(uint64_t us) { return us * 1000000ULL; }
+static inline uint64_t ps_to_us(uint64_t ps) { return ps / 1000000ULL; }
 
 static void configure_pin(int gpio_num)
 {
@@ -48,10 +49,10 @@ static void configure_pin(int gpio_num)
 /* ---- 1 Hz task: master pulses on own clock, initiator on the mapped second ---- */
 static void hz_task(void *arg)
 {
-    bool is_master = wifi_is_master();
-    ESP_LOGI(TAG, "1HZ task started (%s)", is_master ? "master/own-clock" : "initiator/model");
+    ESP_LOGI(TAG, "1HZ task started (role follows live election)");
     bool warned_invalid = false;
     while (s_hz_running) {
+        bool is_master = wifi_is_master();
         uint64_t next_local_us;
         if (is_master) {
             uint64_t now_us = esp_timer_get_time();
@@ -75,7 +76,7 @@ static void hz_task(void *arg)
             next_local_us = ps_to_us(clock_model_to_node(next_hub_ps));
         }
 
-        int64_t wait_us = (int64_t)(next_local_us - esp_timer_get_time());
+        int64_t wait_us = (int64_t)next_local_us - esp_timer_get_time();
         if (wait_us <= 0 || wait_us > 2000000) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -83,7 +84,7 @@ static void hz_task(void *arg)
         if (wait_us > 3000) {
             vTaskDelay(pdMS_TO_TICKS((wait_us - 2000) / 1000));
         }
-        while ((int64_t)(next_local_us - esp_timer_get_time()) > 0) {
+        while ((int64_t)next_local_us - esp_timer_get_time() > 0) {
             /* spin */
         }
         gpio_set_level(s_gpio, 1);
@@ -97,7 +98,9 @@ static void hz_task(void *arg)
 static void start_hz(void)
 {
     s_hz_running = true;
-    BaseType_t ok = xTaskCreate(hz_task, "strobe_hz", 4096, NULL, 1, &s_hz_task);
+    BaseType_t ok = xTaskCreatePinnedToCore(hz_task, "strobe_hz", 4096,
+                                            NULL, 1, &s_hz_task,
+                                            FTMCS_CONTROL_CORE);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "failed to create 1HZ task");
         s_hz_running = false;
@@ -133,8 +136,8 @@ strobe_mode_t strobe_gpio_set_mode(strobe_mode_t mode)
     strobe_mode_t prev = s_mode;
     if (mode == s_mode) return prev;
 
-    /* Tear down the previous mode. Only 1HZ has its own task; LIVE_TRACK and
-     * FRAME_SYNC are driven externally by strobe_gpio_fire() calls. */
+    /* Tear down the previous mode. Only 1HZ has its own task; camera capture
+     * modes are driven externally by strobe_gpio_fire() calls. */
     if (s_mode == STROBE_1HZ) {
         stop_hz();
     }
@@ -153,9 +156,9 @@ strobe_mode_t strobe_gpio_set_mode(strobe_mode_t mode)
 void strobe_gpio_fire(void)
 {
     if (s_gpio < 0) return;
-    /* Only fire in modes that expect per-frame pulses. In 1HZ the task owns
-     * the pin; in OFF the pin stays low. */
-    if (s_mode != STROBE_LIVE_TRACK && s_mode != STROBE_FRAME_SYNC) return;
+    /* Every camera capture is observable, including UVC and direct TCP
+     * preview. In 1HZ the periodic task exclusively owns the pin. */
+    if (s_mode == STROBE_1HZ) return;
 
     gpio_set_level(s_gpio, 1);
     uint64_t end = esp_timer_get_time() + s_width_us;
@@ -168,12 +171,29 @@ void strobe_gpio_fire(void)
 void strobe_gpio_set_width_us(uint32_t us)
 {
     if (us < 1) us = 1;
-    if (us > 100000) us = 100000;
+    if (us > 100) {
+        ESP_LOGW(TAG, "capture pulse capped at 100 us; use identify for visible flashes");
+        us = 100;
+    }
     s_width_us = us;
     ESP_LOGI(TAG, "width = %lu us", (unsigned long)us);
 }
 
 uint32_t strobe_gpio_get_width_us(void) { return s_width_us; }
+
+bool strobe_gpio_identify(void)
+{
+    if (s_gpio < 0) return false;
+    strobe_mode_t previous = strobe_gpio_set_mode(STROBE_OFF);
+    for (int i = 0; i < 4; i++) {
+        gpio_set_level(s_gpio, 1);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        gpio_set_level(s_gpio, 0);
+        vTaskDelay(pdMS_TO_TICKS(120));
+    }
+    strobe_gpio_set_mode(previous);
+    return true;
+}
 
 const char *strobe_gpio_mode_name(strobe_mode_t mode)
 {

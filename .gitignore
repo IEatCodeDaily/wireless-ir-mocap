@@ -63,3 +63,11 @@ Thumbs.db
 .env.*
 !.env.example
 *.local
+
+# --- ESP-IDF stray build dirs + Rust/Node build junk (kept local) ---
+firmware/**/build-*/
+firmware/**/-DSDKCONFIG=sdkconfig/
+test-output/
+mocap/studio/target-staged/
+mocap/studio/frontend/dist/
+/.reference-esp32-vtx/

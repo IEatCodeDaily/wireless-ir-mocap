@@ -30,7 +30,7 @@ typedef enum {
     STROBE_LIVE_TRACK,
     STROBE_1HZ,
     STROBE_FRAME_SYNC,
-    STROBE_UVC,         /* USB webcam mode: no strobe, camera feeds UVC endpoint */
+    STROBE_UVC,         /* USB webcam mode: one pulse per captured UVC frame */
 } strobe_mode_t;
 
 /* Claim the GPIO and leave it low. Call once at startup. No-op if gpio<0. */
@@ -39,19 +39,22 @@ void strobe_gpio_init(int gpio_num);
 /* The current mode. */
 strobe_mode_t strobe_gpio_get_mode(void);
 
-/* Switch mode. In LIVE_TRACK / FRAME_SYNC the pin is pulsed by strobe_gpio_fire()
- * from the grab path; in 1HZ an internal task drives the per-second edge; OFF
- * holds the pin low. Returns the previous mode. */
+/* Switch mode. Camera capture paths pulse the pin through strobe_gpio_fire();
+ * in 1HZ an internal task exclusively drives the per-second edge. Returns the
+ * previous mode. */
 strobe_mode_t strobe_gpio_set_mode(strobe_mode_t mode);
 
-/* Fire one pulse on the GPIO. Called by the camera grab path in LIVE_TRACK and
- * FRAME_SYNC modes. No-op in 1HZ (its own task pulses) or OFF. */
+/* Fire one pulse on the GPIO for any camera capture mode, including UVC and
+ * direct TCP preview. No-op only in 1HZ, whose own task exclusively pulses. */
 void strobe_gpio_fire(void);
 
 /* Pulse width in microseconds (used by fire() and by the frame-sync pulse).
  * Default 10. The 1HZ mode uses its own fixed 50 ms half-period. */
 void strobe_gpio_set_width_us(uint32_t us);
 uint32_t strobe_gpio_get_width_us(void);
+
+/* Temporarily blink the shared strobe/identify output, preserving its mode. */
+bool strobe_gpio_identify(void);
 
 /* Human-readable mode name ("LIVE_TRACK", "1HZ", "FRAME_SYNC", "OFF"). */
 const char *strobe_gpio_mode_name(strobe_mode_t mode);

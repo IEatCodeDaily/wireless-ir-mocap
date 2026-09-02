@@ -15,24 +15,34 @@
 #define UVC_WEBCAM_H
 
 #include <stdbool.h>
+#include <stdint.h>
+#include "camera_capture.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Start the composite USB device (CDC ACM + UVC) on the OTG port.
- * arm_camera=true (UVC mode): the UVC interface arms the OV5640 and streams
- *   JPEG frames when a host opens the webcam.
- * arm_camera=false (frame_sync mode): bring up the composite ONLY for the CDC
- *   serial channel (so the per-frame FS CSV can stream over CDC); the UVC
- *   interface stays enumerated but idle and never touches the camera, which
- *   sync_capture owns. Returns true on success. */
-bool uvc_webcam_start(bool arm_camera);
+/* Configure the sensor first, then enumerate the composite USB device. Keeping
+ * the slow esp-camera reinitialization out of TinyUSB's COMMIT callback is
+ * required for reliable DirectShow graph creation on Windows. */
+bool uvc_webcam_start(cam_res_t resolution, bool jpeg);
 
-/* Whether the UVC webcam is active. */
+/* Configure globally aligned exposure ticks for the next start. Zero keeps
+ * the normal free-running maximum-throughput UVC path. */
+void uvc_webcam_set_sync_fps(uint32_t fps);
+
+/* Whether the UVC stack is initialized. */
 bool uvc_webcam_running(void);
 
-/* Stop the UVC webcam (releases the USB device + camera). */
+/* Print UVC negotiation/capture/transfer counters to the active console. */
+void uvc_webcam_print_stats(void);
+
+/* Full-frame JPEG CRCs are expensive PSRAM diagnostic passes. Collection is
+ * off by default and can be armed explicitly while diagnosing corruption. */
+void uvc_webcam_set_crc_diagnostics(bool enabled);
+bool uvc_webcam_crc_diagnostics_enabled(void);
+
+/* Stop UVC tasks, tear down TinyUSB, and release the USB PHY. */
 void uvc_webcam_stop(void);
 
 #ifdef __cplusplus

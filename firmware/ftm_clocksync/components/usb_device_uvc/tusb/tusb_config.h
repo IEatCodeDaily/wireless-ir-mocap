@@ -124,6 +124,9 @@ extern "C" {
 #if CONFIG_TINYUSB_RHPORT_HS
 #define CFG_TUD_CAM1_VIDEO_STREAMING_EP_BUFSIZE  1023
 #else
+/* A full 1023-byte FS reservation starves the S3 camera pipeline before its
+ * first framebuffer on the tested boards. 512 bytes still carries the measured
+ * QVGA MJPEG stream with ample margin while halving periodic bus pressure. */
 #define CFG_TUD_CAM1_VIDEO_STREAMING_EP_BUFSIZE  512
 #endif
 #endif

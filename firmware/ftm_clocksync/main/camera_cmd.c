@@ -3,12 +3,16 @@
  *
  * Console commands:
  *   cam detect                 probe all pin presets, report sensor
- *   cam on [vga|sxga]          start JPEG TCP server at the resolution
+ *   cam on [qvga|vga|sxga] [gray] start TCP raw-grayscale preview
  *   cam off                    stop server + camera
  *   cam exp <level>            manual exposure (-1 = auto)
- *   intrinsic get [vga|sxga]   print stored K,D
- *   intrinsic clear [vga|sxga] erase stored intrinsic
- *   intrinsic set <res> <K:9> <D:8> <w> <h> <pid> <reproj>
+ *   cam stats                  show UVC + tracking performance counters
+ *   cam selftest               verify exact packed centroid thresholding
+ *   cam rate <12..40>          set native-Y8 QVGA PCLK while tracking is stopped
+ *   cam scan <2|4>             set native-Y8 sensor subsampling envelope
+ *   intrinsic get [qvga|vga|sxga]   print stored K,D
+ *   intrinsic clear [qvga|vga|sxga] erase stored intrinsic
+ *   intrinsic set <res> <K:9> <D:8> <w> <h> <pid> <reproj> <hmirror> <vflip>
  *                             (used by the PC calibration tool; K and D are
  *                              comma-separated doubles)
  */
@@ -19,6 +23,9 @@
 // (#if CONFIG_FTMCS_CAMERA_ENABLE) was being dropped by the build system
 // despite being =y in sdkconfig, so the command never registered. The
 // hardware is fixed, so compile the camera console commands unconditionally.
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,19 +36,23 @@
 
 #include "camera_capture.h"
 #include "camera_server.h"
+#include "camera_udp.h"
 #include "centroid_packet.h"
-#include "mesh_cmd.h"
+#include "lan_cmd.h"
 #include "mode_ctrl.h"
+#include "ota_server.h"
 #include "strobe_gpio.h"
 #include "sync_capture.h"
 #include "intrinsic_store.h"
+#include "live_track.h"
+#include "uvc_webcam.h"
 
 static const char *TAG = "camera_cmd";
 
 /* ---- cam command (subcommand-style via first string arg) ---- */
 static struct {
     struct arg_str *sub;
-    struct arg_str *a1;
+    struct arg_str *opts;
     struct arg_int *a1i;
     struct arg_end *end;
 } cam_args;
@@ -50,10 +61,16 @@ static int cmd_cam(int argc, char **argv)
 {
     int nerr = arg_parse(argc, argv, (void **)&cam_args);
     if (nerr != 0 || cam_args.sub->count == 0) {
-        printf("usage: cam <detect|on|off|exp>\n");
+        printf("usage: cam <detect|on|off|exp|orient|tune|stats|selftest|rate|scan|fslog|crc> [value]\n");
         return 1;
     }
     const char *sub = cam_args.sub->sval[0];
+
+    if (ota_server_uploading() && strcmp(sub, "off") != 0 &&
+        strcmp(sub, "stats") != 0) {
+        printf("Error: camera controls are locked during OTA\n");
+        return 1;
+    }
 
     if (strcmp(sub, "detect") == 0) {
         cam_detect_result_t r = camera_detect();
@@ -61,28 +78,226 @@ static int cmd_cam(int argc, char **argv)
                r.ok, r.sensor_name, r.pid, r.preset, r.preset_name);
         return r.ok ? 0 : 1;
     }
+    if (strcmp(sub, "orient") == 0) {
+        if (cam_args.opts->count != 2) {
+            printf("usage: cam orient <hmirror:0|1> <vflip:0|1>\n");
+            return 1;
+        }
+        char *end_h = NULL;
+        char *end_v = NULL;
+        long hmirror = strtol(cam_args.opts->sval[0], &end_h, 10);
+        long vflip = strtol(cam_args.opts->sval[1], &end_v, 10);
+        if (!end_h || *end_h != '\0' || !end_v || *end_v != '\0' ||
+            (hmirror != 0 && hmirror != 1) || (vflip != 0 && vflip != 1)) {
+            printf("usage: cam orient <hmirror:0|1> <vflip:0|1>\n");
+            return 1;
+        }
+        bool ok = camera_set_orientation_override(hmirror != 0, vflip != 0);
+        printf("cam orient hmirror=%ld vflip=%ld: %s\n",
+               hmirror, vflip, ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
+    }
     if (strcmp(sub, "on") == 0) {
         cam_res_t res = CAM_RES_VGA;
-        if (cam_args.a1->count >= 1 && strcmp(cam_args.a1->sval[0], "sxga") == 0) {
-            res = CAM_RES_SXGA;
+        bool raw_gray = true;
+        for (int i = 0; i < cam_args.opts->count; i++) {
+            const char *opt = cam_args.opts->sval[i];
+            if (strcmp(opt, "gray") == 0) {
+                raw_gray = true;
+            } else if (strcmp(opt, "jpeg") == 0) {
+                printf("TCP JPEG is disabled; use USB camera mode for JPEG\n");
+                return 1;
+            } else if (strcmp(opt, "sxga") == 0) {
+                res = CAM_RES_SXGA;
+            } else if (strcmp(opt, "hd") == 0) {
+                res = CAM_RES_HD;
+            } else if (strcmp(opt, "fhd") == 0) {
+                res = CAM_RES_FHD;
+            } else if (strcmp(opt, "qvga") == 0) {
+                res = CAM_RES_QVGA;
+            } else if (strcmp(opt, "vga") != 0) {
+                printf("usage: cam on [qvga|vga|hd|fhd|sxga] [gray]\n");
+                return 1;
+            }
         }
-        bool ok = camera_server_start(res);
-        printf("cam on %s: %s\n", res == CAM_RES_SXGA ? "sxga" : "vga",
+        (void)raw_gray;
+        bool ok = mode_ctrl_start_tcp_preview(res);
+        const char *res_name = res == CAM_RES_QVGA ? "qvga" :
+                               res == CAM_RES_SXGA ? "sxga" :
+                               res == CAM_RES_HD ? "hd" :
+                               res == CAM_RES_FHD ? "fhd" : "vga";
+        printf("cam on %s gray (TCP): %s\n", res_name,
                ok ? "started" : "FAILED");
         return ok ? 0 : 1;
     }
     if (strcmp(sub, "off") == 0) {
-        camera_server_stop();
-        printf("cam off\n");
-        return 0;
+        bool ok = mode_ctrl_apply(STROBE_OFF, 0);
+        printf("cam off: %s\n", ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
     }
     if (strcmp(sub, "exp") == 0) {
-        if (cam_args.a1i->count < 1) {
+        int level = 0;
+        bool have_level = false;
+        if (cam_args.a1i->count > 0) {
+            level = cam_args.a1i->ival[0];
+            have_level = true;
+        } else if (cam_args.opts->count > 0) {
+            char *end = NULL;
+            long parsed = strtol(cam_args.opts->sval[0], &end, 10);
+            if (end && *end == '\0') {
+                level = (int)parsed;
+                have_level = true;
+            }
+        }
+        if (!have_level) {
             printf("usage: cam exp <level>   (-1 = auto)\n");
             return 1;
         }
-        camera_set_exposure(cam_args.a1i->ival[0]);
+        camera_set_exposure(level);
         return 0;
+    }
+    if (strcmp(sub, "tune") == 0) {
+        camera_tuning_t tuning;
+        camera_get_tuning(&tuning);
+        const char *action = cam_args.opts->count > 0 ? cam_args.opts->sval[0] : "get";
+        if (strcmp(action, "set") == 0) {
+            if (cam_args.opts->count < 2) {
+                printf("usage: cam tune set <quality,exposure,gain,wb,brightness,contrast,saturation,sharpness>\n");
+                return 1;
+            }
+            int q, exposure, gain, wb, brightness, contrast, saturation, sharpness;
+            if (sscanf(cam_args.opts->sval[1], "%d,%d,%d,%d,%d,%d,%d,%d",
+                       &q, &exposure, &gain, &wb, &brightness, &contrast,
+                       &saturation, &sharpness) != 8) {
+                printf("Error: tuning profile must contain eight comma-separated integers\n");
+                return 1;
+            }
+            tuning.jpeg_quality = (uint8_t)q;
+            tuning.exposure_lines = (int16_t)exposure;
+            tuning.gain = (int8_t)gain;
+            tuning.white_balance = (uint8_t)wb;
+            tuning.brightness = (int8_t)brightness;
+            tuning.contrast = (int8_t)contrast;
+            tuning.saturation = (int8_t)saturation;
+            tuning.sharpness = (int8_t)sharpness;
+            if (q < 0 || q > 63 || !camera_set_tuning(&tuning, true)) {
+                printf("Error: invalid or unsupported camera tuning profile\n");
+                return 1;
+            }
+        } else if (strcmp(action, "get") != 0) {
+            printf("usage: cam tune <get|set profile>\n");
+            return 1;
+        }
+        camera_get_tuning(&tuning);
+        printf("tune: quality=%u exposure=%d gain=%d wb=%u brightness=%d contrast=%d saturation=%d sharpness=%d\n",
+               tuning.jpeg_quality, tuning.exposure_lines, tuning.gain,
+               tuning.white_balance, tuning.brightness, tuning.contrast,
+               tuning.saturation, tuning.sharpness);
+        return 0;
+    }
+    if (strcmp(sub, "stats") == 0) {
+        uvc_webcam_print_stats();
+        live_track_print_stats();
+        sync_capture_stats_t ss;
+        sync_capture_get_stats(&ss);
+        printf("sync: running=%u udp=%u frex=%u period_us=%lu frames=%lu "
+               "grabs=%lu grab_fail=%lu stale=%lu recover=%lu/%lu clock_fail=%lu clock_gen=%lu "
+               "wait_bad=%lu trigger_fail=%lu trigger_slots=%lu tx_drop=%lu tx_sent=%lu tx_replaced=%lu "
+               "tx_pending=%lu tx_inflight=%lu last_latency=%ld\n",
+               ss.running, ss.udp, ss.frex, (unsigned long)ss.period_us,
+               (unsigned long)ss.frames_published,
+               (unsigned long)ss.grab_attempts,
+               (unsigned long)ss.grab_failures,
+               (unsigned long)ss.stale_rejects,
+               (unsigned long)ss.recoveries,
+               (unsigned long)ss.recovery_failures,
+               (unsigned long)ss.clock_failures,
+               (unsigned long)ss.clock_generation,
+               (unsigned long)ss.invalid_waits,
+               (unsigned long)ss.trigger_failures,
+               (unsigned long)ss.trigger_slots,
+               (unsigned long)ss.transport_drops,
+               (unsigned long)ss.transport_sent,
+               (unsigned long)ss.transport_replaced,
+               (unsigned long)ss.transport_pending,
+               (unsigned long)ss.transport_inflight,
+               (long)ss.last_latency_us);
+        return 0;
+    }
+    if (strcmp(sub, "fslog") == 0) {
+        const char *value = cam_args.opts->count > 0
+            ? cam_args.opts->sval[0] : NULL;
+        if (value && strcmp(value, "on") == 0) {
+            sync_capture_set_frame_log(true);
+        } else if (value && strcmp(value, "off") == 0) {
+            sync_capture_set_frame_log(false);
+        } else if (value) {
+            printf("usage: cam fslog <on|off>\n");
+            return 1;
+        }
+        printf("cam fslog: %s\n",
+               sync_capture_frame_log_enabled() ? "on" : "off");
+        return 0;
+    }
+    if (strcmp(sub, "crc") == 0) {
+        const char *value = cam_args.opts->count > 0
+            ? cam_args.opts->sval[0] : NULL;
+        if (value && strcmp(value, "on") == 0) {
+            uvc_webcam_set_crc_diagnostics(true);
+        } else if (value && strcmp(value, "off") == 0) {
+            uvc_webcam_set_crc_diagnostics(false);
+        } else if (value) {
+            printf("usage: cam crc <on|off>\n");
+            return 1;
+        }
+        printf("cam crc: %s\n",
+               uvc_webcam_crc_diagnostics_enabled() ? "on" : "off");
+        return 0;
+    }
+    if (strcmp(sub, "selftest") == 0) {
+        if (live_track_running()) {
+            printf("Error: stop live tracking before running the detector self-test\n");
+            return 1;
+        }
+        bool ok = mode_ctrl_run_centroid_selftest();
+        printf("centroid selftest: %s\n", ok ? "PASS" : "FAILED");
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "rate") == 0) {
+        uint32_t requested_mhz = 0;
+        bool have_rate = false;
+        if (cam_args.a1i->count > 0) {
+            requested_mhz = (uint32_t)cam_args.a1i->ival[0];
+            have_rate = true;
+        } else if (cam_args.opts->count > 0) {
+            char *end = NULL;
+            unsigned long parsed = strtoul(cam_args.opts->sval[0], &end, 10);
+            if (end && *end == '\0') {
+                requested_mhz = (uint32_t)parsed;
+                have_rate = true;
+            }
+        }
+        if (!have_rate) {
+            printf("usage: cam rate <12..40 MHz>  (native-Y8 QVGA only)\n");
+            return 1;
+        }
+        uint32_t actual_mhz = 0;
+        bool ok = mode_ctrl_set_tracking_pclk(requested_mhz, &actual_mhz);
+        printf("cam rate: %s actual=%lu MHz\n", ok ? "ok" : "FAILED",
+               (unsigned long)actual_mhz);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "scan") == 0) {
+        const char *value = cam_args.opts->count > 0
+            ? cam_args.opts->sval[0] : NULL;
+        int factor = value ? atoi(value) : 0;
+        if (factor != 2) {
+            printf("usage: cam scan 2  (4x changes geometry and needs its own intrinsic profile)\n");
+            return 1;
+        }
+        bool ok = mode_ctrl_set_tracking_subsample((uint8_t)factor);
+        printf("cam scan: %s factor=%d\n", ok ? "ok" : "FAILED", factor);
+        return ok ? 0 : 1;
     }
     printf("unknown cam subcommand: %s\n", sub);
     return 1;
@@ -98,12 +313,30 @@ static struct {
     struct arg_int *h;
     struct arg_int *pid;
     struct arg_dbl *reproj;
+    struct arg_int *hmirror;
+    struct arg_int *vflip;
     struct arg_end *end;
 } intr_args;
 
 static cam_res_t parse_res(const char *s)
 {
-    return (s && strcmp(s, "sxga") == 0) ? CAM_RES_SXGA : CAM_RES_VGA;
+    if (s && strcmp(s, "qvga") == 0) return CAM_RES_QVGA;
+    if (s && strcmp(s, "sxga") == 0) return CAM_RES_SXGA;
+    if (s && strcmp(s, "hd") == 0) return CAM_RES_HD;
+    if (s && strcmp(s, "fhd") == 0) return CAM_RES_FHD;
+    return CAM_RES_VGA;
+}
+
+static bool parse_res_strict(const char *s, cam_res_t *out)
+{
+    if (!s || !out) return false;
+    if (strcmp(s, "qvga") == 0) *out = CAM_RES_QVGA;
+    else if (strcmp(s, "vga") == 0) *out = CAM_RES_VGA;
+    else if (strcmp(s, "sxga") == 0) *out = CAM_RES_SXGA;
+    else if (strcmp(s, "hd") == 0) *out = CAM_RES_HD;
+    else if (strcmp(s, "fhd") == 0) *out = CAM_RES_FHD;
+    else return false;
+    return true;
 }
 
 /* parse "a,b,c,..." into double[]; returns count or -1 */
@@ -111,13 +344,20 @@ static int parse_doubles(const char *s, double *out, int max)
 {
     int n = 0;
     char buf[256];
+    if (!s || strlen(s) >= sizeof(buf)) return -1;
     strncpy(buf, s, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
-    char *tok = strtok(buf, ",");
+    char *save = NULL;
+    char *tok = strtok_r(buf, ",", &save);
     while (tok && n < max) {
-        out[n++] = strtod(tok, NULL);
-        tok = strtok(NULL, ",");
+        char *end = NULL;
+        errno = 0;
+        double value = strtod(tok, &end);
+        if (errno != 0 || !end || *end != '\0' || !isfinite(value)) return -1;
+        out[n++] = value;
+        tok = strtok_r(NULL, ",", &save);
     }
+    if (tok) return -1;
     return n;
 }
 
@@ -131,28 +371,45 @@ static int cmd_intrinsic(int argc, char **argv)
     const char *sub = intr_args.sub->sval[0];
 
     if (strcmp(sub, "get") == 0) {
-        cam_res_t r = intr_args.res->count ? parse_res(intr_args.res->sval[0])
-                                            : CAM_RES_VGA;
+        cam_res_t r = CAM_RES_VGA;
+        if (intr_args.res->count && !parse_res_strict(intr_args.res->sval[0], &r)) {
+            printf("Error: unknown intrinsic resolution\n");
+            return 1;
+        }
         intrinsic_print(r);
         /* also print the other one if no res was given */
-        if (!intr_args.res->count) intrinsic_print(CAM_RES_SXGA);
+        if (!intr_args.res->count) {
+            intrinsic_print(CAM_RES_QVGA);
+            intrinsic_print(CAM_RES_SXGA);
+            intrinsic_print(CAM_RES_HD);
+            intrinsic_print(CAM_RES_FHD);
+        }
         return 0;
     }
     if (strcmp(sub, "clear") == 0) {
-        cam_res_t r = intr_args.res->count ? parse_res(intr_args.res->sval[0])
-                                            : CAM_RES_VGA;
-        intrinsic_clear(r);
-        return 0;
+        cam_res_t r = CAM_RES_VGA;
+        if (intr_args.res->count && !parse_res_strict(intr_args.res->sval[0], &r)) {
+            printf("Error: unknown intrinsic resolution\n");
+            return 1;
+        }
+        bool ok = intrinsic_clear(r);
+        printf("intrinsic clear: %s\n", ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
     }
     if (strcmp(sub, "set") == 0) {
         if (intr_args.K->count == 0 || intr_args.D->count == 0 ||
             intr_args.w->count == 0 || intr_args.h->count == 0 ||
             intr_args.pid->count == 0) {
-            printf("usage: intrinsic set <vga|sxga> <K:9csv> <D:8csv> "
-                   "<w> <h> <pid> [reproj]\n");
+            printf("usage: intrinsic set <qvga|vga|hd|fhd|sxga> <K:9csv> <D:8csv> "
+                   "<w> <h> <pid> [reproj] [hmirror] [vflip]\n");
             return 1;
         }
-        cam_res_t r = parse_res(intr_args.res->sval[0]);
+        cam_res_t r;
+        if (intr_args.res->count == 0 ||
+            !parse_res_strict(intr_args.res->sval[0], &r)) {
+            printf("Error: unknown intrinsic resolution\n");
+            return 1;
+        }
         double K[9] = {0}, D[8] = {0};
         int nk = parse_doubles(intr_args.K->sval[0], K, 9);
         int nd = parse_doubles(intr_args.D->sval[0], D, 8);
@@ -160,13 +417,38 @@ static int cmd_intrinsic(int argc, char **argv)
             printf("K must have 9 values (got %d)\n", nk);
             return 1;
         }
-        if (nd > 8) nd = 8;
+        if (nd != 8) {
+            printf("D must have 8 values (got %d)\n", nd);
+            return 1;
+        }
         double reproj = intr_args.reproj->count ? intr_args.reproj->dval[0] : 0.0;
+        int hmirror_value = intr_args.hmirror->count ? intr_args.hmirror->ival[0] : 1;
+        int vflip_value = intr_args.vflip->count ? intr_args.vflip->ival[0] : 1;
+        if ((hmirror_value != 0 && hmirror_value != 1) ||
+            (vflip_value != 0 && vflip_value != 1) ||
+            intr_args.pid->ival[0] <= 0 || intr_args.pid->ival[0] > UINT16_MAX ||
+            intr_args.w->ival[0] <= 0 || intr_args.w->ival[0] > UINT16_MAX ||
+            intr_args.h->ival[0] <= 0 || intr_args.h->ival[0] > UINT16_MAX) {
+            printf("Error: invalid intrinsic metadata\n");
+            return 1;
+        }
+        bool hmirror = hmirror_value != 0;
+        bool vflip = vflip_value != 0;
         bool ok = intrinsic_set(r, K, D,
                                 (uint16_t)intr_args.w->ival[0],
                                 (uint16_t)intr_args.h->ival[0],
                                 (uint16_t)intr_args.pid->ival[0],
+                                hmirror, vflip,
                                 reproj);
+        if (ok) {
+            intrinsic_t saved;
+            if (!intrinsic_get(r, &saved)) {
+                printf("Error: intrinsic write did not read back\n");
+                return 1;
+            }
+            printf("intrinsic saved: crc=%08lx\n",
+                   (unsigned long)intrinsic_checksum(&saved));
+        }
         return ok ? 0 : 1;
     }
     printf("unknown intrinsic subcommand: %s\n", sub);
@@ -188,6 +470,7 @@ static int cmd_collector(int argc, char **argv)
         return 0;
     }
     centroid_packet_set_host(collector_args.ip->sval[0]);
+    camera_udp_set_host(collector_args.ip->sval[0]);
     return 0;
 }
 
@@ -210,6 +493,9 @@ static int cmd_rssi(int argc, char **argv)
 static struct {
     struct arg_str *m;       /* live | 1hz | frame | off */
     struct arg_int *value;   /* fps (live) or period_ms (frame) */
+    struct arg_str *format;  /* gray | jpeg (UVC only) */
+    struct arg_str *timing;  /* sync (UVC only) */
+    struct arg_int *sync_fps;/* synchronized UVC capture rate */
     struct arg_lit *nomesh;  /* --nomesh: apply locally only, don't broadcast */
     struct arg_end *end;
 } mode_args;
@@ -219,7 +505,9 @@ static int str_to_mode(const char *s, strobe_mode_t *out)
     if (!s) return 0;
     if (strcmp(s, "live") == 0) { *out = STROBE_LIVE_TRACK; return 1; }
     if (strcmp(s, "1hz") == 0 || strcmp(s, "timesync") == 0) { *out = STROBE_1HZ; return 1; }
-    if (strcmp(s, "frame") == 0) { *out = STROBE_FRAME_SYNC; return 1; }
+    if (strcmp(s, "frame") == 0 || strcmp(s, "udp") == 0) {
+        *out = STROBE_FRAME_SYNC; return 1;
+    }
     if (strcmp(s, "uvc") == 0) { *out = STROBE_UVC; return 1; }
     if (strcmp(s, "off") == 0 || strcmp(s, "idle") == 0) { *out = STROBE_OFF; return 1; }
     return 0;
@@ -237,17 +525,73 @@ static int cmd_mode(int argc, char **argv)
     }
     strobe_mode_t m;
     if (!str_to_mode(mode_args.m->sval[0], &m)) {
-        printf("usage: mode <live [fps]|1hz|frame [period_ms]|uvc|off> [--nomesh]\n");
+        printf("usage: mode <live [fps]|1hz|frame [period_ms]|udp [fps] [qvga|vga|fhd]|uvc [320|640|1280|1920] [gray|jpeg] [sync fps]|off> [--nomesh]\n");
         return 1;
     }
+    bool udp_requested = strcmp(mode_args.m->sval[0], "udp") == 0;
     uint16_t value = mode_args.value->count ? (uint16_t)mode_args.value->ival[0] : 0;
+    if (udp_requested) {
+        uint32_t fps = value ? value : 60;
+        if (fps < 1 || fps > 120) {
+            printf("UDP synchronized FPS must be 1..120\n");
+            return 1;
+        }
+        const char *resolution = mode_args.format->count
+            ? mode_args.format->sval[0] : "qvga";
+        cam_res_t udp_res = parse_res(resolution);
+        if (strcmp(resolution, "qvga") != 0 && strcmp(resolution, "vga") != 0 &&
+            strcmp(resolution, "fhd") != 0) {
+            printf("UDP resolution must be qvga, vga, or fhd\n");
+            return 1;
+        }
+        value = MODE_FRAME_UDP_FLAG |
+                (((uint16_t)udp_res << MODE_FRAME_UDP_RES_SHIFT) &
+                 MODE_FRAME_UDP_RES_MASK) |
+                ((uint16_t)fps & MODE_FRAME_UDP_FPS_MASK);
+    }
+    if (m == STROBE_UVC && mode_args.format->count) {
+        const char *format = mode_args.format->sval[0];
+        if (strcmp(format, "jpeg") == 0) {
+            value |= MODE_UVC_JPEG_FLAG;
+        } else if (strcmp(format, "gray") != 0) {
+            printf("UVC format must be gray or jpeg\n");
+            return 1;
+        }
+    }
+    if (m == STROBE_LIVE_TRACK && mode_args.format->count) {
+        const char *resolution = mode_args.format->sval[0];
+        cam_res_t live_res = parse_res(resolution);
+        if (strcmp(resolution, "qvga") != 0 && strcmp(resolution, "vga") != 0 &&
+            strcmp(resolution, "hd") != 0 && strcmp(resolution, "fhd") != 0) {
+            printf("LIVE_TRACK resolution must be qvga, vga, hd, or fhd\n");
+            return 1;
+        }
+        mode_ctrl_set_live_resolution(live_res);
+    }
+    if (m == STROBE_UVC) {
+        uint32_t sync_fps = 0;
+        if (mode_args.timing->count) {
+            if (strcmp(mode_args.timing->sval[0], "sync") != 0) {
+                printf("UVC timing must be sync\n");
+                return 1;
+            }
+            sync_fps = mode_args.sync_fps->count
+                ? (uint32_t)mode_args.sync_fps->ival[0] : 10;
+            if (sync_fps < 1) sync_fps = 1;
+            if (sync_fps > 120) sync_fps = 120;
+        }
+        uint16_t width = value & ~MODE_UVC_JPEG_FLAG;
+        if (width == 0) width = (value & MODE_UVC_JPEG_FLAG) ? 640 : 320;
+        bool jpeg = (value & MODE_UVC_JPEG_FLAG) != 0;
+        if (!mode_ctrl_apply_uvc(width, jpeg, sync_fps)) return 1;
+    } else {
+        /* Apply non-UVC modes locally first. */
+        if (!mode_ctrl_apply(m, value)) return 1;
+    }
 
-    /* Apply locally first. */
-    if (!mode_ctrl_apply(m, value)) return 1;
-
-    /* Broadcast to all other nodes unless --nomesh. */
+    /* Broadcast to all other nodes unless --nomesh (legacy flag name). */
     if (!(mode_args.nomesh && mode_args.nomesh->count)) {
-        mesh_cmd_broadcast(MESH_CMD_MODE, (uint8_t)m, value);
+        lan_cmd_broadcast(LAN_CMD_MODE, (uint8_t)m, value);
     }
     return 0;
 }
@@ -308,35 +652,37 @@ static int cmd_sync_cap(int argc, char **argv)
         uint32_t period = (scap_args.period->count)
                         ? (uint32_t)scap_args.period->ival[0]
                         : CONFIG_FTMCS_SYNC_CAPTURE_DEFAULT_PERIOD_MS;
-        cam_res_t res = CAM_RES_VGA;
-        if (scap_args.res->count && strcmp(scap_args.res->sval[0], "sxga") == 0) {
-            res = CAM_RES_SXGA;
-        }
-        bool ok = sync_capture_start(period, res);
-        printf("sync_cap on %lu%s: %s\n", (unsigned long)period,
-               res == CAM_RES_SXGA ? " sxga" : " vga",
+        cam_res_t res = scap_args.res->count
+            ? parse_res(scap_args.res->sval[0]) : CAM_RES_VGA;
+        bool ok = mode_ctrl_start_sync_preview(period, res);
+        const char *res_name = res == CAM_RES_QVGA ? "qvga" :
+                               res == CAM_RES_SXGA ? "sxga" :
+                               res == CAM_RES_HD ? "hd" :
+                               res == CAM_RES_FHD ? "fhd" : "vga";
+        printf("sync_cap on %lu %s: %s\n", (unsigned long)period, res_name,
                ok ? "started" : "FAILED");
         return ok ? 0 : 1;
     }
     if (strcmp(sub, "off") == 0) {
-        sync_capture_stop();
-        printf("sync_cap off\n");
-        return 0;
+        bool ok = mode_ctrl_apply(STROBE_OFF, 0);
+        printf("sync_cap off: %s\n", ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
     }
-    printf("usage: sync_cap <on [period_ms] [vga|sxga]|off>\n");
+    printf("usage: sync_cap <on [period_ms] [qvga|vga|hd|fhd|sxga]|off>\n");
     return 1;
 }
 
 void camera_cmd_register_commands(void)
 {
     ESP_LOGI(TAG, "registering camera commands...");
-    cam_args.sub  = arg_str1(NULL, NULL, "<detect|on|off|exp>", "subcommand");
-    cam_args.a1   = arg_str0(NULL, NULL, "<vga|sxga|level>", "argument");
+    cam_args.sub  = arg_str1(NULL, NULL, "<detect|on|off|exp|orient|tune|stats|rate|scan>", "subcommand");
+    cam_args.opts = arg_strn(NULL, NULL, "<option>", 0, 2,
+                             "camera options or tuning profile");
     cam_args.a1i  = arg_int0(NULL, NULL, "<level>", "exposure level");
     cam_args.end  = arg_end(4);
     const esp_console_cmd_t cam_cmd = {
         .command = "cam",
-        .help = "Camera control: detect, on/off JPEG stream, exposure.",
+        .help = "Camera control: detect, stream, exposure, and persistent sensor tuning.",
         .func = &cmd_cam,
         .argtable = &cam_args,
     };
@@ -344,14 +690,16 @@ void camera_cmd_register_commands(void)
     ESP_LOGI(TAG, "cam register: %s", e1 == ESP_OK ? "OK" : esp_err_to_name(e1));
 
     intr_args.sub    = arg_str1(NULL, NULL, "<get|clear|set>", "subcommand");
-    intr_args.res    = arg_str0(NULL, NULL, "<vga|sxga>", "resolution");
+    intr_args.res    = arg_str0(NULL, NULL, "<qvga|vga|hd|fhd|sxga>", "resolution");
     intr_args.K      = arg_str0(NULL, NULL, "<Kcsv>", "9 csv doubles (fx,0,cx,...)");
     intr_args.D      = arg_str0(NULL, NULL, "<Dcsv>", "8 csv distortion coeffs");
     intr_args.w      = arg_int0(NULL, NULL, "<w>", "calib image width");
     intr_args.h      = arg_int0(NULL, NULL, "<h>", "calib image height");
     intr_args.pid    = arg_int0(NULL, NULL, "<pid>", "sensor pid (hex ok)");
     intr_args.reproj = arg_dbl0(NULL, NULL, "<reproj>", "RMS reprojection error px");
-    intr_args.end    = arg_end(8);
+    intr_args.hmirror= arg_int0(NULL, NULL, "<hmirror>", "sensor horizontal mirror (0/1)");
+    intr_args.vflip  = arg_int0(NULL, NULL, "<vflip>", "sensor vertical flip (0/1)");
+    intr_args.end    = arg_end(10);
     const esp_console_cmd_t intr_cmd = {
         .command = "intrinsic",
         .help = "Show / clear / set camera intrinsics stored in NVS.",
@@ -361,14 +709,17 @@ void camera_cmd_register_commands(void)
     esp_err_t e2 = esp_console_cmd_register(&intr_cmd);
     ESP_LOGI(TAG, "intrinsic register: %s", e2 == ESP_OK ? "OK" : esp_err_to_name(e2));
 
-    mode_args.m      = arg_str0(NULL, NULL, "<live|1hz|frame|uvc|off>", "operating mode");
-    mode_args.value  = arg_int0(NULL, NULL, "<fps|period_ms>", "fps (live) or period (frame)");
+    mode_args.m      = arg_str0(NULL, NULL, "<live|1hz|frame|udp|uvc|off>", "operating mode");
+    mode_args.value  = arg_int0(NULL, NULL, "<fps|period_ms|width>", "fps (live), period (frame), or UVC width (320/640/1280/1920)");
+    mode_args.format = arg_str0(NULL, NULL, "<gray|jpeg>", "native Y8 or MJPEG USB wire format");
+    mode_args.timing = arg_str0(NULL, NULL, "<sync>", "globally align UVC exposure ticks");
+    mode_args.sync_fps = arg_int0(NULL, NULL, "<fps>", "synchronized UVC capture rate");
     mode_args.nomesh = arg_lit0(NULL, "nomesh", "apply locally only, don't broadcast");
-    mode_args.end    = arg_end(4);
+    mode_args.end    = arg_end(7);
     const esp_console_cmd_t mode_cmd = {
         .command = "mode",
-        .help = "Switch operating mode (propagates to all nodes via ESP-NOW "
-                "unless --nomesh). live [fps] | 1hz | frame [period_ms] | uvc | off.",
+        .help = "Switch operating mode (propagates to all nodes via LAN UDP "
+                "unless --nomesh). live [fps] | 1hz | frame [period_ms] | udp [fps] [qvga|vga|fhd] | uvc [width] [gray|jpeg] [sync fps] | off.",
         .func = &cmd_mode,
         .argtable = &mode_args,
     };

@@ -1,12 +1,12 @@
 /*
  * live_track.h -- LIVE_TRACK mode: on-node centroid extraction pipeline.
  *
- *   grab grayscale frame (YUV422 Y-plane)
- *     -> fire strobe GPIO
- *     -> run RLE centroid detector
+ *   capture native Y8 at full requested resolution
+ *     -> scan exact luminance with the batched RLE centroid detector
  *     -> emit IRP1 centroid packet over UDP
  *
- * No image leaves the node; only compact centroid data. This is the thesis's
+ * No JPEG encode/decode or image transmission exists in this path. No image
+ * leaves the node; only compact centroid data. This is the thesis's
  * "smart feature sensor" design (ESP32_S3_LOW_LATENCY_MARKER_PIPELINE.md).
  */
 #ifndef LIVE_TRACK_H
@@ -27,11 +27,46 @@ extern "C" {
  * detector config (threshold / area bounds). */
 bool live_track_start(uint32_t target_fps, cam_res_t res, const centroid_cfg_t *cfg);
 
-/* Stop the LIVE_TRACK loop (leaves the camera running for a mode switch). */
-void live_track_stop(void);
+/* Stop the LIVE_TRACK loop (leaves the camera running for a mode switch).
+ * Returns only after the task has released its camera framebuffer. A false
+ * result means the caller must not deinitialise/reconfigure the camera. */
+bool live_track_stop(void);
 
 /* Whether the loop is running. */
 bool live_track_running(void);
+
+typedef struct {
+    bool running;
+    uint32_t target_fps;
+    uint64_t started_us;
+    uint32_t frames;
+    uint32_t frames_acquired;
+    uint32_t markers_total;
+    uint32_t capture_failures;
+    uint32_t detector_overflows;
+    uint32_t transport_drops;
+    uint32_t cadence_slots;
+    uint32_t cadence_skipped;
+    uint32_t trigger_failures;
+    uint32_t source_intervals;
+    uint64_t source_interval_total_us;
+    uint32_t source_interval_us;
+    uint32_t source_interval_min_us;
+    uint32_t source_interval_max_us;
+    uint32_t cadence_phase_us;
+    uint32_t cadence_phase_max_us;
+    uint32_t capture_wait_us;
+    uint32_t capture_wait_max_us;
+    uint32_t detection_us;
+    uint32_t detection_max_us;
+    uint32_t correction_us;
+    uint32_t correction_max_us;
+    uint32_t send_us;
+    uint32_t send_max_us;
+} live_track_stats_t;
+
+live_track_stats_t live_track_get_stats(void);
+void live_track_print_stats(void);
 
 #ifdef __cplusplus
 }

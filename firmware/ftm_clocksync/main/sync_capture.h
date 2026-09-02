@@ -2,15 +2,13 @@
  * sync_capture.h -- time-synchronized capture scheduler.
  *
  * Every node captures at the SAME predicted global timestamp, on a periodic
- * "sync tick" grid. The tick instants are computed in the hub (master) clock
- * domain and mapped back to each node's local clock via the affine FTM model,
- * so all nodes fire their grabs at instants that agree to within esp_timer
- * jitter (~10-50 us) -- far below a monitor refresh.
+ * "sync tick" grid maintained by the shared Wi-Fi hotspot TSF clock. FTM still
+ * reports relative clock quality, while TSF supplies the common scheduling
+ * epoch used by every Wi-Fi camera node.
  *
- * The OV5640 runs freely off XCLK; we cannot start an exposure at an arbitrary
- * instant. So "synced capture" = schedule a grab at a model-aligned boundary,
- * grab the most recent frame, and record its fb->timestamp (VSYNC-aligned) as
- * the authoritative capture time for the host estimator.
+ * The scheduler rounds the hotspot TSF clock to a shared cadence and issues an
+ * OV5640 FREX software exposure trigger on that boundary. A failed FREX arm or
+ * trigger is rejected; free-running images are never labeled synchronized.
  *
  * Validated empirically by pointing the cameras at a high-refresh-rate monitor
  * showing a vsync-locked counter: synced nodes read the same counter value.
@@ -35,11 +33,50 @@ extern "C" {
  * model-corrected capture timestamp. Returns true on success. */
 bool sync_capture_start(uint32_t period_ms, cam_res_t res);
 
-/* Stop synchronized capture. */
-void sync_capture_stop(void);
+/* Start the same globally aligned capture scheduler with native JPEG capture
+ * and drop-tolerant SCF1 UDP delivery. fps=0 selects the qualified 20 Hz
+ * synchronized JPEG ceiling. */
+bool sync_capture_start_udp(uint32_t fps, cam_res_t res);
+
+/* Stop synchronized capture after the owning task releases the driver.
+ * Returns false rather than allowing a new mode to race a stuck owner. */
+bool sync_capture_stop(void);
 
 /* Whether the scheduler is currently running. */
 bool sync_capture_running(void);
+
+/* Per-frame timing CSV is an explicit diagnostic because formatting and a
+ * 115200-baud UART write can otherwise block the camera task for milliseconds. */
+void sync_capture_set_frame_log(bool enabled);
+bool sync_capture_frame_log_enabled(void);
+
+/* Lock-free diagnostic snapshot. Counters are reset for every start and are
+ * intentionally 32-bit so reads from the console task are atomic on S3. */
+typedef struct {
+    bool running;
+    bool udp;
+    bool frex;
+    uint32_t period_us;
+    uint32_t clock_failures;
+    uint32_t clock_generation;
+    uint32_t invalid_waits;
+    uint32_t trigger_failures;
+    uint32_t trigger_slots;
+    uint32_t grab_attempts;
+    uint32_t grab_failures;
+    uint32_t stale_rejects;
+    uint32_t recoveries;
+    uint32_t recovery_failures;
+    uint32_t frames_published;
+    uint32_t transport_drops;
+    uint32_t transport_sent;
+    uint32_t transport_replaced;
+    uint32_t transport_pending;
+    uint32_t transport_inflight;
+    int32_t last_latency_us;
+} sync_capture_stats_t;
+
+void sync_capture_get_stats(sync_capture_stats_t *out);
 
 #ifdef __cplusplus
 }

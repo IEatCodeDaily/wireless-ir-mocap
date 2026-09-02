@@ -24,7 +24,7 @@ extern "C" {
  * called once, after nvs_flash_init(), before anyone reads the id. */
 void node_config_init(void);
 
-/* Current node id. Hub is 0. Camera/telemetry nodes are 1..N. */
+/* Current unique node id. The lowest live id is elected hub. */
 uint8_t node_config_get_id(void);
 
 /* Persist a new node id. Returns ESP_OK on success. Range-checked 0..15.

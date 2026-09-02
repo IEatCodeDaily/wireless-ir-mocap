@@ -10,8 +10,10 @@ CONFIG_ESP_WIFI_FTM_ENABLE=y
 CONFIG_ESP_WIFI_FTM_INITIATOR_SUPPORT=y
 CONFIG_ESP_WIFI_FTM_RESPONDER_SUPPORT=y
 
-# --- ESP-NOW: used by the config mesh (master announces BSSID). ESP-NOW is
-#     always compiled into the esp_wifi component; no separate Kconfig in 5.5. ---
+# --- Normal Wi-Fi/IP carries discovery, coordination, control and data. ---
+CONFIG_FTMCS_LAN_COORD_ENABLE=y
+CONFIG_FTMCS_LAN_COORD_PORT=7779
+CONFIG_FTMCS_LAN_COORD_ANNOUNCE_MS=1000
 CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n
 # Default ps type none at runtime via esp_wifi_set_ps(WIFI_PS_NONE).
 
@@ -31,9 +33,13 @@ CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 # the OTG port still works at BOOT+RESET.
 CONFIG_USJ_ENABLE_USB_SERIAL_JTAG=n
 
-# --- Partition: default 16 MB flash layout is fine (boards verified 16 MB) ---
+# --- Partition: two 4 MB application slots for authenticated Wi-Fi OTA. ---
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_ota.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions_ota.csv"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # --- PSRAM: boards verified with 8 MB embedded octal PSRAM. Required by
 #     esp32-camera for any frame size above CIF, and for the JPEG frame buffers.
@@ -46,24 +52,68 @@ CONFIG_SPIRAM_USE_MALLOC=y
 # camera frame buffers spill into PSRAM.
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
-# Avoid the PSRAM-DMA camera path initially (it has historical JPEG issues at
-# high res, see esp32-camera issue #775); the internal-RAM bounce path is
-# safer. We can enable it later as a tuning knob.
-# CONFIG_CAMERA_PSRAM_DMA is set via esp32-camera's own Kconfig, not here.
+# Direct camera-to-PSRAM DMA is unstable with this OV5640/driver combination:
+# the UVC device enumerates but JPEG framebuffer acquisition times out. Keep
+# the component's reliable internal-DMA bounce-buffer path for this canary.
+# CONFIG_CAMERA_PSRAM_DMA is not set
+
+# Compile TinyJPEG's luminance-only path. This skips chroma upsampling and
+# YCbCr-to-RGB conversion for telemetry-only centroid detection.
+# CONFIG_JD_USE_ROM is not set
+CONFIG_JD_FORMAT_GRAY=y
+CONFIG_JD_FORMAT=2
 
 # --- UVC webcam: VGA MJPEG over USB OTG (usb_device_uvc component) ---
+CONFIG_FTMCS_CAM_XCLK_MHZ=20
+CONFIG_FTMCS_CAMERA_UDP_PORT=7780
+# CONFIG_FTMCS_CENTROID_PIE is not set
+# CONFIG_FTMCS_TRACKING_CONTINUOUS_Y8 is not set
+# CONFIG_FTMCS_TRACKING_FAST_SYSCLK is not set
 # The component's Kconfig choice defaults to HD (1280x720), which our OV5640
 # pin preset / cam_res_t enum cannot produce cleanly (only VGA 640x480 and
 # SXGA 1280x1024). Force VGA primary so the descriptor matches the sensor.
-# Disable multi-framesize: otherwise the descriptor also advertises 480x320
-# and 320x240, which cam_res_t can't generate -> host would request one and
-# get a geometry mismatch.
+# Advertise the OV5640's documented per-resolution maxima. The UVC descriptors
+# expose a continuous 5-FPS-to-maximum interval range; actual delivered FPS is
+# bounded by sensor timing, JPEG size, and the S3's full-speed USB bandwidth.
 # NOTE: sdkconfig.defaults is only applied when sdkconfig is (re)created. The
 # root sdkconfig here is stale (OneDrive sync can swallow the build's write-
 # back), so if a clean build reverts to HD, delete sdkconfig and rebuild, or
 # set these via `idf.py menuconfig` -> USB Device UVC.
 CONFIG_FRAMESIZE_VGA=y
-CONFIG_UVC_CAM1_MULTI_FRAMESIZE=n
+CONFIG_TUSB_PID=0x8007
+# CONFIG_UVC_MODE_ISOC_CAM1 is not set
+CONFIG_UVC_MODE_BULK_CAM1=y
+CONFIG_UVC_CAM1_FRAMERATE=90
+CONFIG_UVC_CAM1_MULTI_FRAMESIZE=y
+CONFIG_UVC_MULTI_FRAME_WIDTH_1=320
+CONFIG_UVC_MULTI_FRAME_HEIGHT_1=240
+CONFIG_UVC_MULTI_FRAME_FPS_1=120
+CONFIG_UVC_MULTI_FRAME_WIDTH_2=1280
+CONFIG_UVC_MULTI_FRAME_HEIGHT_2=720
+CONFIG_UVC_MULTI_FRAME_FPS_2=60
+CONFIG_UVC_MULTI_FRAME_WIDTH_3=1920
+CONFIG_UVC_MULTI_FRAME_HEIGHT_3=1080
+CONFIG_UVC_MULTI_FRAME_FPS_3=30
 CONFIG_FORMAT_MJPEG_CAM1=y
 
+# Use the S3's maximum CPU clock for camera DMA servicing and UVC copies.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+CONFIG_FREERTOS_HZ=1000
+
+# Tracking and JPEG decode are throughput workloads.  The generated sdkconfig
+# used ESP-IDF's debug (-Og) profile, which left a large amount of S3 compute
+# performance unused.  Build release firmware with the performance profile.
+# CONFIG_COMPILER_OPTIMIZATION_DEBUG is not set
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE is not set
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE=y
+
+# --- System event loop: role changes and Wi-Fi reconnects log and update
+#     state from sys_evt; ESP-IDF's 2304-byte default overflowed under camera
+#     plus network load on node 2. Keep enough headroom for those callbacks. ---
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+
 # --- FreeRTOS: keep tick at 100 Hz default; use esp_timer for high-res ---
+CONFIG_UVC_TINYUSB_TASK_CORE=0
+CONFIG_UVC_CAM1_TASK_CORE=1

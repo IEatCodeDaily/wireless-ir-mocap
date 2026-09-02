@@ -2,78 +2,59 @@
 
 import { useEffect, useRef, useState } from "react";
 
-// Embedded ArUco DICT_4X4_50 markers (first 10 of the canonical OpenCV set).
-// Each marker is a 4x4 bit grid (1=black). Used for ChArUco rendering.
-// Bit-exact, generated from OpenCV DICT_4X4_1000 first-50 subset.
-const ARUCO_4X4_50: number[][][][] = [
-  [[[1,0,1,1],[0,1,0,1],[0,0,1,1],[0,0,1,0]]],
-  [[[0,0,0,0],[1,1,1,1],[1,0,0,1],[1,0,1,0]]],
-  [[[0,0,1,1],[0,0,1,1],[0,0,1,0],[1,1,0,1]]],
-  [[[1,0,0,1],[1,0,0,1],[0,1,0,0],[0,1,1,0]]],
-  [[[0,1,0,1],[0,1,0,0],[1,0,0,1],[1,1,1,0]]],
-  [[[0,1,1,1],[1,0,0,1],[1,1,0,0],[1,1,0,1]]],
-  [[[1,0,0,1],[1,1,1,0],[0,0,1,0],[1,1,1,0]]],
-  [[[1,1,0,0],[0,1,0,0],[1,1,1,1],[0,0,1,0]]],
-  [[[1,1,1,1],[1,1,1,0],[1,1,0,1],[1,0,1,0]]],
-  [[[1,1,0,0],[1,1,1,1],[0,1,0,1],[0,1,1,0]]],
-];
-
 export default function PatternPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [type, setType] = useState<"checkerboard" | "charuco">("checkerboard");
   const [cols, setCols] = useState(9);
   const [rows, setRows] = useState(7);
   const [squarePx, setSquarePx] = useState(90);
+  const [squareMm, setSquareMm] = useState(30);
   const [fullscreen, setFullscreen] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const requestedCols = Number(params.get("cols"));
+    const requestedRows = Number(params.get("rows"));
+    const requestedSquareMm = Number(params.get("square_mm"));
+    if (Number.isInteger(requestedCols) && requestedCols >= 4 && requestedCols <= 20) {
+      setCols(requestedCols);
+    }
+    if (Number.isInteger(requestedRows) && requestedRows >= 4 && requestedRows <= 16) {
+      setRows(requestedRows);
+    }
+    if (Number.isFinite(requestedSquareMm) && requestedSquareMm >= 1 && requestedSquareMm <= 500) {
+      setSquareMm(requestedSquareMm);
+    }
+  }, []);
 
   function drawPattern() {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d")!;
-    const w = canvas.width;
-    const h = canvas.height;
+    const bounds = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, bounds.width);
+    const h = Math.max(1, bounds.height);
+    const backingWidth = Math.round(w * dpr);
+    const backingHeight = Math.round(h * dpr);
+    if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
+      canvas.width = backingWidth;
+      canvas.height = backingHeight;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, w, h);
 
-    const sq = squarePx;
+    const sq = Math.max(4, Math.min(squarePx, (w - 32) / cols, (h - 32) / rows));
     const boardW = cols * sq;
     const boardH = rows * sq;
     const ox = Math.floor((w - boardW) / 2);
     const oy = Math.floor((h - boardH) / 2);
 
-    if (type === "charuco") {
-      let markerId = 0;
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const x = ox + c * sq;
-          const y = oy + r * sq;
-          if ((r + c) % 2 === 0) {
-            ctx.fillStyle = "#000000";
-            ctx.fillRect(x, y, sq, sq);
-          } else {
-            const grid = ARUCO_4X4_50[markerId % ARUCO_4X4_50.length][0];
-            const mPix = (sq * 0.7) / 4;
-            const mOff = (sq - mPix * 4) / 2;
-            for (let br = 0; br < 4; br++) {
-              for (let bc = 0; bc < 4; bc++) {
-                if (grid[br][bc] === 1) {
-                  ctx.fillStyle = "#000000";
-                  ctx.fillRect(x + mOff + bc * mPix, y + mOff + br * mPix,
-                    Math.ceil(mPix), Math.ceil(mPix));
-                }
-              }
-            }
-            markerId++;
-          }
-        }
-      }
-    } else {
-      ctx.fillStyle = "#000000";
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          if ((r + c) % 2 === 0) {
-            ctx.fillRect(ox + c * sq, oy + r * sq, sq, sq);
-          }
+    ctx.fillStyle = "#000000";
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if ((r + c) % 2 === 0) {
+          ctx.fillRect(ox + c * sq, oy + r * sq, sq, sq);
         }
       }
     }
@@ -91,10 +72,10 @@ export default function PatternPage() {
     resize();
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
-  }, [type, cols, rows, squarePx]); // re-bind on state change so closure is fresh
+  }, [cols, rows, squarePx]); // re-bind on state change so closure is fresh
 
   // Redraw when pattern params change.
-  useEffect(() => { drawPattern(); }, [type, cols, rows, squarePx]);
+  useEffect(() => { drawPattern(); }, [cols, rows, squarePx]);
 
   async function goFullscreen() {
     const el = document.getElementById("pattern-host");
@@ -123,7 +104,7 @@ export default function PatternPage() {
     }
     document.addEventListener("fullscreenchange", onFsChange);
     return () => document.removeEventListener("fullscreenchange", onFsChange);
-  }, [type, cols, rows, squarePx]);
+  }, [cols, rows, squarePx]);
 
   return (
     <div className="space-y-4">
@@ -131,7 +112,7 @@ export default function PatternPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Calibration Pattern</h1>
           <p className="text-sm text-muted-foreground">
-            Display this fullscreen on the monitor facing the camera.
+            Display this fullscreen on the monitor facing the camera, then verify one square with a ruler.
           </p>
         </div>
         <button
@@ -145,17 +126,6 @@ export default function PatternPage() {
       {/* Controls — hidden in fullscreen */}
       {!fullscreen && (
         <div className="flex flex-wrap items-end gap-4 rounded-lg border border-border p-4">
-          <div>
-            <label className="mb-1 block text-xs text-muted-foreground">Pattern</label>
-            <select
-              value={type}
-              onChange={(e) => setType(e.target.value as any)}
-              className="h-9 rounded-md border border-border bg-transparent px-3 text-sm"
-            >
-              <option value="checkerboard">Checkerboard</option>
-              <option value="charuco">ChArUco</option>
-            </select>
-          </div>
           <div>
             <label className="mb-1 block text-xs text-muted-foreground">Columns: {cols}</label>
             <input type="range" min={4} max={20} value={cols}
@@ -171,11 +141,20 @@ export default function PatternPage() {
             <input type="range" min={40} max={200} value={squarePx}
               onChange={(e) => setSquarePx(+e.target.value)} className="w-28" />
           </div>
+          <div>
+            <label className="mb-1 block text-xs text-muted-foreground">Measured square edge</label>
+            <div className="font-mono text-sm text-foreground">{squareMm} mm</div>
+          </div>
           <div className="text-xs text-muted-foreground">
             Inner corners: <span className="font-mono text-foreground">{cols - 1} × {rows - 1}</span>
           </div>
+          <div className="text-xs text-muted-foreground">
+            Board area: <span className="font-mono text-foreground">{(cols * squareMm).toFixed(1)} × {(rows * squareMm).toFixed(1)} mm</span>
+          </div>
         </div>
       )}
+
+      {!fullscreen && <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">The pixel slider changes display size only. Measure a displayed square with a ruler and adjust until it is exactly {squareMm} mm.</p>}
 
       {/* Pattern canvas — fills the page or goes fullscreen */}
       <div id="pattern-host" className="overflow-hidden rounded-lg border border-border bg-white">

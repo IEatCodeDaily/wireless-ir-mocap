@@ -22,6 +22,7 @@
 #include "usb_cdc_console.h"
 
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -32,14 +33,20 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "tusb.h"
+#include "task_cores.h"
 
 static const char *TAG = "cdc_console";
 
-#define LINE_BUF_LEN   256
+#define LINE_BUF_LEN   768
 #define VFS_PREFIX     "/cdc"
 
 static TaskHandle_t  s_task    = NULL;
 static volatile bool s_running = false;
+/* A UVC reconfiguration can be requested by the CDC task itself. In that
+ * case stop() cannot wait for its caller to exit before a replacement task is
+ * created. The generation token makes the caller retire as soon as its
+ * command returns, instead of leaving two tasks to split bytes from one FIFO. */
+static volatile uint32_t s_generation = 0;
 static bool          s_vfs_ok  = false;
 
 /* ---- minimal VFS whose write() feeds the CDC TX FIFO ---- */
@@ -112,7 +119,9 @@ static void run_line_to_cdc(char *line)
     esp_err_t err = esp_console_run(line, &ret);
     if (err == ESP_ERR_NOT_FOUND) {
         printf("Unrecognized command. Type 'help'.\n");
-    } else if (err != ESP_OK && err != ESP_ERR_INVALID_ARG) {
+    } else if (err == ESP_ERR_INVALID_ARG) {
+        printf("Console error: invalid arguments or command line too long\n");
+    } else if (err != ESP_OK) {
         printf("Console error: %s\n", esp_err_to_name(err));
     }
     fflush(stdout);
@@ -124,6 +133,7 @@ static void run_line_to_cdc(char *line)
 
 static void cdc_task(void *arg)
 {
+    const uint32_t generation = (uint32_t)(uintptr_t)arg;
     static const char prompt[] = "ftmcs> ";
     char line[LINE_BUF_LEN];
     int len = 0;
@@ -131,7 +141,7 @@ static void cdc_task(void *arg)
     ESP_LOGI(TAG, "task up; open the CDC COM port to type commands");
     cdc_write_all(prompt, sizeof(prompt) - 1);
 
-    while (s_running) {
+    while (s_running && generation == s_generation) {
         if (!tud_cdc_connected()) {
             vTaskDelay(pdMS_TO_TICKS(100));
             len = 0;
@@ -157,7 +167,9 @@ static void cdc_task(void *arg)
             cdc_write_all((const char *)&c, 1);   /* echo */
         }
     }
-    s_task = NULL;
+    /* Do not clear the handle of a replacement created while this task was
+     * unwinding a self-issued `mode uvc` command. */
+    if (s_task == xTaskGetCurrentTaskHandle()) s_task = NULL;
     vTaskDelete(NULL);
 }
 
@@ -174,8 +186,12 @@ bool usb_cdc_console_start(void)
         s_vfs_ok = true;
     }
 
+    uint32_t generation = ++s_generation;
     s_running = true;
-    BaseType_t ok = xTaskCreate(cdc_task, "cdc_console", 4096, NULL, 4, &s_task);
+    BaseType_t ok = xTaskCreatePinnedToCore(cdc_task, "cdc_console", 4096,
+                                            (void *)(uintptr_t)generation,
+                                            4, &s_task,
+                                            FTMCS_CONTROL_CORE);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "task create failed");
         s_running = false;
@@ -188,7 +204,14 @@ bool usb_cdc_console_start(void)
 void usb_cdc_console_stop(void)
 {
     s_running = false;
-    /* task self-deletes on its next loop check */
+    ++s_generation;
+    /* The CDC API is owned by the UVC TinyUSB lifecycle. Wait until the task
+     * has stopped touching TinyUSB before uvc_device_deinit() releases it. */
+    if (xTaskGetCurrentTaskHandle() != s_task) {
+        for (int i = 0; i < 20 && s_task; i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
 }
 
 bool usb_cdc_console_running(void) { return s_running; }

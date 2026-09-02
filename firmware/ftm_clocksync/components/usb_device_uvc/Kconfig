@@ -52,7 +52,10 @@ menu "USB Device UVC"
 
         choice UVC_CAM1_XFER_MODE
             bool "UVC cam1 transfer mode"
-            default UVC_MODE_ISOC_CAM1
+            # Full-speed isochronous scheduling stalls the OV5640 camera DMA
+            # producer on the tested ESP32-S3 boards. Bulk is the qualified
+            # transport and also shares bandwidth across multiple nodes.
+            default UVC_MODE_BULK_CAM1
             config UVC_MODE_ISOC_CAM1
                 bool "Isochronous"
             config UVC_MODE_BULK_CAM1

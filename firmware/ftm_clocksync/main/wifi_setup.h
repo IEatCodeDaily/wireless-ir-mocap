@@ -1,9 +1,8 @@
 /*
  * wifi_setup.h -- Wi-Fi bring-up for the unified node image.
  *
- * Every node joins the PC's AP as a STA. The FTM master (node_id 0) additionally
- * brings up a SoftAP (APSTA mode) on the same channel so it can be the FTM
- * responder; its SoftAP BSSID is advertised over ESP-NOW (mesh_link).
+ * Every node joins the PC's AP as a STA. lan_coord elects the lowest live node
+ * id over ordinary UDP, then promotes it to APSTA/FTM-responder at runtime.
  *
  * Role is runtime (from node_config NVS), not compile-time.
  */
@@ -17,8 +16,11 @@
 extern "C" {
 #endif
 
-/* True if this node is the FTM master (node_id == 0). Convenience for callers. */
+/* True if this node is the currently elected FTM master. */
 bool wifi_is_master(void);
+
+/* Promote/demote this node without rebooting. Called by LAN leader election. */
+bool wifi_set_master(bool master);
 
 /* Initialise NVS, netif, default event loop, and bring Wi-Fi up in the runtime
  * role (APSTA+responder for master, STA for initiators). Blocks until the node

@@ -77,6 +77,21 @@ void clock_model_init(int window)
              s_cap, LOS_MAD_K, MIN_FIT_INLIERS);
 }
 
+void clock_model_reset(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_len = 0;
+    s_head = 0;
+    memset(&s_model, 0, sizeof(s_model));
+    s_ref_local = 0;
+    s_ref_remote = 0;
+    s_ref_set = false;
+    s_warned_invalid = false;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "reset for new elected time reference");
+}
+
 /* ---- core fit, called with s_lock held ---- */
 static void refit_locked(void)
 {
@@ -108,6 +123,11 @@ static void refit_locked(void)
 
     /* median RTT via sorting a copy */
     double *rtts_sorted = malloc(sizeof(double) * n);
+    if (!rtts_sorted) {
+        ESP_LOGE(TAG, "alloc failure for RTT sort (n=%d)", n);
+        free(rtts); free(lx); free(ly);
+        return;
+    }
     memcpy(rtts_sorted, rtts, sizeof(double) * n);
     qsort(rtts_sorted, n, sizeof(double), cmp_double);
     double med_rtt = percentile_sorted(rtts_sorted, n, 0.5);

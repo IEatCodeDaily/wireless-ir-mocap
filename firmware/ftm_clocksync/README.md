@@ -230,7 +230,7 @@ Sensible defaults are baked into `sdkconfig.defaults` and the role files.
 ## Out of scope (deliberate)
 
 Camera capture, on-device centroid detection (exists in Python under
-`indoor-infrared-mocap-main`), ESP-NOW transport, the timestamp-aware
+`indoor-infrared-mocap-main`), open Wi-Fi UDP coordination, the timestamp-aware
 sliding-window bundle-adjustment estimator, and IR optics. This is the
 standalone clock-sync milestone.
 

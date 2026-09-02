@@ -2,8 +2,8 @@
 REM ============================================================================
 REM  build_flash.bat -- build and flash the UNIFIED ftm_clocksync image.
 REM
-REM  One firmware for every board. Role (FTM master vs initiator) is runtime,
-REM  set by node_id in NVS via the serial console. So this just builds one image
+REM  One firmware for every board. Role is elected dynamically: the lowest
+REM  live node_id becomes the hub. This builds one image
 REM  and flashes it to one or more ports.
 REM
 REM  Usage (from an ESP-IDF CMD window, or it sources ftmcs_env.bat itself):
@@ -14,7 +14,7 @@ REM     build_flash.bat flash            build + flash to the default ports
 REM
 REM  Defaults: COM6 COM7 (override by passing ports after 'flash').
 REM  After flashing, assign each board a node_id over its serial console:
-REM     ftmcs> node_id 0     (on the board that will be the FTM master)
+REM     ftmcs> node_id 0     (or any unique id; lowest live id is elected hub)
 REM     ftmcs> restart
 REM     ftmcs> node_id 1     (on each initiator)
 REM     ftmcs> restart
@@ -34,11 +34,31 @@ if "%IDF_PATH%"=="" (
 
 set "ACTION=%~1"
 if "%ACTION%"=="" set "ACTION=build"
+set "BUILD_DIR=build-perf"
 
 cd /d "%~dp0\.."
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0apply_managed_patches.ps1"
+if errorlevel 1 (
+    echo [build_flash] MANAGED COMPONENT PATCH FAILED
+    exit /b 1
+)
 
 echo ===== build (unified image) =====
-idf.py -B build -DSDKCONFIG="build/sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults" -DIDF_TARGET=esp32s3 build
+REM Use the canonical project sdkconfig. Pointing SDKCONFIG inside build\ made
+REM IDF preserve a stale generated copy. The checked-in root configuration is
+REM the canonical source for the qualified 20 MHz camera XCLK, bulk UVC mode,
+REM and the per-resolution descriptor limits.
+REM Windows intermittently terminates parallel Xtensa compiler children without
+REM diagnostics (the same symptom as the reported missing-DLL errors). Configure
+REM through IDF, then invoke Ninja with one job for deterministic compilation.
+if not exist "%BUILD_DIR%\build.ninja" (
+    idf.py -B "%BUILD_DIR%" -DSDKCONFIG="sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults" -DIDF_TARGET=esp32s3 reconfigure
+    if errorlevel 1 (
+        echo [build_flash] CONFIGURE FAILED
+        exit /b 1
+    )
+)
+ninja -C "%BUILD_DIR%" -j 1 all
 if errorlevel 1 (
     echo [build_flash] BUILD FAILED
     exit /b 1
@@ -63,7 +83,7 @@ if "%PORTS%"=="" set "PORTS=COM6 COM7"
 
 for %%P in (%PORTS%) do (
     echo ===== flash to %%P =====
-    idf.py -B build -p %%P flash
+    idf.py -B "%BUILD_DIR%" -p %%P flash
     if errorlevel 1 (
         echo [build_flash] FLASH FAILED on %%P
     ) else (
@@ -78,8 +98,8 @@ if errorlevel 1 (
 ) else (
     echo.
     echo [build_flash] done.
-    echo  Build dir: build\
+    echo  Build dir: %BUILD_DIR%\
     echo  To flash:      tools\build_flash.bat flash COM6 COM7
-    echo  Assign roles:  ftmcs^> node_id 0  ^(master^)  then  ftmcs^> restart
+    echo  Assign IDs:    ftmcs^> node_id N  ^(unique per board^) then ftmcs^> restart
 )
 endlocal

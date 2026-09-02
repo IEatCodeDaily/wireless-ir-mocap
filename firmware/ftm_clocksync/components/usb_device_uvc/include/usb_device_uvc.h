@@ -19,6 +19,7 @@ extern "C" {
  */
 typedef enum {
     UVC_FORMAT_JPEG,            /*!< JPEG format */
+    UVC_FORMAT_GRAY,            /*!< uncompressed 8-bit luminance (Windows L8) */
     UVC_FORMAT_H264,            /*!< H264 format */
 } uvc_format_t;
 
@@ -32,6 +33,9 @@ typedef struct {
     size_t height;              /*!< Height of the image frame in pixels */
     uvc_format_t format;        /*!< Format of the frame data */
     struct timeval timestamp;   /*!< Timestamp since boot of the frame */
+    uint32_t sequence;          /*!< Producer sequence, zero when unavailable */
+    uint64_t cadence_tick_us;   /*!< Authoritative hub cadence tick, zero when unsynchronized */
+    uint64_t capture_us;        /*!< Actual trigger time in the hub clock domain */
 } uvc_fb_t;
 
 /**
@@ -58,6 +62,7 @@ typedef void (*uvc_input_stop_cb_t)(void *cb_ctx);
  * @brief Configuration for the UVC device
  */
 typedef struct {
+    uvc_format_t format;                   /*!< USB wire format to enumerate */
     uint8_t *uvc_buffer;                   /*!< UVC transfer buffer */
     uint32_t uvc_buffer_size;              /*!< UVC transfer buffer size, should bigger than one frame size */
     uvc_input_start_cb_t start_cb;         /*!< callback function of host open the UVC device with the specific format and resolution */
@@ -66,6 +71,23 @@ typedef struct {
     uvc_input_stop_cb_t stop_cb;           /*!< callback function of host close the UVC device */
     void *cb_ctx;                          /*!< callback context, for user specific usage */
 } uvc_device_config_t;
+
+/* Lightweight runtime counters for diagnosing host negotiation separately
+ * from sensor capture and USB transfer throughput. */
+typedef struct {
+    uint32_t commits;
+    uint32_t stream_starts;
+    uint32_t capture_attempts;
+    uint32_t captured_frames;
+    uint32_t transfer_starts;
+    uint32_t transfer_completions;
+    uint32_t transfer_rejects;
+    uint32_t source_rejects;
+    uint32_t packet_errors;
+    uint32_t last_frame_bytes;
+    uint32_t last_interval_100ns;
+    uint8_t last_frame_index;
+} uvc_device_stats_t;
 
 /**
  * @brief Configure the UVC device by uvc device number
@@ -86,6 +108,12 @@ esp_err_t uvc_device_config(int index, uvc_device_config_t *config);
  *         ESP_FAIL if the UVC device could not be initialized
  */
 esp_err_t uvc_device_init(void);
+
+/* Wire format selected before enumeration; used by the descriptor callback. */
+uvc_format_t uvc_device_get_format(int index);
+
+/* Copy the current runtime counters. Safe to call while streaming. */
+void uvc_device_get_stats(uvc_device_stats_t *stats);
 
 /**
  * @brief Deinitialize the UVC device

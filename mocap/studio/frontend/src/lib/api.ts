@@ -1,0 +1,497 @@
+// Typed HTTP client for the standalone Rust Studio server. In development,
+// Vite proxies /api and /ws; production can use the same-origin paths.
+
+async function responseText(response: Response): Promise<string> {
+  const text = await response.text();
+  if (!response.ok) throw new Error(text || `request failed (${response.status})`);
+  return text;
+}
+
+async function getJson<T>(path: string): Promise<T> {
+  const response = await fetch(path, { cache: "no-store" });
+  if (!response.ok) throw new Error(await response.text() || `request failed (${response.status})`);
+  return response.json() as Promise<T>;
+}
+
+async function postText(path: string, body?: unknown): Promise<string> {
+  return responseText(await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }));
+}
+
+async function postJson<T>(path: string, body?: unknown): Promise<T> {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await response.text() || `request failed (${response.status})`);
+  return response.json() as Promise<T>;
+}
+
+const nodePath = (port: string) => `/api/nodes/${encodeURIComponent(port)}`;
+
+export interface NodeState {
+  port: string; // COMxx (USB-CDC) or net@<ip>
+  usb_serial: string;
+  vid: number;
+  pid: number;
+  description: string;
+  role: string; // MASTER | INITIATOR
+  node_id: number | null;
+  leader_id: number | null;
+  firmware_protocol: number | null;
+  is_ftmcs: boolean;
+  online: boolean;
+  ip_address: string | null;
+  connection: string; // "usb" | "wifi" | "both"
+  camera_running: boolean;
+  sync_valid: boolean;
+  drift_ppm: number | null;
+  resid_ns_std: number | null;
+  resid_ns_max: number | null;
+  r2: number | null;
+  rtt_med_ns: number | null;
+  last_status_at: number | null;
+  last_error: string | null;
+}
+
+export interface IntrinsicEntry {
+  camera_id: number;
+  intrinsic_matrix: number[][];
+  distortion_coef: number[];
+  rotation: number;
+}
+
+export interface CalibrationResult {
+  camera_id: number;
+  rms: number;
+  K: number[][];
+  dist: number[];
+  n_images: number;
+  image_size: [number, number];
+  per_image_errors: number[];
+  pushed_to_node: boolean;
+  saved_to_config: boolean;
+}
+
+export interface IntrinsicCalibrationSolution {
+  rms: number;
+  k: number[][];
+  dist: number[];
+  image_size: [number, number];
+  n_images: number;
+  per_image_errors: number[];
+  accepted_indices: number[];
+  rejected_indices: number[];
+  quality: {
+    recorded: number;
+    detected: number;
+    diverse: number;
+    coverage_bins: number;
+    scale_ratio: number;
+    angle_span_deg: number;
+    outliers_rejected: number;
+  };
+  fov_x_deg: number;
+  fov_y_deg: number;
+  pushed_to_node: boolean;
+  verified_on_node: boolean;
+}
+
+export interface CameraFrame {
+  format: "jpeg" | "gray";
+  transport: "usb" | "tcp" | "udp";
+  width: number;
+  height: number;
+  tickUs: number;
+  captureUs: number;
+  data: Uint8Array;
+  streamGeneration: number;
+  sourceSequence: number;
+  sourceReplaced: number;
+  sourceArrivalUs: number;
+}
+
+export interface TrackingStatus {
+  running: boolean;
+  phase: "stopped" | "starting" | "running" | "stopping" | "degraded";
+  generation: number;
+  active_node_ids: number[];
+  last_error: string | null;
+  recording: {
+    active: boolean;
+    path: string | null;
+    enqueued: number;
+    written: number;
+    dropped: number;
+    write_errors: number;
+  };
+}
+
+export type CameraTransport = "auto" | "usb" | "wifi" | "udp";
+
+async function getCameraFrame(
+  port: string,
+  session: number,
+  signal?: AbortSignal,
+): Promise<CameraFrame> {
+  const query = new URLSearchParams({ session: String(session) });
+  const response = await fetch(`${nodePath(port)}/frame?${query}`, {
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await response.text() || `camera request failed (${response.status})`);
+  }
+  const metadata = (name: string) => {
+    const value = response.headers.get(name);
+    if (value === null || !/^\d+$/.test(value)) {
+      throw new Error(`camera response is missing ${name}`);
+    }
+    const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed)) throw new Error(`invalid ${name}`);
+    return parsed;
+  };
+  const streamGeneration = metadata("x-ftmcs-stream-generation");
+  if (streamGeneration !== session) throw new Error("stale camera stream generation");
+  const buf = new Uint8Array(
+    await response.arrayBuffer(),
+  );
+  if (buf.length < 26) throw new Error("empty camera frame");
+  const marker = buf[0];
+  if (![0x54, 0x47, 0x74, 0x67, 0x55].includes(marker)) {
+    throw new Error(`unknown camera frame marker 0x${marker.toString(16)}`);
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const width = view.getUint32(1, true);
+  const height = view.getUint32(5, true);
+  const tickUs = Number(view.getBigUint64(9, true));
+  const captureUs = Number(view.getBigUint64(17, true));
+  if (!width || !height) throw new Error("invalid camera frame dimensions");
+  const data = buf.subarray(25);
+  const isGray = marker === 0x47 || marker === 0x67;
+  const frameTransport = marker === 0x55
+    ? "udp"
+    : marker === 0x74 || marker === 0x67
+      ? "usb"
+      : "tcp";
+  if (isGray && data.length !== width * height) {
+    throw new Error(
+      `gray frame length ${data.length} does not match ${width}x${height}`,
+    );
+  }
+  return {
+    format: isGray ? "gray" : "jpeg",
+    transport: frameTransport,
+    width,
+    height,
+    tickUs,
+    captureUs,
+    data,
+    streamGeneration,
+    sourceSequence: metadata("x-ftmcs-source-sequence"),
+    sourceReplaced: metadata("x-ftmcs-source-replaced"),
+    sourceArrivalUs: metadata("x-ftmcs-source-arrival-us"),
+  };
+}
+
+export const api = {
+  getNodes: () => getJson<NodeState[]>("/api/nodes"),
+  refreshNodes: async () => {
+    const response = await fetch("/api/nodes/refresh", { method: "POST" });
+    if (!response.ok) throw new Error(await response.text());
+    return response.json() as Promise<NodeState[]>;
+  },
+  assignId: (port: string, nodeId: number) =>
+    postText(`${nodePath(port)}/id`, { id: nodeId }),
+  restartNode: (port: string) => postText(`${nodePath(port)}/restart`),
+  rawCommand: (port: string, cmd: string) =>
+    postText(`${nodePath(port)}/command`, { cmd }),
+  camDetect: (port: string) =>
+    postText(`${nodePath(port)}/command`, { cmd: "cam detect" }),
+  camOn: (port: string, res = "vga") =>
+    postText(`${nodePath(port)}/command`, { cmd: `cam on ${res} gray` }),
+  camOff: (port: string) => postText(`${nodePath(port)}/camera/off`),
+  identify: (port: string) => postText(`${nodePath(port)}/identify`),
+  otaFirmware: async (ip: string, firmware: File, token: string, expectedNodeId?: number | null) => {
+    if (!firmware.name.toLowerCase().endsWith(".bin")) {
+      throw new Error("select an ESP-IDF application .bin file");
+    }
+    let previousPartition: string | undefined;
+    try {
+      const before = await fetch(`http://${ip}:8082/health`, { cache: "no-store" });
+      if (before.ok) {
+        const health = (await before.json()) as { partition?: string };
+        previousPartition = health.partition;
+      }
+    } catch {
+      // A legacy OTA-capable node may not expose the complete health shape.
+    }
+    let response: Response;
+    try {
+      response = await fetch(`/api/firmware/ota?ip=${encodeURIComponent(ip)}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-OTA-Token": token,
+        },
+        body: firmware,
+      });
+    } catch {
+      throw new Error(
+        "could not reach the Studio OTA proxy or the node's Wi-Fi OTA service",
+      );
+    }
+    const responseText = await response.text();
+    if (!response.ok) {
+      throw new Error(responseText || `OTA upload failed (${response.status})`);
+    }
+    let message = responseText;
+    let expectedBuildId: string | undefined;
+    let targetPartition: string | undefined;
+    try {
+      const accepted = JSON.parse(responseText) as {
+        message?: string;
+        build_id?: string;
+        partition?: string;
+      };
+      message = accepted.message ?? responseText;
+      expectedBuildId = accepted.build_id;
+      targetPartition = accepted.partition;
+    } catch {
+      // Compatibility for the first update from firmware predating build IDs.
+    }
+    // An accepted upload is not yet a successful update. Wait through the
+    // reboot and require the new firmware health endpoint to come back with
+    // the same node identity. The firmware itself confirms the rollback slot
+    // only after remaining stable for 15 seconds.
+    const deadline = Date.now() + 45_000;
+    let lastError = "node has not returned";
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      try {
+        const healthResponse = await fetch(`http://${ip}:8082/health`, {
+          method: "GET",
+          cache: "no-store",
+        });
+        if (!healthResponse.ok) {
+          lastError = `health check returned ${healthResponse.status}`;
+          continue;
+        }
+        const health = (await healthResponse.json()) as {
+          ok?: boolean;
+          node_id?: number;
+          fw_proto?: number;
+          partition?: string;
+          build_id?: string;
+        };
+        if (!health.ok || health.fw_proto !== 1) {
+          lastError = "invalid firmware health response";
+          continue;
+        }
+        if (expectedNodeId != null && health.node_id !== expectedNodeId) {
+          throw new Error(
+            `OTA verification reached node ${health.node_id}, expected node ${expectedNodeId}`,
+          );
+        }
+        if (expectedBuildId && health.build_id !== expectedBuildId) {
+          lastError = `node returned build ${health.build_id ?? "unknown"}, expected ${expectedBuildId}`;
+          continue;
+        }
+        if (targetPartition && health.partition !== targetPartition) {
+          lastError = `node booted ${health.partition ?? "unknown"}, expected ${targetPartition}`;
+          continue;
+        }
+        if (!targetPartition && previousPartition && health.partition === previousPartition) {
+          lastError = `node returned on the previous partition ${previousPartition}`;
+          continue;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 16_000));
+        const confirmedResponse = await fetch(`http://${ip}:8082/health`, {
+          method: "GET",
+          cache: "no-store",
+        });
+        if (!confirmedResponse.ok) {
+          throw new Error(`post-confirmation health check returned ${confirmedResponse.status}`);
+        }
+        const confirmed = (await confirmedResponse.json()) as {
+          ok?: boolean;
+          node_id?: number;
+          partition?: string;
+          build_id?: string;
+        };
+        if (!confirmed.ok || confirmed.node_id !== health.node_id) {
+          throw new Error("node failed the rollback-confirmation health check");
+        }
+        if (expectedBuildId && confirmed.build_id !== expectedBuildId) {
+          throw new Error(`node rolled back to build ${confirmed.build_id ?? "unknown"}`);
+        }
+        if (targetPartition && confirmed.partition !== targetPartition) {
+          throw new Error(`node rolled back to ${confirmed.partition ?? "an unknown partition"}`);
+        }
+        return `${message}\nVerified node ${confirmed.node_id} on ${confirmed.partition ?? "OTA partition"} after rollback confirmation`;
+      } catch (error: unknown) {
+        lastError = error instanceof Error ? error.message : String(error);
+        if (lastError.startsWith("OTA verification reached")) throw error;
+      }
+    }
+    throw new Error(`upload was accepted, but post-reboot verification failed: ${lastError}`);
+  },
+  uartFlashFirmware: async (port: string, firmware: File) => {
+    if (!firmware.name.toLowerCase().endsWith(".bin")) {
+      throw new Error("select an ESP-IDF application .bin file");
+    }
+    return responseText(await fetch(`/api/firmware/uart?port=${encodeURIComponent(port)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: firmware,
+    }));
+  },
+  startTracking: () => postText("/api/tracking/start"),
+  stopTracking: () => postText("/api/tracking/stop"),
+  trackingStatus: () => getJson<TrackingStatus>("/api/tracking/status"),
+  // Tauri returns marker + dimensions + bytes: T=JPEG, G=packed 8-bit Y.
+  frame: (
+    port: string,
+    ip: string,
+    session: number,
+    preferJpeg = false,
+    resolution = "vga",
+    transport: CameraTransport = "auto",
+    synchronized = false,
+    captureFps = 0,
+    signal?: AbortSignal,
+  ) => {
+    void ip;
+    void preferJpeg;
+    void resolution;
+    void transport;
+    void synchronized;
+    void captureFps;
+    return getCameraFrame(port, session, signal);
+  },
+  startCameraSession: async (config: {
+    prefer_jpeg: boolean;
+    resolution: string;
+    transport: CameraTransport;
+    synchronized: boolean;
+    capture_fps: number;
+    jpeg_quality: number;
+    exposure_lines: number;
+    gain: number;
+    white_balance: number;
+    brightness: number;
+    contrast: number;
+    saturation: number;
+    sharpness: number;
+  } = {
+    prefer_jpeg: true,
+    resolution: "vga",
+    transport: "auto",
+    synchronized: false,
+    capture_fps: 0,
+    jpeg_quality: 20,
+    exposure_lines: -1,
+    gain: -1,
+    white_balance: 0,
+    brightness: 0,
+    contrast: 0,
+    saturation: 0,
+    sharpness: 0,
+  }) => {
+    const response = await fetch("/api/camera/configure", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(config),
+    });
+    if (!response.ok) throw new Error(await response.text());
+    return response.json() as Promise<{ session: number }>;
+  },
+  stopCameraPreviews: () => postText("/api/camera/stop"),
+  frameUrl: async (
+    port: string,
+    ip: string,
+    session: number,
+    preferJpeg = true,
+    resolution = "vga",
+    signal?: AbortSignal,
+  ) => {
+    void ip;
+    void preferJpeg;
+    void resolution;
+    const frame = await getCameraFrame(port, session, signal);
+    if (frame.format === "jpeg") {
+      const jpeg = frame.data.slice().buffer as ArrayBuffer;
+      return URL.createObjectURL(new Blob([jpeg], { type: "image/jpeg" }));
+    }
+    // Encode native Y8 as an 8-bit BMP without a JPEG round trip. Calibration
+    // preview must show the exact luminance geometry used by tracking.
+    const stride = (frame.width + 3) & ~3;
+    const pixelOffset = 14 + 40 + 256 * 4;
+    const bytes = new Uint8Array(pixelOffset + stride * frame.height);
+    const view = new DataView(bytes.buffer);
+    bytes[0] = 0x42; bytes[1] = 0x4d;
+    view.setUint32(2, bytes.length, true);
+    view.setUint32(10, pixelOffset, true);
+    view.setUint32(14, 40, true);
+    view.setInt32(18, frame.width, true);
+    view.setInt32(22, frame.height, true);
+    view.setUint16(26, 1, true);
+    view.setUint16(28, 8, true);
+    view.setUint32(34, stride * frame.height, true);
+    for (let value = 0; value < 256; value += 1) {
+      const offset = 54 + value * 4;
+      bytes[offset] = value; bytes[offset + 1] = value; bytes[offset + 2] = value;
+    }
+    for (let row = 0; row < frame.height; row += 1) {
+      const source = row * frame.width;
+      const target = pixelOffset + (frame.height - 1 - row) * stride;
+      bytes.set(frame.data.subarray(source, source + frame.width), target);
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: "image/bmp" }));
+  },
+  // Below: not yet ported to Rust (phases 2/3). Present so the UI imports
+  // resolve; calling them rejects with a clear message.
+  setNodeIp: (port: string, ip: string) => {
+    void port;
+    void ip;
+    return Promise.reject(new Error("setNodeIp: handled by Rust auto-discovery"));
+  },
+  startIntrinsicCalibration: (port: string, opts: {
+    cols: number;
+    rows: number;
+    square_size_mm: number;
+    resolution: string;
+    target_frames: number;
+    hmirror: boolean;
+    vflip: boolean;
+    jpeg_quality: number;
+    exposure_lines: number;
+    gain: number;
+  }) => postJson<{
+    calibration_id: number;
+    preview_session: number;
+    target_frames: number;
+  }>(`${nodePath(port)}/calibration/start`, opts),
+  recordIntrinsicFrame: (port: string, calibrationId: number) => postJson<{
+    calibration_id: number;
+    recorded: number;
+    target_frames: number;
+    duplicate: boolean;
+  }>(`${nodePath(port)}/calibration/${calibrationId}/record`),
+  solveIntrinsicCalibration: (port: string, calibrationId: number) =>
+    postJson<IntrinsicCalibrationSolution>(
+      `${nodePath(port)}/calibration/${calibrationId}/solve`,
+    ),
+  cancelIntrinsicCalibration: (port: string, calibrationId: number) =>
+    postText(`${nodePath(port)}/calibration/${calibrationId}/cancel`),
+  saveIntrinsicCalibration: (port: string, calibrationId: number) =>
+    postJson<IntrinsicCalibrationSolution>(
+      `${nodePath(port)}/calibration/${calibrationId}/save`,
+    ),
+  getIntrinsics: () => Promise.resolve([] as IntrinsicEntry[]),
+  getExtrinsics: () => Promise.resolve([]),
+};

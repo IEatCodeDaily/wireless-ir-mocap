@@ -9,92 +9,348 @@
  */
 #include "sync_capture.h"
 
+#include <string.h>
+
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "camera_capture.h"
 #include "camera_server.h"
+#include "camera_udp.h"
 #include "camera_frex_sync.h"
 #include "clock_model.h"
 #include "node_config.h"
 #include "strobe_gpio.h"
-#include "usb_cdc_console.h"
+#include "task_cores.h"
 #include "wifi_setup.h"
 
 static const char *TAG = "sync_capture";
 
 static TaskHandle_t s_task = NULL;
+static TaskHandle_t s_trigger_task = NULL;
 static volatile bool s_running = false;
-static uint32_t      s_period_ms = 100;
+static uint32_t      s_period_us = 100000;
+static uint32_t      s_cadence_fps = 0; /* non-zero for exact-rate UDP cadence */
 static cam_res_t     s_res = CAM_RES_VGA;
+static bool          s_udp = false;
+static volatile bool s_frame_log = false;
+static volatile bool s_stats_frex;
+static volatile uint32_t s_stats_clock_failures;
+static volatile uint32_t s_stats_clock_generation;
+static volatile uint32_t s_stats_invalid_waits;
+static volatile uint32_t s_stats_trigger_failures;
+static volatile uint32_t s_stats_trigger_slots;
+static volatile uint32_t s_stats_grab_attempts;
+static volatile uint32_t s_stats_grab_failures;
+static volatile uint32_t s_stats_stale_rejects;
+static volatile uint32_t s_stats_recoveries;
+static volatile uint32_t s_stats_recovery_failures;
+static volatile uint32_t s_stats_frames_published;
+static volatile uint32_t s_stats_transport_drops;
+static volatile uint32_t s_stats_transport_sent;
+static volatile int32_t s_stats_last_latency_us;
 
-static inline uint64_t us_to_ps(uint64_t us) { return us * 1000ULL; }
-static inline uint64_t ps_to_us(uint64_t ps) { return ps / 1000ULL; }
+#define TRIGGER_HISTORY_LEN 16
+static int64_t s_trigger_history[TRIGGER_HISTORY_LEN];
+static uint8_t s_trigger_history_head;
+static portMUX_TYPE s_trigger_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void reset_stats(void)
+{
+    s_stats_frex = false;
+    s_stats_clock_failures = 0;
+    s_stats_clock_generation = 0;
+    s_stats_invalid_waits = 0;
+    s_stats_trigger_failures = 0;
+    s_stats_trigger_slots = 0;
+    s_stats_grab_attempts = 0;
+    s_stats_grab_failures = 0;
+    s_stats_stale_rejects = 0;
+    s_stats_recoveries = 0;
+    s_stats_recovery_failures = 0;
+    s_stats_frames_published = 0;
+    s_stats_transport_drops = 0;
+    s_stats_transport_sent = 0;
+    s_stats_last_latency_us = 0;
+    taskENTER_CRITICAL(&s_trigger_lock);
+    memset(s_trigger_history, 0, sizeof(s_trigger_history));
+    s_trigger_history_head = 0;
+    taskEXIT_CRITICAL(&s_trigger_lock);
+}
+
+static inline uint64_t us_to_ps(uint64_t us) { return us * 1000000ULL; }
+static inline uint64_t ps_to_us(uint64_t ps) { return ps / 1000000ULL; }
+
+static bool configure_udp_sensor(cam_res_t res, uint32_t cadence_fps)
+{
+    if (!camera_start(res) || !camera_config_sync_mode()) return false;
+    if (res == CAM_RES_QVGA) {
+        uint32_t sensor_rate = cadence_fps <= 20 ? 60 : cadence_fps;
+        if (!camera_enable_high_rate_stream(sensor_rate)) return false;
+        /* Reapply the persisted/user-selected profile after the high-rate
+         * timing registers. JPEG quality and color/exposure are independent
+         * tuning controls, not hidden throughput knobs. */
+        if (!camera_apply_tuning()) return false;
+    }
+    return true;
+}
+
+/* Every node running a Wi-Fi preview is associated to the same Studio
+ * hotspot. Its STA TSF is therefore a hardware-maintained shared microsecond
+ * clock. FTM still measures relative clock quality, but its raw t1..t4 epoch
+ * is not esp_timer's epoch; feeding esp_timer directly into that model made
+ * different nodes report unrelated "global" ticks after a leader reboot.
+ *
+ * Pair one TSF read with the midpoint of two local timer reads. The pair lets
+ * us sleep on esp_timer while scheduling and timestamping in the common TSF
+ * domain. Sampling every cadence also follows AP/STA clock correction without
+ * accumulating software drift.
+ */
+static bool sample_shared_clock(int64_t *shared_us, int64_t *local_us)
+{
+    int64_t before = esp_timer_get_time();
+    int64_t tsf = esp_wifi_get_tsf_time(WIFI_IF_STA);
+    int64_t after = esp_timer_get_time();
+    if (tsf <= 0) return false;
+    if (shared_us) *shared_us = tsf;
+    if (local_us) *local_us = before + (after - before) / 2;
+    return true;
+}
+
+static void record_trigger(int64_t tick_us)
+{
+    taskENTER_CRITICAL(&s_trigger_lock);
+    s_trigger_history[s_trigger_history_head] = tick_us;
+    s_trigger_history_head = (uint8_t)((s_trigger_history_head + 1) %
+                                       TRIGGER_HISTORY_LEN);
+    taskEXIT_CRITICAL(&s_trigger_lock);
+}
+
+static bool match_trigger(int64_t cap_us, int64_t last_tick_us,
+                          int64_t *tick_us, int32_t *latency_us)
+{
+    int64_t history[TRIGGER_HISTORY_LEN];
+    taskENTER_CRITICAL(&s_trigger_lock);
+    memcpy(history, s_trigger_history, sizeof(history));
+    taskEXIT_CRITICAL(&s_trigger_lock);
+    int64_t best_tick = 0;
+    int64_t best_error = INT64_MAX;
+    int64_t best_latency = 0;
+    for (int i = 0; i < TRIGGER_HISTORY_LEN; ++i) {
+        int64_t candidate = history[i];
+        if (candidate <= last_tick_us) continue;
+        int64_t latency = cap_us - candidate;
+        if (latency < -1000 || latency > 12000) continue;
+        int64_t error = latency - 4000;
+        if (error < 0) error = -error;
+        if (error < best_error) {
+            best_error = error;
+            best_tick = candidate;
+            best_latency = latency;
+        }
+    }
+    if (!best_tick) return false;
+    *tick_us = best_tick;
+    *latency_us = (int32_t)best_latency;
+    return true;
+}
+
+/* High-rate exposure edges cannot share a blocking task with JPEG DMA: a
+ * framebuffer may complete after the next 8.333 ms slot. This higher-priority
+ * task issues every viable absolute TSF-grid trigger independently. */
+static void high_rate_trigger_task(void *arg)
+{
+    (void)arg;
+    const uint64_t period_ps = 1000000000000ULL / s_cadence_fps;
+    uint64_t last_tick_ps = 0;
+    while (s_running) {
+        int64_t shared_us = 0, local_us = 0;
+        if (!sample_shared_clock(&shared_us, &local_us)) {
+            s_stats_clock_failures++;
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        uint64_t tick_ps = ((us_to_ps((uint64_t)shared_us) / period_ps) + 1) *
+                           period_ps;
+        /* shared_us has microsecond resolution while a 120 Hz period has a
+         * repeating 1/3 us fraction. Immediately after a floored boundary,
+         * recomputing from shared_us can select that same rational slot a
+         * second time. Advance monotonically by cadence index. */
+        if (tick_ps <= last_tick_ps) tick_ps = last_tick_ps + period_ps;
+        int64_t tick_us = (int64_t)ps_to_us(tick_ps);
+        int64_t local_tick_us = local_us + tick_us - shared_us;
+        int64_t wait_us = local_tick_us - esp_timer_get_time();
+        if (wait_us <= 0 || wait_us > 100000) {
+            s_stats_invalid_waits++;
+            taskYIELD();
+            continue;
+        }
+        if (wait_us > 2000) {
+            vTaskDelay(pdMS_TO_TICKS((wait_us - 1500) / 1000));
+        }
+        while (local_tick_us - esp_timer_get_time() > 0) { }
+        s_stats_trigger_slots++;
+        if (frex_sync_trigger()) {
+            last_tick_ps = tick_ps;
+            record_trigger(tick_us);
+        }
+        else s_stats_trigger_failures++;
+    }
+    s_trigger_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void high_rate_capture_task(void *arg)
+{
+    (void)arg;
+    uint32_t sequence = 0;
+    int64_t last_tick_us = 0;
+    ESP_LOGI(TAG, "pipelined scheduler: fps=%lu res=QVGA transport=UDP-MJPEG",
+             (unsigned long)s_cadence_fps);
+    while (s_running) {
+        size_t len = 0;
+        int64_t cap_local_us = 0;
+        s_stats_grab_attempts++;
+        const uint8_t *jpeg = camera_grab_jpeg(&len, &cap_local_us);
+        if (!s_running) {
+            if (jpeg) camera_release(jpeg);
+            break;
+        }
+        if (!jpeg || !len) {
+            s_stats_grab_failures++;
+            continue;
+        }
+        int64_t shared_now = 0, local_now = 0;
+        int64_t cap_us = cap_local_us;
+        if (sample_shared_clock(&shared_now, &local_now)) {
+            cap_us = shared_now - (local_now - cap_local_us);
+        }
+        int64_t tick_us = 0;
+        int32_t latency_us = 0;
+        if (!match_trigger(cap_us, last_tick_us, &tick_us, &latency_us)) {
+            s_stats_stale_rejects++;
+            camera_release(jpeg);
+            continue;
+        }
+        last_tick_us = tick_us;
+        s_stats_last_latency_us = latency_us;
+        uint16_t width = 0, height = 0;
+        camera_get_framesize(&width, &height);
+        bool queued = camera_udp_send_jpeg(jpeg, len, ++sequence,
+                                           tick_us, cap_us, width, height);
+        camera_release(jpeg);
+        s_stats_frames_published++;
+        if (!queued) s_stats_transport_drops++;
+        else s_stats_transport_sent++;
+    }
+    s_running = false;
+    for (int i = 0; i < 20 && s_trigger_task; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    frex_sync_disable();
+    s_stats_frex = false;
+    if (camera_udp_running()) camera_udp_stop();
+    camera_stop();
+    s_task = NULL;
+    vTaskDelete(NULL);
+}
 
 static void scheduler_task(void *arg)
 {
-    const uint64_t period_us = (uint64_t)s_period_ms * 1000ULL;
-    const uint64_t period_ps = period_us * 1000ULL;
-    bool is_master = wifi_is_master();
+    const uint64_t period_us = s_period_us;
+    const uint64_t period_ps = s_cadence_fps
+        ? 1000000000000ULL / s_cadence_fps
+        : period_us * 1000000ULL;
     uint32_t frame_seq = 0;
     uint32_t dropped = 0;
+    uint32_t stale = 0;
+    uint32_t consecutive_bad = 0;
+    uint8_t clock_bssid[6] = {0};
+    bool have_clock_bssid = false;
+    int64_t last_shared_us = 0;
 
-    ESP_LOGI(TAG, "scheduler: period=%lums res=%s role=%s (sole grabber)",
-             (unsigned long)s_period_ms,
-             s_res == CAM_RES_SXGA ? "SXGA" : "VGA",
-             is_master ? "MASTER" : "INITIATOR");
+    ESP_LOGI(TAG, "scheduler: period=%luus res=%s transport=%s role=%s (sole grabber)",
+             (unsigned long)s_period_us,
+             s_res == CAM_RES_QVGA ? "QVGA" :
+             s_res == CAM_RES_SXGA ? "SXGA" :
+             s_res == CAM_RES_HD ? "HD" :
+             s_res == CAM_RES_FHD ? "FHD" : "VGA",
+             s_udp ? "UDP-MJPEG" : "TCP-Y8",
+              wifi_is_master() ? "MASTER" : "INITIATOR");
 
     /* Enable OV5640 FREX Mode 2 (I2C software trigger). Each frex_sync_trigger()
      * call starts a fresh exposure deterministically -- no waiting for the
      * sensor's free-running VSYNC. This is what collapses the ~13ms sensor-
      * phase offset to sub-ms. */
-    bool frex_ok = frex_sync_enable(0);   /* 0 = keep current AE exposure */
+    bool frex_ok = frex_sync_active() || frex_sync_enable(0);
+    s_stats_frex = frex_ok;
     if (frex_ok) {
         ESP_LOGI(TAG, "FREX Mode 2 active: I2C-triggered exposure sync");
     } else {
-        ESP_LOGW(TAG, "FREX enable failed; falling back to free-running grab");
+        /* Never label free-running images as synchronized. The start path
+         * pre-arms FREX, but fail closed if the sensor state changed before
+         * this task began. */
+        ESP_LOGE(TAG, "FREX unavailable; refusing synchronized capture");
+        s_running = false;
     }
 
     while (s_running) {
         /* --- compute the next global sync tick --- */
-        uint64_t now_local_us = esp_timer_get_time();
-        uint64_t now_hub_ps;
-        if (is_master) {
-            now_hub_ps = us_to_ps(now_local_us);
-        } else {
-            clock_model_t m = clock_model_get();
-            if (!m.valid) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
-            now_hub_ps = clock_model_to_hub(us_to_ps(now_local_us));
+        int64_t now_shared_us = 0;
+        int64_t sampled_local_us = 0;
+        wifi_ap_record_t ap = {0};
+        if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+            s_stats_clock_failures++;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
         }
-        uint64_t next_hub_ps = ((now_hub_ps / period_ps) + 1ULL) * period_ps;
-        uint64_t next_local_us;
-        if (is_master) {
-            next_local_us = ps_to_us(next_hub_ps);
-        } else {
-            next_local_us = ps_to_us(clock_model_to_node(next_hub_ps));
+        if (!have_clock_bssid || memcmp(clock_bssid, ap.bssid, sizeof(clock_bssid)) != 0) {
+            if (have_clock_bssid) {
+                s_stats_clock_generation++;
+                s_stats_clock_failures++;
+                ESP_LOGW(TAG, "hotspot BSSID changed; resetting synchronized cadence epoch");
+            }
+            memcpy(clock_bssid, ap.bssid, sizeof(clock_bssid));
+            have_clock_bssid = true;
+            last_shared_us = 0;
         }
+        if (!sample_shared_clock(&now_shared_us, &sampled_local_us)) {
+            s_stats_clock_failures++;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (last_shared_us > 0 && now_shared_us <= last_shared_us) {
+            s_stats_clock_generation++;
+            s_stats_clock_failures++;
+            last_shared_us = 0;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        last_shared_us = now_shared_us;
+        uint64_t next_hub_ps =
+            ((us_to_ps((uint64_t)now_shared_us) / period_ps) + 1ULL) * period_ps;
+        uint64_t next_shared_us = ps_to_us(next_hub_ps);
+        int64_t next_local_us = sampled_local_us +
+                                ((int64_t)next_shared_us - now_shared_us);
 
         /* --- precise sleep until next_local_us (the tick instant) --- */
-        int64_t wait_us = (int64_t)(next_local_us - esp_timer_get_time());
+        int64_t wait_us = (int64_t)next_local_us - esp_timer_get_time();
         if (wait_us <= 0 || wait_us > (int64_t)(period_us * 2 + 1000000)) {
-            uint32_t half = s_period_ms / 2; if (!half) half = 1;
-            vTaskDelay(pdMS_TO_TICKS(half));
+            s_stats_invalid_waits++;
+            uint32_t half_ms = (s_period_us / 2000U); if (!half_ms) half_ms = 1;
+            vTaskDelay(pdMS_TO_TICKS(half_ms));
             continue;
         }
         if (wait_us > 2000) vTaskDelay(pdMS_TO_TICKS((wait_us - 1500) / 1000));
-        while ((int64_t)(next_local_us - esp_timer_get_time()) > 0) { /* spin */ }
+        while ((int64_t)next_local_us - esp_timer_get_time() > 0) { /* spin */ }
 
-        /* tick_us = the scheduled instant, in the GLOBAL (hub) time domain so
-         * it's directly comparable across nodes (local clocks differ by boot
-         * offset + drift). For the master, local==global. */
-        int64_t tick_us;
-        if (is_master) {
-            tick_us = (int64_t)next_local_us;
-        } else {
-            tick_us = (int64_t)ps_to_us(next_hub_ps);
-        }
+        /* tick_us is the shared hotspot TSF cadence instant and is directly
+         * comparable across nodes, including across leader re-election. */
+        int64_t tick_us = (int64_t)next_shared_us;
 
         /* --- trigger + grab ---
          * FREX Mode 2 triggers a fresh exposure via I2C, but the sensor also
@@ -103,54 +359,140 @@ static void scheduler_task(void *arg)
          * deterministic ~5ms latency; free-running frames have ~50ms or
          * negative latency (stale). Only emit the FREX frames to keep the
          * serial data clean. */
-        if (frex_ok) {
-            frex_sync_trigger();
+        bool trigger_ok = true;
+        if (frex_ok && !frex_sync_trigger()) {
+            s_stats_trigger_failures++;
+            consecutive_bad++;
+            trigger_ok = false;
         }
-        size_t jlen = 0;
+        /* At the 100/120 Hz QVGA tier the previous JPEG completes about
+         * 3.3 ms before this tick and the triggered one about 4 ms after it.
+         * Let both reach the two-buffer GRAB_LATEST queue before dequeuing;
+         * otherwise the FIFO path rejects the old frame and blocks for a
+         * second sensor period, hard-capping valid synchronized output at
+         * roughly 60 FPS. This delay is relative to the already-fired GPIO/
+         * FREX edge and therefore does not move the exposure timestamp. */
+        if (trigger_ok && s_udp && s_cadence_fps > 90) {
+            esp_rom_delay_us(4500);
+        }
+        size_t frame_len = 0;
+        int gray_stride = 0;
         int64_t cap_us = 0;
-        const uint8_t *jpg = camera_grab_jpeg(&jlen, &cap_us);
-        if (jpg && jlen > 0) {
-            /* Map cap_us to global domain for cross-node comparison. */
-            if (!is_master) {
-                cap_us = (int64_t)ps_to_us(clock_model_to_hub(us_to_ps((uint64_t)cap_us)));
+        const uint8_t *frame = NULL;
+        /* esp-camera can still have the previous free-running framebuffer in
+         * its single-buffer queue when FREX is triggered. Reject that stale
+         * buffer by timestamp, then wait for the current trigger's frame. A
+         * frame is never published merely because it was the first returned
+         * buffer. Two retries cover the one queued stale frame plus the fresh
+         * capture without creating an unbounded cadence overrun. */
+        for (int grab_attempt = 0; trigger_ok && grab_attempt < 3; grab_attempt++) {
+            s_stats_grab_attempts++;
+            frame = s_udp
+                ? camera_grab_jpeg(&frame_len, &cap_us)
+                : camera_grab_gray(&frame_len, &gray_stride, &cap_us);
+            if (!s_running) {
+                if (frame) camera_release(frame);
+                frame = NULL;
+                frame_len = 0;
+                break;
             }
-            /* Map cap_us (local esp_timer) to the global (hub) domain so it's
-             * comparable across nodes. Master: identity. */
-            if (!is_master) {
-                cap_us = (int64_t)ps_to_us(clock_model_to_hub(us_to_ps((uint64_t)cap_us)));
+            if (!frame || frame_len == 0) {
+                s_stats_grab_failures++;
+                consecutive_bad++;
+                break;
             }
+
+            int64_t cap_shared_now = 0;
+            int64_t cap_local_now = 0;
+            if (sample_shared_clock(&cap_shared_now, &cap_local_now)) {
+                cap_us = cap_shared_now - (cap_local_now - cap_us);
+            }
+            int64_t latency_us = cap_us - tick_us;
+            s_stats_last_latency_us = (int32_t)latency_us;
+            if (frex_ok && (latency_us < 0 || latency_us > 20000)) {
+                camera_release(frame);
+                frame = NULL;
+                frame_len = 0;
+                stale++;
+                consecutive_bad++;
+                s_stats_stale_rejects++;
+                continue;
+            }
+            consecutive_bad = 0;
+            break;
+        }
+        /* A subset of OV5640 restarts occasionally comes up one free-running
+         * phase (~39 ms) away from the FREX cadence. Repeatedly accepting or
+         * relabeling those frames would violate the sync contract. After one
+         * full three-buffer rejection window, rebuild the sensor in this sole
+         * owner task and re-arm FREX. This is the same transition that recovers
+         * the phase manually, but is bounded and invisible to the transport. */
+        if (!frame && s_running && frex_ok && consecutive_bad >= 3) {
+            s_stats_recoveries++;
+            ESP_LOGW(TAG, "stale capture phase persisted; rebuilding synchronized sensor");
+            frex_sync_disable();
+            camera_stop();
+            uint32_t cadence_fps = (1000000U + s_period_us / 2U) / s_period_us;
+            bool recovered = s_udp
+                ? configure_udp_sensor(s_res, cadence_fps)
+                : (camera_start_grayscale(s_res) && camera_config_sync_mode());
+            frex_ok = recovered && frex_sync_enable(0);
+            s_stats_frex = frex_ok;
+            if (!frex_ok) {
+                s_stats_recovery_failures++;
+                ESP_LOGE(TAG, "synchronized sensor recovery failed");
+                s_running = false;
+            }
+            consecutive_bad = 0;
+            continue;
+        }
+        if (frame && frame_len > 0 && (s_udp || gray_stride == 1)) {
             frame_seq++;
-            /* Hand the frame to the server's send queue. If the queue is full
-             * (server hasn't drained the previous frame), release this one. */
-            if (!camera_server_queue_frame(jpg, jlen, tick_us, cap_us)) {
-                camera_release(jpg);
-                dropped++;
+            bool queued;
+            if (s_udp) {
+                uint16_t width = 0, height = 0;
+                camera_get_framesize(&width, &height);
+                queued = camera_udp_send_jpeg(frame, frame_len, frame_seq,
+                                              tick_us, cap_us, width, height);
+            } else {
+                /* Copy the synchronized native-Y frame into the latest-frame
+                 * TCP queue before returning the camera framebuffer. */
+                queued = camera_server_queue_frame(frame, frame_len,
+                                                   tick_us, cap_us);
             }
-            /* Per-frame timing CSV: FS,node_id,tick_us,cap_us,latency_us.
-             * Emitted to BOTH UART (always) and the OTG composite CDC (when a
-             * host is connected) -- the CDC path is the USB frame-sync test's
-             * data channel when the node is on the OTG port. Lightweight, no
-             * JPEG needed. */
-            {
+            camera_release(frame);
+            s_stats_frames_published++;
+            if (!queued) {
+                dropped++;
+                s_stats_transport_drops++;
+            } else {
+                s_stats_transport_sent++;
+            }
+            /* Explicit diagnostic mode only; never serialize UART text in the
+             * default synchronized capture hot path. */
+            if (s_frame_log) {
                 char fs[96];
                 int fsn = snprintf(fs, sizeof(fs), "FS,%u,%lld,%lld,%lld\n",
                                    (unsigned)node_config_get_id(),
                                    (long long)tick_us, (long long)cap_us,
                                    (long long)(cap_us - tick_us));
                 if (fsn > 0) {
-                    fputs(fs, stdout);                 /* UART (existing path) */
-                    usb_cdc_console_emit(fs, (size_t)fsn);  /* OTG CDC (new) */
+                    fputs(fs, stdout);
                 }
-            }
-            if ((frame_seq % 30) == 0) {
-                ESP_LOGI(TAG, "frame %lu: tick=%lld cap=%lld latency=%lldus dropped=%lu",
-                         (unsigned long)frame_seq,
-                         (long long)tick_us, (long long)cap_us,
-                         (long long)(cap_us - tick_us),
-                         (unsigned long)dropped);
             }
         }
     }
+    /* The task is the sole camera owner, so it must also release every mode
+     * resource on autonomous failure. Previously a failed recovery exited
+     * with the UDP socket/camera still live while running=false, preventing
+     * mode_ctrl from finding anything to stop. */
+    frex_sync_disable();
+    s_stats_frex = false;
+    if (camera_server_running() && !camera_server_stop()) {
+        ESP_LOGE(TAG, "TCP camera worker did not stop during scheduler cleanup");
+    }
+    if (camera_udp_running()) camera_udp_stop();
+    camera_stop();
     s_running = false;
     s_task = NULL;
     vTaskDelete(NULL);
@@ -159,35 +501,182 @@ static void scheduler_task(void *arg)
 bool sync_capture_start(uint32_t period_ms, cam_res_t res)
 {
     if (s_running) {
-        if (period_ms == s_period_ms && res == s_res) return true;
-        sync_capture_stop();
+        if (!s_udp && period_ms * 1000U == s_period_us && res == s_res) return true;
+        if (!sync_capture_stop()) return false;
     }
-    /* Start the server in SYNC mode (queue-fed, no self-grab) + sync camera
-     * config (fb_count=1, GRAB_WHEN_EMPTY). */
-    if (!camera_server_start_sync(res)) {
-        ESP_LOGE(TAG, "camera_server_start_sync failed");
+    if (camera_server_running() && !camera_server_stop()) return false;
+    /* Synchronized Wi-Fi preview is native Y8. The server only transmits
+     * scheduler-produced frames and never grabs independently. */
+    if (!camera_start_grayscale(res) || !camera_config_sync_mode() ||
+        !camera_server_start_sync(res) || !frex_sync_enable(0)) {
+        ESP_LOGE(TAG, "sync camera configuration failed");
+        frex_sync_disable();
+        if (camera_server_running()) (void)camera_server_stop();
+        camera_stop();
         return false;
     }
     if (period_ms < 10) period_ms = 10;
     if (period_ms > 10000) period_ms = 10000;
-    s_period_ms = period_ms;
+    s_period_us = period_ms * 1000U;
+    s_cadence_fps = 0;
     s_res = res;
+    s_udp = false;
+    reset_stats();
+    s_stats_frex = frex_sync_active();
     s_running = true;
-    BaseType_t ok = xTaskCreate(scheduler_task, "sync_cap", 6144, NULL, 5, &s_task);
+    BaseType_t ok = xTaskCreatePinnedToCore(scheduler_task, "sync_cap", 6144,
+                                            NULL, 5, &s_task,
+                                            FTMCS_CAMERA_CORE);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "failed to create scheduler task");
         s_running = false;
+        frex_sync_disable();
+        if (camera_server_running() && !camera_server_stop()) {
+            ESP_LOGE(TAG, "TCP camera worker survived scheduler start failure");
+            return false;
+        }
+        camera_stop();
         return false;
     }
     return true;
 }
 
-void sync_capture_stop(void)
+bool sync_capture_start_udp(uint32_t fps, cam_res_t res)
 {
-    s_running = false;
-    for (int i = 0; i < 20 && s_task; i++) vTaskDelay(pdMS_TO_TICKS(50));
-    frex_sync_disable();
-    ESP_LOGI(TAG, "scheduler stopped");
+    if (fps == 0) fps = 20;
+    if (fps > 120) fps = 120;
+    uint32_t period_us = (1000000U + fps / 2U) / fps;
+    if (s_running) {
+        if (s_udp && s_period_us == period_us && s_res == res) return true;
+        if (!sync_capture_stop()) return false;
+    }
+    /* JPEG keeps Wi-Fi bandwidth practical: raw QVGA Y8 at 60 Hz is already
+     * 4.6 MB/s per node before 802.11 overhead. UDP removes delivery
+     * backpressure, not the sensor's exposure/encoder work. */
+    if (!configure_udp_sensor(res, fps) || !frex_sync_enable(0)) {
+        ESP_LOGE(TAG, "synchronized UDP camera configuration failed");
+        frex_sync_disable();
+        camera_stop();
+        return false;
+    }
+    /* Keep high-rate capture independent from what one 2.4 GHz link can
+     * display. The sender deterministically selects cadence slots before UDP
+     * fragmentation; tracking/timing and GPIO still run at the requested
+     * source rate. */
+    camera_udp_set_rate_limit(fps, 80);
+    if (!camera_udp_start()) {
+        ESP_LOGE(TAG, "synchronized UDP socket configuration failed");
+        camera_stop();
+        return false;
+    }
+    s_period_us = period_us;
+    s_cadence_fps = fps;
+    s_res = res;
+    s_udp = true;
+    reset_stats();
+    s_stats_frex = frex_sync_active();
+    s_running = true;
+    if (fps > 90 && res == CAM_RES_QVGA) {
+        BaseType_t trigger_ok = xTaskCreatePinnedToCore(
+            high_rate_trigger_task, "sync_trig", 4096, NULL, 6,
+            &s_trigger_task, FTMCS_CAMERA_CORE);
+        BaseType_t capture_ok = trigger_ok == pdPASS
+            ? xTaskCreatePinnedToCore(high_rate_capture_task, "sync_udp", 6144,
+                                      NULL, 5, &s_task, FTMCS_CAMERA_CORE)
+            : pdFAIL;
+        if (trigger_ok != pdPASS || capture_ok != pdPASS) {
+            ESP_LOGE(TAG, "failed to create pipelined synchronized UDP tasks");
+            s_running = false;
+            for (int i = 0; i < 20 && s_trigger_task; ++i) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            frex_sync_disable();
+            camera_udp_stop();
+            camera_stop();
+            return false;
+        }
+        return true;
+    }
+    BaseType_t ok = xTaskCreatePinnedToCore(scheduler_task, "sync_udp", 6144,
+                                            NULL, 5, &s_task,
+                                            FTMCS_CAMERA_CORE);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "failed to create UDP scheduler task");
+        s_running = false;
+        frex_sync_disable();
+        camera_udp_stop();
+        camera_stop();
+        return false;
+    }
+    return true;
 }
 
-bool sync_capture_running(void) { return s_running; }
+bool sync_capture_stop(void)
+{
+    s_running = false;
+    /* esp_camera_fb_get() can wait up to four seconds. The task owns the
+     * framebuffer/driver until it acknowledges exit, so never deinitialize
+     * the camera after the old one-second best-effort wait. The grab loop
+     * checks s_running immediately after each blocking call, making six
+     * seconds a bounded full join rather than a deinit/use-after-free race. */
+    for (int i = 0; i < 120 && s_task; i++) vTaskDelay(pdMS_TO_TICKS(50));
+    for (int i = 0; i < 120 && s_trigger_task; i++) vTaskDelay(pdMS_TO_TICKS(50));
+    if (s_task || s_trigger_task) {
+        ESP_LOGE(TAG, "capture task did not stop within 6 seconds; preserving camera ownership");
+        return false;
+    }
+    frex_sync_disable();
+    if (camera_server_running() && !camera_server_stop()) return false;
+    if (camera_udp_running()) camera_udp_stop();
+    camera_stop();
+    ESP_LOGI(TAG, "scheduler stopped");
+    return true;
+}
+
+bool sync_capture_running(void)
+{
+    return s_running || s_task != NULL || s_trigger_task != NULL;
+}
+
+void sync_capture_set_frame_log(bool enabled) { s_frame_log = enabled; }
+bool sync_capture_frame_log_enabled(void) { return s_frame_log; }
+
+void sync_capture_get_stats(sync_capture_stats_t *out)
+{
+    if (!out) return;
+    *out = (sync_capture_stats_t) {0};
+    out->running = s_running;
+    out->udp = s_udp;
+    out->frex = s_stats_frex;
+    out->period_us = s_period_us;
+    out->clock_failures = s_stats_clock_failures;
+    out->clock_generation = s_stats_clock_generation;
+    out->invalid_waits = s_stats_invalid_waits;
+    out->trigger_failures = s_stats_trigger_failures;
+    out->trigger_slots = s_stats_trigger_slots;
+    out->grab_attempts = s_stats_grab_attempts;
+    out->grab_failures = s_stats_grab_failures;
+    out->stale_rejects = s_stats_stale_rejects;
+    out->recoveries = s_stats_recoveries;
+    out->recovery_failures = s_stats_recovery_failures;
+    out->frames_published = s_stats_frames_published;
+    if (s_udp) {
+        camera_udp_stats_t transport = {0};
+        camera_udp_get_stats(&transport);
+        out->transport_drops = transport.dropped;
+        out->transport_sent = transport.sent;
+        out->transport_replaced = transport.replaced;
+        out->transport_pending = transport.pending;
+        out->transport_inflight = transport.inflight;
+    } else {
+        camera_server_sync_stats_t transport = {0};
+        camera_server_get_sync_stats(&transport);
+        out->transport_drops = s_stats_transport_drops +
+                               transport.failed + transport.discarded;
+        out->transport_sent = transport.sent;
+        out->transport_replaced = transport.replaced;
+        out->transport_pending = transport.pending;
+        out->transport_inflight = transport.inflight;
+    }
+    out->last_latency_us = s_stats_last_latency_us;
+}

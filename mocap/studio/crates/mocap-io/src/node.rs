@@ -5,9 +5,43 @@
 //! exposes the one-shot discover/merge helpers used by `io-probe`.)
 
 use serde::Serialize;
+use std::net::UdpSocket;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::net::NetworkSession;
 use crate::serial::{enumerate_node_ports, SerialSession, StatusResponse};
+
+fn usb_identity_node_id(serial: Option<&str>, product: Option<&str>) -> Option<u8> {
+    [serial, product].into_iter().flatten().find_map(|value| {
+        let value = value.trim();
+        let suffix = value
+            .strip_prefix("FTMCS-")
+            .or_else(|| value.strip_prefix("FTMCS Node "))
+            .or_else(|| value.strip_prefix("FTMCS Camera "))?;
+        suffix.parse::<u8>().ok()
+    })
+}
+
+fn provisional_usb_node(
+    port: &crate::serial::PortInfo,
+    reason: &anyhow::Error,
+) -> Option<NodeState> {
+    let node_id = usb_identity_node_id(port.serial.as_deref(), port.product.as_deref())?;
+    eprintln!(
+        "(USB {} console unavailable: {}; identified as node {} from USB descriptor)",
+        port.name, reason, node_id
+    );
+    Some(NodeState {
+        key: port.name.clone(),
+        role: "UNKNOWN".to_string(),
+        node_id: Some(node_id),
+        ip: None,
+        usb_port: Some(port.name.clone()),
+        connection: Connection::Usb,
+        status: None,
+    })
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub enum Connection {
@@ -43,9 +77,21 @@ pub fn discover_usb() -> Vec<NodeState> {
                     connection: Connection::Usb,
                     status: Some(st),
                 }),
-                Err(e) => eprintln!("(USB {} status failed: {})", p.name, e),
+                Err(e) => {
+                    if let Some(node) = provisional_usb_node(&p, &e) {
+                        nodes.push(node);
+                    } else {
+                        eprintln!("(USB {} status failed: {})", p.name, e);
+                    }
+                }
             },
-            Err(e) => eprintln!("(USB {} open failed: {})", p.name, e),
+            Err(e) => {
+                if let Some(node) = provisional_usb_node(&p, &e) {
+                    nodes.push(node);
+                } else {
+                    eprintln!("(USB {} open failed: {})", p.name, e);
+                }
+            }
         }
     }
     nodes
@@ -53,26 +99,127 @@ pub fn discover_usb() -> Vec<NodeState> {
 
 /// Probe the given IPs over Wi-Fi TCP:8081; run `status` on each that answers.
 pub fn discover_net(hosts: &[String]) -> Vec<NodeState> {
-    let mut nodes = Vec::new();
-    for h in hosts {
-        let trimmed = h.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let ns = NetworkSession::new(trimmed);
-        match ns.status() {
-            Ok(st) => nodes.push(NodeState {
-                key: format!("net@{}", trimmed),
-                role: st.role.clone(),
-                node_id: st.node_id,
-                ip: Some(trimmed.to_string()),
-                usb_port: None,
-                connection: Connection::Wifi,
-                status: Some(st),
-            }),
-            Err(_) => {} // not reachable on this IP
+    hosts
+        .iter()
+        .filter_map(|host| discover_host(host))
+        .collect()
+}
+
+fn discover_host(host: &str) -> Option<NodeState> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let st = NetworkSession::new(host).status().ok()?;
+    Some(NodeState {
+        key: format!("net@{host}"),
+        role: st.role.clone(),
+        node_id: st.node_id,
+        ip: Some(host.to_string()),
+        usb_port: None,
+        connection: Connection::Wifi,
+        status: Some(st),
+    })
+}
+
+const DISCOVERY_PORT: u16 = 7778;
+const DISCOVERY_MAGIC: &str = "FTMCS_DISCOVERY";
+
+fn parse_discovery(payload: &[u8], ip: &str) -> Option<NodeState> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    let fields: Vec<&str> = text.split(',').collect();
+    if fields.len() != 8 || fields[0] != DISCOVERY_MAGIC || fields[1] != "1" {
+        return None;
+    }
+    let node_id = fields[2].parse::<u8>().ok()?;
+    let leader_id = fields[3].parse::<u8>().ok()?;
+    let role = match fields[4] {
+        "MASTER" | "INITIATOR" => fields[4].to_string(),
+        _ => return None,
+    };
+    let firmware_protocol = fields[5].parse::<u16>().ok()?;
+    if fields[6].parse::<u16>().ok()? != 8081 || fields[7].parse::<u16>().ok()? != 8082 {
+        return None;
+    }
+    Some(NodeState {
+        key: format!("net@{ip}"),
+        role: role.clone(),
+        node_id: Some(node_id),
+        ip: Some(ip.to_string()),
+        usb_port: None,
+        connection: Connection::Wifi,
+        status: Some(StatusResponse {
+            role,
+            node_id: Some(node_id),
+            leader_id: Some(leader_id),
+            firmware_protocol: Some(firmware_protocol),
+            model_valid: false,
+            drift_ppm: None,
+            resid_ns_std: None,
+            resid_ns_max: None,
+            r2: None,
+            rtt_med_ns: None,
+        }),
+    })
+}
+
+/// Listen for identity beacons. The UDP source address is authoritative for
+/// the node's current hotspot IP; no /24 probing or active camera mode is
+/// required. Duplicate beacons replace the prior row for that node ID.
+pub fn discover_udp(window: Duration) -> Vec<NodeState> {
+    let Ok(socket) = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) else {
+        return Vec::new();
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+    let deadline = Instant::now() + window;
+    let mut nodes: Vec<NodeState> = Vec::new();
+    let mut buf = [0u8; 256];
+    while Instant::now() < deadline {
+        match socket.recv_from(&mut buf) {
+            Ok((n, peer)) => {
+                if let Some(node) = parse_discovery(&buf[..n], &peer.ip().to_string()) {
+                    if let Some(existing) = nodes.iter_mut().find(|n| n.node_id == node.node_id) {
+                        *existing = node;
+                    } else {
+                        nodes.push(node);
+                    }
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    || error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
         }
     }
+    nodes.sort_by_key(|node| node.node_id.unwrap_or(u8::MAX));
+    nodes
+}
+
+/// Discover a /24 by issuing the real `status` exchange on the first TCP
+/// connection. The old connect-only port scan immediately closed its socket
+/// and then opened a second one for status; on the firmware's single-client
+/// server that could occupy the only client slot until its receive timeout and
+/// make a healthy node appear intermittent.
+pub fn discover_net_subnet(base: &str) -> Vec<NodeState> {
+    let targets: Vec<String> = (1..255u16).map(|i| format!("{base}.{i}")).collect();
+    let found = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        /* Four targets per worker caps the worst-case initial scan near two
+         * seconds with the 500 ms TCP connect timeout, without creating one
+         * OS thread per address. */
+        for chunk in targets.chunks(4) {
+            let found = &found;
+            scope.spawn(move || {
+                for host in chunk {
+                    if let Some(node) = discover_host(host) {
+                        found.lock().unwrap().push(node);
+                    }
+                }
+            });
+        }
+    });
+    let mut nodes = found.into_inner().unwrap();
+    nodes.sort_by_key(|node| node.node_id.unwrap_or(u8::MAX));
     nodes
 }
 
@@ -85,6 +232,7 @@ pub fn merge(mut usb: Vec<NodeState>, net: Vec<NodeState>) -> Vec<NodeState> {
                 u.ip = n.ip.clone();
                 u.connection = Connection::Both;
                 if u.status.is_none() {
+                    u.role = n.role.clone();
                     u.status = n.status;
                 }
                 continue;
@@ -92,5 +240,44 @@ pub fn merge(mut usb: Vec<NodeState>, net: Vec<NodeState>) -> Vec<NodeState> {
         }
         usb.push(n);
     }
+    /* Windows COM enumeration order changes when composite devices reconnect.
+     * Keep every Studio consumer stable by sorting on the persistent node ID,
+     * with the transport key only as a deterministic fallback. */
+    usb.sort_by(|a, b| {
+        a.node_id
+            .unwrap_or(u8::MAX)
+            .cmp(&b.node_id.unwrap_or(u8::MAX))
+            .then_with(|| a.key.cmp(&b.key))
+    });
     usb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_discovery, usb_identity_node_id};
+
+    #[test]
+    fn parses_node_id_from_composite_usb_descriptors() {
+        assert_eq!(usb_identity_node_id(Some("FTMCS-0"), None), Some(0));
+        assert_eq!(usb_identity_node_id(Some("FTMCS-2"), None), Some(2));
+        assert_eq!(usb_identity_node_id(None, Some("FTMCS Camera 1")), Some(1));
+        assert_eq!(usb_identity_node_id(Some("unrelated"), None), None);
+    }
+
+    #[test]
+    fn parses_udp_identity_beacon_and_source_ip() {
+        let node = parse_discovery(
+            b"FTMCS_DISCOVERY,1,2,0,INITIATOR,2,8081,8082",
+            "192.168.137.179",
+        )
+        .unwrap();
+        assert_eq!(node.node_id, Some(2));
+        assert_eq!(node.ip.as_deref(), Some("192.168.137.179"));
+        assert_eq!(node.status.unwrap().leader_id, Some(0));
+    }
+
+    #[test]
+    fn rejects_unrelated_udp_packets() {
+        assert!(parse_discovery(b"M,INITIATOR,2,7,0,0,0,0", "192.168.137.179").is_none());
+    }
 }

@@ -8,9 +8,8 @@
  *     ftmcs> wifi <ssid> <password>
  *     ftmcs> restart
  *
- * The master propagates them to initiators via the ESP-NOW announce, so only
- * the master needs to be told the credentials; initiators pick them up and
- * join automatically.
+ * Provision each node once over USB/UART or through authenticated OTA tooling.
+ * Credentials are deliberately never transmitted in coordination beacons.
  */
 #ifndef WIFI_CONFIG_H
 #define WIFI_CONFIG_H

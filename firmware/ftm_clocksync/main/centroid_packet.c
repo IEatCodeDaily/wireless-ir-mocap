@@ -9,6 +9,7 @@
 #include <errno.h>
 
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
@@ -19,10 +20,15 @@ static int               s_sock = -1;
 static struct sockaddr_in s_dst;
 static uint8_t            s_camera_id = 0;
 static uint32_t           s_seq = 0;
+static uint32_t           s_boot_nonce = 0;
 
 void centroid_packet_init(uint8_t camera_id)
 {
     s_camera_id = camera_id;
+    if (s_boot_nonce == 0) {
+        s_boot_nonce = esp_random();
+        if (s_boot_nonce == 0) s_boot_nonce = 1;
+    }
     s_dst.sin_family = AF_INET;
     s_dst.sin_port = htons(CONFIG_FTMCS_TELEMETRY_UDP_PORT);
     s_dst.sin_addr.s_addr = inet_addr(CONFIG_FTMCS_TELEMETRY_UDP_HOST);
@@ -60,12 +66,14 @@ static inline void put_u64le(uint8_t *p, uint64_t v)
     for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
 
-void centroid_packet_send(const centroid_t *centroids, int count,
+bool centroid_packet_send(const centroid_t *centroids, int count,
+                          uint8_t flags,
                           uint64_t capture_us,
-                          uint16_t frame_ready_us, uint16_t detection_us,
+                          uint16_t frame_ready_us, uint16_t preprocess_us,
+                          uint16_t detection_us,
                           uint16_t clock_rev, uint16_t clock_uncertainty_us)
 {
-    if (s_sock < 0) return;
+    if (s_sock < 0) return false;
     if (count > IRP1_MAX_MARKERS) count = IRP1_MAX_MARKERS;
 
     /* Stack buffer: header + up to 31 markers. */
@@ -75,18 +83,18 @@ void centroid_packet_send(const centroid_t *centroids, int count,
     put_u32le(p, IRP1_MAGIC);                       p += 4;
     *p++ = IRP1_VERSION;
     *p++ = s_camera_id;
-    *p++ = 0;                                       /* flags */
+    *p++ = flags;
     *p++ = (uint8_t)count;
     put_u32le(p, s_seq++);                          p += 4;
     put_u64le(p, capture_us);                       p += 8;
     put_u16le(p, frame_ready_us);                   p += 2;
     put_u16le(p, detection_us);                     p += 2;
-    put_u16le(p, (uint16_t)(esp_timer_get_time() & 0xFFFF)); /* tx-enqueue delta */
+    put_u16le(p, preprocess_us);                     /* JPEG decode + RGB->Y */
     p += 2;
     put_u16le(p, clock_rev);                        p += 2;
     put_u16le(p, clock_uncertainty_us);             p += 2;
-    put_u16le(p, 0);                                /* reserved */
-    p += 2;
+    put_u32le(p, s_boot_nonce);                     /* sender boot identity */
+    p += 4;
 
     for (int i = 0; i < count; i++) {
         put_u16le(p, centroids[i].x_q4);            p += 2;
@@ -97,5 +105,7 @@ void centroid_packet_send(const centroid_t *centroids, int count,
     }
 
     size_t total = (size_t)(p - buf);
-    sendto(s_sock, buf, total, 0, (struct sockaddr *)&s_dst, sizeof(s_dst));
+    int sent = sendto(s_sock, buf, total, 0,
+                      (struct sockaddr *)&s_dst, sizeof(s_dst));
+    return sent == (int)total;
 }

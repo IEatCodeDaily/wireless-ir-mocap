@@ -165,8 +165,7 @@ void wifi_config_register_command(void)
     wifi_args.end     = arg_end(4);
     const esp_console_cmd_t cmd = {
         .command = "wifi",
-        .help = "Show or set the PC-AP Wi-Fi credentials (persisted to NVS, "
-                "propagated to initiators via ESP-NOW).",
+        .help = "Show or set this node's PC-AP Wi-Fi credentials (persisted to NVS).",
         .func = &cmd_wifi,
         .argtable = &wifi_args,
     };

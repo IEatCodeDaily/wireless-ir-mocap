@@ -27,10 +27,15 @@
 #include "tusb.h"
 #include "usb_descriptors.h"
 
+/* Kept local because this descriptor source is also compiled into TinyUSB's
+ * component, whose include path intentionally does not depend on our wrapper. */
+enum { UVC_WIRE_JPEG = 0, UVC_WIRE_GRAY = 1 };
+extern int uvc_device_get_format(int index);
+
 //--------------------------------------------------------------------+
 // Device Descriptors
 //--------------------------------------------------------------------+
-tusb_desc_device_t const desc_device = {
+static tusb_desc_device_t desc_device = {
     .bLength            = sizeof(tusb_desc_device_t),
     .bDescriptorType    = TUSB_DESC_DEVICE,
     .bcdUSB             = 0x0200,
@@ -58,6 +63,13 @@ tusb_desc_device_t const desc_device = {
 // Application return pointer to descriptor
 uint8_t const *tud_descriptor_device_cb(void)
 {
+    /* Windows caches UVC capabilities by VID/PID. Give native L8 its own PID
+     * so switching the Studio toggle always forces descriptor discovery. */
+    /* Each transport/descriptor experiment gets a fresh even revision so
+     * JPEG PIDs remain odd and grayscale PIDs remain even. */
+    const uint16_t descriptor_revision = 30;
+    desc_device.idProduct = CONFIG_TUSB_PID + descriptor_revision +
+        (uvc_device_get_format(0) == UVC_WIRE_GRAY ? 1 : 0);
     return (uint8_t const *) &desc_device;
 }
 
@@ -68,7 +80,7 @@ uint8_t const *tud_descriptor_device_cb(void)
 
 #if CONFIG_UVC_CAM1_MULTI_FRAMESIZE
 #if CONFIG_FORMAT_MJPEG_CAM1
-#define TUD_CAM1_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_MJPEG_BULK_LEN(4))
+#define TUD_CAM1_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_MJPEG_BULK_LEN(4) - 4 * TUD_VIDEO_DESC_CS_VS_FRM_MJPEG_CONT_LEN + UVC_MJPEG_MULTI_FRAMES_DESC_LEN)
 #elif CONFIG_FORMAT_H264_CAM1
 #define TUD_CAM1_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_FRAME_BASED_BULK_LEN(4))
 #endif
@@ -86,7 +98,7 @@ uint8_t const *tud_descriptor_device_cb(void)
 
 #if CONFIG_UVC_CAM1_MULTI_FRAMESIZE
 #if CONFIG_FORMAT_MJPEG_CAM1
-#define TUD_CAM1_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_MJPEG_LEN(4))
+#define TUD_CAM1_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_MJPEG_LEN(4) - 4 * TUD_VIDEO_DESC_CS_VS_FRM_MJPEG_CONT_LEN + UVC_MJPEG_MULTI_FRAMES_DESC_LEN)
 #elif CONFIG_FORMAT_H264_CAM1
 #define TUD_CAM1_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_FRAME_BASED_LEN(4))
 #endif
@@ -107,7 +119,7 @@ uint8_t const *tud_descriptor_device_cb(void)
 
 #if CONFIG_UVC_CAM2_MULTI_FRAMESIZE
 #if CONFIG_FORMAT_MJPEG_CAM2
-#define TUD_CAM2_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_MJPEG_BULK_LEN(4))
+#define TUD_CAM2_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_MJPEG_BULK_LEN(4) - 4 * TUD_VIDEO_DESC_CS_VS_FRM_MJPEG_CONT_LEN + UVC_MJPEG_MULTI_FRAMES_DESC_LEN)
 #elif CONFIG_FORMAT_H264_CAM2
 #define TUD_CAM2_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_FRAME_BASED_BULK_LEN(4))
 #endif
@@ -125,7 +137,7 @@ uint8_t const *tud_descriptor_device_cb(void)
 
 #if CONFIG_UVC_CAM2_MULTI_FRAMESIZE
 #if CONFIG_FORMAT_MJPEG_CAM2
-#define TUD_CAM2_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_MJPEG_LEN(4))
+#define TUD_CAM2_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_MJPEG_LEN(4) - 4 * TUD_VIDEO_DESC_CS_VS_FRM_MJPEG_CONT_LEN + UVC_MJPEG_MULTI_FRAMES_DESC_LEN)
 #elif CONFIG_FORMAT_H264_CAM2
 #define TUD_CAM2_VIDEO_CAPTURE_DESC_LEN    (TUD_VIDEO_CAPTURE_DESC_MULTI_FRAME_BASED_LEN(4))
 #endif
@@ -146,6 +158,11 @@ uint8_t const *tud_descriptor_device_cb(void)
 
 /* + TUD_CDC_DESC_LEN for the composite CDC ACM serial console interface. */
 #define CONFIG_TOTAL_LEN    (TUD_CONFIG_DESC_LEN + TUD_CAM1_VIDEO_CAPTURE_DESC_LEN + TUD_CAM2_VIDEO_CAPTURE_DESC_LEN + TUD_CDC_DESC_LEN)
+#if CFG_TUD_CAM1_VIDEO_STREAMING_BULK
+#define CONFIG_GRAY_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_VIDEO_CAPTURE_DESC_UNCOMPR_BULK_LEN + TUD_CDC_DESC_LEN)
+#else
+#define CONFIG_GRAY_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_VIDEO_CAPTURE_DESC_UNCOMPR_LEN + TUD_CDC_DESC_LEN)
+#endif
 
 uint8_t const desc_fs_configuration[] = {
     // Config number, interface count, string index, total length, attribute, power in mA
@@ -251,6 +268,25 @@ uint8_t const desc_fs_configuration[] = {
     TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 5, EPNUM_CDC_NOTIF_IN, 8, EPNUM_CDC_OUT, EPNUM_CDC_IN, 64),
 };
 
+/* The OV5640 captures native Y8. At the USB boundary firmware adds neutral
+ * chroma and exposes standard YUY2 because FFmpeg/DirectShow cannot consume
+ * Windows' L8 subtype. The descriptor follows the selected transfer mode so
+ * JPEG and grayscale exercise the same Windows UVC transport. */
+uint8_t const desc_fs_configuration_gray[] = {
+    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_GRAY_TOTAL_LEN, 0, 500),
+#if CFG_TUD_CAM1_VIDEO_STREAMING_BULK
+    TUD_VIDEO_CAPTURE_DESCRIPTOR_UNCOMPR_BULK(4, ITF_NUM_VIDEO_CONTROL,
+                                              EPNUM_CAM1_VIDEO_IN, 320, 240, 6,
+                                              CFG_TUD_CAM1_VIDEO_STREAMING_EP_BUFSIZE),
+#else
+    TUD_VIDEO_CAPTURE_DESCRIPTOR_UNCOMPR(4, ITF_NUM_VIDEO_CONTROL,
+                                         EPNUM_CAM1_VIDEO_IN, 320, 240, 6,
+                                         CFG_TUD_CAM1_VIDEO_STREAMING_EP_BUFSIZE),
+#endif
+    TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 5, EPNUM_CDC_NOTIF_IN, 8,
+                       EPNUM_CDC_OUT, EPNUM_CDC_IN, 64),
+};
+
 // Invoked when received GET CONFIGURATION DESCRIPTOR
 // Application return pointer to descriptor
 // Descriptor contents must exist long enough for transfer to complete
@@ -258,7 +294,9 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
 {
     (void) index; // for multiple configurations
 
-    return desc_fs_configuration;
+    return uvc_device_get_format(0) == UVC_WIRE_GRAY
+        ? desc_fs_configuration_gray
+        : desc_fs_configuration;
 }
 
 //--------------------------------------------------------------------+
@@ -282,6 +320,13 @@ char const *string_desc_arr [] = {
 
 static uint16_t _desc_str[32];
 
+/* Applications may override product/serial/interface strings at runtime. */
+__attribute__((weak)) const char *uvc_device_dynamic_string(uint8_t index)
+{
+    (void)index;
+    return NULL;
+}
+
 // Invoked when received GET STRING DESCRIPTOR request
 // Application return pointer to descriptor, whose contents must exist long enough for transfer to complete
 uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
@@ -301,7 +346,8 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
             return NULL;
         }
 
-        const char *str = string_desc_arr[index];
+        const char *str = uvc_device_dynamic_string(index);
+        if (!str) str = string_desc_arr[index];
 
         // Cap at max char
         chr_count = (uint8_t) strlen(str);

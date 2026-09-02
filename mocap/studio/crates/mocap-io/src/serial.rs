@@ -5,12 +5,17 @@
 //! the echoed line + prompt.
 
 use std::io::{Read, Write};
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use serde::Serialize;
 use serialport::{SerialPort, SerialPortType};
+
+#[cfg(windows)]
+use std::collections::HashSet;
 
 /// WCH CH343 USB-UART bridge — the board's "UART" USB-C port.
 pub const VID_CH343: u16 = 0x1A86;
@@ -22,10 +27,18 @@ pub const VID_ESPRESSIF: u16 = 0x303A;
 pub const BAUD: u32 = 115_200;
 const PROMPT: &[u8] = b"ftmcs>";
 
+// Windows opens COM ports exclusively. Discovery and user-triggered commands
+// used to race each other, causing a transient discovery failure to turn a
+// USB+Wi-Fi node into a Wi-Fi-only node. Serial sessions are short-lived, so a
+// single process-wide gate is sufficient and keeps discovery deterministic.
+static SERIAL_IO_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
     pub role: String,
     pub node_id: Option<u8>,
+    pub leader_id: Option<u8>,
+    pub firmware_protocol: Option<u16>,
     pub model_valid: bool,
     pub drift_ppm: Option<f64>,
     pub resid_ns_std: Option<f64>,
@@ -43,19 +56,131 @@ pub struct PortInfo {
     pub product: Option<String>,
 }
 
+#[cfg(windows)]
+fn windows_composite_node_id(port_name: &str) -> Option<u8> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let usb = hklm
+        .open_subkey(r"SYSTEM\CurrentControlSet\Enum\USB")
+        .ok()?;
+
+    /* Locate the active CDC interface by PortName and capture its Windows
+     * ContainerID. The serialport crate reports only `FTMCS` for these
+     * composite interfaces, even though the parent USB device serial is
+     * `FTMCS-<id>`. ContainerID reliably joins the interface to that parent. */
+    let mut wanted_container = None;
+    for hardware in usb
+        .enum_keys()
+        .flatten()
+        .filter(|key| key.starts_with("VID_303A&PID_") && key.ends_with("&MI_02"))
+    {
+        let Ok(hardware_key) = usb.open_subkey(&hardware) else {
+            continue;
+        };
+        for instance in hardware_key.enum_keys().flatten() {
+            let Ok(instance_key) = hardware_key.open_subkey(&instance) else {
+                continue;
+            };
+            let Ok(params) = instance_key.open_subkey("Device Parameters") else {
+                continue;
+            };
+            let Ok(found_port) = params.get_value::<String, _>("PortName") else {
+                continue;
+            };
+            if found_port.eq_ignore_ascii_case(port_name) {
+                wanted_container = instance_key.get_value::<String, _>("ContainerID").ok();
+                break;
+            }
+        }
+        if wanted_container.is_some() {
+            break;
+        }
+    }
+    let wanted_container = wanted_container?;
+
+    for hardware in usb
+        .enum_keys()
+        .flatten()
+        .filter(|key| key.starts_with("VID_303A&PID_") && !key.contains("&MI_"))
+    {
+        let Ok(hardware_key) = usb.open_subkey(&hardware) else {
+            continue;
+        };
+        for instance in hardware_key.enum_keys().flatten() {
+            let Ok(instance_key) = hardware_key.open_subkey(&instance) else {
+                continue;
+            };
+            let Ok(container) = instance_key.get_value::<String, _>("ContainerID") else {
+                continue;
+            };
+            if container.eq_ignore_ascii_case(&wanted_container) {
+                if let Some(suffix) = instance.strip_prefix("FTMCS-") {
+                    if let Ok(id) = suffix.parse::<u8>() {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_active_port_names() -> Option<HashSet<String>> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    /* SetupAPI/serialport can retain composite CDC interfaces after their USB
+     * device has gone away. Windows only publishes ports that are currently
+     * started in SERIALCOMM, so use it as the final presence check. */
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let serialcomm = hklm.open_subkey(r"HARDWARE\DEVICEMAP\SERIALCOMM").ok()?;
+    let mut active = HashSet::new();
+    for (name, _) in serialcomm.enum_values().flatten() {
+        if let Ok(port) = serialcomm.get_value::<String, _>(&name) {
+            active.insert(port.to_ascii_uppercase());
+        }
+    }
+    Some(active)
+}
+
+#[cfg(not(windows))]
+fn windows_active_port_names() -> Option<std::collections::HashSet<String>> {
+    None
+}
+
+#[cfg(not(windows))]
+fn windows_composite_node_id(_port_name: &str) -> Option<u8> {
+    None
+}
+
 /// List COM ports that look like one of our nodes (CH343 UART bridge or
 /// Espressif USB-JTAG / composite CDC).
 pub fn enumerate_node_ports() -> Vec<PortInfo> {
     let mut out = Vec::new();
+    let active_ports = windows_active_port_names();
     if let Ok(ports) = serialport::available_ports() {
         for p in ports {
+            if active_ports
+                .as_ref()
+                .map(|active| !active.contains(&p.port_name.to_ascii_uppercase()))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if let SerialPortType::UsbPort(usb) = &p.port_type {
                 if usb.vid == VID_CH343 || usb.vid == VID_ESPRESSIF {
+                    let mut serial = usb.serial_number.clone();
+                    if let Some(id) = windows_composite_node_id(&p.port_name) {
+                        serial = Some(format!("FTMCS-{id}"));
+                    }
                     out.push(PortInfo {
                         name: p.port_name.clone(),
                         vid: usb.vid,
                         pid: usb.pid,
-                        serial: usb.serial_number.clone(),
+                        serial,
                         product: usb.product.clone(),
                     });
                 }
@@ -66,11 +191,15 @@ pub fn enumerate_node_ports() -> Vec<PortInfo> {
 }
 
 pub struct SerialSession {
+    _io_guard: MutexGuard<'static, ()>,
     port: Box<dyn SerialPort>,
 }
 
 impl SerialSession {
     pub fn open(name: &str) -> Result<Self> {
+        let io_guard = SERIAL_IO_LOCK
+            .lock()
+            .map_err(|_| anyhow!("serial I/O lock poisoned"))?;
         let mut port = serialport::new(name, BAUD)
             .timeout(Duration::from_millis(100))
             .open()?;
@@ -78,7 +207,13 @@ impl SerialSession {
         // the firmware's tud_cdc_connected() gates the console task on it
         // (without this, OTG CDC ports never answer the console).
         let _ = port.write_data_terminal_ready(true);
-        Ok(Self { port })
+        // Native USB CDC needs a brief host-ready interval after DTR on some
+        // enumerations; without it the first status request can disappear.
+        thread::sleep(Duration::from_millis(25));
+        Ok(Self {
+            _io_guard: io_guard,
+            port,
+        })
     }
 
     /// Send a console command, read until the `ftmcs>` prompt, return the
@@ -108,6 +243,9 @@ impl SerialSession {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > 64 * 1024 {
+                        return Err(anyhow!("serial response exceeded 64 KiB without a prompt"));
+                    }
                     idle = 0;
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -118,6 +256,17 @@ impl SerialSession {
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+        if !buf.windows(PROMPT.len()).any(|w| w == PROMPT) {
+            let partial = String::from_utf8_lossy(&buf);
+            return Err(anyhow!(
+                "timeout waiting for prompt{}",
+                if partial.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", partial.trim().chars().take(160).collect::<String>())
+                }
+            ));
         }
         Ok(clean_response(&String::from_utf8_lossy(&buf), cmd))
     }
@@ -162,6 +311,8 @@ pub fn parse_status(text: &str) -> Option<StatusResponse> {
         r"model:\s*valid=(\d+)\s+rev=\d+\s+inliers=\d+/\d+\s+drift_ppm=([-\d.]+)\s+resid_ns_std=([\d.]+)\s+resid_ns_max=([\d.]+)\s+r2=([\d.]+)\s+rtt_med_ns=([\d.]+)",
     )
     .ok()?;
+    let leader_re = Regex::new(r"leader_id=(\d+)").ok()?;
+    let fw_re = Regex::new(r"fw_proto=(\d+)").ok()?;
 
     let mut role = String::new();
     let mut node_id = None;
@@ -179,6 +330,14 @@ pub fn parse_status(text: &str) -> Option<StatusResponse> {
     let mut resp = StatusResponse {
         role,
         node_id,
+        leader_id: leader_re
+            .captures(text)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<u8>().ok()),
+        firmware_protocol: fw_re
+            .captures(text)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<u16>().ok()),
         model_valid: false,
         drift_ppm: None,
         resid_ns_std: None,

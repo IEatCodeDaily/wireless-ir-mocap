@@ -6,14 +6,14 @@ menu "FTM Clock Sync"
 # console with `node_id N`.
 
 config FTMCS_NODE_ID
-    int "Node ID fallback default (0 = FTM master)"
+    int "Node ID fallback default"
     default 0
     range 0 15
     help
       FALLBACK only. The real node id is stored in NVS and assigned at runtime
       with the `node_id <N>` console command, so the identical firmware image
       can be flashed to every board. This Kconfig value seeds NVS on the very
-      first boot. 0 = FTM master; 1..N = FTM initiators.
+      first boot. The lowest live id is elected FTM master dynamically.
 
 config FTMCS_STA_SSID
     string "PC AP SSID (all nodes join this as STA)"
@@ -35,7 +35,7 @@ config FTMCS_STA_CHANNEL
     range 1 14
     help
       Fixed channel of the PC AP. The ESP32-S3 has a single 2.4 GHz radio, so
-      the master's SoftAP and ESP-NOW must ride this same channel.
+      the master's SoftAP and its STA link must ride this same channel.
 
 config FTMCS_MASTER_SOFTAP_SSID
     string "Master SoftAP SSID (FTM responder)"
@@ -43,10 +43,10 @@ config FTMCS_MASTER_SOFTAP_SSID
     help
       The master node (id 0) brings up a SoftAP purely so it can be the FTM
       responder. Initiators FTM against this SoftAP's BSSID, learned via the
-      ESP-NOW mesh announce.
+      open LAN coordination announce.
 
 config FTMCS_MASTER_CAPTURES
-    bool "FTM master (id 0) also runs the camera"
+    bool "Elected FTM master also runs the camera"
     default y
     help
       Benchmark knob. If y, the master runs STA + SoftAP responder + FTM +
@@ -78,19 +78,27 @@ config FTMCS_FTM_SLIDING_WINDOW
     default 64
     range 16 256
 
-config FTMCS_MESH_ENABLE
-    bool "ESP-NOW config mesh (announce + listen)"
+config FTMCS_LAN_COORD_ENABLE
+    bool "Wi-Fi LAN coordination (UDP election + FTM announce)"
     default y
     help
-      The master broadcasts its SoftAP BSSID + channel over ESP-NOW ~1/s;
-      initiators listen and re-target their FTM sessions. One-hop broadcast,
-      not ESP-WIFI-MESH. Disable for an isolated single-node test.
+      Nodes broadcast small, versioned, checksummed UDP packets on the normal
+      Wi-Fi LAN. The lowest live node id is the FTM responder and advertises
+      its SoftAP BSSID + channel. Studio relays valid packets to accommodate
+      access points that isolate wireless clients. Disable only for an
+      isolated single-node test.
 
-config FTMCS_MESH_ANNOUNCE_MS
-    int "Master announce interval (ms)"
+config FTMCS_LAN_COORD_PORT
+    int "LAN coordination UDP port"
+    default 7779
+    range 1024 65535
+    depends on FTMCS_LAN_COORD_ENABLE
+
+config FTMCS_LAN_COORD_ANNOUNCE_MS
+    int "LAN presence/announce interval (ms)"
     default 1000
     range 100 10000
-    depends on FTMCS_MESH_ENABLE
+    depends on FTMCS_LAN_COORD_ENABLE
 
 config FTMCS_TELEMETRY_PER_FRAME
     bool "Print per-frame F,T1..T4 CSV rows to serial"
@@ -124,7 +132,11 @@ config FTMCS_STROBE_GPIO
 config FTMCS_CAPTURE_TRIGGER_WIDTH_US
     int "Default strobe pulse width (us)"
     default 10
-    range 1 100000
+    range 1 100
+    help
+        Logic-analyzer capture marker. Widths above 100 us materially steal
+        camera-task time at high frame rates; use `cam identify` for a
+        human-visible flash instead.
 
 config FTMCS_SYNC_CAPTURE_DEFAULT_PERIOD_MS
     int "Default sync-capture period (ms) for the 'mode frame' command"
@@ -145,6 +157,53 @@ config FTMCS_CAM_PORT
     range 1024 65535
     depends on FTMCS_CAMERA_ENABLE
 
+config FTMCS_CAMERA_UDP_PORT
+    int "UDP port for synchronized lossy MJPEG preview"
+    default 7780
+    range 1024 65535
+    depends on FTMCS_CAMERA_ENABLE
+    help
+        SCF1 camera fragments are sent to the Studio host on this port. Port
+        7778 is reserved for discovery beacons. This
+        transport deliberately has no retransmission; incomplete frames are
+        dropped by the receiver.
+
+config FTMCS_CENTROID_PIE
+    bool "Use ESP32-S3 PIE/SIMD dark-row acceleration"
+    default n
+    depends on IDF_TARGET_ESP32S3
+    help
+        Uses a bit-exact 16-byte SIMD comparison to skip complete leading
+        dark blocks in each native-Y8 row. Mixed blocks and all remaining
+        pixels use the existing exact detector; there is no downsampling.
+        Keep disabled in production until the target modules pass the
+        on-device differential self-test and representative-scene A/B gate.
+
+config FTMCS_TRACKING_CONTINUOUS_Y8
+    bool "Experimental two-buffer continuous native-Y8 tracking"
+    default n
+    depends on FTMCS_CAMERA_ENABLE
+    help
+        Allows DMA to fill one raw framebuffer while the detector scans the
+        other. Espressif officially recommends multiple continuous buffers for
+        JPEG only, so keep this disabled in production until every installed
+        module passes the raw-byte integrity and long-run Wi-Fi soak gate.
+
+config FTMCS_TRACKING_FAST_SYSCLK
+    bool "Experimental OV5640 8-bit 95 MHz tracking profile"
+    default n
+    depends on FTMCS_CAMERA_ENABLE
+    help
+        Uses the OV5640's documented 8-bit clock mode for the native-Y8 DVP
+        path. At the qualified 20 MHz XCLK this programs multiplier 38,
+        the qualified root tree and divider 5, yielding a 760 MHz VCO,
+        about 95 MHz SCLK and 38 MHz PCLK. This keeps both the
+        sensor VCO and Espressif's documented
+        ESP32-S3 40 MHz DVP ceiling in range while raising full-field QVGA
+        cadence. Keep disabled in production until capture integrity,
+        exposure, thermals, and long-run cadence are qualified on every
+        installed camera module.
+
 config FTMCS_CAM_PINSET
     int "Camera pin preset (0 = auto-detect all)"
     default 0
@@ -152,10 +211,14 @@ config FTMCS_CAM_PINSET
     depends on FTMCS_CAMERA_ENABLE
 
 config FTMCS_CAM_XCLK_MHZ
-    int "Camera XCLK frequency (MHz)"
+    int "Camera XCLK frequency (MHz; qualified value is 20)"
     default 20
-    range 8 20
+    range 20 20
     depends on FTMCS_CAMERA_ENABLE
+    help
+        The JPEG high-rate sensor profiles and native-Y8 timing are qualified
+        at 20 MHz. Fixed OV5640 PLL register tiers scale with XCLK, so allowing
+        an unqualified value here can overclock the sensor or ESP32-S3 DVP.
 
 #
 # --- TCP command server (network console, enables UART-free operation) ---
@@ -169,5 +232,19 @@ config FTMCS_CMD_PORT
         can send any registered command (status, node_id, cam, intrinsic,
         wifi, restart) to a node over Wi-Fi. Enables UART-free fleet
         operation after the one-time master wifi setup.
+
+config FTMCS_OTA_PORT
+    int "Authenticated Wi-Fi OTA HTTP port"
+    default 8082
+    range 1024 65534
+    help
+        Studio uploads application binaries to POST /ota on this port.
+
+config FTMCS_OTA_TOKEN
+    string "Wi-Fi OTA shared token"
+    default "ftmcs-ota"
+    help
+        Shared secret required in the X-OTA-Token HTTP header. Change this
+        before deploying outside a trusted lab network.
 
 endmenu

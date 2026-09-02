@@ -3,7 +3,7 @@
  *
  * From ESP32_S3_LOW_LATENCY_MARKER_PIPELINE.md "Wire protocol":
  *
- *   Header (32 bytes):
+ *   Header (34 bytes):
  *     magic "IRP1"           uint32  4
  *     protocol version       uint8   1
  *     camera id              uint8   1
@@ -16,7 +16,7 @@
  *     transmit-enqueue delta uint16  2   (us)
  *     clock-model revision   uint16  2
  *     clock uncertainty      uint16  2   (us)
- *     reserved               uint16  2
+ *     boot nonce             uint32  4  (random, stable until reboot)
  *
  *   Each marker (8 bytes):
  *     x centroid (1/16 px)   uint16  2
@@ -40,9 +40,10 @@ extern "C" {
 
 #define IRP1_MAGIC          0x31505249u   /* 'IRP1' little-endian */
 #define IRP1_VERSION        1
-#define IRP1_HEADER_LEN     32
+#define IRP1_HEADER_LEN     34
 #define IRP1_MARKER_LEN     8
 #define IRP1_MAX_MARKERS    31            /* keeps a datagram < 280 bytes */
+#define IRP1_FLAG_CLOCK_VALID 0x01U
 
 /* Open the UDP socket to the configured PC collector (CONFIG_FTMCS_TELEMETRY_UDP_HOST:PORT). */
 void centroid_packet_init(uint8_t camera_id);
@@ -51,10 +52,13 @@ void centroid_packet_init(uint8_t camera_id);
  * on the joined subnet). No-op if the socket isn't open. */
 void centroid_packet_set_host(const char *ip);
 
-/* Build + send one IRP1 datagram for a frame's detections. */
-void centroid_packet_send(const centroid_t *centroids, int count,
+/* Build + enqueue one IRP1 datagram. False means the non-blocking socket
+ * rejected/dropped it; tracking must count that separately from detection. */
+bool centroid_packet_send(const centroid_t *centroids, int count,
+                          uint8_t flags,
                           uint64_t capture_us,
-                          uint16_t frame_ready_us, uint16_t detection_us,
+                          uint16_t frame_ready_us, uint16_t preprocess_us,
+                          uint16_t detection_us,
                           uint16_t clock_rev, uint16_t clock_uncertainty_us);
 
 #ifdef __cplusplus

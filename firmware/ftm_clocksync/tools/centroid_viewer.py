@@ -3,9 +3,9 @@
 centroid_viewer.py -- listen for IRP1 centroid packets from ESP32-S3 nodes.
 
 Each node in LIVE_TRACK mode sends one UDP datagram per frame:
-  header (32 bytes): magic 'IRP1', version, cam_id, flags, marker_count,
+  header (34 bytes in v2; 32 in v1): magic 'IRP1', version, cam_id, flags, marker_count,
                      seq, capture_us, frame_ready_us, detection_us, tx_us,
-                     clock_rev, clock_uncertainty_us, reserved
+                     clock_rev, clock_uncertainty_us, boot_nonce
   per marker (8 bytes): x_q4, y_q4, area, peak_luma, flags
 
 This tool prints live stats and (optionally) draws the centroids on a canvas.
@@ -29,8 +29,10 @@ from dataclasses import dataclass
 
 
 IRP1_MAGIC = 0x31505249   # 'IRP1' little-endian
-HEADER_FMT = "<IBBBBIQHHHHHH"   # magic,ver,cam,flags,count,seq,cap_us,fr,det,tx,rev,unc,res
-HEADER_LEN = struct.calcsize(HEADER_FMT)
+HEADER_V1_FMT = "<IBBBBIQHHHHHH"  # final field is legacy u16 nonce/reserved
+HEADER_V2_FMT = "<IBBBBIQHHHHHI"  # final field is v2 u32 boot nonce
+HEADER_V1_LEN = struct.calcsize(HEADER_V1_FMT)
+HEADER_V2_LEN = struct.calcsize(HEADER_V2_FMT)
 MARKER_FMT = "<HHHBB"
 MARKER_LEN = struct.calcsize(MARKER_FMT)
 
@@ -42,25 +44,34 @@ class Frame:
     capture_us: int
     frame_ready_us: int
     detection_us: int
+    boot_nonce: int
     markers: list  # list of (x_q4, y_q4, area, peak, flags)
 
 
 def parse_packet(data: bytes) -> Frame | None:
-    if len(data) < HEADER_LEN:
+    if len(data) < HEADER_V1_LEN or data[:4] != b"IRP1":
         return None
-    magic, ver, cam, flags, count, seq, cap, fr, det, tx, rev, unc, res = \
-        struct.unpack(HEADER_FMT, data[:HEADER_LEN])
-    if magic != IRP1_MAGIC:
+    version = data[4]
+    if version == 1:
+        header_fmt, header_len = HEADER_V1_FMT, HEADER_V1_LEN
+    elif version == 2:
+        header_fmt, header_len = HEADER_V2_FMT, HEADER_V2_LEN
+    else:
+        return None
+    if len(data) < header_len:
+        return None
+    magic, ver, cam, flags, count, seq, cap, fr, det, tx, rev, unc, boot_nonce = \
+        struct.unpack(header_fmt, data[:header_len])
+    expected_len = header_len + count * MARKER_LEN
+    if magic != IRP1_MAGIC or len(data) != expected_len:
         return None
     markers = []
-    off = HEADER_LEN
+    off = header_len
     for _ in range(count):
-        if off + MARKER_LEN > len(data):
-            break
         x, y, area, peak, mflags = struct.unpack(MARKER_FMT, data[off:off+MARKER_LEN])
         markers.append((x, y, area, peak, mflags))
         off += MARKER_LEN
-    return Frame(cam, seq, cap, fr, det, markers)
+    return Frame(cam, seq, cap, fr, det, boot_nonce, markers)
 
 
 def main():

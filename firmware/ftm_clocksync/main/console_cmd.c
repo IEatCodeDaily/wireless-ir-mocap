@@ -29,11 +29,12 @@
 #include "node_config.h"
 #include "wifi_config.h"
 #include "camera_cmd.h"
+#include "task_cores.h"
 
 static const char *TAG = "console_cmd";
 
 #define CONSOLE_UART    CONFIG_ESP_CONSOLE_UART_NUM
-#define LINE_BUF_LEN    256
+#define LINE_BUF_LEN    768
 
 static void repl_task(void *arg)
 {
@@ -58,7 +59,9 @@ static void repl_task(void *arg)
                 esp_err_t err = esp_console_run(line, &ret);
                 if (err == ESP_ERR_NOT_FOUND) {
                     printf("Unrecognized command. Type 'help'.\n");
-                } else if (err != ESP_OK && err != ESP_ERR_INVALID_ARG) {
+                } else if (err == ESP_ERR_INVALID_ARG) {
+                    printf("Console error: invalid arguments or command line too long\n");
+                } else if (err != ESP_OK) {
                     printf("Console error: %s\n", esp_err_to_name(err));
                 }
                 fflush(stdout);
@@ -103,7 +106,7 @@ static void initialize_console(void)
     uart_vfs_dev_use_driver(CONSOLE_UART);
 
     esp_console_config_t console_cfg = {
-        .max_cmdline_args = 8,
+        .max_cmdline_args = 16,
         .max_cmdline_length = LINE_BUF_LEN,
     };
     ESP_ERROR_CHECK(esp_console_init(&console_cfg));
@@ -117,7 +120,9 @@ bool console_cmd_start(void)
     wifi_config_register_command();
     camera_cmd_register_commands();
 
-    BaseType_t ok = xTaskCreate(repl_task, "console", 4096, NULL, 4, NULL);
+    BaseType_t ok = xTaskCreatePinnedToCore(repl_task, "console", 4096,
+                                            NULL, 4, NULL,
+                                            FTMCS_CONTROL_CORE);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "failed to create console task");
         return false;

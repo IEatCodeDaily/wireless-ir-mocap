@@ -131,8 +131,9 @@ export default function ExtrinsicPage() {
     await new Promise((r) => setTimeout(r, 500));
 
     const netNodes = initiators.filter((n) => n.ip_address);
+    const { session } = await api.startCameraSession();
     const frameResults = await Promise.allSettled(
-      netNodes.map((n) => api.frameUrl(n.port, n.ip_address!))
+      netNodes.map((n) => api.frameUrl(n.port, n.ip_address!, session))
     );
     const nextFrames: Record<string, string> = {};
     const nextErrors: Record<string, string> = {};
@@ -328,7 +329,6 @@ export default function ExtrinsicPage() {
                     </div>
                     <div className="aspect-[4/3] bg-black flex items-center justify-center rounded-md border border-border overflow-hidden">
                       {url ? (
-                        // eslint-disable-next-line @next/next/no-img-element
                         <img
                           src={url}
                           alt={`frame ${n.port}`}

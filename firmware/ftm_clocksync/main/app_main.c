@@ -2,15 +2,15 @@
  * app_main.c -- FTM-assisted clock synchronisation + 3-mode capture pipeline.
  *
  * ONE firmware image for every board. Role (FTM master vs initiator) is runtime
- * via node_id (0 = master). Operating mode (LIVE_TRACK / 1HZ / FRAME_SYNC) is
- * runtime via the `mode` command, which propagates to all nodes over ESP-NOW.
+ * via lowest-live-node-id election. Operating mode (LIVE_TRACK / 1HZ / FRAME_SYNC) is
+ * runtime via the `mode` command, which may propagate over the Wi-Fi LAN.
  *
  * Init order:
  *   1. clock_model_init   (pure, no deps)
  *   2. wifi_start         (NVS, netif, Wi-Fi up; APSTA if master)
  *   3. ftm_sync_init      (FTM event handler)
- *   4. mesh_link_start    (ESP-NOW announce/listen)
- *   5. mesh_cmd_init      (mode-propagation receive path)
+ *   4. lan_coord_start    (versioned UDP election + FTM announce)
+ *   5. lan_cmd_init       (mode-propagation receive path)
  *   6. telemetry_init     (serial header + optional UDP socket)
  *   7. strobe_gpio_init   (the single GPIO; default mode OFF)
  *   8. centroid_packet_init (UDP socket for IRP1 packets)
@@ -27,13 +27,16 @@
 #include "clock_model.h"
 #include "cmd_server.h"
 #include "console_cmd.h"
+#include "discovery_beacon.h"
 #include "ftm_sync.h"
-#include "mesh_cmd.h"
-#include "mesh_link.h"
+#include "lan_cmd.h"
+#include "lan_coord.h"
 #include "mode_ctrl.h"
 #include "node_config.h"
+#include "ota_server.h"
 #include "strobe_gpio.h"
 #include "sync_capture.h"
+#include "task_cores.h"
 #include "live_track.h"
 #include "telemetry.h"
 #include "usb_detect.h"
@@ -48,6 +51,9 @@ void app_main(void)
              CONFIG_IDF_TARGET);
 
     clock_model_init(CONFIG_FTMCS_FTM_SLIDING_WINDOW);
+    if (!mode_ctrl_init()) {
+        ESP_LOGE(TAG, "mode-control initialization failed");
+    }
 
     /* Console BEFORE Wi-Fi: wifi_start() blocks up to 30 s waiting for STA
      * association, and a node that can't reach the AP must still be commandable
@@ -63,15 +69,15 @@ void app_main(void)
                       "Run 'wifi <ssid> <pass>' then 'restart'.");
     }
 
-    uint8_t nid = node_config_get_id();
-    const char *role = wifi_is_master() ? "MASTER" : "INITIATOR";
-    ESP_LOGI(TAG, "role=%s node_id=%u", role, nid);
-
     ftm_sync_init();
     if (wifi_ok) {
-        mesh_link_start();
-        mesh_cmd_init();
+        lan_coord_start();
+        lan_cmd_init();
     }
+    uint8_t nid = node_config_get_id();
+    const char *role = wifi_is_master() ? "MASTER" : "INITIATOR";
+    ESP_LOGI(TAG, "elected role=%s node_id=%u leader_id=%u", role, nid,
+             lan_coord_leader_id());
     telemetry_init(nid, role);
 
     /* The single strobe GPIO (default OFF; switch via `mode`). */
@@ -83,27 +89,35 @@ void app_main(void)
 
     if (wifi_ok) {
         cmd_server_start();
+        ota_server_start();
+        discovery_beacon_start();
+        /* Reaching this point proves the new image booted, initialized NVS,
+         * joined Wi-Fi, and brought up its control services. */
+        ota_schedule_mark_running_app_valid();
     }
 
     if (wifi_ok) {
         /* Run the FTM loop in a background task so the main flow can continue
          * to auto-start a boot mode after the clock model warms up. */
-        xTaskCreate((void(*)(void *))ftm_sync_loop, "ftm_sync", 8192, NULL, 5, NULL);
+        xTaskCreatePinnedToCore((void(*)(void *))ftm_sync_loop, "ftm_sync",
+                                8192, NULL, 5, NULL, FTMCS_CONTROL_CORE);
 
         /* Auto-start logic (priority):
          *   1. boot_mode NVS (explicit user override — highest priority)
-         *   2. USB OTG auto-detect → FRAME_SYNC (plug OTG = auto sync test)
+         *   2. USB OTG auto-detect → QVGA MJPEG UVC
          *   3. idle
-         * This lets you plug the OTG USB-C port and the node auto-starts
-         * frame_sync without any UART command. For calibration (both ports
-         * plugged), frame_sync auto-starts but you can `mode off` via UART. */
+         * This makes the USB-first Studio path self-enumerating after every
+         * reboot. Synchronized UVC is selected explicitly by Studio after the
+         * composite camera/CDC device is available. */
         uint8_t bm = node_config_get_boot_mode();
         strobe_mode_t auto_mode = STROBE_OFF;
         uint16_t auto_val = 0;
+        const uint32_t auto_generation = mode_ctrl_generation();
 
-        if (bm != 0) {
+        if (bm != 0xff) {
             /* Explicit boot_mode in NVS overrides everything. */
             switch (bm) {
+                case 0: auto_mode = STROBE_OFF; break;
                 case 1: auto_mode = STROBE_LIVE_TRACK; break;
                 case 2: auto_mode = STROBE_FRAME_SYNC; auto_val = node_config_get_boot_value(); break;
                 case 3: auto_mode = STROBE_1HZ; break;
@@ -113,21 +127,27 @@ void app_main(void)
             /* Give USB enumeration time to complete. */
             vTaskDelay(pdMS_TO_TICKS(3000));
             if (usb_otg_is_connected()) {
-                ESP_LOGI(TAG, "USB OTG connected → auto-start FRAME_SYNC");
-                auto_mode = STROBE_FRAME_SYNC;
-                auto_val = CONFIG_FTMCS_SYNC_CAPTURE_DEFAULT_PERIOD_MS;
+                ESP_LOGI(TAG, "USB OTG connected → auto-start QVGA MJPEG UVC");
+                auto_mode = STROBE_UVC;
+                auto_val = 320 | MODE_UVC_JPEG_FLAG;
             }
         }
 
         if (auto_mode != STROBE_OFF) {
-            ESP_LOGI(TAG, "waiting for clock model before auto-start...");
-            for (int i = 0; i < 60; i++) {   /* wait up to 60 s */
-                if (wifi_is_master() || clock_model_get().valid) break;
-                vTaskDelay(pdMS_TO_TICKS(1000));
+            if (auto_mode != STROBE_UVC) {
+                ESP_LOGI(TAG, "waiting for clock model before auto-start...");
+                for (int i = 0; i < 60; i++) {   /* wait up to 60 s */
+                    if (wifi_is_master() || clock_model_get().valid) break;
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                }
             }
-            ESP_LOGI(TAG, "auto-starting %s (value=%u)",
-                     strobe_gpio_mode_name(auto_mode), auto_val);
-            mode_ctrl_apply(auto_mode, auto_val);
+            if (mode_ctrl_generation() == auto_generation) {
+                ESP_LOGI(TAG, "auto-starting %s (value=%u)",
+                         strobe_gpio_mode_name(auto_mode), auto_val);
+                mode_ctrl_apply(auto_mode, auto_val);
+            } else {
+                ESP_LOGI(TAG, "boot auto-start superseded by a runtime command");
+            }
         }
 
         /* Idle so the background tasks keep running. */

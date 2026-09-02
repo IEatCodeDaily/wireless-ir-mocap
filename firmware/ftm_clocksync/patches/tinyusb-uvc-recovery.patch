@@ -1,0 +1,509 @@
+# FTMCS TinyUSB UVC/DWC2 reliability patch
+# Base: espressif/tinyusb commit ab4a1817907ed865b10a712b5e03e5e0a9902df5
+# Apply from repository root with:
+# git apply --directory=firmware/ftm_clocksync firmware/ftm_clocksync/patches/tinyusb-uvc-recovery.patch
+
+diff --git a/managed_components/espressif__tinyusb/src/class/video/video_device.c b/managed_components/espressif__tinyusb/src/class/video/video_device.c
+index afc63a4..6d0d589 100644
+--- a/managed_components/espressif__tinyusb/src/class/video/video_device.c
++++ b/managed_components/espressif__tinyusb/src/class/video/video_device.c
+@@ -112,6 +112,11 @@ typedef struct TU_ATTR_PACKED {
+   uint32_t bufsize;  /* frame buffer size */
+   uint32_t offset;   /* offset for the next payload transfer */
+   uint32_t max_payload_transfer_size;
++  uint16_t submitted_len; /* bytes expected from the in-flight endpoint transfer */
++  bool resetting;         /* endpoint reset barrier active */
++  bool reset_had_frame;   /* application needs exactly one reset completion */
++  bool reset_after_commit_ack; /* quiesce only after EP0 status completes */
++  bool iso_activated_once;/* Windows may reuse alt 1 on graph reopen */
+   uint8_t  error_code;/* error code */
+   uint8_t  state;    /* 0:probing 1:committed 2:streaming */
+ 
+@@ -139,6 +144,8 @@ static videod_interface_t _videod_itf[CFG_TUD_VIDEO];
+ 
+ static videod_streaming_interface_t _videod_streaming_itf[CFG_TUD_VIDEO_STREAMING];
+ CFG_TUD_MEM_SECTION static videod_streaming_epbuf_t _videod_streaming_epbuf[CFG_TUD_VIDEO_STREAMING];
++static osal_mutex_def_t _videod_stream_mutexdef[CFG_TUD_VIDEO_STREAMING];
++static osal_mutex_t _videod_stream_mutex[CFG_TUD_VIDEO_STREAMING];
+ 
+ static uint8_t const _cap_get     = 0x1u; /* support for GET */
+ static uint8_t const _cap_get_set = 0x3u; /* support for GET and SET */
+@@ -200,6 +207,11 @@ TU_ATTR_WEAK void tud_video_frame_xfer_complete_cb(uint_fast8_t ctl_idx, uint_fa
+   (void) stm_idx;
+ }
+ 
++TU_ATTR_WEAK void tud_video_frame_xfer_error_cb(uint_fast8_t ctl_idx, uint_fast8_t stm_idx) {
++  (void) ctl_idx;
++  (void) stm_idx;
++}
++
+ TU_ATTR_WEAK int tud_video_power_mode_cb(uint_fast8_t ctl_idx, uint8_t power_mod) {
+   (void) ctl_idx;
+   (void) power_mod;
+@@ -781,6 +793,8 @@ static bool _init_vs_configuration(videod_streaming_interface_t *stm) {
+   return _update_streaming_parameters(stm, param);
+ }
+ 
++static void video_streaming_reset_finish(void *context);
++
+ /** Set the alternate setting to own video streaming interface.
+  *
+  * @param[in,out] stm      Streaming interface context.
+@@ -790,8 +804,14 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
+   uint_fast8_t i;
+   TU_LOG_DRV("    reopen VS %d\r\n", altnum);
+   uint8_t const *desc = _videod_itf[stm->index_vc].beg;
++  const uint_fast8_t lock_idx = (uint_fast8_t)(stm - _videod_streaming_itf);
++  if (!osal_mutex_lock(_videod_stream_mutex[lock_idx], OSAL_TIMEOUT_WAIT_FOREVER)) return false;
++  if (!stm->resetting) {
++    stm->resetting = true;
++    stm->reset_had_frame = stm->buffer != NULL;
++  }
++  osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
+ 
+-#ifndef TUP_DCD_EDPT_ISO_ALLOC
+   /* Close endpoints of previous settings. */
+   for (i = 0; i < TU_ARRAY_SIZE(stm->desc.ep); ++i) {
+     uint_fast16_t ofs_ep = stm->desc.ep[i];
+@@ -799,47 +819,52 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
+     tusb_desc_endpoint_t const *ep = (tusb_desc_endpoint_t const*)(desc + ofs_ep);
+     /* Only ISO endpoints needs to be closed */
+     if(ep->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS) {
++#ifdef TUP_DCD_EDPT_ISO_ALLOC
++      if (!usbd_edpt_iso_activate(rhport, ep)) goto fail;
++#else
+       stm->desc.ep[i] = 0;
+       usbd_edpt_close(rhport, ep->bEndpointAddress);
++#endif
+       TU_LOG_DRV("    close EP%02x\r\n", ep->bEndpointAddress);
+     }
+   }
+-#endif
+ 
+   /* clear transfer management information */
+   stm->buffer  = NULL;
+   stm->bufsize = 0;
+   stm->offset  = 0;
++  stm->submitted_len = 0;
+ 
+   /* Find a alternate interface */
+   uint8_t const *beg = desc + stm->desc.beg;
+   uint8_t const *end = desc + stm->desc.end;
+   uint8_t const *cur = _find_desc_itf(beg, end, _desc_itfnum(beg), altnum);
+-  TU_VERIFY(cur < end);
++  if (cur >= end) goto fail;
+ 
+   uint_fast8_t numeps = ((tusb_desc_interface_t const *)cur)->bNumEndpoints;
+-  TU_ASSERT(numeps <= TU_ARRAY_SIZE(stm->desc.ep));
++  if (numeps > TU_ARRAY_SIZE(stm->desc.ep)) goto fail;
+   stm->desc.cur = (uint16_t)(cur - desc); /* Save the offset of the new settings */
+   if (!altnum && (VS_STATE_COMMITTED != stm->state)) {
+-    TU_VERIFY(_init_vs_configuration(stm));
++    if (!_init_vs_configuration(stm)) goto fail;
+   }
+   /* Open bulk or isochronous endpoints of the new settings. */
+   for (i = 0, cur = tu_desc_next(cur); i < numeps; ++i, cur = tu_desc_next(cur)) {
+     cur = _find_desc_ep(cur, end);
+-    TU_ASSERT(cur < end);
++    if (cur >= end) goto fail;
+     tusb_desc_endpoint_t const *ep = (tusb_desc_endpoint_t const*)cur;
+     uint_fast32_t max_size = stm->max_payload_transfer_size;
+     if (altnum && (TUSB_XFER_ISOCHRONOUS == ep->bmAttributes.xfer)) {
+       /* FS must be less than or equal to max packet size */
+-      TU_VERIFY (tu_edpt_packet_size(ep) >= max_size);
++      if (tu_edpt_packet_size(ep) < max_size) goto fail;
+ #ifdef TUP_DCD_EDPT_ISO_ALLOC
+-      usbd_edpt_iso_activate(rhport, ep);
++      if (!usbd_edpt_iso_activate(rhport, ep)) goto fail;
+ #else
+-      TU_ASSERT(usbd_edpt_open(rhport, ep));
++      if (!usbd_edpt_open(rhport, ep)) goto fail;
+ #endif
++      stm->iso_activated_once = true;
+     } else {
+-      TU_VERIFY(TUSB_XFER_BULK == ep->bmAttributes.xfer);
+-      TU_ASSERT(usbd_edpt_open(rhport, ep));
++      if (TUSB_XFER_BULK != ep->bmAttributes.xfer) goto fail;
++      if (!usbd_edpt_open(rhport, ep)) goto fail;
+     }
+     stm->desc.ep[i] = (uint16_t) (cur - desc);
+     TU_LOG_DRV("    open EP%02x\r\n", _desc_ep_addr(cur));
+@@ -847,8 +872,13 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
+   if (altnum) {
+     stm->state = VS_STATE_STREAMING;
+   }
++  usbd_defer_func(video_streaming_reset_finish, stm, false);
+   TU_LOG_DRV("    done\r\n");
+   return true;
++
++fail:
++  usbd_defer_func(video_streaming_reset_finish, stm, false);
++  return false;
+ }
+ 
+ /** Prepare the next packet payload. */
+@@ -1129,14 +1159,40 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
+             stm->max_payload_transfer_size = param->dwMaxPayloadTransferSize;
+             int ret = tud_video_commit_cb(stm->index_vc, stm->index_vs, param);
+             if (VIDEO_ERROR_NONE == ret) {
+-              stm->state   = VS_STATE_COMMITTED;
+-              stm->buffer  = NULL;
+-              stm->bufsize = 0;
+-              stm->offset  = 0;
+-              /* initialize payload header */
+-              tusb_video_payload_header_t *hdr = (tusb_video_payload_header_t*)stm_epbuf->buf;
+-              hdr->bHeaderLength = sizeof(*hdr);
+-              hdr->bmHeaderInfo  = 0;
++              /* Windows may select ISO alt 1 before sending a repeated
++               * COMMIT when a DirectShow graph reopens. Do not downgrade that
++               * active alternate setting to COMMITTED: the streaming API
++               * intentionally treats COMMITTED as inactive for ISO. */
++              tusb_desc_vs_itf_t const *active_vs = _get_desc_vs(stm);
++              stm->state = ((active_vs && active_vs->std.bAlternateSetting) ||
++                            stm->iso_activated_once)
++                               ? VS_STATE_STREAMING
++                               : VS_STATE_COMMITTED;
++              /* Preserve an accepted immutable frame until the deferred
++               * endpoint reset completes or cancels it with one ACK. */
++              if (!stm->buffer) {
++                tusb_video_payload_header_t *hdr =
++                    (tusb_video_payload_header_t*)stm_epbuf->buf;
++                hdr->bHeaderLength = sizeof(*hdr);
++                hdr->bmHeaderInfo  = 0;
++              }
++            } else {
++              return (video_error_code_t)ret;
++            }
++          } else if (stage == CONTROL_STAGE_ACK) {
++            const uint_fast8_t lock_idx =
++                (uint_fast8_t)(stm - _videod_streaming_itf);
++            bool do_reset = false;
++            if (!osal_mutex_lock(_videod_stream_mutex[lock_idx],
++                                 OSAL_TIMEOUT_WAIT_FOREVER)) {
++              return VIDEO_ERROR_UNKNOWN;
++            }
++            do_reset = stm->reset_after_commit_ack;
++            stm->reset_after_commit_ack = false;
++            osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++            if (do_reset &&
++                !tud_video_n_streaming_reset(stm->index_vc, stm->index_vs)) {
++              return VIDEO_ERROR_UNKNOWN;
+             }
+           }
+           return VIDEO_ERROR_NONE;
+@@ -1238,10 +1294,16 @@ bool tud_video_n_frame_xfer(uint_fast8_t ctl_idx, uint_fast8_t stm_idx, void *bu
+ 
+   if (!buffer || !bufsize) return false;
+   videod_streaming_interface_t *stm = _get_instance_streaming(ctl_idx, stm_idx);
+-  videod_streaming_epbuf_t *stm_epbuf = &_videod_streaming_epbuf[ctl_idx];
+-
+-  if (!stm || !stm->desc.ep[0] || stm->buffer) return false;
+-  if (stm->state == VS_STATE_PROBING) return false;
++  if (!stm) return false;
++  const uint_fast8_t lock_idx = (uint_fast8_t)(stm - _videod_streaming_itf);
++  if (!osal_mutex_lock(_videod_stream_mutex[lock_idx], OSAL_TIMEOUT_WAIT_FOREVER)) return false;
++  videod_streaming_epbuf_t *stm_epbuf = &_videod_streaming_epbuf[lock_idx];
++
++  if (!stm->desc.ep[0] || stm->buffer || stm->resetting ||
++      stm->state == VS_STATE_PROBING) {
++    osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++    return false;
++  }
+ 
+   /* Find EP address */
+   uint8_t const *desc = _videod_itf[stm->index_vc].beg;
+@@ -1252,9 +1314,15 @@ bool tud_video_n_frame_xfer(uint_fast8_t ctl_idx, uint_fast8_t stm_idx, void *bu
+     ep_addr = _desc_ep_addr(desc + ofs_ep);
+     break;
+   }
+-  if (!ep_addr) return false;
++  if (!ep_addr) {
++    osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++    return false;
++  }
+ 
+-  TU_VERIFY( usbd_edpt_claim(0, ep_addr) );
++  if (!usbd_edpt_claim(0, ep_addr)) {
++    osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++    return false;
++  }
+   /* update the packet header */
+   tusb_video_payload_header_t *hdr = (tusb_video_payload_header_t*)stm_epbuf->buf;
+   hdr->FrameID   ^= 1;
+@@ -1263,7 +1331,111 @@ bool tud_video_n_frame_xfer(uint_fast8_t ctl_idx, uint_fast8_t stm_idx, void *bu
+   stm->buffer     = (uint8_t*)buffer;
+   stm->bufsize    = bufsize;
+   uint_fast16_t pkt_len = _prepare_in_payload(stm, stm_epbuf->buf);
+-  TU_ASSERT( usbd_edpt_xfer(0, ep_addr, stm_epbuf->buf, (uint16_t) pkt_len), 0);
++  stm->submitted_len = (uint16_t) pkt_len;
++  if (!usbd_edpt_xfer(0, ep_addr, stm_epbuf->buf, (uint16_t) pkt_len)) {
++    stm->buffer = NULL;
++    stm->bufsize = 0;
++    stm->offset = 0;
++    stm->submitted_len = 0;
++    usbd_edpt_release(0, ep_addr);
++    osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++    return false;
++  }
++  osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++  return true;
++}
++
++static void video_streaming_reset_finish(void *context) {
++  videod_streaming_interface_t *stm = context;
++  const uint_fast8_t lock_idx = (uint_fast8_t)(stm - _videod_streaming_itf);
++  osal_mutex_lock(_videod_stream_mutex[lock_idx], OSAL_TIMEOUT_WAIT_FOREVER);
++  const bool notify = stm->reset_had_frame;
++  stm->reset_had_frame = false;
++  stm->resetting = false;
++  osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++  if (notify) {
++    tud_video_frame_xfer_error_cb(stm->index_vc, stm->index_vs);
++  }
++}
++
++bool tud_video_n_streaming_reset(uint_fast8_t ctl_idx, uint_fast8_t stm_idx) {
++  TU_ASSERT(ctl_idx < CFG_TUD_VIDEO);
++  TU_ASSERT(stm_idx < CFG_TUD_VIDEO_STREAMING);
++
++  videod_streaming_interface_t *stm = _get_instance_streaming(ctl_idx, stm_idx);
++  if (!stm || !stm->desc.ep[0]) return false;
++  const uint_fast8_t lock_idx = (uint_fast8_t)(stm - _videod_streaming_itf);
++  if (!osal_mutex_lock(_videod_stream_mutex[lock_idx], OSAL_TIMEOUT_WAIT_FOREVER)) return false;
++
++  uint8_t const *desc = _videod_itf[stm->index_vc].beg;
++  tusb_desc_endpoint_t const *ep =
++      (tusb_desc_endpoint_t const *)(desc + stm->desc.ep[0]);
++  if (stm->resetting) {
++    osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++    return true;
++  }
++  stm->resetting = true;
++  stm->reset_had_frame = stm->buffer != NULL;
++
++  /* Clear class ownership before resetting the controller. On controllers
++   * with preallocated ISO FIFOs (including ESP32-S3 DWC2), close() is a no-op
++   * and open() allocates the FIFO a second time. TinyUSB's alternate-setting
++   * path deliberately uses iso_activate() instead: it disables the live
++   * transfer, flushes the FIFO, clears claim/busy state, and re-enables the
++   * already-allocated endpoint. */
++  stm->buffer = NULL;
++  stm->bufsize = 0;
++  stm->offset = 0;
++  stm->submitted_len = 0;
++#ifdef TUP_DCD_EDPT_ISO_ALLOC
++  /* DCDs with preallocated endpoint FIFOs compile usbd_edpt_close() as a
++   * no-op for every endpoint, not only ISO.  Closing then opening a BULK UVC
++   * endpoint therefore leaves the old controller transfer live and allocates
++   * its FIFO again; the second DirectShow graph can capture one frame but the
++   * endpoint never polls it.  iso_activate() is the DCD's general in-place
++   * quiesce/reactivate primitive: the DWC2 implementation preserves the
++   * existing FIFO allocation, disables and flushes the endpoint, clears the
++   * cancelled xfer, and programs the type from this descriptor (including
++   * BULK). */
++  if (!usbd_edpt_iso_activate(0, ep)) {
++    stm->resetting = false;
++    stm->reset_had_frame = false;
++    osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++    return false;
++  }
++#else
++  {
++    usbd_edpt_close(0, ep->bEndpointAddress);
++    if (!usbd_edpt_open(0, ep)) {
++      stm->resetting = false;
++      stm->reset_had_frame = false;
++      osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++      return false;
++    }
++  }
++#endif
++
++  /* Finish on the device task queue after already-queued endpoint events.
++   * videod_xfer_cb gates those events while resetting, so the application
++   * receives exactly one reset acknowledgement and cannot mistake a stale
++   * completion for its next frame. */
++  usbd_defer_func(video_streaming_reset_finish, stm, false);
++  osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
++  return true;
++}
++
++bool tud_video_n_streaming_reset_deferred(uint_fast8_t ctl_idx, uint_fast8_t stm_idx) {
++  TU_ASSERT(ctl_idx < CFG_TUD_VIDEO);
++  TU_ASSERT(stm_idx < CFG_TUD_VIDEO_STREAMING);
++  videod_streaming_interface_t *stm = _get_instance_streaming(ctl_idx, stm_idx);
++  if (!stm || !stm->desc.ep[0]) return false;
++  const uint_fast8_t lock_idx = (uint_fast8_t)(stm - _videod_streaming_itf);
++  if (!osal_mutex_lock(_videod_stream_mutex[lock_idx],
++                       OSAL_TIMEOUT_WAIT_FOREVER)) {
++    return false;
++  }
++  stm->reset_after_commit_ack = true;
++  osal_mutex_unlock(_videod_stream_mutex[lock_idx]);
+   return true;
+ }
+ 
+@@ -1278,22 +1450,42 @@ void videod_init(void) {
+   for (uint_fast8_t i = 0; i < CFG_TUD_VIDEO_STREAMING; ++i) {
+     videod_streaming_interface_t *stm = &_videod_streaming_itf[i];
+     tu_memclr(stm, sizeof(videod_streaming_interface_t));
++    _videod_stream_mutex[i] = osal_mutex_create(&_videod_stream_mutexdef[i]);
+   }
+ }
+ 
+ bool videod_deinit(void) {
++  for (uint_fast8_t i = 0; i < CFG_TUD_VIDEO_STREAMING; ++i) {
++    if (_videod_stream_mutex[i]) {
++      osal_mutex_delete(_videod_stream_mutex[i]);
++      _videod_stream_mutex[i] = NULL;
++    }
++  }
+   return true;
+ }
+ 
+ void videod_reset(uint8_t rhport) {
+   (void) rhport;
++  bool notify_reset[CFG_TUD_VIDEO_STREAMING] = {0};
++  uint8_t notify_ctl[CFG_TUD_VIDEO_STREAMING] = {0};
++  uint8_t notify_stm[CFG_TUD_VIDEO_STREAMING] = {0};
+   for (uint_fast8_t i = 0; i < CFG_TUD_VIDEO; ++i) {
+     videod_interface_t* ctl = &_videod_itf[i];
+     tu_memclr(ctl, sizeof(*ctl));
+   }
+   for (uint_fast8_t i = 0; i < CFG_TUD_VIDEO_STREAMING; ++i) {
+     videod_streaming_interface_t *stm = &_videod_streaming_itf[i];
++    osal_mutex_lock(_videod_stream_mutex[i], OSAL_TIMEOUT_WAIT_FOREVER);
++    notify_reset[i] = stm->buffer != NULL || stm->reset_had_frame;
++    notify_ctl[i] = stm->index_vc;
++    notify_stm[i] = stm->index_vs;
+     tu_memclr(stm, sizeof(videod_streaming_interface_t));
++    osal_mutex_unlock(_videod_stream_mutex[i]);
++  }
++  for (uint_fast8_t i = 0; i < CFG_TUD_VIDEO_STREAMING; ++i) {
++    if (notify_reset[i]) {
++      tud_video_frame_xfer_error_cb(notify_ctl[i], notify_stm[i]);
++    }
+   }
+ }
+ 
+@@ -1413,8 +1605,6 @@ bool videod_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_
+ }
+ 
+ bool videod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
+-  (void)result; (void)xferred_bytes;
+-
+   /* find streaming handle */
+   uint_fast8_t itf;
+   videod_interface_t *ctl;
+@@ -1427,20 +1617,62 @@ bool videod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint3
+     uint8_t const *desc = ctl->beg;
+     if (ep_addr == _desc_ep_addr(desc + ep_ofs)) break;
+   }
+-  TU_ASSERT(itf < CFG_TUD_VIDEO_STREAMING);
++  /* A bus reset can be followed by a completion bit cached by the same DWC2
++   * ISR. The class descriptors have already been cleared in that case, so the
++   * late completion is an expected cancelled transfer rather than an assert. */
++  if (itf >= CFG_TUD_VIDEO_STREAMING) return true;
+   videod_streaming_epbuf_t *stm_epbuf = &_videod_streaming_epbuf[itf];
++  osal_mutex_lock(_videod_stream_mutex[itf], OSAL_TIMEOUT_WAIT_FOREVER);
++
++  if (stm->resetting) {
++    osal_mutex_unlock(_videod_stream_mutex[itf]);
++    return true;
++  }
++
++  /* Advancing the JPEG offset after a failed or short USB packet silently
++   * removes bytes from the entropy stream.  Drop the whole frame and toggle
++   * FID on the next submission so the host can discard the partial frame. */
++  if (result != XFER_RESULT_SUCCESS || xferred_bytes != stm->submitted_len) {
++    stm->buffer = NULL;
++    stm->bufsize = 0;
++    stm->offset = 0;
++    stm->submitted_len = 0;
++    tud_video_frame_xfer_error_cb(stm->index_vc, stm->index_vs);
++    osal_mutex_unlock(_videod_stream_mutex[itf]);
++    return true;
++  }
+ 
+   if (stm->offset < stm->bufsize) {
+     /* Claim the endpoint */
+-    TU_VERIFY( usbd_edpt_claim(rhport, ep_addr), 0);
++    if (!usbd_edpt_claim(rhport, ep_addr)) {
++      stm->buffer = NULL;
++      stm->bufsize = 0;
++      stm->offset = 0;
++      stm->submitted_len = 0;
++      tud_video_frame_xfer_error_cb(stm->index_vc, stm->index_vs);
++      osal_mutex_unlock(_videod_stream_mutex[itf]);
++      return true;
++    }
+     uint_fast16_t pkt_len = _prepare_in_payload(stm, stm_epbuf->buf);
+-    TU_ASSERT( usbd_edpt_xfer(rhport, ep_addr, stm_epbuf->buf, (uint16_t) pkt_len), 0);
++    stm->submitted_len = (uint16_t) pkt_len;
++    if (!usbd_edpt_xfer(rhport, ep_addr, stm_epbuf->buf, (uint16_t) pkt_len)) {
++      usbd_edpt_release(rhport, ep_addr);
++      stm->buffer = NULL;
++      stm->bufsize = 0;
++      stm->offset = 0;
++      stm->submitted_len = 0;
++      tud_video_frame_xfer_error_cb(stm->index_vc, stm->index_vs);
++      osal_mutex_unlock(_videod_stream_mutex[itf]);
++      return true;
++    }
+   } else {
+     stm->buffer  = NULL;
+     stm->bufsize = 0;
+     stm->offset  = 0;
++    stm->submitted_len = 0;
+     tud_video_frame_xfer_complete_cb(stm->index_vc, stm->index_vs);
+   }
++  osal_mutex_unlock(_videod_stream_mutex[itf]);
+   return true;
+ }
+ 
+diff --git a/managed_components/espressif__tinyusb/src/class/video/video_device.h b/managed_components/espressif__tinyusb/src/class/video/video_device.h
+index 2b41c3b..40c109c 100644
+--- a/managed_components/espressif__tinyusb/src/class/video/video_device.h
++++ b/managed_components/espressif__tinyusb/src/class/video/video_device.h
+@@ -56,6 +56,12 @@ bool tud_video_n_streaming(uint_fast8_t ctl_idx, uint_fast8_t stm_idx);
+  * @param[in] bufsize    Byte size of the frame buffer */
+ bool tud_video_n_frame_xfer(uint_fast8_t ctl_idx, uint_fast8_t stm_idx, void *buffer, size_t bufsize);
+ 
++/** Abort any orphaned frame transfer and reopen the streaming endpoint.
++ * Intended for a new UVC COMMIT after the previous host graph disappeared
++ * without completing its final transfer. */
++bool tud_video_n_streaming_reset(uint_fast8_t ctl_idx, uint_fast8_t stm_idx);
++bool tud_video_n_streaming_reset_deferred(uint_fast8_t ctl_idx, uint_fast8_t stm_idx);
++
+ /*------------- Optional callbacks -------------*/
+ /** Invoked when compeletion of a frame transfer
+  *
+
+diff --git a/managed_components/espressif__tinyusb/src/portable/synopsys/dwc2/dcd_dwc2.c b/managed_components/espressif__tinyusb/src/portable/synopsys/dwc2/dcd_dwc2.c
+index e9fb847..2eab4f5 100644
+--- a/managed_components/espressif__tinyusb/src/portable/synopsys/dwc2/dcd_dwc2.c
++++ b/managed_components/espressif__tinyusb/src/portable/synopsys/dwc2/dcd_dwc2.c
+@@ -578,8 +578,22 @@ bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet
+ }
+ 
+ bool dcd_edpt_iso_activate(uint8_t rhport,  tusb_desc_endpoint_t const * p_endpoint_desc) {
+-  // Disable EP to clear potential incomplete transfers
++  const uint8_t epnum = tu_edpt_number(p_endpoint_desc->bEndpointAddress);
++  const uint8_t dir = tu_edpt_dir(p_endpoint_desc->bEndpointAddress);
++  dwc2_regs_t *dwc2 = DWC2_REG(rhport);
++  dwc2_dep_t *dep = &dwc2->ep[dir == TUSB_DIR_IN ? 0 : 1][epnum];
++
++  /* Disable and flush synchronously, then discard any completion latched for
++   * the transfer we just cancelled before the endpoint is reactivated. This
++   * keeps a stale XFRC from being delivered against the next video frame. */
++  usbd_spin_lock(false);
+   edpt_disable(rhport, p_endpoint_desc->bEndpointAddress, false);
++  dep->intr = 0xffffffffu;
++  xfer_ctl_t *xfer = XFER_CTL_BASE(epnum, dir);
++  xfer->buffer = NULL;
++  xfer->ff = NULL;
++  xfer->total_len = 0;
+   edpt_activate(rhport, p_endpoint_desc);
++  usbd_spin_unlock(false);
+   return true;
+ }
