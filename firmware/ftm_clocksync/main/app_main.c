@@ -75,9 +75,8 @@ void app_main(void)
         lan_cmd_init();
     }
     uint8_t nid = node_config_get_id();
-    const char *role = wifi_is_master() ? "MASTER" : "INITIATOR";
-    ESP_LOGI(TAG, "elected role=%s node_id=%u leader_id=%u", role, nid,
-             lan_coord_leader_id());
+    const char *role = "NODE";
+    ESP_LOGI(TAG, "role=%s node_id=%u (server-hosted responder)", role, nid);
     telemetry_init(nid, role);
 
     /* The single strobe GPIO (default OFF; switch via `mode`). */
@@ -137,7 +136,7 @@ void app_main(void)
             if (auto_mode != STROBE_UVC) {
                 ESP_LOGI(TAG, "waiting for clock model before auto-start...");
                 for (int i = 0; i < 60; i++) {   /* wait up to 60 s */
-                    if (wifi_is_master() || clock_model_get().valid) break;
+                    if (clock_model_get().valid) break;
                     vTaskDelay(pdMS_TO_TICKS(1000));
                 }
             }

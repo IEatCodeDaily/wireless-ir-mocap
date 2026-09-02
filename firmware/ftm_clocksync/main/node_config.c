@@ -142,16 +142,12 @@ static int cmd_node_id(int argc, char **argv)
 static int cmd_status(int argc, char **argv)
 {
     (void)argc; (void)argv;
-    bool master = wifi_is_master();
-    printf("role=%s node_id=%u leader_id=%u fw_proto=%u\n",
-           master ? "MASTER" : "INITIATOR", node_config_get_id(),
-           lan_coord_leader_id(), FTMCS_FIRMWARE_PROTOCOL);
-    if (!master) {
-        clock_model_t m = clock_model_get();
-        printf("model: valid=%d rev=%u inliers=%lu/%lu drift_ppm=%.3f resid_ns_std=%.2f resid_ns_max=%.2f r2=%.6f rtt_med_ns=%.1f\n",
-               m.valid, m.model_rev, (unsigned long)m.n_inlier, (unsigned long)m.n_total,
-               m.drift_ppm, m.resid_ns_std, m.resid_ns_max, m.r2, m.rtt_med_ns);
-    }
+    printf("role=NODE node_id=%u leader_id=%u fw_proto=%u\n",
+           node_config_get_id(), 0xff, FTMCS_FIRMWARE_PROTOCOL);
+    clock_model_t m = clock_model_get();
+    printf("model: valid=%d rev=%u inliers=%lu/%lu drift_ppm=%.3f resid_ns_std=%.2f resid_ns_max=%.2f r2=%.6f rtt_med_ns=%.1f\n",
+           m.valid, m.model_rev, (unsigned long)m.n_inlier, (unsigned long)m.n_total,
+           m.drift_ppm, m.resid_ns_std, m.resid_ns_max, m.r2, m.rtt_med_ns);
     return 0;
 }
 

@@ -96,26 +96,19 @@ static bool wait_next_slot(uint64_t period_ps, uint64_t *last_slot_index,
                            uint32_t generation, live_track_stats_t *stats)
 {
     while (session_is_current(generation)) {
-        bool is_master = wifi_is_master();
         uint64_t now_local_us = (uint64_t)esp_timer_get_time();
         uint64_t now_hub_ps;
         clock_model_t model = {0};
-        if (is_master) {
-            now_hub_ps = us_to_ps(now_local_us);
-        } else {
-            model = clock_model_get();
-            if (!model.valid) {
-                vTaskDelay(pdMS_TO_TICKS(25));
-                continue;
-            }
-            now_hub_ps = model_to_hub(&model, us_to_ps(now_local_us));
+        model = clock_model_get();
+        if (!model.valid) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+            continue;
         }
+        now_hub_ps = model_to_hub(&model, us_to_ps(now_local_us));
 
         uint64_t slot_index = now_hub_ps / period_ps + 1ULL;
         uint64_t slot_hub_ps = slot_index * period_ps;
-        uint64_t slot_local_us = is_master
-            ? ps_to_us(slot_hub_ps)
-            : ps_to_us(model_to_node(&model, slot_hub_ps));
+        uint64_t slot_local_us = ps_to_us(model_to_node(&model, slot_hub_ps));
         int64_t wait_us = (int64_t)slot_local_us - esp_timer_get_time();
         uint64_t period_us = ps_to_us(period_ps);
         if (wait_us <= 0 || wait_us > (int64_t)(period_us * 2ULL + 1000000ULL)) {
@@ -280,10 +273,9 @@ static void loop_task(void *arg)
         }
         uint64_t correction_end_us = (uint64_t)esp_timer_get_time();
 
-        bool reference_clock = wifi_is_master();
-        clock_model_t model = reference_clock ? (clock_model_t) {0}
-                                              : clock_model_get();
-        bool clock_valid = reference_clock || model.valid;
+        bool reference_clock = false; /* no node master; model is the authority */
+        clock_model_t model = clock_model_get();
+        bool clock_valid = model.valid;
         uint64_t send_start_us = (uint64_t)esp_timer_get_time();
         bool sent = centroid_packet_send(
             centroids, count, clock_valid ? IRP1_FLAG_CLOCK_VALID : 0,

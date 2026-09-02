@@ -1,9 +1,10 @@
 /*
- * ftm_sync.c -- see ftm_sync.h.
+ * ftm_sync.c -- Wi-Fi FTM session orchestration (server-hosted responder).
  *
- * Runtime dispatch:
- *   master (wifi_is_master())    -> master_loop() (responder + idle)
- *   initiator                    -> initiator_loop() (targets mesh master BSSID)
+ * Every node is an FTM initiator. The responder is the server's dedicated
+ * radio, which is the same AP the node's STA joined; its BSSID/channel comes
+ * from the STA association itself (wifi_get_joined), echoed by the MLAN
+ * announce for cross-checking. There is no node master.
  */
 #include "ftm_sync.h"
 
@@ -137,27 +138,9 @@ static clock_model_t process_report(uint32_t session)
     return m;
 }
 
-/* Resolve the FTM target: the master's SoftAP BSSID learned via LAN UDP.
- * Returns true if the master announce has been received (bssid_out / channel_out
- * valid). Returns false if we're still waiting: the caller must NOT initiate
- * against the PC-AP in that case -- the PC hotspot is not an FTM responder, so
- * initiating against its BSSID just produces endless status=3 failures. Wait
- * for the real announce instead. */
-static bool resolve_master_target(uint8_t bssid_out[6], uint8_t *channel_out)
-{
-    lan_announce_t ann;
-    if (lan_coord_get_master(&ann)) {
-        memcpy(bssid_out, ann.master_bssid, 6);
-        if (channel_out) *channel_out = ann.channel;
-        return true;
-    }
-    return false;
-}
-
 static void initiator_loop(void)
 {
-    /* Stagger session starts across initiators so multiple initiators don't
-     * collide on the shared channel. */
+    /* Stagger session starts across nodes so bursts don't collide. */
 #if CONFIG_FTMCS_FTM_SESSION_INTERVAL_MS > 0
     {
         int stagger_ms = (node_config_get_id() * CONFIG_FTMCS_FTM_SESSION_INTERVAL_MS) / 8;
@@ -166,8 +149,7 @@ static void initiator_loop(void)
 #endif
 
     uint32_t session = 0;
-    uint8_t  last_target[6] = {0};
-    while (!wifi_is_master()) {
+    while (1) {
         if (ota_server_uploading()) {
             vTaskDelay(pdMS_TO_TICKS(250));
             continue;
@@ -177,15 +159,9 @@ static void initiator_loop(void)
 
         uint8_t bssid[6];
         uint8_t channel = 0;
-        if (!resolve_master_target(bssid, &channel)) {
-            /* No master announce yet. It may be unreachable or the AP may be
-             * isolating clients while Studio's relay is offline. Never FTM
-             * the PC hotspot itself; wait for the real responder. */
-            static int wait_n = 0;
-            if (++wait_n % 5 == 1) {
-                ESP_LOGI(TAG, "initiator %u: waiting for master announce...",
-                         node_config_get_id());
-            }
+        wifi_get_joined(bssid, &channel);
+        if (channel == 0) {
+            /* Not associated yet; wifi_start's reconnect loop is on it. */
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
@@ -196,13 +172,6 @@ static void initiator_loop(void)
         cfg.frm_count = CONFIG_FTMCS_FTM_FRM_COUNT;
         cfg.burst_period = CONFIG_FTMCS_FTM_BURST_PERIOD;
         cfg.use_get_report_api = true;
-
-        if (memcmp(bssid, last_target, 6) != 0) {
-            ESP_LOGI(TAG, "initiator %u: FTM target=" MACSTR " ch=%d frm=%d bp=%d",
-                     node_config_get_id(), MAC2STR(bssid), channel,
-                     cfg.frm_count, cfg.burst_period);
-            memcpy(last_target, bssid, 6);
-        }
 
         esp_err_t e = esp_wifi_ftm_initiate_session(&cfg);
         if (e != ESP_OK) {
@@ -231,24 +200,7 @@ static void initiator_loop(void)
     }
 }
 
-static void master_loop(void)
-{
-    /* Optional responder calibration offset (cm). 0 = use as-is. */
-    esp_wifi_ftm_resp_set_offset(0);
-    ESP_LOGI(TAG, "master: FTM responder active on SoftAP \"%s\"; idling as clock reference",
-             CONFIG_FTMCS_MASTER_SOFTAP_SSID);
-    /* The responder is driven entirely by the Wi-Fi layer responding to
-     * initiators; nothing for us to do but keep the task alive. */
-    while (wifi_is_master()) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-}
-
 void ftm_sync_loop(void)
 {
-    while (1) {
-        if (wifi_is_master()) master_loop();
-        else initiator_loop();
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
+    initiator_loop();
 }

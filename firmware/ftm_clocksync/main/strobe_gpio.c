@@ -49,15 +49,11 @@ static void configure_pin(int gpio_num)
 /* ---- 1 Hz task: master pulses on own clock, initiator on the mapped second ---- */
 static void hz_task(void *arg)
 {
-    ESP_LOGI(TAG, "1HZ task started (role follows live election)");
+    ESP_LOGI(TAG, "1HZ task started (model-gated global second)");
     bool warned_invalid = false;
     while (s_hz_running) {
-        bool is_master = wifi_is_master();
         uint64_t next_local_us;
-        if (is_master) {
-            uint64_t now_us = esp_timer_get_time();
-            next_local_us = (now_us / 1000000ULL + 1ULL) * 1000000ULL;
-        } else {
+        {
             clock_model_t m = clock_model_get();
             if (!m.valid) {
                 if (!warned_invalid) {

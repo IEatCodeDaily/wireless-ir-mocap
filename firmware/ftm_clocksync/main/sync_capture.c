@@ -280,7 +280,7 @@ static void scheduler_task(void *arg)
              s_res == CAM_RES_HD ? "HD" :
              s_res == CAM_RES_FHD ? "FHD" : "VGA",
              s_udp ? "UDP-MJPEG" : "TCP-Y8",
-              wifi_is_master() ? "MASTER" : "INITIATOR");
+             "NODE");
 
     /* Enable OV5640 FREX Mode 2 (I2C software trigger). Each frex_sync_trigger()
      * call starts a fresh exposure deterministically -- no waiting for the

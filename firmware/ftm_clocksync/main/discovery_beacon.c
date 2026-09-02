@@ -57,12 +57,11 @@ static void discovery_task(void *arg)
             continue;
         }
         const uint8_t node_id = node_config_get_id();
-        const uint8_t leader_id = lan_coord_leader_id();
-        const char *role = wifi_is_master() ? "MASTER" : "INITIATOR";
+        const char *role = "NODE";
         char packet[96];
         int n = snprintf(packet, sizeof(packet),
                          "FTMCS_DISCOVERY,1,%u,%u,%s,%u,8081,8082",
-                         node_id, leader_id, role, FTMCS_FIRMWARE_PROTOCOL);
+                         node_id, 0xff, role, FTMCS_FIRMWARE_PROTOCOL);
         if (n > 0 && n < (int)sizeof(packet)) {
             if (sendto(sock, packet, (size_t)n, 0,
                        (struct sockaddr *)&dst, sizeof(dst)) < 0) {

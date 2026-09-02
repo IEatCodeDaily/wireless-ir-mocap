@@ -1,4 +1,6 @@
-/* lan_coord.c -- see lan_coord.h and docs/MOCAP_LAN_PROTOCOL.md. */
+/* lan_coord.c -- server-hosted coordination; see lan_coord.h and
+ * docs/MOCAP_LAN_PROTOCOL.md. Wire format v1 unchanged; election/promotion
+ * removed (no node master), announce echoes the server responder. */
 #include "lan_coord.h"
 
 #include <errno.h>
@@ -13,7 +15,6 @@
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
-#include "clock_model.h"
 #include "lan_cmd.h"
 #include "node_config.h"
 #include "task_cores.h"
@@ -34,11 +35,9 @@ static const char *TAG = "lan_coord";
 #define LAN_COMMAND_LEN         (LAN_HEADER_LEN + 4u + LAN_CRC_LEN)
 #define LAN_MAX_PACKET          LAN_ANNOUNCE_LEN
 #define MEMBER_TIMEOUT_US       3500000LL
-#define ELECTION_SETTLE_MS      2500
 
 static lan_announce_t s_last;
 static bool s_have_master;
-static uint8_t s_leader_id = 0xff;
 static int64_t s_seen_us[16];
 static uint32_t s_seen_boot[16];
 static uint32_t s_seen_seq[16];
@@ -94,7 +93,7 @@ static size_t build_header(uint8_t *packet, uint8_t type, uint8_t length)
     packet[6] = length;
     packet[7] = 0;
     packet[8] = node_config_get_id();
-    packet[9] = lan_coord_leader_id();
+    packet[9] = 0xff;   /* reserved: no node leader in server-hosted mode */
     packet[10] = 0;
     packet[11] = 0;
     taskENTER_CRITICAL(&s_state_lock);
@@ -154,21 +153,17 @@ static void receive_packet(const uint8_t *packet, size_t length)
     }
 
     const uint8_t sender = packet[8];
-    const uint8_t claimed_leader = packet[9];
     const uint32_t seq = get_u32le(packet + 12);
     const uint32_t boot_nonce = get_u32le(packet + 16);
-    if (sender >= 16 || (claimed_leader >= 16 && claimed_leader != 0xff) ||
+    if (sender >= 16 ||
         sender == node_config_get_id() || !packet_is_new(sender, boot_nonce, seq)) {
         return;
     }
     s_seen_us[sender] = esp_timer_get_time();
 
     if (type == LAN_TYPE_ANNOUNCE) {
-        if (claimed_leader != sender ||
-            (s_leader_id != 0xff && sender != s_leader_id) || packet[26] == 0 ||
-            packet[26] > 14 || packet[27] > 1) {
-            return;
-        }
+        /* The announce is an echo of the server responder; accept it from any
+         * live peer (they all hear the same association). */
         lan_announce_t announce = {0};
         memcpy(announce.master_bssid, packet + 20, 6);
         announce.channel = packet[26];
@@ -178,14 +173,8 @@ static void receive_packet(const uint8_t *packet, size_t length)
         taskENTER_CRITICAL(&s_state_lock);
         s_last = announce;
         s_last_announce_us = esp_timer_get_time();
-        bool first = !s_have_master;
         s_have_master = true;
         taskEXIT_CRITICAL(&s_state_lock);
-        if (first) {
-            ESP_LOGI(TAG, "FTM master id=%u bssid=" MACSTR " ch=%u seq=%lu",
-                     sender, MAC2STR(announce.master_bssid), announce.channel,
-                     (unsigned long)seq);
-        }
     } else if (type == LAN_TYPE_COMMAND) {
         lan_command_t command = {
             .kind = packet[20],
@@ -199,26 +188,7 @@ static void receive_packet(const uint8_t *packet, size_t length)
     }
 }
 
-static void update_election(int64_t now)
-{
-    const uint8_t own_id = node_config_get_id();
-    uint8_t elected = own_id;
-    for (uint8_t id = 0; id < 16; ++id) {
-        if (s_seen_us[id] && now - s_seen_us[id] <= MEMBER_TIMEOUT_US && id < elected) {
-            elected = id;
-        }
-    }
-    if (elected == s_leader_id) return;
-    const uint8_t previous = s_leader_id;
-    taskENTER_CRITICAL(&s_state_lock);
-    s_leader_id = elected;
-    s_have_master = false;
-    s_last_announce_us = 0;
-    taskEXIT_CRITICAL(&s_state_lock);
-    clock_model_reset();
-    ESP_LOGW(TAG, "leader changed: %u -> %u", previous, elected);
-    wifi_set_master(elected == own_id);
-}
+static void coord_task(void *arg);
 
 static void send_presence(void)
 {
@@ -227,37 +197,16 @@ static void send_presence(void)
     send_packet(packet, sizeof(packet));
 }
 
-static void send_announce(void)
-{
-    uint8_t bssid[6];
-    wifi_get_master_ap_bssid(bssid);
-    bool ready = false;
-    for (unsigned i = 0; i < sizeof(bssid); ++i) ready |= bssid[i] != 0;
-    if (!ready) return;
-
-    lan_announce_t announce;
-    lan_coord_build_announce(&announce);
-    uint8_t packet[LAN_ANNOUNCE_LEN] = {0};
-    build_header(packet, LAN_TYPE_ANNOUNCE, sizeof(packet));
-    memcpy(packet + 20, announce.master_bssid, 6);
-    packet[26] = announce.channel;
-    packet[27] = announce.master_captures;
-    send_packet(packet, sizeof(packet));
-}
-
 static void coord_task(void *arg)
 {
     (void)arg;
     uint8_t packet[LAN_MAX_PACKET];
     int64_t next_announce = 0;
-    const int64_t election_after = esp_timer_get_time() + ELECTION_SETTLE_MS * 1000LL;
     while (1) {
         int64_t now = esp_timer_get_time();
         if (now >= next_announce) {
             s_seen_us[node_config_get_id()] = now;
             send_presence();
-            if (now >= election_after) update_election(now);
-            if (wifi_is_master()) send_announce();
             next_announce = now + CONFIG_FTMCS_LAN_COORD_ANNOUNCE_MS * 1000LL;
         }
 
@@ -315,20 +264,17 @@ bool lan_coord_start(void)
         ESP_LOGE(TAG, "could not create coordination task");
         return false;
     }
-    ESP_LOGI(TAG, "UDP :%d candidate id=%u; election settles in %d ms",
-             CONFIG_FTMCS_LAN_COORD_PORT, node_config_get_id(), ELECTION_SETTLE_MS);
-    vTaskDelay(pdMS_TO_TICKS(ELECTION_SETTLE_MS + 250));
+    ESP_LOGI(TAG, "UDP :%d node id=%u (server-hosted responder)",
+             CONFIG_FTMCS_LAN_COORD_PORT, node_config_get_id());
     return true;
 }
 
 bool lan_coord_get_master(lan_announce_t *out)
 {
-    if (wifi_is_master()) return false;
     const int64_t now = esp_timer_get_time();
     taskENTER_CRITICAL(&s_state_lock);
     bool valid = s_have_master &&
-                 now - s_last_announce_us <= MEMBER_TIMEOUT_US &&
-                 s_last.master_node_id == s_leader_id;
+                 now - s_last_announce_us <= MEMBER_TIMEOUT_US;
     if (valid && out) *out = s_last;
     if (!valid) s_have_master = false;
     taskEXIT_CRITICAL(&s_state_lock);
@@ -339,18 +285,14 @@ void lan_coord_build_announce(lan_announce_t *out)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    wifi_get_master_ap_bssid(out->master_bssid);
-    wifi_get_joined(NULL, &out->channel);
-    out->master_captures = CONFIG_FTMCS_MASTER_CAPTURES ? 1 : 0;
+    wifi_get_joined(out->master_bssid, &out->channel);
+    out->master_captures = 0;
     out->master_node_id = node_config_get_id();
 }
 
 uint8_t lan_coord_leader_id(void)
 {
-    taskENTER_CRITICAL(&s_state_lock);
-    uint8_t leader = s_leader_id;
-    taskEXIT_CRITICAL(&s_state_lock);
-    return leader;
+    return 0xff;
 }
 
 bool lan_coord_broadcast_command(uint8_t kind, uint8_t mode, uint16_t value)
@@ -367,13 +309,4 @@ bool lan_coord_broadcast_command(uint8_t kind, uint8_t mode, uint16_t value)
     return ok;
 }
 
-#else
-
-bool lan_coord_start(void) { ESP_LOGI("lan_coord", "LAN coordination disabled"); return true; }
-bool lan_coord_get_master(lan_announce_t *out) { (void)out; return false; }
-void lan_coord_build_announce(lan_announce_t *out) { if (out) memset(out, 0, sizeof(*out)); }
-uint8_t lan_coord_leader_id(void) { return 0xff; }
-bool lan_coord_broadcast_command(uint8_t kind, uint8_t mode, uint16_t value)
-{ (void)kind; (void)mode; (void)value; return false; }
-
-#endif
+#endif /* CONFIG_FTMCS_LAN_COORD_ENABLE */

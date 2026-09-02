@@ -95,8 +95,8 @@ static esp_err_t health_handler(httpd_req_t *req)
                      "{\"ok\":true,\"node_id\":%u,\"leader_id\":%u,"
                      "\"role\":\"%s\",\"fw_proto\":%u,\"partition\":\"%s\","
                      "\"build_id\":\"%s\"}",
-                     node_config_get_id(), lan_coord_leader_id(),
-                     wifi_is_master() ? "MASTER" : "INITIATOR",
+                     node_config_get_id(), 0xff,
+                     "NODE",
                      FTMCS_FIRMWARE_PROTOCOL,
                      running ? running->label : "unknown", build_id);
     if (n <= 0 || n >= (int)sizeof(body)) {

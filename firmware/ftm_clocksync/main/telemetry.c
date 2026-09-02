@@ -16,7 +16,6 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "wifi_setup.h"   /* wifi_is_master() */
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
@@ -31,7 +30,7 @@ static struct sockaddr_in s_udp_dst;
 
 static const char *current_role(void)
 {
-    return wifi_is_master() ? "MASTER" : "INITIATOR";
+    return "NODE";
 }
 
 /* Bound on a single printf buffer; rows are short. */
