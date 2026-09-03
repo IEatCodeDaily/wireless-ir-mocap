@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from irtracking.algorithm_benchmark import (
     hardware_synchronized_dlt,
@@ -280,19 +283,27 @@ def main() -> None:
 
             async_row = grouped["async_delayed_measurement_ekf"]
             sync_row = grouped["hardware_sync_dlt_kf"]
+            async_rmse = async_row["current_rmse_mm"]
+            sync_rmse = sync_row["current_rmse_mm"]
+            async_hz = async_row["state_corrections_hz"]
+            sync_hz = sync_row["state_corrections_hz"]
             comparisons.append({
                 "condition": condition,
                 "condition_label": condition_label,
                 "configuration": configuration,
                 "async_vs_hardware_sync": {
                     "current_rmse_reduction_pct": (
-                        100.0 * (1.0 - async_row["current_rmse_mm"] / sync_row["current_rmse_mm"])
+                        100.0 * (1.0 - async_rmse / sync_rmse)
+                        if async_rmse is not None and sync_rmse not in (None, 0.0)
+                        else None
                     ),
                     "correction_rate_ratio": (
-                        async_row["state_corrections_hz"] / sync_row["state_corrections_hz"]
+                        async_hz / sync_hz
+                        if async_hz is not None and sync_hz not in (None, 0.0)
+                        else None
                     ),
                     "sync_3d_solution_hz": sync_row["successful_3d_solutions_hz"],
-                    "async_camera_correction_hz": async_row["state_corrections_hz"],
+                    "async_camera_correction_hz": async_hz,
                 },
             })
 
