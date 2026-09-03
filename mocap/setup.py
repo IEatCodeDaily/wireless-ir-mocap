@@ -8,6 +8,7 @@ setup(
     install_requires=[
         "numpy",
         "opencv-python",
-        "rerun-sdk==0.35.0",
+        "mcap>=1.4,<2",
+        "rerun-sdk==0.37.0",
     ],
 )

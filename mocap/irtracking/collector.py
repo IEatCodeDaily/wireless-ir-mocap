@@ -14,7 +14,7 @@ from multiprocessing.managers import SyncManager
 import os
 from scipy.spatial.transform import Rotation
 
-RERUN_VERSION = "0.35.0"
+RERUN_VERSION = "0.37.0"
 if rr.__version__ != RERUN_VERSION:
     raise RuntimeError(
         f"IR tracking requires rerun-sdk {RERUN_VERSION}; found {rr.__version__}. "

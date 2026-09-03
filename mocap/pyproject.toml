@@ -17,7 +17,9 @@ pycolmap = "^3.11.1"
 h5py = "^3.12.1"
 ffmpeg-python = "^0.2.0"
 scipy = "^1.14.1"
-rerun-sdk = "==0.35.0"
+rerun-sdk = "==0.37.0"
+mcap = "^1.4.0"
+opencv-python = "^4.10.0"
 scikit-learn = "^1.6.1"
 
 

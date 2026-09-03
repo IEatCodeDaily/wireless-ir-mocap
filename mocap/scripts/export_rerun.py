@@ -19,7 +19,7 @@ from irtracking.capture import PointDetector
 from irtracking.params import CameraParamsManager
 from scripts.evaluate_association import _open_decoder, _probe_video, _read_exact
 
-RERUN_VERSION = "0.35.0"
+RERUN_VERSION = "0.37.0"
 
 
 def _load_rerun(sdk_path: Path):

@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mcap.reader import make_reader
 
-RERUN_VERSION = "0.35.0"
+RERUN_VERSION = "0.37.0"
 MARKER_COLOR = [255, 245, 200, 255]
 POINT3D_COLOR = [80, 220, 255, 255]
 
