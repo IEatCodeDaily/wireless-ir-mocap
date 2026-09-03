@@ -134,7 +134,9 @@ fn parse_discovery(payload: &[u8], ip: &str) -> Option<NodeState> {
     let node_id = fields[2].parse::<u8>().ok()?;
     let leader_id = fields[3].parse::<u8>().ok()?;
     let role = match fields[4] {
-        "MASTER" | "INITIATOR" => fields[4].to_string(),
+        /* e46027f made every node a plain STA ("NODE"); older builds still
+         * report MASTER/INITIATOR. Accept all three so mixed fleets resolve. */
+        "NODE" | "MASTER" | "INITIATOR" => fields[4].to_string(),
         _ => return None,
     };
     let firmware_protocol = fields[5].parse::<u16>().ok()?;
@@ -274,6 +276,15 @@ mod tests {
         assert_eq!(node.node_id, Some(2));
         assert_eq!(node.ip.as_deref(), Some("192.168.137.179"));
         assert_eq!(node.status.unwrap().leader_id, Some(0));
+
+        // e46027f fleet: every node reports the plain "NODE" role.
+        let node = parse_discovery(
+            b"FTMCS_DISCOVERY,1,2,255,NODE,1,8081,8082",
+            "192.168.137.180",
+        )
+        .unwrap();
+        assert_eq!(node.role, "NODE");
+        assert_eq!(node.status.unwrap().leader_id, Some(255));
     }
 
     #[test]

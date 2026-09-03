@@ -120,7 +120,10 @@ bool console_cmd_start(void)
     wifi_config_register_command();
     camera_cmd_register_commands();
 
-    BaseType_t ok = xTaskCreatePinnedToCore(repl_task, "console", 4096,
+    /* 8 KiB: the REPL applies mode changes inline, so the whole UVC/camera
+     * start chain (and its log flood) runs on this stack. 4 KiB overflowed
+     * into a boot loop on every `mode uvc`/`mode live` transition. */
+    BaseType_t ok = xTaskCreatePinnedToCore(repl_task, "console", 8192,
                                             NULL, 4, NULL,
                                             FTMCS_CONTROL_CORE);
     if (ok != pdPASS) {
