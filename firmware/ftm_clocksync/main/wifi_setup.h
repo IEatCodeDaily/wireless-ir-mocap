@@ -31,6 +31,7 @@ bool wifi_start(void);
  * join. Used as the FTM responder target when the server's responder radio
  * is the same AP. */
 void wifi_get_joined(uint8_t bssid_out[6], uint8_t *channel_out);
+void wifi_get_responder_bssid(uint8_t bssid_out[6]);
 
 #ifdef __cplusplus
 }

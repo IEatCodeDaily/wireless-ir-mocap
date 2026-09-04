@@ -197,6 +197,17 @@ static void send_presence(void)
     send_packet(packet, sizeof(packet));
 }
 
+static void send_announce(void)
+{
+    uint8_t packet[LAN_ANNOUNCE_LEN] = {0};
+    lan_announce_t announce;
+    lan_coord_build_announce(&announce);
+    build_header(packet, LAN_TYPE_ANNOUNCE, sizeof(packet));
+    memcpy(packet + 20, announce.master_bssid, 6);
+    packet[26] = announce.channel;
+    send_packet(packet, sizeof(packet));
+}
+
 static void coord_task(void *arg)
 {
     (void)arg;
@@ -207,6 +218,7 @@ static void coord_task(void *arg)
         if (now >= next_announce) {
             s_seen_us[node_config_get_id()] = now;
             send_presence();
+            if (node_config_get_ftm_role() == 1) send_announce();
             next_announce = now + CONFIG_FTMCS_LAN_COORD_ANNOUNCE_MS * 1000LL;
         }
 
@@ -285,7 +297,8 @@ void lan_coord_build_announce(lan_announce_t *out)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    wifi_get_joined(out->master_bssid, &out->channel);
+    wifi_get_responder_bssid(out->master_bssid);
+    wifi_get_joined(NULL, &out->channel);
     out->master_captures = 0;
     out->master_node_id = node_config_get_id();
 }

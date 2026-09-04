@@ -159,12 +159,15 @@ static void initiator_loop(void)
 
         uint8_t bssid[6];
         uint8_t channel = 0;
-        wifi_get_joined(bssid, &channel);
-        if (channel == 0) {
-            /* Not associated yet; wifi_start's reconnect loop is on it. */
+        lan_announce_t announce;
+        if (!lan_coord_get_master(&announce)) {
+            /* Never range the server hotspot: wait for the designated node's
+             * responder BSSID announcement. */
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
+        memcpy(bssid, announce.master_bssid, 6);
+        channel = announce.channel;
 
         wifi_ftm_initiator_cfg_t cfg = {0};
         memcpy(cfg.resp_mac, bssid, 6);
