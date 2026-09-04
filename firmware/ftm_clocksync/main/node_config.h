@@ -32,6 +32,15 @@ uint8_t node_config_get_id(void);
  * id at startup, so a live change would need a restart to fully apply). */
 esp_err_t node_config_set_id(uint8_t id);
 
+/* ---- FTM role ----
+ * 0 = initiator (default): plain STA, ranges the joined AP's BSSID.
+ * 1 = responder: boots as softAP with ftm_responder enabled on the stored
+ *     SSID/pass/channel; other nodes join and range it. Identical firmware
+ *     image; designate exactly one board per rig with `ftm_role responder`.
+ * Stored in NVS key "ftm_role". */
+uint8_t node_config_get_ftm_role(void);
+void node_config_set_ftm_role(uint8_t role);
+
 /* Register the console commands (node_id, status, restart). Call after the
  * console REPL is created so the commands appear in `help`. */
 void node_config_register_commands(void);

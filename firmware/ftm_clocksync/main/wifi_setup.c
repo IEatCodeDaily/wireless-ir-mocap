@@ -137,7 +137,11 @@ bool wifi_start(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    esp_netif_create_default_wifi_sta();
+    if (node_config_get_ftm_role() == 1) {
+        esp_netif_create_default_wifi_ap();
+    } else {
+        esp_netif_create_default_wifi_sta();
+    }
 
     wifi_init_config_t wic = WIFI_INIT_CONFIG_DEFAULT();
     wic.static_rx_buf_num = 16;   /* larger RX pool for back-to-back FTM frames */
@@ -150,6 +154,44 @@ bool wifi_start(void)
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         WIFI_EVENT, ESP_EVENT_ANY_ID, &on_event, NULL, NULL));
+
+    if (node_config_get_ftm_role() == 1) {
+        /* Designated responder: softAP + FTM responder on the same SSID/pass
+         * initiator nodes already store. Initiators associate and range this
+         * board's BSSID through the normal STA path — ftm_sync.c unchanged. */
+        wifi_config_t ap = {0};
+        char ssid[FTMCS_MAX_SSID_LEN];
+        char pass[FTMCS_MAX_PASS_LEN];
+        uint8_t ch = 0;
+        if (wifi_config_get(ssid, pass, &ch)) {
+            strlcpy((char *)ap.ap.ssid, ssid, sizeof(ap.ap.ssid));
+            ap.ap.ssid_len = (uint8_t)strlen(ssid);
+            if (pass[0] != '\0') {
+                strlcpy((char *)ap.ap.password, pass, sizeof(ap.ap.password));
+                ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+            } else {
+                ap.ap.authmode = WIFI_AUTH_OPEN;
+            }
+            ap.ap.channel = ch ? ch : 6;
+            ap.ap.max_connection = 8;
+            ap.ap.ftm_responder = true;
+        } else {
+            /* No stored credentials: open AP with the build-default name. */
+            strlcpy((char *)ap.ap.ssid, CONFIG_FTMCS_STA_SSID, sizeof(ap.ap.ssid));
+            ap.ap.ssid_len = (uint8_t)strlen(CONFIG_FTMCS_STA_SSID);
+            ap.ap.channel = 6;
+            ap.ap.max_connection = 8;
+            ap.ap.ftm_responder = true;
+        }
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
+        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+        ESP_ERROR_CHECK(esp_wifi_start());
+        s_wifi_started = true;
+        ESP_LOGW(TAG, "FTM RESPONDER: AP ssid=\"%s\" channel=%d ftm_responder=on",
+                 ap.ap.ssid, ap.ap.channel);
+        return true;
+    }
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     config_sta();
