@@ -44,7 +44,6 @@ void node_config_init(void)
     if (err == ESP_OK) {
         uint8_t stored = 0;
         err = nvs_get_u8(h, NVS_KEY_NODE_ID, &stored);
-        nvs_close(h);
         if (err == ESP_OK) {
             s_node_id = stored;
             ESP_LOGI(TAG, "loaded node_id=%u from NVS", s_node_id);
@@ -53,6 +52,9 @@ void node_config_init(void)
                 s_ftm_role = role;
                 ESP_LOGI(TAG, "loaded ftm_role=%u (responder) from NVS", role);
             }
+        }
+        nvs_close(h);
+        if (err == ESP_OK) {
             return;
         }
     }
