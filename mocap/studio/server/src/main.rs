@@ -350,7 +350,55 @@ fn checked_reply(cmd: &str, out: String) -> Result<String, String> {
     Ok(out)
 }
 
+/* Diagnostics tap. Every node command funnels through send_cmd_lockfree, but
+ * it is a free function without access to AppState, so the broadcast handle is
+ * published once at startup. Holding a Sender keeps the channel alive with no
+ * subscribers; sends to an empty channel are a cheap no-op. */
+static DIAGNOSTICS: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> =
+    std::sync::OnceLock::new();
+
+fn diagnostics_emit(direction: &str, target: &str, text: &str) {
+    let Some(sender) = DIAGNOSTICS.get() else { return };
+    if sender.receiver_count() == 0 {
+        return;
+    }
+    let payload = serde_json::json!({
+        "event": "diagnostics",
+        "payload": {
+            "direction": direction,
+            "target": target,
+            /* Replies can be multi-kilobyte stat dumps; keep the stream light. */
+            "text": text.chars().take(600).collect::<String>(),
+            "at_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        }
+    });
+    if let Ok(message) = serde_json::to_string(&payload) {
+        let _ = sender.send(message);
+    }
+}
+
 fn send_cmd_lockfree(
+    usb: &Option<String>,
+    ip: &Option<String>,
+    cmd: &str,
+) -> Result<String, String> {
+    let target = usb
+        .clone()
+        .or_else(|| ip.clone())
+        .unwrap_or_else(|| "unknown".into());
+    diagnostics_emit("sent", &target, cmd);
+    let result = send_cmd_lockfree_inner(usb, ip, cmd);
+    match &result {
+        Ok(reply) => diagnostics_emit("reply", &target, reply),
+        Err(error) => diagnostics_emit("error", &target, error),
+    }
+    result
+}
+
+fn send_cmd_lockfree_inner(
     usb: &Option<String>,
     ip: &Option<String>,
     cmd: &str,
@@ -1094,12 +1142,16 @@ async fn start_intrinsic_calibration(
             "calibration setup was superseded by a newer camera request".into(),
         ));
     }
-    let profile = preview_usb_profile(&config)?
-        .ok_or_else(|| ApiError("calibration did not produce a USB media profile".into()))?;
-    state
-        .usb_cameras
-        .lock()
-        .retain_compatible(profile.0, profile.1, profile.2, profile.3, profile.4);
+    /* Only a USB-attached camera has a USB media profile to pin. Wi-Fi nodes
+     * legitimately have none, and treating that as fatal made calibration
+     * impossible to start on a wireless rig ("calibration did not produce a
+     * USB media profile"). Filter the USB camera list only when one exists. */
+    if let Some(profile) = preview_usb_profile(&config)? {
+        state
+            .usb_cameras
+            .lock()
+            .retain_compatible(profile.0, profile.1, profile.2, profile.3, profile.4);
+    }
     *state
         .preview_config
         .lock() =
@@ -2704,6 +2756,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         } else { None };
         let mut active = Vec::new();
         let mut failures = Vec::new();
+        let mut warnings = Vec::new();
         for (node_id, key, usb, ip) in &nodes {
             let result = if enabled {
                 ip.as_deref()
@@ -2731,18 +2784,23 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         }
 
         if !enabled {
+            /* A node that has vanished from the registry cannot be commanded,
+             * but it also cannot still be streaming to us over a route that no
+             * longer exists. Report it as a warning rather than a failure: the
+             * old behaviour failed the whole stop, which left every reachable
+             * node tracking and gave the UI no way to clear the session. */
             for missing in previous_active
                 .iter()
                 .filter(|id| !nodes.iter().any(|(node_id, ..)| node_id == *id))
             {
-                failures.push(format!(
+                warnings.push(format!(
                     "node {missing}: no current USB or Wi-Fi route; stop could not be verified"
                 ));
             }
         }
 
         if failures.is_empty() {
-            Ok((active, nodes.len()))
+            Ok((active, nodes.len(), warnings))
         } else if enabled {
             /* Start is transactional. If one node fails, unwind every node
              * already started instead of leaving an invisible mixed mode. */
@@ -2807,15 +2865,27 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
     status.generation = status.generation.wrapping_add(1);
     status.recording = recording;
     match outcome {
-        Ok((active, total)) => {
+        Ok((active, total, warnings)) => {
             status.active_node_ids = active;
             status.running = enabled;
             status.phase = if enabled { "running" } else { "stopped" }.into();
-            status.last_error = None;
-            Ok(format!(
+            /* Keep an unreachable-node warning visible after a successful stop
+             * so a vanished node is reported without blocking the session. */
+            status.last_error = if warnings.is_empty() {
+                None
+            } else {
+                Some(warnings.join("\n"))
+            };
+            let mut message = format!(
                 "tracking {} on {total} nodes",
                 if enabled { "started" } else { "stopped" }
-            ))
+            );
+            if !warnings.is_empty() {
+                message.push_str(" (");
+                message.push_str(&warnings.join("; "));
+                message.push(')');
+            }
+            Ok(message)
         }
         Err((error, active)) => {
             status.running = !active.is_empty();
@@ -3182,6 +3252,9 @@ async fn main() {
         )
         .init();
     let (events, _) = broadcast::channel(256);
+    /* Publish the event channel to the diagnostics tap so node commands and
+     * replies stream to the UI from send_cmd_lockfree. */
+    let _ = DIAGNOSTICS.set(events.clone());
     let udp_camera = Arc::new(UdpCameraHub::bind().expect("bind synchronized camera UDP receiver"));
     let state = AppState {
         registry: Arc::new(Mutex::new(NodeRegistry::new())),

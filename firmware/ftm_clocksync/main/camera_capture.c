@@ -1587,6 +1587,34 @@ bool camera_set_tracking_pclk(uint32_t requested_mhz, uint32_t *actual_mhz)
  * marker exposure. Runtime knob: `cam rawhts <n>`. */
 static uint16_t s_tracking_hts = 2060;
 
+/* Report what the sensor actually resolved, not what was requested. With AEC
+ * and AGC on, the requested values read back as -1 (auto), so there is no way
+ * to tell from the UI what exposure or gain the sensor settled on. These read
+ * the OV5640's live registers: exposure is a 20-bit value in 1/16 row units
+ * across 0x3500-0x3502, gain is 10 bits across 0x350a-0x350b in 1/16 steps. */
+bool camera_read_live_exposure(uint32_t *out_rows, uint16_t *out_gain_q4,
+                               uint16_t *out_hts, uint16_t *out_vts)
+{
+    if (!s_inited) return false;
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s || !s->get_reg) return false;
+    int hi = s->get_reg(s, 0x3500, 0xff);
+    int mid = s->get_reg(s, 0x3501, 0xff);
+    int lo = s->get_reg(s, 0x3502, 0xff);
+    int gain_hi = s->get_reg(s, 0x350a, 0xff);
+    int gain_lo = s->get_reg(s, 0x350b, 0xff);
+    int hts = s->get_reg(s, 0x380c, 0xffff);
+    int vts = s->get_reg(s, 0x380e, 0xffff);
+    if (hi < 0 || mid < 0 || lo < 0 || gain_hi < 0 || gain_lo < 0) return false;
+    /* 0x3500[3:0]:0x3501[7:0]:0x3502[7:4] = exposure in rows, 4 fractional bits */
+    uint32_t raw = ((uint32_t)(hi & 0x0f) << 16) | ((uint32_t)mid << 8) | (uint32_t)lo;
+    if (out_rows) *out_rows = raw >> 4;
+    if (out_gain_q4) *out_gain_q4 = (uint16_t)(((gain_hi & 0x03) << 8) | gain_lo);
+    if (out_hts) *out_hts = hts > 0 ? (uint16_t)hts : 0;
+    if (out_vts) *out_vts = vts > 0 ? (uint16_t)vts : 0;
+    return true;
+}
+
 bool camera_set_tracking_hts(unsigned hts)
 {
     if (hts < 800 || hts > 4095) return false;

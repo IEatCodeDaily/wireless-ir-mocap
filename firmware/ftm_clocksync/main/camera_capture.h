@@ -127,6 +127,10 @@ bool camera_set_tracking_pclk(uint32_t requested_mhz, uint32_t *actual_mhz);
 bool camera_set_tracking_subsample(uint8_t factor);
 
 /* Tracking line length; 2060 = stock exposure-friendly, 1556 = fast. */
+/* Live sensor state: resolved exposure rows, gain (1/16 steps), HTS, VTS. */
+bool camera_read_live_exposure(uint32_t *out_rows, uint16_t *out_gain_q4,
+                               uint16_t *out_hts, uint16_t *out_vts);
+
 bool camera_set_tracking_hts(unsigned hts);
 unsigned camera_tracking_hts(void);
 

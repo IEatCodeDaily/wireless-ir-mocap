@@ -110,6 +110,7 @@ export interface CameraFrame {
   captureUs: number;
   data: Uint8Array;
   streamGeneration: number;
+  sourceGeneration: number;
   sourceSequence: number;
   sourceReplaced: number;
   sourceArrivalUs: number;
@@ -137,8 +138,13 @@ async function getCameraFrame(
   port: string,
   session: number,
   signal?: AbortSignal,
+  after?: Pick<CameraFrame, "sourceGeneration" | "sourceSequence">,
 ): Promise<CameraFrame> {
   const query = new URLSearchParams({ session: String(session) });
+  if (after) {
+    query.set("after_source_generation", String(after.sourceGeneration));
+    query.set("after_sequence", String(after.sourceSequence));
+  }
   const response = await fetch(`${nodePath(port)}/frame?${query}`, {
     cache: "no-store",
     signal,
@@ -162,7 +168,7 @@ async function getCameraFrame(
   );
   if (buf.length < 26) throw new Error("empty camera frame");
   const marker = buf[0];
-  if (![0x54, 0x47, 0x74, 0x67, 0x55].includes(marker)) {
+  if (![0x54, 0x47, 0x74, 0x67, 0x55, 0x56].includes(marker)) {
     throw new Error(`unknown camera frame marker 0x${marker.toString(16)}`);
   }
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -172,8 +178,8 @@ async function getCameraFrame(
   const captureUs = Number(view.getBigUint64(17, true));
   if (!width || !height) throw new Error("invalid camera frame dimensions");
   const data = buf.subarray(25);
-  const isGray = marker === 0x47 || marker === 0x67;
-  const frameTransport = marker === 0x55
+  const isGray = marker === 0x47 || marker === 0x67 || marker === 0x56;
+  const frameTransport = marker === 0x55 || marker === 0x56
     ? "udp"
     : marker === 0x74 || marker === 0x67
       ? "usb"
@@ -192,6 +198,7 @@ async function getCameraFrame(
     captureUs,
     data,
     streamGeneration,
+    sourceGeneration: metadata("x-ftmcs-source-generation"),
     sourceSequence: metadata("x-ftmcs-source-sequence"),
     sourceReplaced: metadata("x-ftmcs-source-replaced"),
     sourceArrivalUs: metadata("x-ftmcs-source-arrival-us"),
@@ -364,6 +371,7 @@ export const api = {
     synchronized = false,
     captureFps = 0,
     signal?: AbortSignal,
+    after?: Pick<CameraFrame, "sourceGeneration" | "sourceSequence">,
   ) => {
     void ip;
     void preferJpeg;
@@ -371,7 +379,7 @@ export const api = {
     void transport;
     void synchronized;
     void captureFps;
-    return getCameraFrame(port, session, signal);
+    return getCameraFrame(port, session, signal, after);
   },
   startCameraSession: async (config: {
     prefer_jpeg: boolean;

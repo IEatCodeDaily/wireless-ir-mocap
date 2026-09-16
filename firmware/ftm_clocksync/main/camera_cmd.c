@@ -379,6 +379,18 @@ static int cmd_cam(int argc, char **argv)
                tuning.jpeg_quality, tuning.exposure_lines, tuning.gain,
                tuning.white_balance, tuning.brightness, tuning.contrast,
                tuning.saturation, tuning.sharpness);
+        /* Requested values read back as -1 under AEC/AGC, so also report what
+         * the sensor actually resolved. */
+        {
+            uint32_t live_rows = 0; uint16_t live_gain = 0, live_hts = 0, live_vts = 0;
+            if (camera_read_live_exposure(&live_rows, &live_gain, &live_hts, &live_vts)) {
+                printf("live: exposure_rows=%u gain_x16=%u gain=%.2fx hts=%u vts=%u\n",
+                       (unsigned)live_rows, (unsigned)live_gain,
+                       (double)live_gain / 16.0, (unsigned)live_hts, (unsigned)live_vts);
+            } else {
+                printf("live: unavailable (camera not initialised)\n");
+            }
+        }
         return 0;
     }
     if (strcmp(sub, "stats") == 0) {
