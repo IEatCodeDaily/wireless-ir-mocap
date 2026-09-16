@@ -497,6 +497,11 @@ static bool reinit_camera(cam_res_t res, pixformat_t format)
          * stalled these boards; qualify it separately before any Y8-only A/B.
          * Paced/FREX mode reinitializes this to one buffer below. */
         cfg.fb_count = s_raw_buffer_count;
+        /* Grab-mode A/B (2026-09-16): LATEST and WHEN_EMPTY both hold the
+         * serial loop at ~32 fps with fb_count 2 and 3 — the cadence pin is
+         * inside the driver's frame-completion wait, not queue policy.
+         * LATEST is kept because it returns the freshest frame (lowest
+         * tracking latency). */
         cfg.grab_mode = CAMERA_GRAB_LATEST;
     }
 
