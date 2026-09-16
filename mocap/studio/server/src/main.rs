@@ -882,6 +882,79 @@ fn tuning_command(config: &PreviewConfigSpec) -> String {
 struct PreviewSession {
     session: u64,
 }
+
+/* Live sensor tuning without touching the preview session.
+ *
+ * configure_previews advances the preview epoch, clears UDP sessions and drops
+ * every TCP reader, because a resolution or transport change invalidates
+ * in-flight frames. Exposure, gain and white balance do none of that: they are
+ * sensor register writes on an already-running stream. Routing a slider through
+ * the full reconfigure made every adjustment restart the preview, which is what
+ * made live tuning feel unresponsive. This path sends only `cam tune set`. */
+async fn tune_cameras(
+    State(state): State<AppState>,
+    Json(config): Json<PreviewConfigSpec>,
+) -> ApiResult<Json<PreviewSession>> {
+    let tuning = tuning_command(&config);
+    let channels: Vec<(Option<String>, Option<String>, u8)> = state
+        .registry
+        .lock()
+        .snapshot()
+        .iter()
+        .filter(|node| node.node_id.is_some())
+        .filter(|node| {
+            config.target_node_ids.is_empty()
+                || config.target_node_ids.contains(&node.node_id.unwrap())
+        })
+        .map(|node| (node.usb_port.clone(), node.ip.clone(), node.node_id.unwrap()))
+        .collect();
+    if channels.is_empty() {
+        return Err(ApiError("no camera nodes are currently available".into()));
+    }
+    let control_gate = state.discovery.clone();
+    tokio::task::spawn_blocking(move || {
+        let _control = control_gate.lock();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = channels
+                .iter()
+                .map(|(usb, ip, id)| {
+                    let tuning = tuning.clone();
+                    scope.spawn(move || {
+                        send_idempotent_cmd_with_retry(usb, ip, &tuning)
+                            .map(|_| ())
+                            .map_err(|error| format!("node {id} rejected camera tuning: {error}"))
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| "camera tuning thread panicked".to_string())??;
+            }
+            Ok::<(), String>(())
+        })
+    })
+    .await
+    .map_err(|error| ApiError(format!("camera tuning worker failed: {error}")))?
+    .map_err(ApiError)?;
+    /* Keep the stored config in step so a later reconfigure does not revert
+     * the sliders, but leave the epoch alone: the stream is still valid. */
+    let session = state.preview_epoch.load(Ordering::SeqCst);
+    if let Some((stored_session, stored)) = state.preview_config.lock().as_mut() {
+        if *stored_session == session {
+            stored.jpeg_quality = config.jpeg_quality;
+            stored.exposure_lines = config.exposure_lines;
+            stored.gain = config.gain;
+            stored.white_balance = config.white_balance;
+            stored.brightness = config.brightness;
+            stored.contrast = config.contrast;
+            stored.saturation = config.saturation;
+            stored.sharpness = config.sharpness;
+        }
+    }
+    Ok(Json(PreviewSession { session }))
+}
+
 async fn configure_previews(
     State(state): State<AppState>,
     Json(mut config): Json<PreviewConfigSpec>,
@@ -3327,6 +3400,7 @@ async fn main() {
             Json(state.udp_camera.metrics())
         }))
         .route("/api/camera/configure", post(configure_previews))
+        .route("/api/camera/tune", post(tune_cameras))
         .route("/api/camera/stop", post(stop_previews))
         .route("/api/server/shutdown", post(shutdown_server))
         .route("/api/tracking/start", post(start_tracking))

@@ -419,6 +419,26 @@ export const api = {
     return response.json() as Promise<{ session: number }>;
   },
   stopCameraPreviews: () => postText("/api/camera/stop"),
+  /* Sensor-only update: applies exposure/gain/white balance to the running
+   * stream without restarting the preview session. */
+  tuneCameras: async (config: {
+    jpeg_quality: number;
+    exposure_lines: number;
+    gain: number;
+    white_balance: number;
+    brightness: number;
+    contrast: number;
+    saturation: number;
+    sharpness: number;
+  }) => {
+    const response = await fetch("/api/camera/tune", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(config),
+    });
+    if (!response.ok) throw new Error(await response.text());
+    return response.json() as Promise<{ session: number }>;
+  },
   frameUrl: async (
     port: string,
     ip: string,

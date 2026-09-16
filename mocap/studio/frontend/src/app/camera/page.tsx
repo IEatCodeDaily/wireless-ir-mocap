@@ -708,6 +708,43 @@ export default function CameraPage() {
     // Stop button still tears every graph down through stopCameraPreviews().
   }, []);
 
+  /* Live sensor tuning: while a preview is running, push exposure/gain/white
+   * balance straight to the sensor instead of waiting for Apply. Going through
+   * the full reconfigure restarts the preview session, which is what made
+   * slider changes feel slow. Resolution and transport still need Apply. */
+  const tuningKey = [
+    draft.jpegQuality,
+    draft.exposureLines,
+    draft.gain,
+    draft.whiteBalance,
+    draft.brightness,
+    draft.contrast,
+    draft.saturation,
+    draft.sharpness,
+  ].join(":");
+  const appliedRef = useRef(applied);
+  appliedRef.current = applied;
+  useEffect(() => {
+    if (!appliedRef.current) return;
+    const timer = setTimeout(() => {
+      void api
+        .tuneCameras({
+          jpeg_quality: draft.jpegQuality,
+          exposure_lines: draft.exposureLines,
+          gain: draft.gain,
+          white_balance: WHITE_BALANCE_CODE[draft.whiteBalance],
+          brightness: draft.brightness,
+          contrast: draft.contrast,
+          saturation: draft.saturation,
+          sharpness: draft.sharpness,
+        })
+        .catch(() => undefined);
+      /* Debounce so dragging a slider sends one command, not one per pixel. */
+    }, 180);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tuningKey]);
+
   function setTransport(transport: CameraTransport) {
     setDraft((current) => normalizePreviewConfig({ ...current, transport }));
   }
@@ -759,9 +796,28 @@ export default function CameraPage() {
 
   const running = applied !== null;
   const selected = applied ?? draft;
-  const dirty = applied !== null && JSON.stringify(draft) !== JSON.stringify(
-    Object.fromEntries(Object.entries(applied).filter(([key]) => key !== "session")),
-  );
+  /* Only stream-shape changes need Apply. Sensor tuning is pushed live, so
+   * excluding those fields keeps the button from lighting up for a slider
+   * that has already taken effect. */
+  const TUNING_FIELDS = new Set([
+    "jpegQuality",
+    "exposureLines",
+    "gain",
+    "whiteBalance",
+    "brightness",
+    "contrast",
+    "saturation",
+    "sharpness",
+  ]);
+  const structural = (value: PreviewConfig | AppliedPreviewConfig) =>
+    JSON.stringify(
+      Object.fromEntries(
+        Object.entries(value as unknown as Record<string, unknown>).filter(
+          ([key]) => key !== "session" && !TUNING_FIELDS.has(key),
+        ),
+      ),
+    );
+  const dirty = applied !== null && structural(draft) !== structural(applied);
   const synchronized = selected.timing === "synchronized";
   const preferJpeg = selected.color === "color";
   const usbGray = draft.color === "gray";
