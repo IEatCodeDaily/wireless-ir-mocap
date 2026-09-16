@@ -42,12 +42,14 @@ static int s_driver_task_core = -1;
 static size_t s_dma_buffer_bytes, s_dma_chunk_bytes;
 static unsigned s_preview_hts, s_effective_preview_hts;
 static bool s_direct_dma;
-/* Y8 tracking writes sensor DMA straight into the frame buffer. The bounce
- * copy cost 76.8 KB per frame over 40 MHz octal PSRAM and halved the cadence
- * (32 -> 64 fps, qualified 2026-09-16: 60 s sustained, zero capture failures,
- * zero detector overflow, pattern markers intact). JPEG keeps bounce DMA: its
- * frames are ~10x smaller and the copy is not on the critical path. */
-static bool s_raw_direct_dma = true;
+/* Direct Y8 DMA doubled QVGA tracking cadence (32 -> 64 fps) but CORRUPTS the
+ * frame: captures show a 1-pixel vertical comb (alternating columns pegged at
+ * the rails), not an image. The 64 fps was the sensor free-running while the
+ * DMA descriptor chain mis-sampled the DVP bus, and the original qualification
+ * missed it because it counted markers instead of checking pixels. Left opt-in
+ * via `cam rawdma on` for further investigation; not safe as a default.
+ * 2026-09-16: reverted after direct pixel comparison against JPEG preview. */
+static bool s_raw_direct_dma;
 static unsigned s_raw_dma_ring_kib; /* 0: resolution-selected ring. */
 static unsigned s_raw_dma_chunk_requested; /* 0: original EOF geometry. */
 size_t ftmcs_camera_raw_dma_chunk_bytes(unsigned width, unsigned height)
@@ -1847,11 +1849,17 @@ static bool camera_enable_perf_preview_ordinary_owned(void)
      * test-output/pipeline/20260915-212921-sensor-pattern: bars crisp, zero
      * validation errors) and lifts VGA JPEG from ~17 to ~64 FPS. It is now
      * part of the perf profile default, not a diagnostic. */
+    /* Short lines raise FPS but shorten the row period, and OV5640 exposure is
+     * counted in row periods — so HTS 1556 collects 1.83x less light per row
+     * than the stock ~2844. That starved IR marker capture at QVGA/VGA while
+     * HD (never short-lined) stayed correctly exposed. `cam jpeghts <n>` now
+     * selects the trade-off; 0 keeps the sensor default. */
+    const unsigned requested_hts = s_preview_hts ? s_preview_hts : 1556U;
     if (s_res == CAM_RES_QVGA || s_res == CAM_RES_VGA)
-        ret |= s->set_reg(s, 0x380c, 0xffff, 1556);
+        ret |= s->set_reg(s, 0x380c, 0xffff, (int)requested_hts);
     int actual_hts = s->get_reg(s, 0x380c, 0xffff);
     if (actual_hts <= 0 || ((s_res == CAM_RES_QVGA ||
-        s_res == CAM_RES_VGA) && actual_hts != 1556)) return false;
+        s_res == CAM_RES_VGA) && (unsigned)actual_hts != requested_hts)) return false;
     s_effective_preview_hts = (unsigned)actual_hts;
     /* QVGA JPEG VTS reduction (500/700) was tested 2026-09-16 and produced
      * zero frames both times (stream timeout) — the sensor/AEC/DVP chain on
@@ -1876,7 +1884,11 @@ bool camera_enable_perf_preview(void)
 
 static bool camera_set_preview_hts_ordinary_owned(unsigned hts)
 {
-    if (hts != 0 && hts != 1556) return false;
+    /* 0 = sensor default. 1556 is the short-line FPS profile; longer lines
+     * trade frame rate for exposure time, which IR marker capture needs more
+     * than speed. Row period is HTS/PCLK, so exposure scales linearly with
+     * HTS: 1556 collects 1.83x less light per row than the stock ~2844. */
+    if (hts != 0 && (hts < 1556 || hts > 4095)) return false;
     s_preview_hts = hts;
     s_profile_dirty = true;
     return true;
