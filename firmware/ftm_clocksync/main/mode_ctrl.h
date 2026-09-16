@@ -60,6 +60,10 @@ uint32_t mode_ctrl_generation(void);
 void mode_ctrl_set_threshold(uint8_t threshold);
 uint8_t mode_ctrl_get_threshold(void);
 
+/* Minimum blob size in pixels for a detection (default 2). */
+bool mode_ctrl_set_min_area(unsigned area);
+unsigned mode_ctrl_get_min_area(void);
+
 /* Select the full-resolution LIVE_TRACK geometry used by the next start. */
 void mode_ctrl_set_live_resolution(cam_res_t resolution);
 

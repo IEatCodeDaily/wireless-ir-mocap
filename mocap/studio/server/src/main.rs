@@ -2716,8 +2716,10 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                      * same scene: `mode live 0` peaked at 133 and detected zero
                      * markers, while every paced rate (20-60) peaked at 255 and
                      * detected the IR marker - the FREX-paced path is the one
-                     * that lets the sensor expose correctly. */
-                    .and_then(|_| send_mode_verified(usb, ip, &format!("mode live 60 {resolution} --nomesh"), "LIVE_TRACK"))
+                     * that lets the sensor expose correctly. 30 fps also lands
+                     * the marker in 99.7% of frames (vs 19-48% at other rates),
+                     * so the LED's pulse aliases least against this cadence. */
+                    .and_then(|_| send_mode_verified(usb, ip, &format!("mode live 30 {resolution} --nomesh"), "LIVE_TRACK"))
             } else {
                 send_mode_verified(usb, ip, "mode off --nomesh", "OFF")
             };

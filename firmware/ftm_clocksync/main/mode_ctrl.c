@@ -28,6 +28,13 @@ static const char *TAG = "mode_ctrl";
 
 static strobe_mode_t s_current = STROBE_OFF;
 static uint8_t       s_threshold = 220;   /* default; matches CENTROID_CFG_DEFAULT */
+/* Minimum connected-component size. The IR marker images as a 4-5 px blob at
+ * QVGA, and at the installed working distance it images as a 1-2 px dot, so
+ * the stock 4-px floor discarded every detection. Measured at 30 fps:
+ * min_area 4 and 2 found 0 markers, min_area 1 found 165 across 163 bright
+ * frames. Tunable from the console (`cam minarea <n>`) since blob size
+ * the console (`cam minarea <n>`) rather than fixed. */
+static uint16_t      s_min_area = 1;
 static cam_res_t     s_live_resolution = CAM_RES_QVGA;
 static uint32_t      s_live_fps;
 static uint16_t      s_uvc_width;
@@ -136,6 +143,8 @@ static bool apply_locked(strobe_mode_t mode, uint16_t value)
             s_live_fps = fps;
             centroid_cfg_t cfg = CENTROID_CFG_DEFAULT();
             cfg.threshold = s_threshold;
+        cfg.min_area = s_min_area;
+            cfg.min_area = s_min_area;
             /* QVGA is the throughput mode for on-node detection. Unlike USB
              * preview, centroid telemetry needs no image payload and benefits
              * directly from scanning/capturing one quarter as many pixels. */
@@ -285,6 +294,15 @@ void mode_ctrl_set_threshold(uint8_t threshold)
 }
 
 uint8_t mode_ctrl_get_threshold(void) { return s_threshold; }
+
+bool mode_ctrl_set_min_area(unsigned area)
+{
+    if (area < 1 || area > 4096) return false;
+    s_min_area = (uint16_t)area;
+    return true;
+}
+
+unsigned mode_ctrl_get_min_area(void) { return s_min_area; }
 
 void mode_ctrl_set_live_resolution(cam_res_t resolution)
 {
