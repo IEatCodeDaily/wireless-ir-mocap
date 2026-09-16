@@ -12,6 +12,7 @@
  * user sees what they type even on a raw terminal.
  */
 #include "console_cmd.h"
+#include "recovery.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -56,6 +57,7 @@ static void repl_task(void *arg)
             line[len] = '\0';
             if (len > 0) {
                 int ret = 0;
+                uint32_t guard=recovery_begin(REC_COMMAND,30000);
                 esp_err_t err = esp_console_run(line, &ret);
                 if (err == ESP_ERR_NOT_FOUND) {
                     printf("Unrecognized command. Type 'help'.\n");
@@ -63,8 +65,11 @@ static void repl_task(void *arg)
                     printf("Console error: invalid arguments or command line too long\n");
                 } else if (err != ESP_OK) {
                     printf("Console error: %s\n", esp_err_to_name(err));
+                } else if (ret != 0) {
+                    printf("Error: command returned %d\n", ret);
                 }
                 fflush(stdout);
+                recovery_end(guard);
             }
             len = 0;
             uart_write_bytes(CONSOLE_UART, prompt, strlen(prompt));

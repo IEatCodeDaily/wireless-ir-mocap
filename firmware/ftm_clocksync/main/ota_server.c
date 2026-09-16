@@ -9,21 +9,30 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_core_dump.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "lan_coord.h"
 #include "mode_ctrl.h"
+#include "recovery.h"
+#include "wifi_setup.h"
+#include "esp_system.h"
 #include "node_config.h"
 #include "firmware_protocol.h"
-#include "wifi_setup.h"
 #include "task_cores.h"
 
 static const char *TAG = "ota_server";
 static httpd_handle_t s_server;
 static atomic_bool s_uploading;
+/* HTTP handlers are serialized by this server's single httpd task. Keep the
+ * receive block out of its stack: image verification in esp_ota_end() has a
+ * deeper call chain and overflowed the former 8 KiB task with a 4 KiB local. */
+static char s_ota_receive_buffer[4096];
 
 bool ota_server_uploading(void)
 {
@@ -90,15 +99,23 @@ static esp_err_t health_handler(httpd_req_t *req)
     const esp_app_desc_t *desc = esp_app_get_description();
     char build_id[17];
     build_id_hex(desc, build_id);
-    char body[256];
+    char body[512];
     int n = snprintf(body, sizeof(body),
                      "{\"ok\":true,\"node_id\":%u,\"leader_id\":%u,"
                      "\"role\":\"%s\",\"fw_proto\":%u,\"partition\":\"%s\","
-                     "\"build_id\":\"%s\"}",
+                     "\"build_id\":\"%s\",\"recovery_count\":%lu,\"last_fault\":%lu,"
+                     "\"safe_boot\":%s,\"reset_reason\":%d,\"free_internal\":%u,\"min_internal\":%u,\"largest_internal\":%u,\"largest_dma\":%u,\"uptime_us\":%llu}",
                      node_config_get_id(), 0xff,
-                     "NODE",
+                     wifi_is_master() ? "RESPONDER" : "NODE",
                      FTMCS_FIRMWARE_PROTOCOL,
-                     running ? running->label : "unknown", build_id);
+                     running ? running->label : "unknown", build_id,
+                     (unsigned long)recovery_count(),(unsigned long)recovery_last_fault(),
+                     recovery_safe_boot() ? "true" : "false",esp_reset_reason(),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                     (unsigned long long)esp_timer_get_time());
     if (n <= 0 || n >= (int)sizeof(body)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                    "health response failed");
@@ -106,6 +123,40 @@ static esp_err_t health_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, body, n);
+}
+
+static esp_err_t crash_handler(httpd_req_t *req)
+{
+    /* A dump contains task memory: require the same credential as OTA, never
+     * expose it through public health telemetry, and never erase on read. */
+    if (!token_valid(req))
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "invalid OTA token");
+    const esp_partition_t *partition = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+    size_t address = 0, length = 0;
+    if (!partition || esp_core_dump_image_get(&address, &length) != ESP_OK ||
+        !length || address < partition->address || length > partition->size ||
+        address - partition->address > partition->size - length)
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no stored crash dump");
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    uint32_t guard = recovery_begin(REC_COMMAND, 30000);
+    esp_err_t result = ESP_OK;
+    /* HTTP handlers are serialized; reuse the OTA buffer, not a large stack. */
+    for (size_t offset = 0; offset < length; ) {
+        size_t count = length - offset;
+        if (count > sizeof(s_ota_receive_buffer)) count = sizeof(s_ota_receive_buffer);
+        result = esp_partition_read(partition, address - partition->address + offset,
+                                    s_ota_receive_buffer, count);
+        if (result != ESP_OK) break;
+        result = httpd_resp_send_chunk(req, s_ota_receive_buffer, count);
+        if (result != ESP_OK) break;
+        recovery_progress(guard);
+        offset += count;
+    }
+    if (result == ESP_OK) result = httpd_resp_send_chunk(req, NULL, 0);
+    recovery_end(guard);
+    return result;
 }
 
 static esp_err_t ota_handler(httpd_req_t *req)
@@ -144,13 +195,14 @@ static esp_err_t ota_handler(httpd_req_t *req)
                                    "could not begin OTA");
     }
 
-    char buf[4096];
+    char *buf = s_ota_receive_buffer;
     int remaining = req->content_len;
     int received = 0;
     int64_t last_progress_us = esp_timer_get_time();
     int next_progress = 256 * 1024;
     while (remaining > 0) {
-        int want = remaining < (int)sizeof(buf) ? remaining : (int)sizeof(buf);
+        int want = remaining < (int)sizeof(s_ota_receive_buffer)
+                       ? remaining : (int)sizeof(s_ota_receive_buffer);
         int n = httpd_req_recv(req, buf, want);
         if (n == HTTPD_SOCK_ERR_TIMEOUT) {
             if (esp_timer_get_time() - last_progress_us < 15000000) continue;
@@ -179,7 +231,11 @@ static esp_err_t ota_handler(httpd_req_t *req)
         }
     }
 
-    if (err == ESP_OK && remaining == 0) err = esp_ota_end(handle);
+    if (err == ESP_OK && remaining == 0) {
+        ESP_LOGI(TAG, "OTA finalize: httpd stack minimum free=%u bytes",
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        err = esp_ota_end(handle);
+    }
     else esp_ota_abort(handle);
     if (err != ESP_OK) {
         atomic_store_explicit(&s_uploading, false, memory_order_release);
@@ -208,6 +264,8 @@ static esp_err_t ota_handler(httpd_req_t *req)
     build_id_hex(&target_desc, build_id);
     ESP_LOGI(TAG, "OTA accepted (%d bytes), booting %s build=%s",
              received, target->label, build_id);
+    ESP_LOGI(TAG, "OTA finalized: httpd stack minimum free=%u bytes",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
     char response_body[128];
     int response_len = snprintf(response_body, sizeof(response_body),
                                 "{\"ok\":true,\"message\":\"OTA accepted; node is restarting\","
@@ -226,7 +284,7 @@ bool ota_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = CONFIG_FTMCS_OTA_PORT;
     config.ctrl_port = CONFIG_FTMCS_OTA_PORT + 1;
-    config.stack_size = 8192;
+    config.stack_size = 12288;
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 10;
 
@@ -243,9 +301,13 @@ bool ota_server_start(void)
     const httpd_uri_t health = {
         .uri = "/health", .method = HTTP_GET, .handler = health_handler,
     };
+    const httpd_uri_t crash = {
+        .uri = "/crash", .method = HTTP_GET, .handler = crash_handler,
+    };
     if (httpd_register_uri_handler(s_server, &options) != ESP_OK ||
         httpd_register_uri_handler(s_server, &upload) != ESP_OK ||
-        httpd_register_uri_handler(s_server, &health) != ESP_OK) {
+        httpd_register_uri_handler(s_server, &health) != ESP_OK ||
+        httpd_register_uri_handler(s_server, &crash) != ESP_OK) {
         httpd_stop(s_server);
         s_server = NULL;
         return false;
@@ -255,28 +317,16 @@ bool ota_server_start(void)
     return true;
 }
 
-static void mark_valid_task(void *arg)
+/* Called only after the supervisor rechecks a continuous readiness window. */
+bool ota_try_mark_running_app_valid(void)
 {
-    (void)arg;
-    /* Cover the 3 s USB boot-mode delay and leave time for UVC/TCP services to
-     * settle. A crash or watchdog reset before this point causes the bootloader
-     * to roll back to the previous OTA slot. */
-    vTaskDelay(pdMS_TO_TICKS(15000));
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t state;
-    if (running && esp_ota_get_state_partition(running, &state) == ESP_OK &&
-        state == ESP_OTA_IMG_PENDING_VERIFY) {
-        esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-        if (err == ESP_OK) ESP_LOGI(TAG, "OTA image marked valid");
-        else ESP_LOGE(TAG, "could not mark OTA image valid: %s", esp_err_to_name(err));
-    }
-    vTaskDelete(NULL);
-}
-
-void ota_schedule_mark_running_app_valid(void)
-{
-    if (xTaskCreatePinnedToCore(mark_valid_task, "ota_confirm", 3072, NULL,
-                                2, NULL, FTMCS_CONTROL_CORE) != pdPASS) {
-        ESP_LOGE(TAG, "could not schedule OTA confirmation; image remains rollback-safe");
-    }
+    if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK) return false;
+    if (state == ESP_OTA_IMG_VALID) return true;
+    if (state != ESP_OTA_IMG_PENDING_VERIFY) return false;
+    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err == ESP_OK) ESP_LOGI(TAG, "OTA image marked valid after service readiness window");
+    else ESP_LOGE(TAG, "could not mark OTA image valid: %s", esp_err_to_name(err));
+    return err == ESP_OK;
 }

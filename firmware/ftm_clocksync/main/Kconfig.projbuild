@@ -37,6 +37,16 @@ config FTMCS_STA_CHANNEL
       Fixed channel of the PC AP. The ESP32-S3 has a single 2.4 GHz radio, so
       the master's SoftAP and its STA link must ride this same channel.
 
+config FTMCS_WIFI_BOOT_TX_POWER
+    int "Boot Wi-Fi transmit-power limit (quarter dBm)"
+    default 52
+    range 8 84
+    help
+      Apply the limit after starting Wi-Fi, before the first association or
+      responder AP is scheduled. 52 is 13 dBm, matching the tested local setup.
+      Runtime cam radiopower changes remain volatile. Lower power can reduce
+      range; this setting does not replace a stable power supply.
+
 config FTMCS_MASTER_SOFTAP_SSID
     string "Master SoftAP SSID (FTM responder)"
     default "FTMCS-MASTER"
@@ -120,14 +130,23 @@ config FTMCS_TELEMETRY_UDP_PORT
     default 7777
     range 1024 65535
 
-config FTMCS_STROBE_GPIO
-    int "Strobe / mode GPIO (shared by all modes)"
-    default 2
+  config FTMCS_STROBE_GPIO
+      int "Strobe / mode GPIO (shared by all modes)"
+      default 41
     help
       ONE GPIO shared by all three operating modes (switched at runtime via the
       'mode' command): LIVE_TRACK pulses per-frame, 1HZ toggles once per global
       second, FRAME_SYNC pulses per synced grab. Camera-safe on all presets
-      (GPIO 4 collides with the SCCB SDA on 3 of 4 presets). Safe: 1,2,3,41,42,45.
+        (GPIO 4 collides with the SCCB SDA on 3 of 4 presets). GPIO41 is the
+        dedicated timing output; GPIO2 is reserved for the board identify LED.
+
+  config FTMCS_IDENTIFY_GPIO
+      int "Board identify LED GPIO"
+      default 2
+      help
+        Independent LED output for the identify command. Use -1 to disable.
+        Keep this separate from FTMCS_STROBE_GPIO so identify cannot disturb
+        timing measurements.
 
 config FTMCS_CAPTURE_TRIGGER_WIDTH_US
     int "Default strobe pulse width (us)"
@@ -190,14 +209,14 @@ config FTMCS_TRACKING_CONTINUOUS_Y8
         module passes the raw-byte integrity and long-run Wi-Fi soak gate.
 
 config FTMCS_TRACKING_FAST_SYSCLK
-    bool "Experimental OV5640 8-bit 95 MHz tracking profile"
+    bool "Experimental OV5640 8-bit 87.5 MHz tracking profile"
     default n
     depends on FTMCS_CAMERA_ENABLE
     help
         Uses the OV5640's documented 8-bit clock mode for the native-Y8 DVP
-        path. At the qualified 20 MHz XCLK this programs multiplier 38,
-        the qualified root tree and divider 5, yielding a 760 MHz VCO,
-        about 95 MHz SCLK and 38 MHz PCLK. This keeps both the
+        path. At the qualified 20 MHz XCLK this programs multiplier 35,
+        the qualified root tree and divider 5, yielding a 700 MHz VCO,
+        about 87.5 MHz SCLK and 35 MHz PCLK. This keeps both the
         sensor VCO and Espressif's documented
         ESP32-S3 40 MHz DVP ceiling in range while raising full-field QVGA
         cadence. Keep disabled in production until capture integrity,

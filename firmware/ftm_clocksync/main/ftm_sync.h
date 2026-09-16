@@ -11,13 +11,14 @@
  */
 #ifndef FTM_SYNC_H
 #define FTM_SYNC_H
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* Initialise internals (registers the FTM event handler). */
-void ftm_sync_init(void);
+bool ftm_sync_init(void);
 
 /* Run the loop appropriate to this node's runtime role. Never returns. */
 void ftm_sync_loop(void);

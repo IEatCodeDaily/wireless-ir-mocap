@@ -5,6 +5,7 @@
  * over SCCB (I2C). The sensor handle is obtained from esp_camera_sensor_get().
  */
 #include "camera_frex_sync.h"
+#include "camera_capture.h"
 
 #include "esp_camera.h"
 #include "esp_log.h"
@@ -45,7 +46,7 @@ static bool write_sensor_reg(uint16_t reg, uint8_t value)
     return true;
 }
 
-bool frex_sync_enable(uint16_t exposure_lines)
+static bool frex_sync_enable_ordinary_owned(uint16_t exposure_lines)
 {
     sensor_t *s = esp_camera_sensor_get();
     if (!s) {
@@ -93,7 +94,15 @@ bool frex_sync_enable(uint16_t exposure_lines)
     return true;
 }
 
-bool frex_sync_trigger(void)
+bool frex_sync_enable(uint16_t exposure_lines)
+{
+    if (!camera_sensor_mutation_begin()) { return false; }
+    bool result = frex_sync_enable_ordinary_owned(exposure_lines);
+    camera_sensor_mutation_end();
+    return result;
+}
+
+static bool frex_sync_trigger_ordinary_owned(void)
 {
     if (!s_enabled) return false;
     /* Installed modules keep 0x3B08[0] latched after the triggered frame has
@@ -109,9 +118,17 @@ bool frex_sync_trigger(void)
     return true;
 }
 
+bool frex_sync_trigger(void)
+{
+    if (!camera_sensor_mutation_begin()) { return false; }
+    bool result = frex_sync_trigger_ordinary_owned();
+    camera_sensor_mutation_end();
+    return result;
+}
+
 bool frex_sync_active(void) { return s_enabled; }
 
-void frex_sync_disable(void)
+static void frex_sync_disable_ordinary_owned(void)
 {
     if (!s_enabled) return;
     /* Restore: FREX mode 0 (autonomous), clear request. */
@@ -119,4 +136,12 @@ void frex_sync_disable(void)
     write_sensor_reg(REG_FREX_REQUEST, 0x00);
     s_enabled = false;
     ESP_LOGI(TAG, "FREX disabled (back to autonomous streaming)");
+}
+
+void frex_sync_disable(void)
+{
+    if (!camera_sensor_mutation_begin()) { return; }
+    frex_sync_disable_ordinary_owned();
+    camera_sensor_mutation_end();
+    
 }

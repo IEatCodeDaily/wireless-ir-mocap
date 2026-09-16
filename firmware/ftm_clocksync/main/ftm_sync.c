@@ -7,6 +7,7 @@
  * announce for cross-checking. There is no node master.
  */
 #include "ftm_sync.h"
+#include "ftm_clock_diag.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,9 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_wifi.h"
+#include "esp_private/wifi.h"
+#include "esp_timer.h"
+#include "strobe_clock.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
@@ -38,6 +42,8 @@ static uint32_t s_rtt_est_ns;
 static uint32_t s_dist_est_cm;
 static uint8_t  s_peer_mac[6];
 static uint8_t  s_status;
+static uint32_t s_fit_peer_boot;
+static uint8_t s_fit_peer[6];
 
 static void on_ftm_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -61,62 +67,128 @@ static void on_ftm_event(void *arg, esp_event_base_t base, int32_t id, void *dat
     }
 }
 
-void ftm_sync_init(void)
+bool ftm_sync_init(void)
 {
+    if (s_eg) return true;
     s_eg = xEventGroupCreate();
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, WIFI_EVENT_FTM_REPORT, &on_ftm_event, NULL, NULL));
+    if (!s_eg) return false;
+    esp_err_t err = esp_event_handler_instance_register(
+        WIFI_EVENT, WIFI_EVENT_FTM_REPORT, &on_ftm_event, NULL, NULL);
+    if (err != ESP_OK) {
+        vEventGroupDelete(s_eg);
+        s_eg = NULL;
+        ESP_LOGE(TAG, "FTM event handler registration failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+/* Snapshot publication does not log, allocate or modify the model. */
+static void publish_report_diag(ftm_clock_diag_t *d, const clock_model_t *m)
+{
+    d->model=*m;
+    d->published_us=esp_timer_get_time();
+    ftm_clock_diag_publish(d);
 }
 
 /* ---- initiator: pull report, build samples, fit model, log ---- */
 static clock_model_t process_report(uint32_t session)
 {
+    ftm_clock_diag_t diag={0};
+    diag.session=session; diag.count=s_num_entries; diag.status=s_status;
+    memcpy(diag.peer,s_peer_mac,6);
+    diag.reason=FTM_DIAG_EMPTY;
     if (s_num_entries == 0) {
         clock_model_t m = clock_model_get();
         telemetry_session(session, &m);
+        publish_report_diag(&diag,&m);
         return m;
     }
 
     int n = s_num_entries;
     wifi_ftm_report_entry_t *rep = malloc(sizeof(wifi_ftm_report_entry_t) * n);
     if (!rep) {
+        diag.reason=FTM_DIAG_REPORT_ALLOC;
         ESP_LOGE(TAG, "alloc failure for %d report entries", n);
         esp_wifi_ftm_get_report(NULL, 0);
         s_num_entries = 0;
         clock_model_t m = clock_model_get();
         telemetry_session(session, &m);
+        publish_report_diag(&diag,&m);
         return m;
     }
     memset(rep, 0, sizeof(wifi_ftm_report_entry_t) * n);
     if (esp_wifi_ftm_get_report(rep, n) != ESP_OK) {
+        diag.reason=FTM_DIAG_REPORT_READ;
         ESP_LOGE(TAG, "esp_wifi_ftm_get_report failed");
         free(rep);
         s_num_entries = 0;
         clock_model_t m = clock_model_get();
         telemetry_session(session, &m);
+        publish_report_diag(&diag,&m);
         return m;
     }
 
+    const wifi_ftm_report_entry_t *last=&rep[n-1];
+    diag.tuple_present=true; diag.index=(uint32_t)(n-1);
+    diag.raw[0]=last->t1; diag.raw[1]=last->t2; diag.raw[2]=last->t3; diag.raw[3]=last->t4;
+    diag.driver_rtt=last->rtt; diag.rssi=last->rssi;
     clock_sample_t *samples = malloc(sizeof(clock_sample_t) * n);
     if (!samples) {
+        diag.reason=FTM_DIAG_SAMPLE_ALLOC;
         free(rep);
         s_num_entries = 0;
         clock_model_t m = clock_model_get();
         telemetry_session(session, &m);
+        publish_report_diag(&diag,&m);
         return m;
     }
+    uint64_t peer_us; uint32_t peer_boot;
+    if(!lan_coord_get_clock_epoch_diagnostic(s_peer_mac,&peer_us,&peer_boot,
+            &diag.peer_age_us,&diag.peer_age_valid)) {
+        diag.reason=FTM_DIAG_NO_PEER_EPOCH;
+        ESP_LOGW(TAG,"FTM fit deferred: no fresh responder rollover epoch");
+        free(samples); free(rep); s_num_entries=0;
+        clock_model_t m=clock_model_get();
+        publish_report_diag(&diag,&m);
+        return m;
+    }
+    diag.peer_epoch_valid=true; diag.peer_anchor_us=peer_us; diag.peer_boot=peer_boot;
+    if(peer_boot!=s_fit_peer_boot || memcmp(s_fit_peer,s_peer_mac,6)) {
+        clock_model_reset(); s_fit_peer_boot=peer_boot; memcpy(s_fit_peer,s_peer_mac,6);
+    }
+    diag.local_clock_present=true;
+    diag.esp_before_us=esp_timer_get_time();
+    diag.mac_raw=esp_wifi_internal_get_mac_clock_time();
+    diag.esp_after_us=esp_timer_get_time();
+    uint64_t local_us=(uint64_t)strobe_mac_extend(diag.mac_raw,(uint64_t)diag.esp_after_us);
+    diag.local_anchor_us=local_us;
     int ngood = 0;
     for (int i = 0; i < n; i++) {
         uint64_t t1 = rep[i].t1, t2 = rep[i].t2, t3 = rep[i].t3, t4 = rep[i].t4;
-        if (t1 == 0 || t2 == 0 || t3 == 0 || t4 == 0) continue;
-        int64_t rtt_ps = (int64_t)((t4 - t1) - (t3 - t2));
-        if (rtt_ps < 0) continue;
+        if (t1 == 0 || t2 == 0 || t3 == 0 || t4 == 0) {
+            if(i==n-1) diag.reason=FTM_DIAG_ZERO;
+            continue;
+        }
+        t1=strobe_ftm_extend(t1,peer_us*1000000ULL);
+        t4=strobe_ftm_extend(t4,t1);
+        t2=strobe_ftm_extend(t2,local_us*1000000ULL);
+        t3=strobe_ftm_extend(t3,t2);
+        int64_t rtt_ps = ((int64_t)t4-(int64_t)t1)-((int64_t)t3-(int64_t)t2);
+        if(i==n-1) {
+            diag.extensions_present=true;
+            diag.extended[0]=t1; diag.extended[1]=t2; diag.extended[2]=t3; diag.extended[3]=t4;
+            diag.computed_rtt_ps=rtt_ps;
+            diag.reason=rtt_ps<0 ? FTM_DIAG_RTT_NEGATIVE :
+                rtt_ps>INT32_MAX ? FTM_DIAG_RTT_LARGE : FTM_DIAG_ACCEPTED;
+        }
+        if (rtt_ps < 0 || rtt_ps>INT32_MAX) continue;
         uint64_t remote_ps = t1 + (uint64_t)(rtt_ps / 2);
         samples[ngood].remote_ps = remote_ps;
         samples[ngood].local_ps  = t2;
         samples[ngood].rtt_ps    = (int32_t)rtt_ps;
         samples[ngood].rssi      = rep[i].rssi;
-        telemetry_frame(session, ngood, t1, t2, t3, t4,
+        telemetry_frame(session, ngood, rep[i].t1, rep[i].t2, rep[i].t3, rep[i].t4,
                         (int32_t)rtt_ps, remote_ps, t2, rep[i].rssi);
         ngood++;
     }
@@ -130,6 +202,7 @@ static clock_model_t process_report(uint32_t session)
              (unsigned long)(s_dist_est_cm % 100),
              (unsigned long)m.n_inlier, m.resid_ns_std, m.drift_ppm);
 
+    publish_report_diag(&diag,&m);
     telemetry_session(session, &m);
 
     free(samples);

@@ -37,6 +37,8 @@ bool sync_capture_start(uint32_t period_ms, cam_res_t res);
  * and drop-tolerant SCF1 UDP delivery. fps=0 selects the qualified 20 Hz
  * synchronized JPEG ceiling. */
 bool sync_capture_start_udp(uint32_t fps, cam_res_t res);
+/* Free-running native JPEG with bounded, paced UDP delivery. No exposure-sync claim. */
+bool sync_capture_start_udp_preview(uint32_t fps, cam_res_t res, bool gray);
 
 /* Stop synchronized capture after the owning task releases the driver.
  * Returns false rather than allowing a new mode to race a stuck owner. */
@@ -44,6 +46,12 @@ bool sync_capture_stop(void);
 
 /* Whether the scheduler is currently running. */
 bool sync_capture_running(void);
+
+/* QVGA high-rate stream profile: off by default because it produces an
+ * all-black JPEG on the installed OV5640 modules. `cam hirate on` re-enables
+ * it for throughput experiments. */
+bool sync_capture_set_high_rate_qvga(bool enable);
+bool sync_capture_high_rate_qvga(void);
 
 /* Per-frame timing CSV is an explicit diagnostic because formatting and a
  * 115200-baud UART write can otherwise block the camera task for milliseconds. */
@@ -77,6 +85,9 @@ typedef struct {
 } sync_capture_stats_t;
 
 void sync_capture_get_stats(sync_capture_stats_t *out);
+
+bool sync_capture_set_raw_preview_max(bool enabled);
+bool sync_capture_get_raw_preview_max(void);
 
 #ifdef __cplusplus
 }

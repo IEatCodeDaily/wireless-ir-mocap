@@ -22,7 +22,7 @@ import { Usb, Wifi, Lightbulb, Play, Square, Info } from "lucide-react";
 
 type ColorMode = "gray" | "color";
 type CaptureTiming = "unsynchronized" | "synchronized";
-type PreviewResolution = "qvga" | "vga" | "hd" | "fhd";
+type PreviewResolution = "qvga" | "vga" | "hd" | "sxga" | "fhd";
 type WhiteBalanceMode = "auto" | "sunny" | "cloudy" | "office" | "home" | "off";
 
 interface PreviewConfig {
@@ -45,13 +45,12 @@ interface AppliedPreviewConfig extends PreviewConfig {
   session: number;
 }
 
-const CAMERA_SETTINGS_KEY = "ftmcs.camera.settings.v6";
+const CAMERA_SETTINGS_KEY = "ftmcs.camera.settings.v7";
 const DEFAULT_CAMERA_SETTINGS: PreviewConfig = {
-  // Try native OTG/UVC first, but remain usable when only UART control is
-  // connected by falling back immediately to TCP raw grayscale.
-  transport: "auto",
+  // All video uses the paced UDP path.
+  transport: "udp",
   timing: "unsynchronized",
-  color: "gray",
+  color: "color",
   resolution: "qvga",
   fpsCap: 0,
   jpegQuality: 20,
@@ -77,33 +76,25 @@ const MJPEG_CAPTURE_FPS: Record<PreviewResolution, readonly number[]> = {
   qvga: [120, 100, 90, 60, 50, 30, 25, 20, 15, 10, 5],
   vga: [90, 60, 50, 30, 25, 20, 15, 10, 5],
   hd: [60, 50, 30, 25, 20, 15, 10, 5],
+  sxga: [30, 25, 20, 15, 10, 5],
   fhd: [30, 25, 20, 15, 10, 5],
 };
 
 function previewMaxFps(settings: PreviewConfig) {
-  const descriptorMax = ({ qvga: 120, vga: 90, hd: 60, fhd: 30 } as const)[settings.resolution];
-  const transportMax = settings.transport === "udp"
-    ? 120
-    : settings.color === "color"
-    ? descriptorMax
-    : settings.transport === "usb" || (settings.transport === "auto" && settings.resolution === "qvga")
-      ? 6
-      : 30;
-  const synchronizedMax = settings.resolution === "qvga" ? 120 : 60;
-  return settings.timing === "synchronized"
-    ? Math.min(synchronizedMax, transportMax)
-    : transportMax;
+  if (settings.color === "gray") return 5;
+  if (settings.timing === "synchronized") return 120;
+  // A requested cap is not a guaranteed sensor or network delivery rate.
+  return 120;
 }
 
 function normalizePreviewConfig(settings: PreviewConfig): PreviewConfig {
   const next = { ...settings };
-  if (next.transport === "udp") {
-    next.timing = "synchronized";
+  next.transport = "udp";
+  if (next.color === "gray") next.resolution = "qvga";
+  if (next.timing === "synchronized") {
     next.color = "color";
     next.resolution = "qvga";
   }
-  if (next.transport === "wifi" && next.color === "color") next.color = "gray";
-  if (next.transport === "usb" && next.color === "gray") next.resolution = "qvga";
   if (next.timing === "synchronized") {
     /* FREX controls the physical shutter. Leaving exposure, gain, or white
      * balance automatic makes those loops fight the externally triggered
@@ -138,26 +129,12 @@ function TrackingLimitTooltip() {
         className="pointer-events-none absolute bottom-full right-0 z-50 mb-2 hidden w-72 rounded-md border border-border bg-popover p-3 text-left text-xs font-normal text-popover-foreground shadow-md group-hover:block group-focus-within:block"
       >
         <span className="mb-2 block font-medium">Two independent performance paths</span>
-        <span className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 tabular-nums">
-          <span>Synced QVGA qualified cadence</span><span>60 Hz</span>
-          <span>Synced QVGA lab ceiling</span><span>120 Hz*</span>
-          <span>3-node UDP valid display</span><span>~40–60 FPS</span>
-          <span>VGA valid USB source</span><span>~4–5 FPS</span>
-          <span>HD on installed OV5640</span><span>unavailable</span>
-          <span>FHD valid USB source</span><span>~0.5 FPS</span>
-          <span>Exact Y8 tracking</span><span>63–68 Hz</span>
-          <span>Y8 centroid scan</span><span>~6 ms</span>
-        </span>
         <span className="mt-2 block text-muted-foreground">
-          Camera values are measured decoded-frame rates, not merely UVC negotiation values.
-          QVGA Max now selects the integrity-qualified 60 Hz profile on every installed module.
-          *90/100/120 remain explicit lab sweeps: capture timing can reach 120 Hz, but one
-          installed module produced invalid JPEG entropy at 120 Hz, so those rates are not an
-          automatic reliability claim.
-          HD is disabled because the installed OV5640 currently times out after configuration.
-          Tracking consumes native 320×240 Y8 and scans every pixel; it does not encode,
-          decode, transmit, or downsample JPEG. UDP sends without ACK/retry and drops busy or
-          incomplete frames, so displayed FPS can be lower than the synchronized sensor cadence.
+          Tracking processes exact grayscale pixels and sends centroids. Preview uses
+          sensor JPEG over UDP, or exact QVGA grayscale at up to 5 FPS for calibration.
+          The displayed rate counts received frames; selected FPS is a cap, not a guarantee.
+          Incomplete or late UDP frames are discarded. Experimental synchronized capture
+          requires separate timing validation; a GPIO pulse does not establish exposure time.
         </span>
       </span>
     </span>
@@ -172,7 +149,7 @@ function validCameraSettings(value: unknown): PreviewConfig | null {
     candidate.timing = "unsynchronized";
   }
   if (!(["gray", "color"] as unknown[]).includes(candidate.color)) return null;
-  if (!(["qvga", "vga", "hd", "fhd"] as unknown[]).includes(candidate.resolution)) return null;
+  if (!(["qvga", "vga", "hd", "sxga", "fhd"] as unknown[]).includes(candidate.resolution)) return null;
   if (![0, 5, 6, 10, 15, 20, 25, 30, 50, 60, 90, 100, 120].includes(candidate.fpsCap ?? -1)) return null;
   if (!Number.isInteger(candidate.jpegQuality) || candidate.jpegQuality < 0 || candidate.jpegQuality > 63) return null;
   if (!Number.isInteger(candidate.exposureLines) || (candidate.exposureLines !== -1 && (candidate.exposureLines < 1 || candidate.exposureLines > 1200))) return null;
@@ -441,6 +418,8 @@ const CameraTile = memo(function CameraTile({
     let frames = 0;
     let sampleStarted = performance.now();
     let sourceStartedSequence = 0;
+    let sourceGeneration = -1;
+    let after: Pick<CameraFrame, "sourceGeneration" | "sourceSequence"> | undefined;
     let sourceStartedArrivalUs = 0;
     let sourceStartedReplaced: number | null = null;
     let lastSuccessAt = 0;
@@ -491,7 +470,8 @@ const CameraTile = memo(function CameraTile({
       setTransport(frame.transport);
       setDimensions(`${frame.width}×${frame.height}`);
       setCaptureOffset(frame.tickUs > 0 ? frame.captureUs - frame.tickUs : null);
-      if (!sourceStartedArrivalUs || frame.sourceSequence <= sourceStartedSequence) {
+      if (!sourceStartedArrivalUs || frame.sourceGeneration !== sourceGeneration || frame.sourceSequence <= sourceStartedSequence) {
+        sourceGeneration = frame.sourceGeneration;
         sourceStartedSequence = frame.sourceSequence;
         sourceStartedArrivalUs = frame.sourceArrivalUs;
       } else {
@@ -536,8 +516,10 @@ const CameraTile = memo(function CameraTile({
             synchronized,
             fpsCap,
             controller.signal,
+            after,
           );
           if (!mounted) return;
+          after = frame;
           await drawFrame(frame);
           if (!mounted) return;
           if (fpsCap > 0) {
@@ -632,18 +614,12 @@ const CameraTile = memo(function CameraTile({
         ) : !format && err ? (
           <span className="text-xs text-red-400 px-4 text-center">
             {err.includes("os error 10061") || err.toLowerCase().includes("connection")
-              ? "no stream (connect native USB, or enable TCP grayscale)"
+              ? "no UDP stream (check node connectivity and capture settings)"
               : err}
           </span>
         ) : !format ? (
           <span className="text-xs text-muted-foreground">
-            {transportPreference === "udp"
-              ? "waiting for synchronized UDP MJPEG…"
-              : transportPreference === "wifi"
-              ? "connecting to Wi-Fi grayscale…"
-              : transportPreference === "auto"
-                ? "trying USB UVC first…"
-                : "opening USB UVC…"}
+            waiting for UDP frames
           </span>
         ) : null}
         {format && err && (
@@ -733,45 +709,13 @@ export default function CameraPage() {
   }, []);
 
   function setTransport(transport: CameraTransport) {
-    setDraft((current) => {
-      const next = { ...current, transport };
-      if (transport === "udp") {
-        next.timing = "synchronized";
-        next.color = "color";
-        next.resolution = "qvga";
-        next.fpsCap = 0;
-      }
-      if (transport === "wifi" && next.color === "color") next.color = "gray";
-      if (transport === "usb" && next.color === "gray") next.resolution = "qvga";
-      return normalizePreviewConfig(next);
-    });
+    setDraft((current) => normalizePreviewConfig({ ...current, transport }));
   }
-
   function setColor(color: ColorMode) {
-    setDraft((current) => {
-      const next = { ...current, color };
-      if (color === "gray" && next.transport === "udp") next.transport = "wifi";
-      if (color === "color" && next.transport === "wifi") next.transport = "usb";
-      if (color === "gray" && next.transport === "usb") next.resolution = "qvga";
-      return normalizePreviewConfig(next);
-    });
+    setDraft((current) => normalizePreviewConfig({ ...current, color }));
   }
-
   function setTiming(timing: CaptureTiming) {
-    setDraft((current) => normalizePreviewConfig(timing === "synchronized"
-      ? {
-          ...current,
-          timing,
-          transport: "usb",
-          color: "color",
-          resolution: "qvga",
-          fpsCap: 0,
-        }
-      : {
-          ...current,
-          timing,
-          transport: current.transport === "udp" ? "usb" : current.transport,
-        }));
+    setDraft((current) => normalizePreviewConfig({ ...current, timing }));
   }
 
   async function applyPreview() {
@@ -820,21 +764,9 @@ export default function CameraPage() {
   );
   const synchronized = selected.timing === "synchronized";
   const preferJpeg = selected.color === "color";
-  const usbGray = draft.transport === "usb" && draft.color === "gray";
+  const usbGray = draft.color === "gray";
   const selectableMaxFps = previewMaxFps(draft);
-  const routeDescription = `${selected.timing === "synchronized" ? "Experimental globally aligned FREX exposure ticks. " : "Free-running capture. "}${
-    selected.transport === "udp"
-      ? "Lossy UDP MJPEG publishes only fully reassembled synchronized frames; missing fragments drop the whole frame."
-      : selected.transport === "wifi"
-      ? "Wi-Fi streams raw grayscale only."
-      : selected.color === "color"
-        ? "USB MJPEG is the high-FPS preview path."
-        : selected.transport === "usb"
-          ? "USB grayscale is QVGA at the Full-Speed USB limit."
-          : selected.resolution === "qvga"
-            ? "Auto tries USB grayscale first, then Wi-Fi grayscale."
-            : "Auto uses Wi-Fi grayscale at this resolution."
-  }`;
+  const routeDescription = `${selected.timing === "synchronized" ? "Experimental FREX capture timing. " : "Free-running capture. "}UDP preview displays complete recent frames; missing or late fragments discard a frame.`;
 
   return (
     <div className="space-y-4">
@@ -878,10 +810,7 @@ export default function CameraPage() {
                 </SelectValue>
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="auto">Auto (USB first)</SelectItem>
-                <SelectItem value="usb">USB</SelectItem>
-                <SelectItem value="udp">Wi-Fi UDP (sync, lossy)</SelectItem>
-                <SelectItem value="wifi">Wi-Fi TCP (gray)</SelectItem>
+                <SelectItem value="udp">Wi-Fi UDP</SelectItem>
               </SelectContent>
             </Select>
           </label>
@@ -892,7 +821,7 @@ export default function CameraPage() {
                 <SelectValue>{draft.color === "color" ? "MJPEG" : "Grayscale"}</SelectValue>
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="gray" disabled={draft.transport === "udp"}>Grayscale (diagnostic)</SelectItem>
+                <SelectItem value="gray" disabled={draft.timing === "synchronized"}>Grayscale (diagnostic)</SelectItem>
                 <SelectItem value="color" disabled={draft.transport === "wifi"}>MJPEG (high FPS)</SelectItem>
               </SelectContent>
             </Select>
@@ -911,13 +840,14 @@ export default function CameraPage() {
                       ? "640×480 (VGA)"
                       : draft.resolution === "hd"
                         ? "1280×720 (HD)"
-                        : "1920×1080 (FHD)"}
+                        : draft.resolution === "sxga" ? "1280x1024 (SXGA)" : "1920×1080 (FHD)"}
                 </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="qvga">320×240 (QVGA)</SelectItem>
                 <SelectItem value="vga" disabled={usbGray}>640×480 (VGA)</SelectItem>
-                <SelectItem value="hd" disabled>1280×720 (HD · unavailable)</SelectItem>
+                <SelectItem value="hd" disabled={usbGray}>1280×720 (HD)</SelectItem>
+                <SelectItem value="sxga" disabled={usbGray}>1280x1024 (SXGA)</SelectItem>
                 <SelectItem value="fhd" disabled={usbGray}>1920×1080 (FHD)</SelectItem>
               </SelectContent>
             </Select>
@@ -936,7 +866,7 @@ export default function CameraPage() {
                   {draft.fpsCap === 0
                     ? draft.timing === "synchronized"
                       ? draft.resolution === "qvga" ? "60 FPS (validated max)" : "60 Hz cadence (drop late)"
-                      : "Max (adaptive)"
+                      : "Max (120 FPS ceiling)"
                     : `${draft.fpsCap} FPS`}
                 </SelectValue>
               </SelectTrigger>
@@ -944,12 +874,12 @@ export default function CameraPage() {
                 <SelectItem value="0">
                   {draft.timing === "synchronized"
                     ? draft.resolution === "qvga" ? "60 FPS (validated max)" : "60 Hz cadence (drop late)"
-                    : "Max (adaptive)"}
+                    : "Max (120 FPS ceiling)"}
                 </SelectItem>
-                <SelectItem value="120" disabled={selectableMaxFps < 120}>120 FPS (experimental · may corrupt)</SelectItem>
-                <SelectItem value="100" disabled={selectableMaxFps < 100}>100 FPS (experimental)</SelectItem>
-                <SelectItem value="90" disabled={selectableMaxFps < 90}>90 FPS (experimental)</SelectItem>
-                <SelectItem value="60" disabled={selectableMaxFps < 60}>60 FPS (qualified turbo ROI)</SelectItem>
+                <SelectItem value="120" disabled={selectableMaxFps < 120}>120 FPS ceiling</SelectItem>
+                <SelectItem value="100" disabled={selectableMaxFps < 100}>100 FPS ceiling</SelectItem>
+                <SelectItem value="90" disabled={selectableMaxFps < 90}>90 FPS ceiling</SelectItem>
+                <SelectItem value="60" disabled={selectableMaxFps < 60}>60 FPS ceiling</SelectItem>
                 <SelectItem value="50" disabled={selectableMaxFps < 50}>50 FPS</SelectItem>
                 <SelectItem value="30" disabled={selectableMaxFps < 30}>30 FPS</SelectItem>
                 <SelectItem value="25" disabled={selectableMaxFps < 25}>25 FPS</SelectItem>
@@ -1001,18 +931,16 @@ export default function CameraPage() {
                     <SelectItem value="manual">Manual</SelectItem>
                   </SelectContent>
                 </Select>
-                {draft.exposureLines >= 0 && (
-                  <input
-                    aria-label="Manual exposure lines"
-                    className="w-20 rounded-md border border-input bg-background px-2 text-sm"
-                    type="number" min={1} max={1200} value={draft.exposureLines}
-                    onChange={(event) => setDraft((current) => ({
-                      ...current,
-                      exposureLines: Math.min(1200, Math.max(1, Number(event.target.value))),
-                    }))}
-                  />
-                )}
               </div>
+              {draft.exposureLines >= 0 && (
+                <TuningRange
+                  label="rows"
+                  value={draft.exposureLines}
+                  min={1}
+                  max={1200}
+                  onChange={(exposureLines) => setDraft((current) => ({ ...current, exposureLines }))}
+                />
+              )}
             </label>
             <label className="space-y-1.5">
               <span className="block text-xs font-medium text-muted-foreground">Gain</span>
@@ -1030,18 +958,16 @@ export default function CameraPage() {
                     <SelectItem value="manual">Manual</SelectItem>
                   </SelectContent>
                 </Select>
-                {draft.gain >= 0 && (
-                  <input
-                    aria-label="Manual sensor gain"
-                    className="w-20 rounded-md border border-input bg-background px-2 text-sm"
-                    type="number" min={0} max={64} value={draft.gain}
-                    onChange={(event) => setDraft((current) => ({
-                      ...current,
-                      gain: Math.min(64, Math.max(0, Number(event.target.value))),
-                    }))}
-                  />
-                )}
               </div>
+              {draft.gain >= 0 && (
+                <TuningRange
+                  label="1x-64x"
+                  value={draft.gain}
+                  min={0}
+                  max={64}
+                  onChange={(gain) => setDraft((current) => ({ ...current, gain }))}
+                />
+              )}
             </label>
             <label className="space-y-1.5">
               <span className="block text-xs font-medium text-muted-foreground">White balance</span>
@@ -1075,9 +1001,9 @@ export default function CameraPage() {
           <p className="mt-3 text-xs text-muted-foreground">
             Manual exposure is in sensor row periods; gain is the OV5640 1×–64× control.
             Tracking ignores JPEG quality and color balance but uses the same exposure, gain,
-            brightness, contrast, and sharpness profile. For three-node UDP preview, JPEG quality
-            35–50 is the practical throughput range; lower numbers create larger frames and can
-            reduce displayed FPS without changing the synchronized capture cadence.
+            brightness, contrast, and sharpness profile. Lower JPEG quality numbers
+            produce larger, higher-quality frames. Larger frames can reduce delivered
+            FPS when network bandwidth is limited.
           </p>
         </details>
         <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -1087,17 +1013,15 @@ export default function CameraPage() {
           {dirty && <Badge variant="outline">Pending changes</Badge>}
           {applyError && <span className="text-red-400">Could not apply: {applyError}</span>}
           <span>{routeDescription}</span>
-          {draft.resolution === "qvga" && (draft.fpsCap === 0 || draft.fpsCap > 50) && (
+          {draft.timing === "synchronized" && draft.resolution === "qvga" && (draft.fpsCap === 0 || draft.fpsCap > 50) && (
             <span className="text-amber-300">
               Turbo preview uses a centered sensor ROI for real cadence; use 50 FPS or below for full-field calibration geometry.
             </span>
           )}
           <span>
             {draft.timing === "synchronized"
-              ? draft.transport === "udp"
-                ? "UDP Max uses the integrity-qualified 60 Hz QVGA cadence. Explicit 90–120 FPS choices are lab sweeps and may produce invalid JPEGs on individual modules. UDP uses MTU-safe fragments without ACK/retry and discards incomplete frames. Every commanded exposure emits a GPIO pulse."
-                : "Synchronized QVGA Max uses the integrity-qualified 60 Hz cadence; explicit 90–120 FPS choices are lab sweeps. A busy camera drops that opportunity and takes the next absolute grid timestamp—late work is never queued. USB full-speed bandwidth may cap delivered MJPEG below the sensor cadence; every commanded exposure emits a GPIO pulse."
-              : "“Max” entropy-qualifies the fastest sensor clock per node, then backs off automatically. USB bulk uses ACK/retry; full-frame UDP would not remove the sensor/encoder ceiling. Tracking telemetry already uses drop-tolerant UDP."}
+              ? "Experimental synchronized QVGA capture uses UDP. Higher cadence can increase loss or invalid frames; measure exposure timing independently."
+              : "Free-running preview uses full-field geometry over UDP. Max requests up to 120 FPS for JPEG or 5 FPS for exact QVGA grayscale; sensor speed and network load determine delivered FPS."}
           </span>
         </div>
       </Card>

@@ -8,6 +8,9 @@
  * distinguish scheduler alignment from sensor-phase offset.
  */
 #include "sync_capture.h"
+#include "preview_cadence.h"
+#include "raw_preview_limit.h"
+static bool s_raw_preview_max;
 
 #include <string.h>
 
@@ -27,6 +30,7 @@
 #include "strobe_gpio.h"
 #include "task_cores.h"
 #include "wifi_setup.h"
+#include "recovery.h"
 
 static const char *TAG = "sync_capture";
 
@@ -37,6 +41,7 @@ static uint32_t      s_period_us = 100000;
 static uint32_t      s_cadence_fps = 0; /* non-zero for exact-rate UDP cadence */
 static cam_res_t     s_res = CAM_RES_VGA;
 static bool          s_udp = false;
+static bool          s_free_preview = false;
 static volatile bool s_frame_log = false;
 static volatile bool s_stats_frex;
 static volatile uint32_t s_stats_clock_failures;
@@ -85,10 +90,25 @@ static void reset_stats(void)
 static inline uint64_t us_to_ps(uint64_t us) { return us * 1000000ULL; }
 static inline uint64_t ps_to_us(uint64_t ps) { return ps / 1000000ULL; }
 
+/* The QVGA high-rate stream profile rewrites PLL and VTS timing for throughput.
+ * On the installed OV5640 modules that profile returns an all-black JPEG (every
+ * frame compresses to the same 2126-byte constant on every node), while VGA —
+ * which never takes this path — images correctly. Default it off so preview
+ * works, and keep it switchable for throughput experiments. */
+static bool s_high_rate_qvga = false;
+
+bool sync_capture_set_high_rate_qvga(bool enable)
+{
+    s_high_rate_qvga = enable;
+    return true;
+}
+
+bool sync_capture_high_rate_qvga(void) { return s_high_rate_qvga; }
+
 static bool configure_udp_sensor(cam_res_t res, uint32_t cadence_fps)
 {
     if (!camera_start(res) || !camera_config_sync_mode()) return false;
-    if (res == CAM_RES_QVGA) {
+    if (res == CAM_RES_QVGA && s_high_rate_qvga) {
         uint32_t sensor_rate = cadence_fps <= 20 ? 60 : cadence_fps;
         if (!camera_enable_high_rate_stream(sensor_rate)) return false;
         /* Reapply the persisted/user-selected profile after the high-rate
@@ -547,7 +567,7 @@ bool sync_capture_start_udp(uint32_t fps, cam_res_t res)
     if (fps > 120) fps = 120;
     uint32_t period_us = (1000000U + fps / 2U) / fps;
     if (s_running) {
-        if (s_udp && s_period_us == period_us && s_res == res) return true;
+        if (s_udp && !s_free_preview && s_period_us == period_us && s_res == res) return true;
         if (!sync_capture_stop()) return false;
     }
     /* JPEG keeps Wi-Fi bandwidth practical: raw QVGA Y8 at 60 Hz is already
@@ -573,6 +593,7 @@ bool sync_capture_start_udp(uint32_t fps, cam_res_t res)
     s_cadence_fps = fps;
     s_res = res;
     s_udp = true;
+    s_free_preview = false;
     reset_stats();
     s_stats_frex = frex_sync_active();
     s_running = true;
@@ -607,6 +628,79 @@ bool sync_capture_start_udp(uint32_t fps, cam_res_t res)
         camera_udp_stop();
         camera_stop();
         return false;
+    }
+    return true;
+}
+
+static void free_preview_task(void *arg)
+{
+    (void)arg;
+    uint32_t sequence = 0;
+    int64_t next_send_us = 0;
+    uint16_t width = 0, height = 0;
+    camera_get_framesize(&width, &height);
+    uint32_t guard = recovery_begin(REC_CAMERA_STREAM, 20000);
+    bool gray = camera_is_grayscale();
+    while (s_running) {
+        size_t len = 0;
+        int64_t captured_us = 0;
+        s_stats_grab_attempts++;
+        int stride = 0;
+        const uint8_t *jpeg = gray ? camera_grab_gray(&len, &stride, &captured_us)
+                                   : camera_grab_jpeg(&len, &captured_us);
+        if (!s_running) { if (jpeg) camera_release(jpeg); break; }
+        if (!jpeg || !len) { s_stats_grab_failures++; continue; }
+        recovery_progress(guard);
+        ++sequence;
+        int64_t now = esp_timer_get_time();
+        if (now >= next_send_us) {
+            /* Retain free-running frame semantics: tick=0 and SYNCED clear.
+             * Capture owns the driver; the sender only owns its pool copy. */
+            bool queued = gray ? camera_udp_send_gray_preview(jpeg, len, sequence, captured_us, width, height)
+                               : camera_udp_send_jpeg(jpeg, len, sequence, 0, captured_us, width, height);
+            s_stats_frames_published++;
+            if (!queued) s_stats_transport_drops++;
+            /* Advance the original grid: now+period halves delivery when the
+             * source is only slightly faster than the requested cap. Skip missed
+             * opportunities without accumulating a catch-up burst. */
+            next_send_us = preview_next_deadline(now, next_send_us, s_period_us);
+        }
+        camera_release(jpeg);
+        taskYIELD();
+    }
+    recovery_end(guard);
+    camera_udp_stop();
+    camera_stop();
+    s_running = false;
+    s_task = NULL;
+    vTaskDelete(NULL);
+}
+
+bool sync_capture_start_udp_preview(uint32_t fps, cam_res_t res, bool gray)
+{
+    if (gray && res != CAM_RES_QVGA) return false;
+    fps=raw_preview_effective_fps(fps,gray,s_raw_preview_max);
+    if (sync_capture_running() && !sync_capture_stop()) return false;
+    if (!(gray ? camera_start_grayscale(res) : camera_start(res)) || !camera_config_continuous_mode()) return false;
+    /* Full-field QVGA profile; faster legacy tiers crop the image and are
+     * reserved for explicitly synchronized experiments, not normal preview. */
+    if (res == CAM_RES_QVGA && !(gray ? camera_enable_fast_tracking() : camera_enable_high_rate_stream(30))) { camera_stop(); return false; }
+    if (!gray && !camera_enable_perf_preview()) { camera_stop(); return false; }
+    if (!camera_apply_tuning()) { camera_stop(); return false; }
+    if (!gray && !camera_apply_jpeg_mode_preview()) { camera_stop(); return false; }
+    if (!camera_prime_preview()) { camera_stop(); return false; }
+    camera_udp_set_rate_limit(0, 0);
+    if (!camera_udp_start()) { camera_stop(); return false; }
+    s_period_us = fps ? (1000000U + fps / 2U) / fps : 0;
+    s_cadence_fps = fps;
+    s_res = res;
+    s_udp = true;
+    s_free_preview = true;
+    reset_stats();
+    s_running = true;
+    if (xTaskCreatePinnedToCore(free_preview_task, "preview_udp", 6144, NULL,
+                               5, &s_task, FTMCS_CAMERA_CORE) != pdPASS) {
+        s_running = false; camera_udp_stop(); camera_stop(); return false;
     }
     return true;
 }
@@ -680,3 +774,11 @@ void sync_capture_get_stats(sync_capture_stats_t *out)
     }
     out->last_latency_us = s_stats_last_latency_us;
 }
+
+bool sync_capture_set_raw_preview_max(bool enabled)
+{
+    /* Caller holds mode owner. Never mutate an active consumer's cadence. */
+    if(sync_capture_running() || camera_running() || camera_udp_running())return false;
+    s_raw_preview_max=enabled;return true;
+}
+bool sync_capture_get_raw_preview_max(void){return s_raw_preview_max;}

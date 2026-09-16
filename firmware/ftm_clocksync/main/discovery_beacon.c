@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include "discovery_beacon.h"
 
 #include <errno.h>
@@ -21,7 +22,7 @@
 #define DISCOVERY_INTERVAL_MS 500
 
 static const char *TAG = "discovery";
-static TaskHandle_t s_task;
+static _Atomic int s_service_state;
 
 static void discovery_task(void *arg)
 {
@@ -29,7 +30,8 @@ static void discovery_task(void *arg)
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
         ESP_LOGE(TAG, "socket failed (errno=%d)", errno);
-        s_task = NULL;
+
+        s_service_state = SERVICE_STOPPED;
         vTaskDelete(NULL);
         return;
     }
@@ -39,7 +41,8 @@ static void discovery_task(void *arg)
                    sizeof(enabled)) != 0) {
         ESP_LOGE(TAG, "SO_BROADCAST failed (errno=%d)", errno);
         close(sock);
-        s_task = NULL;
+
+        s_service_state = SERVICE_STOPPED;
         vTaskDelete(NULL);
         return;
     }
@@ -49,6 +52,7 @@ static void discovery_task(void *arg)
         .sin_port = htons(DISCOVERY_PORT),
         .sin_addr.s_addr = inet_addr("255.255.255.255"),
     };
+    s_service_state = SERVICE_READY;
     ESP_LOGI(TAG, "identity beacon -> 255.255.255.255:%d", DISCOVERY_PORT);
 
     while (1) {
@@ -74,14 +78,18 @@ static void discovery_task(void *arg)
 
 bool discovery_beacon_start(void)
 {
-    if (s_task) return true;
+    int expected = SERVICE_STOPPED;
+    if (!atomic_compare_exchange_strong(&s_service_state, &expected, SERVICE_STARTING)) return true;
     BaseType_t ok = xTaskCreatePinnedToCore(discovery_task, "discovery", 3072,
-                                            NULL, 2, &s_task,
+                                            NULL, 2, NULL,
                                             FTMCS_CONTROL_CORE);
     if (ok != pdPASS) {
-        s_task = NULL;
+
+        s_service_state = SERVICE_STOPPED;
         ESP_LOGE(TAG, "could not create task");
         return false;
     }
     return true;
 }
+
+service_state_t discovery_beacon_state(void) { return (service_state_t)s_service_state; }

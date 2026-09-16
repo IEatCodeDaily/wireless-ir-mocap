@@ -55,20 +55,21 @@ bool lan_cmd_broadcast(lan_cmd_kind_t kind, uint8_t mode, uint16_t value)
     return lan_coord_broadcast_command((uint8_t)kind, mode, value);
 }
 
-void lan_cmd_init(void)
+bool lan_cmd_init(void)
 {
-    if (s_command_queue) return;
+    if (s_command_queue) return true;
     s_command_queue = xQueueCreate(8, sizeof(lan_command_t));
     if (!s_command_queue) {
         ESP_LOGE(TAG, "could not allocate command queue");
-        return;
+        return false;
     }
     if (xTaskCreatePinnedToCore(command_task, "lan_command", 4096, NULL, 4,
                                 NULL, FTMCS_CONTROL_CORE) != pdPASS) {
         vQueueDelete(s_command_queue);
         s_command_queue = NULL;
         ESP_LOGE(TAG, "could not create command worker");
-        return;
+        return false;
     }
     ESP_LOGI(TAG, "ready (validated UDP packets are applied asynchronously)");
+    return true;
 }

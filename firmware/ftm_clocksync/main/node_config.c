@@ -7,6 +7,7 @@
  *   restart       esp_restart() (needed for node_id / channel changes to apply).
  */
 #include "node_config.h"
+#include "ftm_clock_diag.h"
 
 #include <string.h>
 
@@ -29,7 +30,8 @@ static const char *TAG = "node_config";
 #define NVS_KEY_BOOT_VAL  "boot_val"
 #define NVS_KEY_FTM_ROLE  "ftm_role"
 
-static uint8_t  s_node_id;
+/* Never expose the zero-initialized build fallback before NVS succeeds. */
+static uint8_t  s_node_id = NODE_CONFIG_ID_UNAVAILABLE;
 static uint8_t  s_ftm_role;   /* 0 = initiator, 1 = responder */
 /* 0 is an explicit OFF selection. 0xff means no persisted preference, which
  * permits USB auto-detection. Keeping these states distinct is essential for
@@ -37,32 +39,44 @@ static uint8_t  s_ftm_role;   /* 0 = initiator, 1 = responder */
 static uint8_t  s_boot_mode = 0xff;
 static uint16_t s_boot_value = 0;  /* fps or period_ms */
 
-void node_config_init(void)
+esp_err_t node_config_init(void)
 {
+    s_node_id = NODE_CONFIG_ID_UNAVAILABLE;
+    s_ftm_role = 0;
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &h);
     if (err == ESP_OK) {
-        uint8_t stored = 0;
+        uint8_t stored = NODE_CONFIG_ID_UNAVAILABLE;
         err = nvs_get_u8(h, NVS_KEY_NODE_ID, &stored);
         if (err == ESP_OK) {
+            uint8_t role = 0;
+            esp_err_t role_err = nvs_get_u8(h, NVS_KEY_FTM_ROLE, &role);
+            nvs_close(h);
+            if (stored > 15 || (role_err == ESP_OK && role > 1)) {
+                return ESP_ERR_INVALID_ARG;
+            }
+            if (role_err != ESP_OK && role_err != ESP_ERR_NVS_NOT_FOUND) {
+                return role_err;
+            }
+            s_ftm_role = role_err == ESP_OK ? role : 0;
             s_node_id = stored;
             ESP_LOGI(TAG, "loaded node_id=%u from NVS", s_node_id);
-            uint8_t role = 0;
-            if (nvs_get_u8(h, NVS_KEY_FTM_ROLE, &role) == ESP_OK && role) {
-                s_ftm_role = role;
-                ESP_LOGI(TAG, "loaded ftm_role=%u (responder) from NVS", role);
-            }
+            return ESP_OK;
         }
         nvs_close(h);
-        if (err == ESP_OK) {
-            return;
-        }
     }
-    /* Nothing stored yet: seed from the build-time fallback default and keep
-     * going even if the write fails (we still have a usable default). */
-    s_node_id = (uint8_t)CONFIG_FTMCS_NODE_ID;
-    ESP_LOGI(TAG, "no node_id in NVS; seeding from Kconfig default=%u", s_node_id);
-    node_config_set_id(s_node_id);
+    /* Only a missing namespace/key permits seeding. Corrupt/inaccessible
+     * storage must retain an unavailable identity and must not be overwritten. */
+    if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "identity load failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    return node_config_set_id((uint8_t)CONFIG_FTMCS_NODE_ID);
+}
+
+bool node_config_identity_ready(void)
+{
+    return s_node_id != NODE_CONFIG_ID_UNAVAILABLE;
 }
 
 /* Load boot mode + value from NVS (stored during a prior `boot_mode` command). */
@@ -156,13 +170,17 @@ static struct {
 static int cmd_node_id(int argc, char **argv)
 {
     int nerrors = arg_parse(argc, argv, (void **)&s_node_id_args);
-    if (nerrors != 0) {
+    if (nerrors != 0 || s_node_id_args.id->count == 0) {
+        if (!node_config_identity_ready()) {
+            printf("ERROR: node identity unavailable; check NVS and restart\n");
+            return 1;
+        }
         /* no arg: just print */
         printf("node_id = %u  (lowest live id is elected hub)\n", node_config_get_id());
         return 0;
     }
     int v = s_node_id_args.id->ival[0];
-    if (node_config_set_id((uint8_t)v) != ESP_OK) {
+    if (v < 0 || v > 15 || node_config_set_id((uint8_t)v) != ESP_OK) {
         return 1;
     }
     printf("node_id set to %u. Run 'restart' to apply.\n", v);
@@ -199,6 +217,10 @@ static int cmd_ftm_role(int argc, char **argv)
 static int cmd_status(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    if (!node_config_identity_ready()) {
+        printf("ERROR: node identity unavailable; check NVS and restart\n");
+        return 1;
+    }
     printf("role=%s node_id=%u leader_id=%u fw_proto=%u\n",
            node_config_get_ftm_role() == 1 ? "RESPONDER" : "NODE",
            node_config_get_id(), 0xff, FTMCS_FIRMWARE_PROTOCOL);
@@ -221,7 +243,7 @@ static int cmd_restart(int argc, char **argv)
 static int cmd_identify(int argc, char **argv)
 {
     (void)argc; (void)argv;
-    printf("identify: blinking GPIO%d\n", CONFIG_FTMCS_STROBE_GPIO);
+    printf("identify: blinking GPIO%d\n", CONFIG_FTMCS_IDENTIFY_GPIO);
     fflush(stdout);
     if (!strobe_gpio_identify()) {
         printf("identify failed: output disabled\n");
@@ -266,6 +288,12 @@ static int cmd_boot_mode(int argc, char **argv)
 
 void node_config_register_commands(void)
 {
+    const esp_console_cmd_t clockdiag_cmd = {
+        .command = "clockdiag", .help = "Read last raw FTM tuple and clock epochs",
+        .func = &ftm_clock_diag_command,
+    };
+    esp_err_t diag_err = esp_console_cmd_register(&clockdiag_cmd);
+    if (diag_err != ESP_OK) ESP_LOGE(TAG, "clockdiag registration: %s", esp_err_to_name(diag_err));
     s_node_id_args.id = arg_int0(NULL, NULL, "<id>", "new unique node id (0..15)");
     s_node_id_args.end = arg_end(2);
 
@@ -296,7 +324,7 @@ void node_config_register_commands(void)
 
     const esp_console_cmd_t identify_cmd = {
         .command = "identify",
-        .help = "Blink the configured strobe/identify output four times.",
+        .help = "Blink the board identify LED four times (separate from timing strobe).",
         .hint = NULL,
         .func = &cmd_identify,
     };

@@ -1079,8 +1079,28 @@ static bool camera_apply_tuning_ordinary_owned(void)
         if (s->set_exposure_ctrl) ret |= s->set_exposure_ctrl(s, 1);
     } else {
         if (!s->set_exposure_ctrl || !s->set_aec_value) return false;
+        /* OV5640 integrates in row periods, so an exposure at or above the
+         * frame's total row count (VTS) cannot complete inside one frame: the
+         * sensor then returns empty buffers and capture goes black and stays
+         * black. Measured directly - exposure 200 gave frame peak 134, while
+         * 600 and 1000 against the tracking VTS of 1000 rows both gave peak 4.
+         * Clamp to the live VTS so a high slider value saturates brightness
+         * instead of killing the stream. */
+        int exposure = s_tuning.exposure_lines;
+        if (s->get_reg) {
+            int vts = s->get_reg(s, 0x380e, 0xffff);
+            if (vts > 4) {
+                int ceiling = vts - 4; /* keep the sensor's blanking margin */
+                if (exposure > ceiling) {
+                    ESP_LOGW(TAG,
+                             "exposure %d >= VTS %d; clamping to %d rows",
+                             exposure, vts, ceiling);
+                    exposure = ceiling;
+                }
+            }
+        }
         ret |= s->set_exposure_ctrl(s, 0);
-        ret |= s->set_aec_value(s, s_tuning.exposure_lines);
+        ret |= s->set_aec_value(s, exposure);
     }
     if (s_tuning.gain < 0) {
         if (s->set_gain_ctrl) ret |= s->set_gain_ctrl(s, 1);
@@ -1380,7 +1400,12 @@ static bool camera_enable_fast_tracking_ordinary_owned(void)
      * reduced window, this keeps the documented full-array crop, 2:1 sensor
      * binning and ISP scaling, so field of view and image geometry remain
      * unchanged. Do not overwrite 0x3820/0x3821 here: those contain the
-     * persisted hmirror/vflip orientation bits. */
+     * persisted hmirror/vflip orientation bits.
+     *
+     * This profile also pins VTS to 984 rows (0x3a02/0x3a14 = 0x03d8). That is
+     * only reached from configure_udp_sensor()'s high-rate QVGA path, which is
+     * now off by default (see sync_capture.c) because it renders black on these
+     * modules. */
     int ret = s->set_res_raw(s,
                              0, 4, 2623, 1947,
                              16, 6,
@@ -1557,6 +1582,20 @@ bool camera_set_tracking_pclk(uint32_t requested_mhz, uint32_t *actual_mhz)
     return result;
 }
 
+/* Tracking line length (HTS). Stock OV5640 QVGA timing = 2060 rows worth of
+ * pixel clocks; 1556 is the short-line throughput profile that starves IR
+ * marker exposure. Runtime knob: `cam rawhts <n>`. */
+static uint16_t s_tracking_hts = 2060;
+
+bool camera_set_tracking_hts(unsigned hts)
+{
+    if (hts < 800 || hts > 4095) return false;
+    s_tracking_hts = (uint16_t)hts;
+    return true;
+}
+
+unsigned camera_tracking_hts(void) { return s_tracking_hts; }
+
 static bool camera_set_tracking_subsample_ordinary_owned(uint8_t factor)
 {
     if (!s_inited || !s_is_gray || s_res != CAM_RES_QVGA ||
@@ -1566,7 +1605,14 @@ static bool camera_set_tracking_subsample_ordinary_owned(uint8_t factor)
         return false;
     }
 
-    uint16_t total_x = factor == 4 ? 800 : 1556;
+    /* OV5640 exposure is counted in row periods, so a short line collects
+     * proportionally less light. HTS 1556 (vs the sensor's stock 2060) is a
+     * throughput choice that costs 1.83x brightness and clamped the tracking
+     * readout to a peak of ~133 no matter what exposure or gain was set, while
+     * the preview path at stock timing saw the same scene peak at 248. The IR
+     * marker sits above 200, so tracking could never reach its threshold.
+     * Use the sensor's stock line length; `cam rawhts` trades it back. */
+    uint16_t total_x = factor == 4 ? 800 : s_tracking_hts;
     uint16_t total_y = factor == 4 ? 500 : 1000;
     int ret = s->set_res_raw(s,
                              8, 2, 2615, 1953,
@@ -1851,14 +1897,18 @@ static bool camera_enable_perf_preview_ordinary_owned(void)
      * part of the perf profile default, not a diagnostic. */
     /* Short lines raise FPS but shorten the row period, and OV5640 exposure is
      * counted in row periods — so HTS 1556 collects 1.83x less light per row
-     * than the stock ~2844. That starved IR marker capture at QVGA/VGA while
-     * HD (never short-lined) stayed correctly exposed. `cam jpeghts <n>` now
-     * selects the trade-off; 0 keeps the sensor default. */
-    const unsigned requested_hts = s_preview_hts ? s_preview_hts : 1556U;
-    if (s_res == CAM_RES_QVGA || s_res == CAM_RES_VGA)
+     * than the stock ~2844. That starved QVGA/VGA preview into a black frame
+     * while HD (never short-lined) stayed correctly exposed, which is exactly
+     * the "240p/480p black, 720p fine" report. A preview the user cannot see
+     * is worth less than a faster one, so default to the sensor's own timing
+     * and keep the short-line profile available via `cam jpeghts 1556`. */
+    const unsigned requested_hts = s_preview_hts;
+    if (requested_hts && (s_res == CAM_RES_QVGA || s_res == CAM_RES_VGA))
         ret |= s->set_reg(s, 0x380c, 0xffff, (int)requested_hts);
     int actual_hts = s->get_reg(s, 0x380c, 0xffff);
-    if (actual_hts <= 0 || ((s_res == CAM_RES_QVGA ||
+    /* Only verify the override when one was actually requested; the sensor's
+     * own default HTS is whatever its mode table programmed. */
+    if (actual_hts <= 0 || (requested_hts && (s_res == CAM_RES_QVGA ||
         s_res == CAM_RES_VGA) && (unsigned)actual_hts != requested_hts)) return false;
     s_effective_preview_hts = (unsigned)actual_hts;
     /* QVGA JPEG VTS reduction (500/700) was tested 2026-09-16 and produced

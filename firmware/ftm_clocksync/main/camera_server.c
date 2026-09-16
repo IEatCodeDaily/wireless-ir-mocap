@@ -8,6 +8,7 @@
  *   marker 'G' = tightly packed 8-bit grayscale Y.
  */
 #include "camera_server.h"
+#include "recovery.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -153,6 +154,7 @@ static void server_task(void *arg)
         }
         s_client_sock = csock;
         xSemaphoreGive(s_socket_lock);
+        uint32_t stream_guard=recovery_begin(REC_CAMERA_STREAM,20000);
         struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
         setsockopt(csock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -199,6 +201,7 @@ static void server_task(void *arg)
                             bool ok = send_frame(csock, 'G', gray_buf, y_count,
                                                  0, cap_us);
                             if (!ok) { ESP_LOGI(TAG, "client disconnected (gray)"); break; }
+                            recovery_progress(stream_guard);
                         } else {
                             ESP_LOGW(TAG, "gray frame allocation failed (%u bytes)",
                                      (unsigned)y_count);
@@ -236,12 +239,14 @@ static void server_task(void *arg)
                     break;
                 }
                 s_sync_frames_sent++;
+                recovery_progress(stream_guard);
             }
         }
         xSemaphoreTake(s_socket_lock, portMAX_DELAY);
         if (s_client_sock == csock) s_client_sock = -1;
         close(csock);
         xSemaphoreGive(s_socket_lock);
+        recovery_end(stream_guard);
     }
     if (s_listen_sock >= 0) { close(s_listen_sock); s_listen_sock = -1; }
     s_running = false;

@@ -12,6 +12,7 @@
 #define NODE_CONFIG_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "esp_err.h"
 
@@ -22,9 +23,13 @@ extern "C" {
 /* Load config from NVS at startup. If no node_id is stored yet, seeds it from
  * CONFIG_FTMCS_NODE_ID (the build-time fallback) and persists that. Must be
  * called once, after nvs_flash_init(), before anyone reads the id. */
-void node_config_init(void);
+esp_err_t node_config_init(void);
 
-/* Current unique node id. The lowest live id is elected hub. */
+#define NODE_CONFIG_ID_UNAVAILABLE UINT8_MAX
+/* False before initialization or failed initial storage loading/seeding. */
+bool node_config_identity_ready(void);
+
+/* Current unique node id, or NODE_CONFIG_ID_UNAVAILABLE until ready. */
 uint8_t node_config_get_id(void);
 
 /* Persist a new node id. Returns ESP_OK on success. Range-checked 0..15.

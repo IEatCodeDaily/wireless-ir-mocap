@@ -10,6 +10,8 @@
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_private/wifi.h"
+#include "strobe_clock.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
@@ -28,12 +30,14 @@ static const char *TAG = "lan_coord";
 #define LAN_TYPE_PRESENCE       1u
 #define LAN_TYPE_ANNOUNCE       2u
 #define LAN_TYPE_COMMAND        3u
+#define LAN_TYPE_CLOCK_EPOCH    4u
 #define LAN_HEADER_LEN          20u
 #define LAN_CRC_LEN             4u
 #define LAN_PRESENCE_LEN        (LAN_HEADER_LEN + LAN_CRC_LEN)
 #define LAN_ANNOUNCE_LEN        (LAN_HEADER_LEN + 8u + LAN_CRC_LEN)
 #define LAN_COMMAND_LEN         (LAN_HEADER_LEN + 4u + LAN_CRC_LEN)
-#define LAN_MAX_PACKET          LAN_ANNOUNCE_LEN
+#define LAN_CLOCK_EPOCH_LEN     (LAN_HEADER_LEN + 16u + LAN_CRC_LEN)
+#define LAN_MAX_PACKET          LAN_CLOCK_EPOCH_LEN
 #define MEMBER_TIMEOUT_US       3500000LL
 
 static lan_announce_t s_last;
@@ -47,6 +51,10 @@ static int s_sock = -1;
 static uint32_t s_boot_nonce;
 static uint32_t s_tx_seq;
 static portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint64_t s_epoch_mac_us;
+static uint32_t s_epoch_boot;
+static uint8_t s_epoch_bssid[6];
+static int64_t s_epoch_seen_us;
 
 static uint16_t get_u16le(const uint8_t *p)
 {
@@ -93,7 +101,8 @@ static size_t build_header(uint8_t *packet, uint8_t type, uint8_t length)
     packet[6] = length;
     packet[7] = 0;
     packet[8] = node_config_get_id();
-    packet[9] = 0xff;   /* reserved: no node leader in server-hosted mode */
+    /* ANNOUNCE identifies its designated responder, as required by the relay. */
+    packet[9] = type == LAN_TYPE_ANNOUNCE ? packet[8] : 0xff;
     packet[10] = 0;
     packet[11] = 0;
     taskENTER_CRITICAL(&s_state_lock);
@@ -146,6 +155,7 @@ static void receive_packet(const uint8_t *packet, size_t length)
     const uint8_t type = packet[5];
     const size_t expected = type == LAN_TYPE_PRESENCE ? LAN_PRESENCE_LEN :
                             type == LAN_TYPE_ANNOUNCE ? LAN_ANNOUNCE_LEN :
+                            type == LAN_TYPE_CLOCK_EPOCH ? LAN_CLOCK_EPOCH_LEN :
                             type == LAN_TYPE_COMMAND ? LAN_COMMAND_LEN : 0;
     if (!expected || length != expected ||
         get_u32le(packet + length - LAN_CRC_LEN) != crc32_ieee(packet, length - LAN_CRC_LEN)) {
@@ -161,7 +171,13 @@ static void receive_packet(const uint8_t *packet, size_t length)
     }
     s_seen_us[sender] = esp_timer_get_time();
 
-    if (type == LAN_TYPE_ANNOUNCE) {
+    if (type == LAN_TYPE_CLOCK_EPOCH) {
+        uint64_t mac=(uint64_t)get_u32le(packet+28)|((uint64_t)get_u32le(packet+32)<<32);
+        taskENTER_CRITICAL(&s_state_lock);
+        s_epoch_mac_us=mac; s_epoch_boot=boot_nonce;
+        memcpy(s_epoch_bssid,packet+20,6); s_epoch_seen_us=esp_timer_get_time();
+        taskEXIT_CRITICAL(&s_state_lock);
+    } else if (type == LAN_TYPE_ANNOUNCE) {
         /* The announce is an echo of the server responder; accept it from any
          * live peer (they all hear the same association). */
         lan_announce_t announce = {0};
@@ -199,13 +215,42 @@ static void send_presence(void)
 
 static void send_announce(void)
 {
+    if (!wifi_responder_ready()) return;
     uint8_t packet[LAN_ANNOUNCE_LEN] = {0};
     lan_announce_t announce;
     lan_coord_build_announce(&announce);
+    if (!wifi_get_responder_info(announce.master_bssid, &announce.channel)) return;
     build_header(packet, LAN_TYPE_ANNOUNCE, sizeof(packet));
     memcpy(packet + 20, announce.master_bssid, 6);
     packet[26] = announce.channel;
     send_packet(packet, sizeof(packet));
+    /* Additional packet preserves the original 32-byte announce and all
+     * Studio/legacy parsers. Only new firmware consumes this coarse epoch. */
+    uint8_t epoch[LAN_CLOCK_EPOCH_LEN]={0};
+    build_header(epoch,LAN_TYPE_CLOCK_EPOCH,sizeof(epoch));
+    memcpy(epoch+20,announce.master_bssid,6);
+    int64_t mac=strobe_mac_extend(esp_wifi_internal_get_mac_clock_time(),(uint64_t)esp_timer_get_time());
+    put_u32le(epoch+28,(uint32_t)mac); put_u32le(epoch+32,(uint32_t)((uint64_t)mac>>32));
+    send_packet(epoch,sizeof(epoch));
+}
+
+bool lan_coord_get_clock_epoch_diagnostic(const uint8_t bssid[6], uint64_t *mac_us,
+    uint32_t *boot_nonce, int64_t *age_us, bool *age_valid)
+{
+    taskENTER_CRITICAL(&s_state_lock);
+    bool matching=s_epoch_seen_us>0 && !memcmp(bssid,s_epoch_bssid,6);
+    int64_t age=matching ? esp_timer_get_time()-s_epoch_seen_us : 0;
+    bool ok=matching && age<=MEMBER_TIMEOUT_US;
+    if(ok) { *mac_us=s_epoch_mac_us; *boot_nonce=s_epoch_boot; }
+    if(age_us) *age_us=age;
+    if(age_valid) *age_valid=matching;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return ok;
+}
+
+bool lan_coord_get_clock_epoch(const uint8_t bssid[6], uint64_t *mac_us, uint32_t *boot_nonce)
+{
+    return lan_coord_get_clock_epoch_diagnostic(bssid,mac_us,boot_nonce,NULL,NULL);
 }
 
 static void coord_task(void *arg)
@@ -236,6 +281,8 @@ static void coord_task(void *arg)
 
 bool lan_coord_start(void)
 {
+    /* A successful instance survives temporary loss of the interface. */
+    if (s_sock >= 0) return true;
     s_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s_sock < 0) {
         ESP_LOGE(TAG, "socket failed (errno=%d)", errno);

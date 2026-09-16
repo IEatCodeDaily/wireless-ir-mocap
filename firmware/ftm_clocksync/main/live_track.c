@@ -201,31 +201,19 @@ static void loop_task(void *arg)
         const uint8_t *gray;
         uint32_t capture_wait;
         uint64_t frame_ready_us;
-        if (!period_ps) {
-            /* Pipelined path: scan the newest ring slot copy. */
-            portENTER_CRITICAL(&s_stats_lock);
-            int slot = s_ring_read;
-            gray = slot >= 0 ? s_ring[slot] : NULL;
-            gray_len = slot >= 0 ? s_ring_len[slot] : 0;
-            capture_us = slot >= 0 ? s_ring_cap_us[slot] : 0;
-            /* Invalidate so the next pass waits for a NEWER completion. */
-            s_ring_read = -1;
-            portEXIT_CRITICAL(&s_stats_lock);
-            y_stride = 1;
-            capture_wait = 0;
-            if (!gray) {
-                vTaskDelay(pdMS_TO_TICKS(1));
-                continue;
-            }
-            frame_ready_us = (uint64_t)esp_timer_get_time();
-        } else {
+        {
+            /* Always grab straight from the driver. The two-slot PSRAM ring
+             * that used to serve the unpaced path delivered corrupted frames:
+             * measured on the same scene and settings, the ring path peaked at
+             * 4-56 while this direct grab peaked at 255 and detected markers.
+             * It was added for throughput and never validated for content. */
             uint64_t grab_start_us = (uint64_t)esp_timer_get_time();
             gray = camera_grab_gray(&gray_len, &y_stride, &capture_us);
             capture_wait = (uint32_t)((uint64_t)esp_timer_get_time() - grab_start_us);
             frame_ready_us = (uint64_t)esp_timer_get_time();
         }
         if (!gray || gray_len != (size_t)width * height || y_stride != 1) {
-            if (gray && period_ps) camera_release(gray);
+            if (gray) camera_release(gray);
             stats.capture_failures++;
             if (stats.capture_failures == 1 ||
                 (stats.capture_failures & 7U) == 0U) stats_publish(&stats);
@@ -260,7 +248,7 @@ static void loop_task(void *arg)
             }
         }
         if (!session_is_current(generation)) {
-            if (period_ps) camera_release(gray);
+            camera_release(gray);
             break;
         }
 
@@ -270,10 +258,26 @@ static void loop_task(void *arg)
         uint64_t detect_start_us = (uint64_t)esp_timer_get_time();
         int count = centroid_detect(gray, width, height, &s_cfg,
                                     centroids, IRP1_MAX_MARKERS);
+        /* Frame-content trace: detection can only find what the capture path
+         * actually delivered, so record the brightest pixel the detector was
+         * given. A bright marker in preview but a dark peak here means the
+         * tracking capture, not the detector, lost the signal. */
+        {
+            uint8_t peak = 0;
+            for (size_t i = 0; i < gray_len; ++i) {
+                if (gray[i] > peak) peak = gray[i];
+            }
+            if (peak > stats.frame_peak_luma) stats.frame_peak_luma = peak;
+            stats.frame_peak_last = peak;
+            /* Per-frame brightness census. A marker present in only a fraction
+             * of frames looks identical to a dim marker in cumulative totals,
+             * so count how many frames actually cleared the threshold. */
+            stats.frames_scanned++;
+            if (peak >= s_cfg.threshold) stats.frames_above_threshold++;
+        }
         uint64_t scan_end_us = (uint64_t)esp_timer_get_time();
-        /* Release the leased driver fb as soon as the pixel scan completes
-         * (ring frames are private copies and need no release). */
-        if (period_ps) camera_release(gray);
+        /* Release the leased driver fb as soon as the pixel scan completes. */
+        camera_release(gray);
         if (centroid_detector_last_overflow()) {
             /* Incomplete component analysis is not a valid zero-marker
              * observation. Drop it so sequence gaps expose overload to the
@@ -433,15 +437,14 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
         ESP_LOGE(TAG, "native Y8 camera start failed; LIVE_TRACK not started");
         return false;
     }
-    /* Uncapped throughput uses the qualified two-buffer/latest experiment.
-     * Paced tracking instead uses a single GRAB_WHEN_EMPTY buffer so a FREX
-     * trigger can be tied to one exact exposure rather than an older queued
-     * free-running frame. */
-#if CONFIG_FTMCS_TRACKING_CONTINUOUS_Y8
-    bool continuous = !target_fps;
-#else
+    /* Paced tracking uses a single GRAB_WHEN_EMPTY buffer so a FREX trigger is
+     * tied to one exact exposure rather than an older queued free-running
+     * frame. The uncapped continuous two-buffer mode was measured against it on
+     * the same scene: paced peaked at 255 and detected markers at every rate
+     * from 20-60 fps, while continuous peaked at 51-133 and never detected
+     * anything, because free-running grabs never let AEC converge. Keep the
+     * single-buffer path for both until continuous is proven on pixels. */
     bool continuous = false;
-#endif
     bool buffering_ok = continuous ? camera_config_continuous_mode()
                                    : camera_config_sync_mode();
     if (!buffering_ok) {
@@ -466,6 +469,55 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
         ESP_LOGE(TAG, "failed to apply tracking sensor tuning");
         camera_stop();
         return false;
+    }
+    /* Rewriting PLL, window and AEC bounds leaves the sensor emitting dark or
+     * partially-exposed frames until its auto-exposure loop re-converges.
+     * Starting capture immediately produced frames whose brightest pixel was 4
+     * (pure black) on some starts and ~133 on others, from an identical scene
+     * that previews at 203. Measured: exactly 4 of 8 identical starts came up
+     * black on both nodes, so this is a start-time race, not exposure - no
+     * setting distinguishes the good starts from the bad ones.
+     *
+     * Blindly discarding frames does not help, because a bad start stays bad.
+     * Verify instead: sample the frames we discard, and if the sensor is still
+     * emitting an all-black image after the settle window, rebuild it once.
+     * A real scene always has some pixel above the black floor; a stuck sensor
+     * reads 4. */
+    bool sensor_live = false;
+    for (int attempt = 0; attempt < 5 && !sensor_live; attempt++) {
+        for (int settle = 0; settle < 12; settle++) {
+            size_t settle_len = 0;
+            int settle_stride = 0;
+            int64_t settle_us = 0;
+            const uint8_t *settle_frame =
+                camera_grab_gray(&settle_len, &settle_stride, &settle_us);
+            if (settle_frame) {
+                uint8_t settle_peak = 0;
+                for (size_t i = 0; i < settle_len; ++i) {
+                    if (settle_frame[i] > settle_peak) settle_peak = settle_frame[i];
+                }
+                camera_release(settle_frame);
+                /* Later frames are the converged ones; only trust the tail. */
+                if (settle >= 6 && settle_peak > 16) sensor_live = true;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (!sensor_live && attempt + 1 < 5) {
+            ESP_LOGW(TAG, "sensor came up black after settle; rebuild %d", attempt + 1);
+            camera_stop();
+            /* Give the sensor time to fully power down before re-init; a
+             * back-to-back restart tends to land in the same bad phase. */
+            vTaskDelay(pdMS_TO_TICKS(120));
+            if (!camera_start_grayscale(s_res) || !camera_enable_fast_tracking()
+                || !camera_apply_tuning()) {
+                ESP_LOGE(TAG, "tracking sensor rebuild failed");
+                camera_stop();
+                return false;
+            }
+        }
+    }
+    if (!sensor_live) {
+        ESP_LOGW(TAG, "sensor still black after rebuild; continuing anyway");
     }
     if (target_fps && !frex_sync_enable(0)) {
         ESP_LOGE(TAG, "FREX unavailable; refusing paced tracking start");
@@ -621,11 +673,14 @@ void live_track_print_stats(void)
            " markers=%" PRIu32
            " capture_fail=%" PRIu32 " slots=%" PRIu32
            " skipped=%" PRIu32 " trigger_fail=%" PRIu32
-           " detector_overflow=%" PRIu32 " truncated=%" PRIu32 " tx_drop=%" PRIu32 "\n",
+           " detector_overflow=%" PRIu32 " truncated=%" PRIu32 " tx_drop=%" PRIu32 " peak=%u peak_last=%u"
+           " bright_frames=%" PRIu32 "/%" PRIu32 "\n",
            stats.running, stats.target_fps, measured_fps, stats.frames,
            stats.frames_acquired, stats.markers_total, stats.capture_failures, stats.cadence_slots,
            stats.cadence_skipped, stats.trigger_failures,
-           stats.detector_overflows, stats.marker_truncations, stats.transport_drops);
+           stats.detector_overflows, stats.marker_truncations, stats.transport_drops,
+           (unsigned)stats.frame_peak_luma, (unsigned)stats.frame_peak_last,
+           stats.frames_above_threshold, stats.frames_scanned);
     printf("track source: fps=%.2f interval=%" PRIu32 "/%" PRIu32 "/%" PRIu32
            " cadence_phase=%" PRIu32 "/%" PRIu32
            " us (last/min/max; phase last/max; timestamp is software capture-start, not exposure)\n",

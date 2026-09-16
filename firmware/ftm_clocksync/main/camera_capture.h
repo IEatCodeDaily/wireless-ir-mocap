@@ -78,13 +78,13 @@ void camera_release(const uint8_t *buf);
 /* Set manual exposure level (sensor-dependent units, smaller = darker).
  * Pass < 0 to restore auto-exposure. Tablet-screen calibration needs a locked
  * exposure to beat display refresh banding. */
-void camera_set_exposure(int level);
+bool camera_set_exposure(int level);
 
 /* Temporarily override the per-resolution persisted mount orientation. The
  * calibration workflow uses this before capture, then stores the same bits in
  * the solved intrinsic blob. Clearing the override restores NVS/default use. */
 bool camera_set_orientation_override(bool hmirror, bool vflip);
-void camera_clear_orientation_override(void);
+bool camera_clear_orientation_override(void);
 uint16_t camera_sensor_pid(void);
 bool camera_get_effective_orientation(bool *hmirror, bool *vflip);
 
@@ -126,6 +126,10 @@ bool camera_set_tracking_pclk(uint32_t requested_mhz, uint32_t *actual_mhz);
  * timing envelope while still outputting every 320x240 detector pixel. */
 bool camera_set_tracking_subsample(uint8_t factor);
 
+/* Tracking line length; 2060 = stock exposure-friendly, 1556 = fast. */
+bool camera_set_tracking_hts(unsigned hts);
+unsigned camera_tracking_hts(void);
+
 /* Raise the OV5640 JPEG pixel clock without changing geometry. QVGA uses the
  * fully tuned profile above; larger modes retain their driver crop/scaling. */
 bool camera_enable_high_rate_stream(uint32_t requested_fps);
@@ -150,6 +154,34 @@ const uint8_t *camera_grab_gray_quiet(size_t *out_len, int *out_y_stride,
 
 /* Whether the camera is currently in native Y8 mode vs JPEG. */
 bool camera_is_grayscale(void);
+/* Exclusive startup owner only. Drain pre-configuration frames and two fresh
+ * sensor frames before publishing a reconfigured free-running preview. */
+bool camera_prime_preview(void);
+
+/* Volatile sensor-generated color bars for software-only path validation. */
+bool camera_set_test_pattern(bool enabled);
+/* OV5640 active-camera diagnostic; checked0x503d=0x82, volatile COLOR squares. */
+bool camera_set_stationary_color_squares(void);
+bool camera_set_perf_profile(bool enabled);
+bool camera_set_pipeline_diagnostics(bool enabled);
+bool camera_get_perf_profile(void);
+void camera_print_profile(void);
+bool camera_set_raw_buffer_count(unsigned count);
+bool camera_set_raw_direct_dma(bool enabled);
+/* Internal bounce ring capacity experiment; preserves the JPEG path. */
+bool camera_set_raw_dma_ring(unsigned kib);
+/* OFF-only, volatile native QVGA Y8 EOF experiment: 0 (default), 7680 or 3840.
+ * Stages reinitialization; other resolutions and direct DMA are unchanged. */
+bool camera_set_raw_dma_chunk(unsigned bytes);
+unsigned camera_get_raw_dma_chunk(void);
+/* Exclusive diagnostic: sensor bars across all rows, restores pattern/camera OFF. */
+bool camera_check_raw_pattern(cam_res_t resolution);
+bool camera_set_jpeg_buffer_count(unsigned count);
+bool camera_set_qvga_pclk_div(unsigned divisor);
+bool camera_set_tracking_vco(unsigned mhz);
+bool camera_set_preview_vco(unsigned mhz);
+bool camera_set_preview_hts(unsigned hts);
+bool camera_enable_perf_preview(void);
 
 /* Reconfigure for synchronous capture: fb_count=1, GRAB_WHEN_EMPTY so fb_get()
  * blocks tightly on the next VSYNC. Call before FRAME_SYNC mode. Returns to
@@ -161,6 +193,38 @@ bool camera_config_sync_mode(void);
  * capture is not reliable in esp32-camera. */
 bool camera_config_continuous_mode(void);
 
+/* Diagnostic proposal: requires OFF and full camera teardown. */
+bool camera_set_raw_eof_trace(bool enabled);
+bool camera_print_raw_eof_trace(void);
+
+
+/* Serialized, finite one-shot diagnostic; publishes no frames. */
+bool camera_run_deferred_eof(unsigned wait_us);
+bool camera_run_deferred_content(unsigned wait_us);
+/* Requires initialized sensor and caller-held mode ownership; no writes. */
+bool camera_print_sensor_registers(void);
+
+/* Startup-only: call once before console/network/camera tasks are created. */
+bool camera_sensor_lifetime_init(void);
+
+/* Task-only ordinary mutation lease; recursive, excludes pending CIP. */
+bool camera_sensor_mutation_begin(void);
+void camera_sensor_mutation_end(void);
+/* Requires mode ownership; keeps no sensor pointer after return. */
+typedef enum {
+    CAMERA_CIP_MATCH = 0,
+    CAMERA_CIP_RESTORE = 1,
+    CAMERA_CIP_EDGE_PLUS_ONE = 2,
+    CAMERA_CIP_EDGE_RETURN = 3,
+} camera_cip_action_t;
+bool camera_cip_command(camera_cip_action_t action);
+
+bool camera_set_startup_vsync_only(bool enabled);
+bool camera_get_startup_vsync_only(bool *enabled);
+bool camera_set_jpeg_mode_requested(unsigned mode);
+unsigned camera_get_jpeg_mode_requested(void);
+bool camera_apply_jpeg_mode_preview(void);
+bool camera_get_jpeg_mode_snapshot(unsigned *mode, uint64_t *generation, bool *ready);
 #ifdef __cplusplus
 }
 #endif

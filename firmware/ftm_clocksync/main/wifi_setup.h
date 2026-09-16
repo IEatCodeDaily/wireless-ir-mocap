@@ -24,8 +24,27 @@ bool wifi_is_master(void);
 bool wifi_set_master(bool master);
 
 /* Initialise NVS, netif, default event loop, and bring Wi-Fi up as a plain
- * STA joined to the server AP. Blocks until the node has joined. */
+ * STA joined to the server AP. Waits up to 30 seconds for association.
+ * False can mean ordinary AP timeout OR fatal initialization failure; use
+ * wifi_startup_ready() to distinguish them. Init may be attempted once/boot. */
 bool wifi_start(void);
+/* Netif plus event-loop initialization completed; may be true on later failure. */
+bool wifi_network_stack_ready(void);
+/* All required startup stages completed, independent of association/IP state.
+ * False requires console recovery and restart before network consumers start. */
+bool wifi_startup_ready(void);
+typedef struct {
+    bool associated;
+    bool ip_ready;
+    uint8_t channel;
+    uint32_t generation; /* Any connectivity transition; includes brief outages. */
+    uint32_t association_generation;
+} wifi_connectivity_t;
+wifi_connectivity_t wifi_get_connectivity(void);
+/* Main-task-only reconciliation; reuses the existing AP interface. */
+bool wifi_reconcile_responder(void);
+bool wifi_responder_ready(void);
+bool wifi_get_responder_info(uint8_t bssid_out[6], uint8_t *channel_out);
 
 /* BSSID + channel of the server AP this node joined (STA side). Valid after
  * join. Used as the FTM responder target when the server's responder radio

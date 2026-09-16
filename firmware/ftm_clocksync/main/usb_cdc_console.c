@@ -20,6 +20,7 @@
  * uvc_device_init(), so this task must be started only after that.
  */
 #include "usb_cdc_console.h"
+#include "recovery.h"
 
 #include <stdio.h>
 #include <stdint.h>
@@ -111,8 +112,11 @@ static void cdc_write_all(const char *s, size_t n)
 /* Run one line with stdout temporarily pointed at the CDC VFS, then restore. */
 static void run_line_to_cdc(char *line)
 {
-    fflush(stdout);
-    freopen(VFS_PREFIX "/1", "w", stdout);
+    uint32_t guard=recovery_begin(REC_COMMAND,30000);
+    FILE *saved_stdout=stdout;
+    FILE *client_stdout=fopen(VFS_PREFIX "/1", "w");
+    if(!client_stdout) { recovery_end(guard); return; }
+    stdout=client_stdout;
     setvbuf(stdout, NULL, _IONBF, 0);
 
     int ret = 0;
@@ -123,12 +127,15 @@ static void run_line_to_cdc(char *line)
         printf("Console error: invalid arguments or command line too long\n");
     } else if (err != ESP_OK) {
         printf("Console error: %s\n", esp_err_to_name(err));
+    } else if (ret != 0) {
+        printf("Error: command returned %d\n", ret);
     }
     fflush(stdout);
 
     /* Restore stdout to the UART console VFS (FD 1). */
-    freopen("/dev/uart/0", "w", stdout);
-    setvbuf(stdout, NULL, _IONBF, 0);
+    stdout=saved_stdout;
+    fclose(client_stdout);
+    recovery_end(guard);
 }
 
 static void cdc_task(void *arg)

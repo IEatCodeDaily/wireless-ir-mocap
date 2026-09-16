@@ -7,8 +7,8 @@
 bool ota_server_start(void);
 bool ota_server_uploading(void);
 
-/* Mark a pending-verify OTA image valid only after it has remained alive long
- * enough for Wi-Fi, control services, and boot camera mode to settle. */
-void ota_schedule_mark_running_app_valid(void);
+/* Supervisor-only: caller must recheck its continuous IP/service-ready window.
+ * True only when already valid or the mark-valid operation succeeds. */
+bool ota_try_mark_running_app_valid(void);
 
 #endif /* OTA_SERVER_H */

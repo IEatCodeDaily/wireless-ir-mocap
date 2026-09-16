@@ -53,8 +53,11 @@ void strobe_gpio_fire(void);
 void strobe_gpio_set_width_us(uint32_t us);
 uint32_t strobe_gpio_get_width_us(void);
 
-/* Temporarily blink the shared strobe/identify output, preserving its mode. */
+/* Blink the separate identify LED; dedicated strobe timing is undisturbed. */
 bool strobe_gpio_identify(void);
+/* Expose the MAC/esp_timer pairing used by the timing test. */
+void strobe_gpio_print_clock_status(void);
+int strobe_gpio_timing_command(int argc, char **argv);
 
 /* Human-readable mode name ("LIVE_TRACK", "1HZ", "FRAME_SYNC", "OFF"). */
 const char *strobe_gpio_mode_name(strobe_mode_t mode);

@@ -22,6 +22,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 mod calibration;
+mod command_target;
 mod extrinsic;
 mod lan_coord;
 mod ota_flash;
@@ -79,6 +80,7 @@ struct AppState {
 #[derive(Clone, Debug, Serialize)]
 struct TrackingStatus {
     running: bool,
+    resolution: String,
     phase: String,
     generation: u64,
     active_node_ids: Vec<u8>,
@@ -90,6 +92,7 @@ impl Default for TrackingStatus {
     fn default() -> Self {
         Self {
             running: false,
+            resolution: "qvga".into(),
             phase: "stopped".into(),
             generation: 0,
             active_node_ids: Vec::new(),
@@ -328,10 +331,18 @@ fn checked_reply(cmd: &str, out: String) -> Result<String, String> {
             && matches!(line.as_bytes()[0], b'e' | b'w' | b'i' | b'd' | b'v')
             && line.as_bytes()[1] == b' '
             && line.as_bytes()[2] == b'(';
+        // Match a failure word, not diagnostic keys such as `failed_reg=0`.
+        // Key/value fields (even nonzero ones) need their own schema checks.
+        let failure_word = line.split_whitespace().any(|word| {
+            word.strip_prefix("failed").is_some_and(|suffix| {
+                suffix.is_empty()
+                    || suffix.starts_with([':', '.', '!', ',', ';', '('])
+            })
+        });
         !esp_log
             && (line.starts_with("error:")
-                || line.starts_with("failed")
-                || line.contains(" failed"))
+                || line.starts_with("console error:")
+                || failure_word)
     });
     if command_failed {
         return Err(out);
@@ -393,6 +404,27 @@ fn send_idempotent_cmd_with_retry(
         }
     }
     Err(failures.join("; "))
+}
+
+fn verify_mode_readback(reply: &str, expected: &str) -> Result<(), String> {
+    let modes: Vec<_> = reply.lines()
+        .filter_map(|line| line.trim_start().strip_prefix("mode: "))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    if modes == [expected] {
+        Ok(())
+    } else {
+        Err(format!("mode readback expected {expected}, received {modes:?}\n{reply}"))
+    }
+}
+
+fn send_mode_verified(
+    usb: &Option<String>, ip: &Option<String>, command: &str, expected: &str,
+) -> Result<String, String> {
+    let acknowledgement = send_idempotent_cmd_with_retry(usb, ip, command)?;
+    let readback = send_idempotent_cmd_with_retry(usb, ip, "mode")?;
+    verify_mode_readback(&readback, expected)?;
+    Ok(format!("{acknowledgement}\n{readback}"))
 }
 
 fn node_channels(
@@ -574,7 +606,7 @@ async fn command(
         let _gate = worker
             .discovery
             .lock();
-        let (usb, ip, _) = node_channels(&worker, &key)?;
+        let (usb, ip) = command_target::resolve(&worker.registry.lock().snapshot(), &key)?;
         send_cmd_lockfree(&usb, &ip, &body.cmd)
     })
     .await
@@ -807,6 +839,10 @@ async fn configure_previews(
     Json(mut config): Json<PreviewConfigSpec>,
 ) -> ApiResult<Json<PreviewSession>> {
     config.resolution = config.resolution.to_ascii_lowercase();
+    /* UDP stays the default video policy, but an explicit transport must be
+     * honoured. Silently rewriting it made every TCP request stream over UDP,
+     * which delivers flat/black frames for raw Y8 while the node's TCP stream
+     * carries a correct image. */
     config.transport = config.transport.to_ascii_lowercase();
     validate_preview_config(&config)?;
     /* Tuning commands and the published epoch/config are one transaction.
@@ -852,11 +888,29 @@ async fn configure_previews(
     tokio::task::spawn_blocking(move || {
         let _control = control_gate
             .lock();
-        for (usb, ip, id) in channels {
-            send_idempotent_cmd_with_retry(&usb, &ip, &tuning)
-                .map_err(|error| format!("node {id} rejected camera tuning: {error}"))?;
-        }
-        Ok::<(), String>(())
+        /* Tuning is per-node and independent, so fan out instead of paying
+         * each node's round trip (and worst-case retry backoff) in series.
+         * Sequential tuning made "Apply settings" take node_count x latency,
+         * which is what made live setting changes feel unresponsive. */
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = channels
+                .iter()
+                .map(|(usb, ip, id)| {
+                    let tuning = tuning.clone();
+                    scope.spawn(move || {
+                        send_idempotent_cmd_with_retry(usb, ip, &tuning)
+                            .map(|_| ())
+                            .map_err(|error| format!("node {id} rejected camera tuning: {error}"))
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| "camera tuning thread panicked".to_string())??;
+            }
+            Ok::<(), String>(())
+        })
     })
     .await
     .map_err(|error| ApiError(format!("camera tuning worker failed: {error}")))?
@@ -949,9 +1003,9 @@ async fn start_intrinsic_calibration(
     }
     let (usb, ip, node_id) = node_channels(&state, &key)?;
     let node_id = node_id.ok_or_else(|| ApiError("calibration target has no node ID".into()))?;
-    if usb.is_none() {
+    if ip.is_none() {
         return Err(ApiError(
-            "intrinsic calibration requires the node's USB control connection and UVC camera"
+            "intrinsic calibration requires the node's Wi-Fi address for UDP frames"
                 .into(),
         ));
     }
@@ -962,7 +1016,7 @@ async fn start_intrinsic_calibration(
          * exact geometry rather than a differently cropped JPEG preview. */
         prefer_jpeg: resolution != "qvga",
         resolution: resolution.into(),
-        transport: "auto".into(),
+        transport: "udp".into(),
         synchronized: false,
         /* Calibration values quality and geometry over advertised peak FPS. */
         /* Raw Y8 has a transport-defined cadence. A zero request means
@@ -1138,12 +1192,13 @@ async fn record_intrinsic_frame(
                 ip,
                 node_id,
                 prefer_jpeg,
-                PreviewTransport::Auto,
+                PreviewTransport::Udp,
                 false,
                 capture_fps,
                 resolution_name,
                 width,
                 height,
+                None,
             )
         }
     })
@@ -1161,8 +1216,8 @@ async fn record_intrinsic_frame(
             .calibrations
             .lock();
         match payload[0] {
-            b'T' | b't' => calibrations.record_jpeg(calibration_id, &key, &payload[25..]),
-            b'G' | b'g' => calibrations.record_gray(calibration_id, &key, &payload[25..]),
+            b'T' | b't' | b'U' => calibrations.record_jpeg(calibration_id, &key, &payload[25..]),
+            b'G' | b'g' | b'V' => calibrations.record_gray(calibration_id, &key, &payload[25..]),
             marker => Err(format!(
                 "unsupported calibration frame marker 0x{marker:02x}"
             )),
@@ -1525,7 +1580,7 @@ async fn flash_ota(
     .map_err(ApiError)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum PreviewTransport {
     Auto,
     Usb,
@@ -1652,23 +1707,21 @@ fn validate_preview_config(config: &PreviewConfigSpec) -> Result<(), String> {
     {
         return Err("one or more sensor tuning values are out of range".into());
     }
-    if width == 1280 && height == 720 {
+    if width == 1280 && height == 720 && transport != PreviewTransport::Udp {
         return Err("HD preview is temporarily disabled: the installed OV5640 modules stop producing framebuffers at 1280x720".into());
     }
     if transport == PreviewTransport::Wifi && config.prefer_jpeg {
         return Err("Wi-Fi preview is grayscale-only".into());
     }
     if transport == PreviewTransport::Udp {
-        if !config.synchronized || !config.prefer_jpeg {
-            return Err("UDP camera preview requires synchronized MJPEG".into());
+        if !config.prefer_jpeg && ((width, height) != (320,240) || config.synchronized) {
+            return Err("UDP raw Y8 is available for free-running QVGA only".into());
         }
-        if width != 320 || height != 240 {
+        if config.synchronized && (width != 320 || height != 240) {
             return Err("synchronized UDP preview is initially limited to QVGA".into());
         }
-        if !mjpeg_fps_options(width, height).contains(&config.capture_fps)
-            && config.capture_fps != 0
-        {
-            return Err("synchronized UDP preview supports the listed QVGA MJPEG rates from 5 through 120 FPS".into());
+        if config.capture_fps > 120 {
+            return Err("UDP preview capture rate must be at most 120 FPS (0 selects the default)".into());
         }
     }
     if transport == PreviewTransport::Usb && !config.prefer_jpeg && (width != 320 || height != 240)
@@ -1697,7 +1750,7 @@ fn validate_preview_config(config: &PreviewConfigSpec) -> Result<(), String> {
                 mjpeg_fps_options(width, height)
             ));
         }
-    } else if !config.prefer_jpeg && config.capture_fps != 0 {
+    } else if transport != PreviewTransport::Udp && !config.prefer_jpeg && config.capture_fps != 0 {
         return Err("raw grayscale capture rate is fixed by its transport".into());
     }
     Ok(())
@@ -1706,10 +1759,13 @@ fn validate_preview_config(config: &PreviewConfigSpec) -> Result<(), String> {
 #[derive(Deserialize)]
 struct FrameQuery {
     session: u64,
+    after_source_generation: Option<u64>,
+    after_sequence: Option<u32>,
 }
 
 struct DeliveredFrame {
     payload: Vec<u8>,
+    source_generation: u64,
     source_sequence: u64,
     source_replaced: u64,
     arrival_unix_us: u64,
@@ -1718,7 +1774,7 @@ fn default_res() -> String {
     "vga".into()
 }
 fn default_transport() -> String {
-    "auto".into()
+    "udp".into()
 }
 
 async fn frame(
@@ -1726,6 +1782,11 @@ async fn frame(
     Path(key): Path<String>,
     Query(q): Query<FrameQuery>,
 ) -> ApiResult<Response> {
+    let after = match (q.after_source_generation, q.after_sequence) {
+        (Some(generation), Some(sequence)) => Some((generation, sequence)),
+        (None, None) => None,
+        _ => return Err(ApiError("frame cursor requires both generation and sequence".into())),
+    };
     if q.session != state.preview_epoch.load(Ordering::SeqCst) {
         return Err(ApiError("stale camera preview session".into()));
     }
@@ -1779,6 +1840,7 @@ async fn frame(
             res,
             w,
             h,
+            after,
         )
     })
     .await
@@ -1795,6 +1857,10 @@ async fn frame(
     headers.insert(
         "x-ftmcs-stream-generation",
         HeaderValue::from_str(&q.session.to_string()).unwrap(),
+    );
+    headers.insert(
+        "x-ftmcs-source-generation",
+        HeaderValue::from_str(&payload.source_generation.to_string()).unwrap(),
     );
     headers.insert(
         "x-ftmcs-source-sequence",
@@ -1831,6 +1897,7 @@ fn frame_blocking(
     resolution: &'static str,
     width: usize,
     height: usize,
+    after: Option<(u64, u32)>,
 ) -> Result<DeliveredFrame, String> {
     let current = || {
         if epoch.load(Ordering::SeqCst) == session {
@@ -1840,6 +1907,7 @@ fn frame_blocking(
         }
     };
     current()?;
+    eprintln!("[transport-diag] transport={transport:?} jpeg={jpeg} node={node_id:?}");
     if transport == PreviewTransport::Udp {
         let id = node_id.ok_or_else(|| "UDP camera target has no node ID".to_string())?;
         let ip = ip.ok_or_else(|| "UDP camera target has no Wi-Fi address".to_string())?;
@@ -1855,10 +1923,11 @@ fn frame_blocking(
                 .clone()
         };
         let fps = if requested_fps == 0 {
-            60
+            if synchronized {60} else if jpeg {120} else {5}
         } else {
             requested_fps.min(120)
         };
+        let timing = if synchronized {"sync"} else if jpeg {"free"} else {"gray"};
         let (observed_generation, observed_phase) = {
             let _transition = transition_lock
                 .lock();
@@ -1902,7 +1971,7 @@ fn frame_blocking(
                 send_idempotent_cmd_with_retry(
                     &None,
                     &Some(ip.clone()),
-                    &format!("mode udp {fps} {resolution} --nomesh"),
+                    &format!("mode udp {fps} {resolution} {timing} --nomesh"),
                 )?;
                 current()?;
                 let generation = existing
@@ -1947,6 +2016,7 @@ fn frame_blocking(
                  * frame arrives, ordinary pulls still fail fast in 3 s. */
                 Duration::from_secs(20)
             },
+            after,
         );
         let frame = match first_frame {
             Ok(frame) => {
@@ -2020,7 +2090,7 @@ fn frame_blocking(
                             send_idempotent_cmd_with_retry(
                                 &None,
                                 &Some(ip.clone()),
-                                &format!("mode udp {fps} {resolution} --nomesh"),
+                                &format!("mode udp {fps} {resolution} {timing} --nomesh"),
                             )?;
                             current()
                         })();
@@ -2043,7 +2113,7 @@ fn frame_blocking(
                         generation
                     }
                 };
-                match udp_camera.wait_next(id, source, Duration::from_secs(20)) {
+                match udp_camera.wait_next(id, source, Duration::from_secs(20), None) {
                     Ok(frame) => {
                         { let mut sessions = udp_sessions.lock();
                             if let Some(state) = sessions.get_mut(&id) {
@@ -2084,7 +2154,7 @@ fn frame_blocking(
             ));
         }
         let mut payload = Vec::with_capacity(frame.data.len() + 25);
-        payload.push(b'U');
+        payload.push(if frame.is_gray {b'V'} else {b'U'});
         payload.extend_from_slice(&(frame.width as u32).to_le_bytes());
         payload.extend_from_slice(&(frame.height as u32).to_le_bytes());
         payload.extend_from_slice(&frame.tick_us.to_le_bytes());
@@ -2092,6 +2162,7 @@ fn frame_blocking(
         payload.extend_from_slice(&frame.data);
         return Ok(DeliveredFrame {
             payload,
+            source_generation: frame.generation,
             source_sequence: frame.sequence as u64,
             source_replaced: 0,
             arrival_unix_us: frame.arrival_unix_us,
@@ -2344,6 +2415,7 @@ fn frame_blocking(
                         p.extend_from_slice(&frame.capture_us.to_le_bytes());
                         p.extend_from_slice(&frame.data);
                         return Ok(DeliveredFrame {
+                            source_generation: 0,
                             payload: p,
                             source_sequence: frame.source_sequence,
                             source_replaced: frame.source_replaced,
@@ -2427,6 +2499,19 @@ fn frame_blocking(
     if !f.is_gray {
         return Err("node attempted TCP JPEG; network JPEG is blocked".into());
     }
+    /* Diagnostic: a frame that leaves the device with real contrast but
+     * arrives here flat means the corruption is inside this process. */
+    {
+        let n = f.data.len().max(1) as f64;
+        let mean = f.data.iter().map(|&b| b as f64).sum::<f64>() / n;
+        let var = f.data.iter().map(|&b| (b as f64 - mean).powi(2)).sum::<f64>() / n;
+        eprintln!(
+            "[frame-diag] ip={ip} len={} mean={mean:.2} std={:.2} max={}",
+            f.data.len(),
+            var.sqrt(),
+            f.data.iter().copied().max().unwrap_or(0)
+        );
+    }
     let mut p = Vec::with_capacity(f.data.len() + 25);
     p.push(b'G');
     p.extend_from_slice(&(f.width as u32).to_le_bytes());
@@ -2435,6 +2520,7 @@ fn frame_blocking(
     p.extend_from_slice(&f.cap_us.to_le_bytes());
     p.extend_from_slice(&f.data);
     Ok(DeliveredFrame {
+        source_generation: 0,
         payload: p,
         source_sequence: f.source_sequence,
         source_replaced: f.source_replaced,
@@ -2535,7 +2621,22 @@ fn next_recording_path() -> String {
 }
 
 async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
+    set_tracking_selected(state, enabled, Vec::new(), "qvga".into()).await
+}
+
+async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>, resolution: String) -> ApiResult<String> {
+    if !matches!(resolution.as_str(), "qvga" | "vga" | "hd" | "sxga" | "fhd") {
+        return Err(ApiError("tracking resolution must be qvga, vga, hd, sxga, or fhd".into()));
+    }
     let _transition = state.tracking_transition.lock().await;
+    if enabled && !targets.is_empty() {
+        let registry = state.registry.lock();
+        let known = registry.snapshot();
+        let unique: std::collections::HashSet<_> = targets.iter().collect();
+        if unique.len() != targets.len() || targets.iter().any(|id| !known.iter().any(|n| n.node_id == Some(*id))) {
+            return Err(ApiError("tracking target IDs must be unique and discovered".into()));
+        }
+    }
     if enabled
         && !state
             .registry
@@ -2563,6 +2664,7 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
             .tracking_status
             .lock();
         status.phase = if enabled { "starting" } else { "stopping" }.into();
+        if enabled { status.resolution = resolution.clone(); }
         status.last_error = None;
     }
 
@@ -2574,6 +2676,8 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
             .snapshot()
             .iter()
             .filter(|n| n.node_id.is_some())
+            .filter(|n| !enabled || targets.is_empty() || targets.contains(&n.node_id.unwrap()))
+            .filter(|n| enabled || previous_active.is_empty() || previous_active.contains(&n.node_id.unwrap()))
             .map(|n| {
                 (
                     n.node_id.unwrap(),
@@ -2590,6 +2694,14 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
             ));
         }
 
+        // Disk and calibration validation belong to session setup, never the
+        // centroid receive loop (including the missing-calibration case).
+        *state.estimator.lock() = if enabled {
+            match load_estimator(&resolution) {
+                Ok(estimator) => Some(estimator),
+                Err(error) => { tracing::info!("3D estimator unavailable: {error}"); None }
+            }
+        } else { None };
         let mut active = Vec::new();
         let mut failures = Vec::new();
         for (node_id, key, usb, ip) in &nodes {
@@ -2600,9 +2712,14 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
                     .and_then(|collector| {
                         send_idempotent_cmd_with_retry(usb, ip, &format!("collector {collector}"))
                     })
-                    .and_then(|_| send_idempotent_cmd_with_retry(usb, ip, "mode live 0 --nomesh"))
+                    /* Pace tracking instead of free-running. Measured on the
+                     * same scene: `mode live 0` peaked at 133 and detected zero
+                     * markers, while every paced rate (20-60) peaked at 255 and
+                     * detected the IR marker - the FREX-paced path is the one
+                     * that lets the sensor expose correctly. */
+                    .and_then(|_| send_mode_verified(usb, ip, &format!("mode live 60 {resolution} --nomesh"), "LIVE_TRACK"))
             } else {
-                send_idempotent_cmd_with_retry(usb, ip, "mode off --nomesh")
+                send_mode_verified(usb, ip, "mode off --nomesh", "OFF")
             };
             match result {
                 Ok(_) if enabled => active.push(*node_id),
@@ -2628,19 +2745,18 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
             /* Start is transactional. If one node fails, unwind every node
              * already started instead of leaving an invisible mixed mode. */
             let mut rollback_failed = Vec::new();
-            active.retain(|started_id| {
-                let (_, key, usb, ip) = nodes
-                    .iter()
-                    .find(|(node_id, ..)| node_id == started_id)
-                    .expect("started node came from snapshot");
-                match send_idempotent_cmd_with_retry(usb, ip, "mode off --nomesh") {
-                    Ok(_) => false,
+            // An unacknowledged start may still have executed. Unwind every
+            // attempted node, including the one whose reply/readback failed.
+            active.clear();
+            for (node_id, key, usb, ip) in &nodes {
+                match send_mode_verified(usb, ip, "mode off --nomesh", "OFF") {
+                    Ok(_) => {},
                     Err(error) => {
                         rollback_failed.push(format!("{key} rollback: {error}"));
-                        true
+                        active.push(*node_id);
                     }
                 }
-            });
+            }
             failures.extend(rollback_failed);
             Err((failures.join("\n"), active))
         } else {
@@ -2721,8 +2837,16 @@ async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<Tracki
         .clone();
     Ok(Json(status))
 }
-async fn start_tracking(State(s): State<AppState>) -> ApiResult<String> {
-    set_tracking(s, true).await
+#[derive(Default, Deserialize)]
+struct TrackingStartSpec {
+    #[serde(default)]
+    target_node_ids: Vec<u8>,
+    #[serde(default)]
+    resolution: Option<String>,
+}
+async fn start_tracking(State(s): State<AppState>, body: Option<Json<TrackingStartSpec>>) -> ApiResult<String> {
+    let spec = body.map(|Json(spec)| spec).unwrap_or_default();
+    set_tracking_selected(s, true, spec.target_node_ids, spec.resolution.unwrap_or_else(|| "qvga".into())).await
 }
 async fn stop_tracking(State(s): State<AppState>) -> ApiResult<String> {
     set_tracking(s, false).await
@@ -2804,12 +2928,12 @@ async fn ws_client(mut socket: WebSocket, state: AppState) {
 /// intrinsics (calibrations/node-*.json) + the last extrinsic solve
 /// (extrinsic-frames/last-solution.json). Missing files mean "not calibrated
 /// yet" — the estimator stays off until both exist.
-fn load_estimator() -> Result<Estimator, String> {
+fn load_estimator(resolution: &str) -> Result<Estimator, String> {
     let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or_else(|| "Studio directory is unavailable".to_string())?
         .to_path_buf();
-    let intrinsics = extrinsic::load_saved_intrinsics_for_tracking(&studio)?;
+    let intrinsics = extrinsic::load_saved_intrinsics_at_resolution(&studio, resolution)?;
     let extrinsics_path = studio.join("extrinsic-frames").join("last-solution.json");
     let bytes = std::fs::read(&extrinsics_path)
         .map_err(|_| "no extrinsic solution saved yet; solve extrinsics first".to_string())?;
@@ -2834,6 +2958,7 @@ fn start_background(state: AppState) {
                 return;
             }
         };
+        let receive_epoch = Instant::now();
         let mut buf = [0u8; 1024];
         let mut expected_sources = HashMap::<u8, IpAddr>::new();
         let mut sources_refreshed = Instant::now() - Duration::from_secs(2);
@@ -2912,6 +3037,13 @@ fn start_background(state: AppState) {
                     {
                         counter.fetch_add(sequence_gaps, Ordering::Relaxed);
                     }
+                    // IRP1 v1 carries no geometry: this is the Studio-commanded
+                    // session profile, not independent sensor readback.
+                    let (frame_width, frame_height) = {
+                        let status = state.tracking_status.lock();
+                        let (_, w, h) = geometry(&status.resolution).expect("validated tracking resolution");
+                        (w as u16, h as u16)
+                    };
                     if mocap_io::recording::is_recording() {
                         mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
                             host_time_ns: mocap_io::recording::CentroidRecord::now_ns(),
@@ -2920,8 +3052,8 @@ fn start_background(state: AppState) {
                             sequence: pkt.sequence,
                             boot_nonce: pkt.boot_nonce,
                             capture_us: pkt.capture_us,
-                            width: 320,
-                            height: 240,
+                            width: frame_width,
+                            height: frame_height,
                             frame_ready_us: pkt.frame_ready_us,
                             detection_us: pkt.detection_us,
                             preprocess_us: pkt.preprocess_us,
@@ -2960,14 +3092,12 @@ fn start_background(state: AppState) {
 
                     // 3D estimator: feed this camera's markers, publish pose3d
                     // on a synchronized-window flush.
-                    let host_s = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.0);
+                    // Arrival-time fallback only: not a synchronized exposure timestamp.
+                    let host_s = receive_epoch.elapsed().as_secs_f64();
                     let observations: Vec<Observation> = pkt
                         .markers
                         .iter()
-                        .take(1) // ponytail: single-marker wand; multi-marker needs association
+                        .filter(|_| pkt.markers.len() == 1 && intrinsic_corrected) // ambiguous/raw pixels cannot define a calibrated ray
                         .map(|m| Observation {
                             camera_id: pkt.camera_id,
                             pixel: (f64::from(m.x()), f64::from(m.y())),
@@ -2975,9 +3105,6 @@ fn start_background(state: AppState) {
                         .collect();
                     let pose3d: Option<TrackedMarker> = {
                         let mut guard = state.estimator.lock();
-                        if guard.is_none() {
-                            *guard = load_estimator().ok();
-                        }
                         match guard.as_mut() {
                             Some(est) => est.ingest(host_s, &observations).last().copied(),
                             None => None,
@@ -2991,6 +3118,8 @@ fn start_background(state: AppState) {
                                 "id": tm.id,
                                 "position": tm.position,
                                 "hits": tm.hits,
+                                "time_basis": "host_monotonic_arrival",
+                                "synchronized_exposure": false,
                             }),
                         );
                     }
@@ -3003,8 +3132,9 @@ fn start_background(state: AppState) {
                             "source_ip": source.ip().to_string(),
                             "sequence": pkt.sequence,
                             "capture_us": pkt.capture_us,
-                            "width": 320,
-                            "height": 240,
+                            "width": frame_width,
+                            "height": frame_height,
+                            "geometry_source": "studio_session",
                             "frame_ready_us": pkt.frame_ready_us,
                             "detection_us": pkt.detection_us,
                             "preprocess_us": pkt.preprocess_us,
@@ -3082,7 +3212,9 @@ async fn main() {
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderName::from_static("x-mocap-studio"),
         ]);
-    let frontend = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frontend/dist");
+    let frontend = std::env::var_os("MOCAP_FRONTEND_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frontend/dist"));
     let static_files =
         ServeDir::new(&frontend).fallback(ServeFile::new(frontend.join("index.html")));
     let app = Router::new()
@@ -3116,6 +3248,9 @@ async fn main() {
             "/api/nodes/{key}/calibration/{calibration_id}/save",
             post(save_intrinsic_calibration),
         )
+        .route("/api/camera/udp-metrics", get(|State(state): State<AppState>| async move {
+            Json(state.udp_camera.metrics())
+        }))
         .route("/api/camera/configure", post(configure_previews))
         .route("/api/camera/stop", post(stop_previews))
         .route("/api/server/shutdown", post(shutdown_server))
@@ -3146,7 +3281,7 @@ mod response_tests {
     use super::{
         calibration_capture_fps, checked_reply, intrinsic_set_command, newer_sequence_delta,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
-        validate_preview_config, verify_intrinsic_readback, CalibrationSolution, PreviewConfigSpec,
+        validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, PreviewConfigSpec,
         TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
     };
     use crate::calibration::CalibrationQuality;
@@ -3163,6 +3298,56 @@ mod response_tests {
     fn rejects_actual_command_error_lines() {
         let reply = "Error: camera start failed\n";
         assert!(checked_reply("mode uvc", reply.to_string()).is_err());
+        assert!(checked_reply("mode live", "Error: command returned 1\n".into()).is_err());
+        assert!(checked_reply("mode live", "Console error: invalid arguments\n".into()).is_err());
+    }
+
+    #[test]
+    fn accepts_complete_deferred_content_hardware_reply() {
+        let reply = include_str!("../tests/fixtures/deferred-content-success.raw");
+        assert!(reply.contains(" failed_reg=0"));
+        assert!(reply.contains("deferred_content valid=1"));
+        assert!(reply.contains("teardown_ok=1"));
+        assert_eq!(checked_reply("cam defercontent 0", reply.into()), Ok(reply.into()));
+        for failure in ["FAILED", "cam defercontent: FAILED", "Error: command returned 1"] {
+            let with_failure = format!("{reply}\n{failure}\n");
+            assert!(checked_reply("cam defercontent 0", with_failure).is_err());
+        }
+    }
+
+    #[test]
+    fn diagnostic_fields_are_not_command_failure_markers() {
+        for reply in [
+            "failed_reg=0 failed_count=0\n",
+            "diagnostic failed_reg=21250 failed_count=7 error=2 state=failed\n",
+            "failed_reg=1\nI (42) camera: Failed to capture picture\n",
+        ] {
+            assert_eq!(checked_reply("cam diagnostic", reply.into()), Ok(reply.into()));
+        }
+    }
+
+    #[test]
+    fn rejects_failure_words_and_usage_without_requiring_error_prefix() {
+        for reply in [
+            "FAILED\n", "  failed: unavailable\n", "cam scan: FAILED factor=2\n",
+            "camera start failed.\n", "cam off: FAILED (busy)\n",
+            "FAILED(timeout)\n", " Usage: cam defercontent <wait>\n",
+            "unknown command\n", "unrecognized command\n",
+        ] {
+            assert!(checked_reply("cam diagnostic", reply.into()).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn mode_readback_requires_one_exact_live_state() {
+        assert!(verify_mode_readback("via Wi-Fi\nmode: LIVE_TRACK (threshold=220)\n", "LIVE_TRACK").is_ok());
+        assert!(verify_mode_readback("mode: OFF (gpio=41)\n", "OFF").is_ok());
+        // Observed failure: command transport succeeded while camera init did
+        // not. An error log or missing/wrong state cannot establish a start.
+        for reply in ["", "E (1) camera: start failed\n", "mode: OFF\n",
+                      "mode: LIVE_TRACK_OTHER\n", "mode: LIVE_TRACK\nmode: OFF\n"] {
+            assert!(verify_mode_readback(reply, "LIVE_TRACK").is_err(), "{reply}");
+        }
     }
 
     fn calibration_solution() -> CalibrationSolution {

@@ -8,6 +8,8 @@
  *   OFF         : stop everything, pin low
  */
 #include "mode_ctrl.h"
+#include "camera_udp.h"
+#include "recovery.h"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -48,10 +50,51 @@ bool mode_ctrl_run_centroid_selftest(void)
     if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
     bool owner_active = live_track_running() || sync_capture_running() ||
                         camera_server_running() || uvc_webcam_running();
+    /* Stopped tracking used to leave the high-priority raw copy driver active.
+     * Quiesce it before a CPU-heavy selftest or it can starve the idle watchdog. */
+    if (!owner_active) camera_stop();
     bool ok = !owner_active && centroid_detector_selftest();
+    if (!owner_active && !centroid_detector_release()) ok = false;
     if (owner_active) {
         ESP_LOGE(TAG, "detector selftest requires camera mode OFF");
     }
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_run_raw_pattern_check(cam_res_t resolution)
+{
+    if (!s_mode_lock && !mode_ctrl_init()) return false;
+    if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
+    bool owner_active = live_track_running() || sync_capture_running() ||
+                        camera_server_running() || uvc_webcam_running();
+    bool ok = !owner_active && camera_check_raw_pattern(resolution);
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_set_test_pattern(mode_test_pattern_t pattern)
+{
+    if (pattern != MODE_TEST_PATTERN_OFF && pattern != MODE_TEST_PATTERN_ON &&
+        pattern != MODE_TEST_PATTERN_STATIONARY_COLOR_SQUARES) return false;
+    if (!s_mode_lock && !mode_ctrl_init()) return false;
+    if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
+    /* Recheck after taking ownership; another command may have waited on OTA. */
+    bool ok = false;
+    if (!ota_server_uploading()) {
+        ok = pattern == MODE_TEST_PATTERN_STATIONARY_COLOR_SQUARES
+            ? camera_set_stationary_color_squares()
+            : camera_set_test_pattern(pattern == MODE_TEST_PATTERN_ON);
+    }
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_print_sensor_registers(void)
+{
+    if (!s_mode_lock && !mode_ctrl_init()) return false;
+    if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
+    bool ok = !ota_server_uploading() && camera_print_sensor_registers();
     xSemaphoreGive(s_mode_lock);
     return ok;
 }
@@ -113,7 +156,9 @@ static bool apply_locked(strobe_mode_t mode, uint16_t value)
                 ? (cam_res_t)((value & MODE_FRAME_UDP_RES_MASK) >> MODE_FRAME_UDP_RES_SHIFT)
                 : CAM_RES_VGA;
             bool started = udp
-                ? sync_capture_start_udp(cadence, resolution)
+                ? ((value & MODE_FRAME_UDP_FREE_FLAG)
+                    ? sync_capture_start_udp_preview(cadence, resolution, (value & MODE_FRAME_UDP_GRAY_FLAG) != 0)
+                    : sync_capture_start_udp(cadence, resolution))
                 : sync_capture_start(cadence, resolution);
             if (!started) {
                 ESP_LOGE(TAG, "FRAME_SYNC start failed");
@@ -149,9 +194,10 @@ static bool apply_locked(strobe_mode_t mode, uint16_t value)
             break;
         case STROBE_OFF:
         default:
-            /* Leave the initialized driver idle. Full esp_camera_deinit before
-             * OTA proved less stable than quiescing its consumer tasks, and
-             * the next mode can reuse/reconfigure the driver safely. */
+            /* The driver now acknowledges copy-task shutdown before freeing
+             * buffers. OFF must stop capture too, rather than leave a high
+             * priority copy loop consuming CPU during selftest/control/OTA. */
+            camera_stop();
             break;
     }
     s_current = mode;
@@ -168,10 +214,12 @@ bool mode_ctrl_apply(strobe_mode_t mode, uint16_t value)
         return false;
     }
     if (!s_mode_lock && !mode_ctrl_init()) return false;
-    if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
+    uint32_t guard=recovery_begin(REC_MODE,30000);
+    if (xSemaphoreTake(s_mode_lock, pdMS_TO_TICKS(10000)) != pdTRUE) { recovery_end(guard); return false; }
     ++s_generation;
     bool ok = apply_locked(mode, value);
     xSemaphoreGive(s_mode_lock);
+    recovery_end(guard);
     return ok;
 }
 
@@ -246,6 +294,31 @@ void mode_ctrl_set_live_resolution(cam_res_t resolution)
     xSemaphoreGive(s_mode_lock);
 }
 
+/* Keep the full bounded readout under ownership, so another transport cannot
+ * start/rearm halfway through the per-record copies. No large stack snapshot. */
+static bool raw_eof_trace_locked(bool readout, bool enabled)
+{
+    if (!s_mode_lock && !mode_ctrl_init()) return false;
+    if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
+    bool idle = s_current == STROBE_OFF && !live_track_running() &&
+                !sync_capture_running() && !camera_udp_running() && !camera_server_running() &&
+                !uvc_webcam_running() && !ota_server_uploading();
+    bool ok = idle && (readout ? camera_print_raw_eof_trace() :
+                                camera_set_raw_eof_trace(enabled));
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_set_raw_eof_trace(bool enabled)
+{
+    return raw_eof_trace_locked(false, enabled);
+}
+
+bool mode_ctrl_print_raw_eof_trace(void)
+{
+    return raw_eof_trace_locked(true, false);
+}
+
 bool mode_ctrl_set_tracking_pclk(uint32_t requested_mhz, uint32_t *actual_mhz)
 {
     if (!s_mode_lock && !mode_ctrl_init()) return false;
@@ -301,4 +374,145 @@ bool mode_ctrl_start_sync_preview(uint32_t period_ms, cam_res_t resolution)
     }
     xSemaphoreGive(s_mode_lock);
     return ok;
+}
+
+bool mode_ctrl_run_deferred_eof(unsigned wait_us)
+{
+    if (!s_mode_lock && !mode_ctrl_init()) return false;
+    if (xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE) return false;
+    bool idle=s_current==STROBE_OFF && !camera_running() && !live_track_running() &&
+        !sync_capture_running() && !camera_udp_running() && !camera_server_running() && !uvc_webcam_running() &&
+        !ota_server_uploading();
+    /* Fence delayed boot-mode work. No stream/task consumer is started. */
+    if (idle) ++s_generation;
+    bool ok=idle && camera_run_deferred_eof(wait_us);
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_cip_command(camera_cip_action_t action)
+{
+    if (!s_mode_lock && !mode_ctrl_init()) return false;
+    if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
+    bool ok = !ota_server_uploading() && camera_cip_command(action);
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_run_deferred_content(unsigned wait_us)
+{
+    if (!s_mode_lock && !mode_ctrl_init()) return false;
+    if (xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE) return false;
+    bool idle=s_current==STROBE_OFF && !camera_running() && !live_track_running() &&
+        !sync_capture_running() && !camera_udp_running() && !camera_server_running() && !uvc_webcam_running() &&
+        !ota_server_uploading();
+    /* Fence delayed boot-mode work. No stream/task consumer is started. */
+    if (idle) ++s_generation;
+    bool ok=idle && camera_run_deferred_content(wait_us);
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_set_startup_vsync_only(bool enabled)
+{
+    if (!s_mode_lock && !mode_ctrl_init()) return false;
+    if (xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE) return false;
+    bool idle=s_current==STROBE_OFF && !camera_running() && !live_track_running() &&
+        !sync_capture_running() && !camera_udp_running() && !camera_server_running() && !uvc_webcam_running() &&
+        !ota_server_uploading();
+    if (idle) ++s_generation;
+    bool ok=idle && camera_set_startup_vsync_only(enabled);
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_get_startup_vsync_only(bool *enabled)
+{
+    if (!enabled || (!s_mode_lock && !mode_ctrl_init())) return false;
+    if (xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE) return false;
+    bool ok=camera_get_startup_vsync_only(enabled);
+    xSemaphoreGive(s_mode_lock);
+    return ok;
+}
+
+bool mode_ctrl_set_raw_preview_max(bool enabled)
+{
+    if(!s_mode_lock && !mode_ctrl_init())return false;
+    if(xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE)return false;
+    bool idle=s_current==STROBE_OFF && !camera_running() && !live_track_running() &&
+        !sync_capture_running() && !camera_udp_running() && !camera_server_running() && !uvc_webcam_running() && !ota_server_uploading();
+    bool ok=false;
+    if(idle)++s_generation;
+    if(idle && camera_sensor_mutation_begin()){
+        ok=sync_capture_set_raw_preview_max(enabled);camera_sensor_mutation_end();
+    }
+    xSemaphoreGive(s_mode_lock);return ok;
+}
+bool mode_ctrl_get_raw_preview_max(bool *enabled)
+{
+    if(!enabled || (!s_mode_lock && !mode_ctrl_init()))return false;
+    if(xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE)return false;
+    *enabled=sync_capture_get_raw_preview_max();xSemaphoreGive(s_mode_lock);return true;
+}
+
+bool mode_ctrl_set_raw_preview_no_replace(bool enabled)
+{
+    if(!s_mode_lock && !mode_ctrl_init())return false;
+    if(xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE)return false;
+    bool idle=s_current==STROBE_OFF && !camera_running() && !live_track_running() &&
+        !sync_capture_running() && !camera_udp_running() && !camera_server_running() && !uvc_webcam_running() && !ota_server_uploading();
+    bool ok=false;
+    if(idle)++s_generation;
+    if(idle && camera_sensor_mutation_begin()){
+        ok=camera_udp_set_raw_preview_no_replace(enabled);camera_sensor_mutation_end();
+    }
+    xSemaphoreGive(s_mode_lock);return ok;
+}
+bool mode_ctrl_get_raw_preview_no_replace(bool *enabled)
+{
+    if(!enabled || (!s_mode_lock && !mode_ctrl_init()))return false;
+    if(xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE)return false;
+    *enabled=camera_udp_get_raw_preview_no_replace();xSemaphoreGive(s_mode_lock);return true;
+}
+
+bool mode_ctrl_set_raw_preview_demand(bool enabled)
+{
+    if(!s_mode_lock && !mode_ctrl_init())return false;
+    if(xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE)return false;
+    bool idle=s_current==STROBE_OFF && !camera_running() && !live_track_running() &&
+        !sync_capture_running() && !camera_udp_running() && !camera_server_running() && !uvc_webcam_running() && !ota_server_uploading();
+    bool ok=false;
+    if(idle)++s_generation;
+    if(idle && camera_sensor_mutation_begin()){
+        ok=camera_udp_set_raw_preview_demand(enabled);camera_sensor_mutation_end();
+    }
+    xSemaphoreGive(s_mode_lock);return ok;
+}
+bool mode_ctrl_get_raw_preview_demand(bool *enabled)
+{
+    if(!enabled || (!s_mode_lock && !mode_ctrl_init()))return false;
+    if(xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE)return false;
+    *enabled=camera_udp_get_raw_preview_demand();xSemaphoreGive(s_mode_lock);return true;
+}
+
+bool mode_ctrl_set_jpeg_mode(unsigned mode)
+{
+    if(mode != 0 && mode != 2 && mode != 3)return false;
+    if(!s_mode_lock && !mode_ctrl_init())return false;
+    if(xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE)return false;
+    bool idle=s_current==STROBE_OFF && !camera_running() && !live_track_running() &&
+        !sync_capture_running() && !camera_udp_running() && !camera_server_running() && !uvc_webcam_running() && !ota_server_uploading();
+    bool ok=false;
+    if(idle)++s_generation;
+    if(idle && camera_sensor_mutation_begin()){
+        ok=camera_set_jpeg_mode_requested(mode);camera_sensor_mutation_end();
+    }
+    xSemaphoreGive(s_mode_lock);return ok;
+}
+bool mode_ctrl_get_jpeg_mode(unsigned *mode, uint64_t *generation, bool *ready)
+{
+    if(!mode || !generation || !ready || (!s_mode_lock && !mode_ctrl_init()))return false;
+    if(xSemaphoreTake(s_mode_lock,portMAX_DELAY)!=pdTRUE)return false;
+    bool ok=camera_get_jpeg_mode_snapshot(mode,generation,ready);
+    xSemaphoreGive(s_mode_lock);return ok;
 }

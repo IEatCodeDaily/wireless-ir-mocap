@@ -32,15 +32,18 @@
 #include "lan_cmd.h"
 #include "lan_coord.h"
 #include "mode_ctrl.h"
+#include "camera_capture.h"
 #include "node_config.h"
 #include "ota_server.h"
 #include "strobe_gpio.h"
 #include "sync_capture.h"
 #include "task_cores.h"
 #include "live_track.h"
+#include "recovery.h"
 #include "telemetry.h"
 #include "usb_detect.h"
 #include "wifi_setup.h"
+#include "network_services.h"
 
 static const char *TAG = "main";
 
@@ -50,6 +53,10 @@ void app_main(void)
              ESP_IDF_VERSION_MAJOR, ESP_IDF_VERSION_MINOR, ESP_IDF_VERSION_PATCH,
              CONFIG_IDF_TARGET);
 
+    /* Publish the static camera lifetime mutex before any command task. */
+    if (!camera_sensor_lifetime_init()) {
+        ESP_LOGE(TAG, "camera lifetime initialization failed; camera access disabled");
+    }
     clock_model_init(CONFIG_FTMCS_FTM_SLIDING_WINDOW);
     if (!mode_ctrl_init()) {
         ESP_LOGE(TAG, "mode-control initialization failed");
@@ -59,21 +66,31 @@ void app_main(void)
      * association, and a node that can't reach the AP must still be commandable
      * (e.g. `wifi <ssid> <pass>`, `mode uvc`). The UART driver + VFS live
      * entirely in console_cmd, and command handlers only touch subsystem state
-     * at invocation time (well after wifi_start has run nvs/node_config init),
-     * so this reorder is safe and strictly improves availability. */
+     * at invocation time. Identity queries explicitly fail until NVS loading
+     * succeeds; early console availability must not advertise a default ID. */
     console_cmd_start();
+    recovery_init();
 
     bool wifi_ok = wifi_start();
     if (!wifi_ok) {
-        ESP_LOGE(TAG, "Wi-Fi bring-up failed; console still available. "
-                      "Run 'wifi <ssid> <pass>' then 'restart'.");
+        if (wifi_startup_ready()) {
+            ESP_LOGW(TAG, "AP association timed out; offline camera/UART available, reconnect continues");
+        } else {
+            ESP_LOGE(TAG, "Network initialization failed; console recovery available, restart required");
+        }
     }
 
-    ftm_sync_init();
-    if (wifi_ok) {
-        lan_coord_start();
-        lan_cmd_init();
+    if (!node_config_identity_ready()) {
+        ESP_LOGE(TAG, "identity unavailable; console recovery only, restart after repair");
+        while (1) { vTaskDelay(pdMS_TO_TICKS(10000)); }
     }
+
+    if (!wifi_startup_ready()) {
+        ESP_LOGE(TAG, "network initialization incomplete (stack_ready=%d); console recovery only, restart required",
+                 wifi_network_stack_ready());
+        while (1) { vTaskDelay(pdMS_TO_TICKS(10000)); }
+    }
+
     uint8_t nid = node_config_get_id();
     const char *role = "NODE";
     ESP_LOGI(TAG, "role=%s node_id=%u (server-hosted responder)", role, nid);
@@ -86,21 +103,11 @@ void app_main(void)
     /* Centroid UDP packet socket (used by LIVE_TRACK mode). */
     centroid_packet_init(nid);
 
-    if (wifi_ok) {
-        cmd_server_start();
-        ota_server_start();
-        discovery_beacon_start();
-        /* Reaching this point proves the new image booted, initialized NVS,
-         * joined Wi-Fi, and brought up its control services. */
-        ota_schedule_mark_running_app_valid();
-    }
+    /* Local startup never waits for DHCP. The main-task supervisor handles
+     * first-IP service startup and retries independently of initial association. */
+    network_services_poll();
 
     if (wifi_ok) {
-        /* Run the FTM loop in a background task so the main flow can continue
-         * to auto-start a boot mode after the clock model warms up. */
-        xTaskCreatePinnedToCore((void(*)(void *))ftm_sync_loop, "ftm_sync",
-                                8192, NULL, 5, NULL, FTMCS_CONTROL_CORE);
-
         /* Auto-start logic (priority):
          *   1. boot_mode NVS (explicit user override — highest priority)
          *   2. USB OTG auto-detect → QVGA MJPEG UVC
@@ -132,10 +139,12 @@ void app_main(void)
             }
         }
 
+        if (recovery_safe_boot()) auto_mode=STROBE_OFF;
         if (auto_mode != STROBE_OFF) {
             if (auto_mode != STROBE_UVC) {
                 ESP_LOGI(TAG, "waiting for clock model before auto-start...");
                 for (int i = 0; i < 60; i++) {   /* wait up to 60 s */
+                    network_services_poll();
                     if (clock_model_get().valid) break;
                     vTaskDelay(pdMS_TO_TICKS(1000));
                 }
@@ -149,10 +158,11 @@ void app_main(void)
             }
         }
 
-        /* Idle so the background tasks keep running. */
-        while (1) { vTaskDelay(pdMS_TO_TICKS(10000)); }
-    } else {
-        ESP_LOGI(TAG, "idling (no Wi-Fi); configure then 'restart'");
-        while (1) { vTaskDelay(pdMS_TO_TICKS(10000)); }
+    }
+    /* Boot-mode selection above runs only once. A later IP event must not
+     * replay it or replace a mode selected by an offline UART/USB command. */
+    while (1) {
+        network_services_poll();
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

@@ -21,6 +21,7 @@
 #define CMD_SERVER_H
 
 #include <stdbool.h>
+#include "service_state.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,7 @@ void cmd_server_stop(void);
 
 /* Whether the server task is currently running. */
 bool cmd_server_running(void);
+service_state_t cmd_server_state(void);
 
 #ifdef __cplusplus
 }

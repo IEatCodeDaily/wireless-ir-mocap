@@ -46,6 +46,12 @@ typedef struct {
     uint32_t detector_overflows;
     /* Frames whose marker list was truncated at IRP1_MAX_MARKERS. */
     uint32_t marker_truncations;
+    /* Brightest pixel the detector was handed (max since start / last frame). */
+    uint8_t  frame_peak_luma;
+    uint8_t  frame_peak_last;
+    /* Frames scanned, and how many held a pixel at/above threshold. */
+    uint32_t frames_scanned;
+    uint32_t frames_above_threshold;
     uint32_t transport_drops;
     uint32_t cadence_slots;
     uint32_t cadence_skipped;

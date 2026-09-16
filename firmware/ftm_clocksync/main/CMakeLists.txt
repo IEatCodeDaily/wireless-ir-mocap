@@ -2,18 +2,23 @@
 idf_component_register(
     SRCS
         "app_main.c"
+        "network_services.c"
+        "recovery.c"
         "console_cmd.c"
         "ftm_sync.c"
+        "ftm_clock_diag.c"
         "clock_model.c"
         "node_config.c"
         "telemetry.c"
         "strobe_gpio.c"
+        "simple_ntp.c"
         "mode_ctrl.c"
         "wifi_setup.c"
         "wifi_config.c"
         "lan_coord.c"
         "lan_cmd.c"
         "camera_capture.c"
+        "cip_matched.c"
         "camera_server.c"
         "camera_udp.c"
         "camera_frex_sync.c"
@@ -47,6 +52,7 @@ idf_component_register(
         espressif__tinyusb
         app_update
         esp_http_server
+        espcoredump
 )
 
 # The tracking path is deliberately throughput-first.  ESP-IDF's global

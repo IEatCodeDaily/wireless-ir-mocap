@@ -20,7 +20,7 @@ typedef struct {
     uint8_t sender_node_id;
 } lan_command_t;
 
-void lan_cmd_init(void);
+bool lan_cmd_init(void);
 void lan_cmd_on_recv(const lan_command_t *command);
 bool lan_cmd_broadcast(lan_cmd_kind_t kind, uint8_t mode, uint16_t value);
 
