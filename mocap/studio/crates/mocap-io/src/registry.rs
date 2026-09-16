@@ -76,6 +76,13 @@ impl NodeRegistry {
         let present_ports: Vec<String> =
             enumerate_node_ports().into_iter().map(|p| p.name).collect();
 
+        // A physical port belongs to exactly one board. A board that is
+        // re-provisioned with a new node_id leaves its old id holding a stale
+        // association, so remembering it would make one COM port resolve to two
+        // rows ("ambiguous command target"). Ports claimed by this poll win.
+        let claimed_ports: Vec<String> =
+            nodes.iter().filter_map(|n| n.usb_port.clone()).collect();
+
         for node in &mut nodes {
             if let Some(id) = node.node_id {
                 if let Some(old) = self.nodes.iter().find(|old| old.node_id == Some(id)) {
@@ -97,6 +104,9 @@ impl NodeRegistry {
             let Some(port) = old.usb_port.as_ref() else {
                 continue;
             };
+            if claimed_ports.iter().any(|claimed| claimed == port) {
+                continue;
+            }
             if present_ports.iter().any(|present| present == port) {
                 node.usb_port = Some(port.clone());
                 node.key = port.clone();
@@ -228,5 +238,38 @@ mod tests {
         let status = result[0].status.as_ref().unwrap();
         assert!(status.model_valid);
         assert_eq!(status.drift_ppm, Some(1.25));
+    }
+
+    /// Re-provisioning a board to a new node_id must not leave its COM port
+    /// attached to the old id as well: two rows on one port make every command
+    /// for that port ambiguous.
+    #[test]
+    fn reprovisioned_port_is_not_reattached_to_stale_id() {
+        let mut reg = NodeRegistry::new();
+        let mut old = node(true, Some(0.5));
+        old.node_id = Some(0);
+        old.key = "COM69".into();
+        old.usb_port = Some("COM69".into());
+        old.ip = None;
+        old.connection = Connection::Usb;
+        reg.nodes = vec![old];
+
+        // Board now announces node_id 3 on the same physical port; node 0 is
+        // seen only over Wi-Fi.
+        let mut reprovisioned = node(true, Some(0.5));
+        reprovisioned.node_id = Some(3);
+        reprovisioned.key = "COM69".into();
+        reprovisioned.usb_port = Some("COM69".into());
+        let mut wifi_only = node(true, Some(0.5));
+        wifi_only.node_id = Some(0);
+        wifi_only.key = "net@192.168.137.97".into();
+        wifi_only.ip = Some("192.168.137.97".into());
+        wifi_only.usb_port = None;
+
+        let merged = reg.update(vec![reprovisioned, wifi_only]);
+        let ports: Vec<_> = merged.iter().filter_map(|n| n.usb_port.clone()).collect();
+        assert_eq!(ports, vec!["COM69".to_string()], "port claimed twice");
+        let zero = merged.iter().find(|n| n.node_id == Some(0)).unwrap();
+        assert!(zero.usb_port.is_none(), "stale id kept the port");
     }
 }

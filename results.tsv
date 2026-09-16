@@ -1,0 +1,45 @@
+run_dir	fps	status	description
+20260915-202735-preview	17.20	keep	baseline stock VGA perf off (errs=0)
+20260915-203031-preview	64.67	keep	vco800 hts1556 perf on (errs=0)
+20260915-203340-preview	33.53	keep	vco800 hts1556 tx3000 (errs=0)
+20260915-203748-preview	61.93	keep	vco800 hts1556 q15 (errs=0)
+20260915-204037-preview	61.33	keep	vco800 hts1556 q25 (errs=0)
+20260915-204327-preview	57.13	keep	vco800 hts1556 jpegbuffers4 (errs=0)
+20260915-204620-preview	63.67	keep	vco800 hts1556 retry6 (errs=0)
+20260915-205331-preview	16.47	keep	vco800 hts1556 q10 (errs=0)
+20260915-210239-preview	64.87	keep	vco800 hts1556 retry6 best combo (errs=0)
+20260915-210600-preview	63.47	keep	vco800 hts1556 retry6 best combo (errs=0)
+20260915-211916-tracking	50.80	keep	stock VGA tracking baseline
+20260915-212342-tracking	77.35	keep	vco800 hts1556 VGA tracking (+52%)
+20260915-212902-preview	64.50	keep	pre-pattern reboot vga (errs=0)
+20260915-215032-preview	57.93	keep	default build 14bef930 VGA preview (no explicit knobs)
+20260915-215328-tracking	24.00	discard	default build tracking first-boot outlier
+20260915-220341-tracking	48.40	keep	default build tracking raw-vco 640
+20260915-220753-tracking	72.00	keep	default build VGA tracking stock (repeat) — deployment verified
+20260915-235249-preview	60.07	keep	node0 VGA preview default build (errs=0)
+20260915-235333-preview	61.07	keep	node1 VGA preview default build (errs=0)
+20260915-235417-preview	41.87	keep	node2 VGA preview default build (errs=0)
+20260915-235821-preview	60.47	keep	node0 VGA preview default build (errs=0)
+20260915-235905-preview	63.47	keep	node1 VGA preview default build (errs=0)
+20260915-235949-preview	65.13	keep	node2 VGA preview default build (errs=0)
+20260915-235821-preview	60.47	keep	replica pass2 node0
+20260915-235905-preview	63.47	keep	replica pass2 node1
+20260915-235949-preview	65.13	keep	replica pass2 node2 (responder)
+20260916-074841-preview	44.87	keep	node0 QVGA preview default build (errs=0)
+20260916-074925-preview	32.93	keep	node1 QVGA preview default build (errs=0)
+20260916-075009-preview	20.67	keep	node2 QVGA preview default build (errs=0)
+20260916-075433-preview	65.60	keep	node0 QVGA preview default build (errs=0)
+20260916-075518-preview	65.93	keep	node1 QVGA preview default build (errs=0)
+20260916-075602-preview	63.33	keep	node2 QVGA preview default build (errs=0)
+20260916-074841-preview	44.87	keep	QVGA pass1 node0 (post-outage settle)
+20260916-074925-preview	32.93	keep	QVGA pass1 node1 (post-outage settle)
+20260916-075009-preview	20.67	keep	QVGA pass1 node2 (post-outage settle)
+20260916-075433-preview	65.60	keep	QVGA pass2 node0
+20260916-075518-preview	65.93	keep	QVGA pass2 node1
+20260916-075602-preview	63.33	keep	QVGA pass2 node2 (responder)
+20260916-083701-preview	62.67	keep	QVGA restored after VTS experiment revert (build 1eb9a687)
+20260916-090239-tracking	32.1	keep	QVGA fleet tracking: 32.0/32.3/32.1 all nodes stable
+20260916-090312-tracking	23.0	discard	VGA fleet tracking: 24.1/21.9/0-drop unstable; QVGA wins for tracking
+20260916-095048-tracking	32.13	keep	buffers=3 probe: cadence unchanged - queue theory falsified
+20260916-104501-preview	64.87	keep	FINAL fleet build d149d4d0 QVGA preview, node0, 0 errs
+20260916-direct-dma	64.16	keep	Direct DMA default (adb5c71d): fleet 57.93/64.08/62.67 QVGA tracking, was 32; pipelined grab task retained (grab=0/0)

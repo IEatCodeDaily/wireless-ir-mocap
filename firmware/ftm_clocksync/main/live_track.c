@@ -18,7 +18,10 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "esp_heap_caps.h"
 #include "sdkconfig.h"
+#include <string.h>
 
 #include "camera_capture.h"
 #include "camera_frex_sync.h"
@@ -37,6 +40,20 @@ static uint32_t       s_fps = 0;
 static cam_res_t      s_res = CAM_RES_QVGA;
 static centroid_cfg_t s_cfg;
 static intrinsic_runtime_t s_intrinsic;
+/* Pipelined capture: a core-0 grab task drains esp_camera_fb_get() at sensor
+ * rate into a 2-slot PSRAM ring; the core-1 tracking task scans the newest
+ * complete slot. esp_camera_fb_get() waits one exposure per call, so the
+ * serial loop was pinned at ~32 fps; the drain task hides that wait. */
+#define PIPE_SLOTS 2
+static TaskHandle_t   s_grab_task = NULL;
+static uint8_t       *s_ring[PIPE_SLOTS];
+static uint32_t       s_ring_len[PIPE_SLOTS];
+static int64_t        s_ring_cap_us[PIPE_SLOTS];
+static volatile int   s_ring_write = 0;   /* next slot the grab task fills */
+static volatile int   s_ring_read = -1;   /* newest complete slot, -1 none */
+static volatile bool  s_grab_quit = false;
+static SemaphoreHandle_t s_ring_lock;
+static uint16_t       s_pipe_w = 0, s_pipe_h = 0;
 /* Core 1 owns the hot-path copy and publishes coherent snapshots for the
  * core-0 command server. A short critical section around one struct copy is
  * cheaper and more truthful than exposing torn 64-bit fields as volatile. */
@@ -153,10 +170,19 @@ static void loop_task(void *arg)
              s_fps ? "shared-clock" : "maximum", FTMCS_CAMERA_CORE);
 
     while (session_is_current(generation)) {
-        if (period_ps &&
-            !wait_next_slot(period_ps, &last_slot_index, &slot_local_us,
-                            generation, &stats)) break;
-        if (!session_is_current(generation)) break;
+        if (period_ps) {
+            if (!wait_next_slot(period_ps, &last_slot_index, &slot_local_us,
+                                generation, &stats)) break;
+            if (!session_is_current(generation)) break;
+        } else {
+            /* Pipelined maximum mode: the core-0 grab task keeps the ring
+             * fed; wait here for a fresh complete slot. */
+            int read = s_ring_read;
+            if (read < 0 || s_ring_read != read) {
+                vTaskDelay(pdMS_TO_TICKS(1));
+                continue;
+            }
+        }
 
         /* A paced request is a synchronized-exposure contract, not merely a
          * synchronized dequeue. Trigger OV5640 FREX at the shared-clock slot;
@@ -169,34 +195,37 @@ static void loop_task(void *arg)
             continue;
         }
 
-        uint64_t grab_start_us = (uint64_t)esp_timer_get_time();
         size_t gray_len = 0;
-        int y_stride = 0;
+        int y_stride = 1;
         int64_t capture_us = 0;
-        /* camera_grab_gray() pulses for each frame dequeued by this consumer.
-         * The authoritative physical VSYNC remains the sensor VSYNC signal;
-         * GRAB_LATEST may overwrite frames before this task can observe them.
-         * The driver captures into its other framebuffer while this task scans
-         * the leased immutable one. */
-        const uint8_t *gray = NULL;
-        for (int attempt = 0; attempt < (period_ps ? 3 : 1); attempt++) {
+        const uint8_t *gray;
+        uint32_t capture_wait;
+        uint64_t frame_ready_us;
+        if (!period_ps) {
+            /* Pipelined path: scan the newest ring slot copy. */
+            portENTER_CRITICAL(&s_stats_lock);
+            int slot = s_ring_read;
+            gray = slot >= 0 ? s_ring[slot] : NULL;
+            gray_len = slot >= 0 ? s_ring_len[slot] : 0;
+            capture_us = slot >= 0 ? s_ring_cap_us[slot] : 0;
+            /* Invalidate so the next pass waits for a NEWER completion. */
+            s_ring_read = -1;
+            portEXIT_CRITICAL(&s_stats_lock);
+            y_stride = 1;
+            capture_wait = 0;
+            if (!gray) {
+                vTaskDelay(pdMS_TO_TICKS(1));
+                continue;
+            }
+            frame_ready_us = (uint64_t)esp_timer_get_time();
+        } else {
+            uint64_t grab_start_us = (uint64_t)esp_timer_get_time();
             gray = camera_grab_gray(&gray_len, &y_stride, &capture_us);
-            if (!gray || gray_len != (size_t)width * height || y_stride != 1) break;
-            if (!period_ps ||
-                (capture_us >= (int64_t)slot_local_us &&
-                 capture_us - (int64_t)slot_local_us <= 20000)) break;
-            /* Reject a free-running/stale framebuffer rather than labelling it
-             * synchronized. One-buffer GRAB_WHEN_EMPTY plus three attempts
-             * covers the queued old image and the triggered exposure. */
-            camera_release(gray);
-            gray = NULL;
-            gray_len = 0;
-            y_stride = 0;
+            capture_wait = (uint32_t)((uint64_t)esp_timer_get_time() - grab_start_us);
+            frame_ready_us = (uint64_t)esp_timer_get_time();
         }
-        uint64_t frame_ready_us = (uint64_t)esp_timer_get_time();
-        uint32_t capture_wait = (uint32_t)(frame_ready_us - grab_start_us);
         if (!gray || gray_len != (size_t)width * height || y_stride != 1) {
-            if (gray) camera_release(gray);
+            if (gray && period_ps) camera_release(gray);
             stats.capture_failures++;
             if (stats.capture_failures == 1 ||
                 (stats.capture_failures & 7U) == 0U) stats_publish(&stats);
@@ -231,7 +260,7 @@ static void loop_task(void *arg)
             }
         }
         if (!session_is_current(generation)) {
-            camera_release(gray);
+            if (period_ps) camera_release(gray);
             break;
         }
 
@@ -242,9 +271,9 @@ static void loop_task(void *arg)
         int count = centroid_detect(gray, width, height, &s_cfg,
                                     centroids, IRP1_MAX_MARKERS);
         uint64_t scan_end_us = (uint64_t)esp_timer_get_time();
-        /* Release as soon as the pixel scan is complete so camera DMA is free
-         * to rotate this buffer while calibration math and UDP send proceed. */
-        camera_release(gray);
+        /* Release the leased driver fb as soon as the pixel scan completes
+         * (ring frames are private copies and need no release). */
+        if (period_ps) camera_release(gray);
         if (centroid_detector_last_overflow()) {
             /* Incomplete component analysis is not a valid zero-marker
              * observation. Drop it so sequence gaps expose overload to the
@@ -306,6 +335,23 @@ static void loop_task(void *arg)
             stats.correction_max_us = correction_time;
         if (send_time > stats.send_max_us)
             stats.send_max_us = send_time;
+        bool age_valid = capture_us > 0 && frame_ready_us >= (uint64_t)capture_us &&
+                         send_start_us >= frame_ready_us;
+        uint64_t ready_age = age_valid ? frame_ready_us - (uint64_t)capture_us : 0;
+        uint64_t send_age = age_valid ? send_start_us - (uint64_t)capture_us : 0;
+        if (age_valid && ready_age <= UINT32_MAX && send_age <= UINT32_MAX) {
+            ++stats.age_samples;
+            stats.capture_ready_us = (uint32_t)ready_age;
+            stats.capture_send_start_us = (uint32_t)send_age;
+            stats.capture_ready_total_us += ready_age;
+            stats.capture_send_start_total_us += send_age;
+            if (ready_age > stats.capture_ready_max_us)
+                stats.capture_ready_max_us = (uint32_t)ready_age;
+            if (send_age > stats.capture_send_start_max_us)
+                stats.capture_send_start_max_us = (uint32_t)send_age;
+        } else {
+            ++stats.age_invalid;
+        }
         /* Keep exact counters local to the detector task. Cross-core command
          * readers need a coherent snapshot, but copying it under a spinlock on
          * every frame steals hot-path cycles. Eight-frame publication bounds
@@ -316,12 +362,55 @@ static void loop_task(void *arg)
         if (!period_ps) taskYIELD();
     }
 
+    /* Stop the pipelined grab task before tearing down tracking state. */
+    if (s_grab_task) {
+        s_grab_quit = true;
+        for (int i = 0; i < 60 && s_grab_task; i++) vTaskDelay(pdMS_TO_TICKS(50));
+        if (s_grab_task) {
+            ESP_LOGE(TAG, "grab task join timeout; leaking its stack");
+            s_grab_task = NULL;
+        }
+    }
+
     if (generation == s_run_generation) {
         s_running = false;
         stats.running = false;
         stats_publish(&stats);
     }
     if (s_task == self) s_task = NULL;
+    vTaskDelete(NULL);
+}
+
+/* Core-0 drain task: dequeue frames at sensor rate into the ring so the
+ * tracking task never waits an exposure inside esp_camera_fb_get(). */
+static void grab_task(void *arg)
+{
+    const uint32_t generation = (uint32_t)(uintptr_t)arg;
+    const size_t frame_bytes = (size_t)s_pipe_w * s_pipe_h;
+    while (s_running && session_is_current(generation) && !s_grab_quit) {
+        int64_t capture_us = 0;
+        int y_stride = 0;
+        size_t gray_len = 0;
+        const uint8_t *gray = camera_grab_gray(&gray_len, &y_stride, &capture_us);
+        if (!gray || gray_len != frame_bytes || y_stride != 1) {
+            if (gray) camera_release(gray);
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        int slot = s_ring_write;
+        uint8_t *dst = s_ring[slot];
+        /* Under the lock: copy + publish; the reader may steal any complete
+         * slot except the one being written. */
+        portENTER_CRITICAL(&s_stats_lock);
+        memcpy(dst, gray, frame_bytes);
+        s_ring_len[slot] = (uint32_t)gray_len;
+        s_ring_cap_us[slot] = capture_us;
+        s_ring_write = (slot + 1) % PIPE_SLOTS;
+        s_ring_read = (s_ring_write - 1 + PIPE_SLOTS) % PIPE_SLOTS;
+        portEXIT_CRITICAL(&s_stats_lock);
+        camera_release(gray);
+    }
+    s_grab_task = NULL;
     vTaskDelete(NULL);
 }
 
@@ -362,8 +451,10 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
     if (continuous) {
         ESP_LOGW(TAG, "experimental two-buffer raw-Y8 capture enabled");
     }
-    if (res == CAM_RES_QVGA && !camera_enable_fast_tracking()) {
-        ESP_LOGW(TAG, "native-Y8 DVP profile unavailable; using stock timing");
+    if (!camera_enable_fast_tracking()) {
+        ESP_LOGE(TAG, "native-Y8 DVP profile unavailable; refusing an unverified profile");
+        camera_stop();
+        return false;
     }
     /* The fast QVGA profile rewrites OV5640 timing and exposure bounds.
      * Reapply the persisted profile afterward so manual tracking exposure and
@@ -384,9 +475,39 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
     if (!centroid_detector_prepare(detector_width)) {
         ESP_LOGE(TAG, "failed to allocate centroid workspace for width=%u",
                  detector_width);
+        centroid_detector_release();
         frex_sync_disable();
         camera_stop();
         return false;
+    }
+
+    /* Pipelined maximum mode: allocate the ring + grab task. Paced (FREX)
+     * tracking keeps the single-task lease model. */
+    s_pipe_w = 0; s_pipe_h = 0;
+    for (int i = 0; i < PIPE_SLOTS; i++) s_ring[i] = NULL;
+    if (!target_fps) {
+        uint16_t pw = 0, ph = 0;
+        camera_get_framesize(&pw, &ph);
+        s_ring_lock = xSemaphoreCreateMutex();
+        if (!s_ring_lock) {
+            ESP_LOGE(TAG, "ring mutex alloc failed");
+            centroid_detector_release();
+            camera_stop();
+            return false;
+        }
+        for (int i = 0; i < PIPE_SLOTS; i++) {
+            s_ring[i] = heap_caps_malloc(pw * ph, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+            if (!s_ring[i]) {
+                ESP_LOGE(TAG, "ring slot %d alloc failed", i);
+                centroid_detector_release();
+                camera_stop();
+                return false;
+            }
+        }
+        s_pipe_w = pw; s_pipe_h = ph;
+        s_ring_write = 0;
+        s_ring_read = -1;
+        s_grab_quit = false;
     }
 
     s_fps = target_fps;
@@ -415,11 +536,21 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
     BaseType_t ok = xTaskCreatePinnedToCore(
         loop_task, "live_track", 8192, (void *)(uintptr_t)generation, 6,
         &s_task, FTMCS_CAMERA_CORE);
+    if (ok == pdPASS && !target_fps && s_pipe_w) {
+        BaseType_t gok = xTaskCreatePinnedToCore(
+            grab_task, "lt_grab", 4096, (void *)(uintptr_t)generation, 5,
+            &s_grab_task, FTMCS_CONTROL_CORE);
+        if (gok != pdPASS) {
+            ESP_LOGE(TAG, "grab task create failed; falling back to serial");
+            s_grab_task = NULL;
+        }
+    }
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "failed to create native Y8 tracking task");
         s_running = false;
         initial_stats.running = false;
         stats_publish(&initial_stats);
+        centroid_detector_release();
         frex_sync_disable();
         camera_stop();
         return false;
@@ -440,7 +571,15 @@ bool live_track_stop(void)
         ESP_LOGE(TAG, "stop timed out; camera framebuffer may still be leased");
         return false;
     }
+    if (!centroid_detector_release()) return false;
     frex_sync_disable();
+    /* Free the pipelined ring (only allocated for unpaced runs). */
+    for (int i = 0; i < PIPE_SLOTS; i++) {
+        if (s_ring[i]) { heap_caps_free(s_ring[i]); s_ring[i] = NULL; }
+    }
+    if (s_ring_lock) { vSemaphoreDelete(s_ring_lock); s_ring_lock = NULL; }
+    s_pipe_w = s_pipe_h = 0;
+    s_ring_read = -1;
     live_track_stats_t stats = stats_snapshot();
     stats.running = false;
     stats_publish(&stats);
@@ -486,7 +625,7 @@ void live_track_print_stats(void)
            stats.detector_overflows, stats.transport_drops);
     printf("track source: fps=%.2f interval=%" PRIu32 "/%" PRIu32 "/%" PRIu32
            " cadence_phase=%" PRIu32 "/%" PRIu32
-           " us (last/min/max; phase last/max; timestamp is driver-complete, not VSYNC)\n",
+           " us (last/min/max; phase last/max; timestamp is software capture-start, not exposure)\n",
            source_fps, stats.source_interval_us, stats.source_interval_min_us,
            stats.source_interval_max_us, stats.cadence_phase_us,
            stats.cadence_phase_max_us);
@@ -498,4 +637,13 @@ void live_track_print_stats(void)
            stats.detection_us, stats.detection_max_us,
            stats.correction_us, stats.correction_max_us,
            stats.send_us, stats.send_max_us);
+    printf("track age us: ready=%" PRIu32 "/%" PRIu32 "/%.2f"
+           " send_start=%" PRIu32 "/%" PRIu32 "/%.2f"
+           " samples=%" PRIu32 " invalid=%" PRIu32
+           " (last/max/mean; software capture-start to task milestones, not exposure or delivery)\n",
+           stats.capture_ready_us, stats.capture_ready_max_us,
+           stats.age_samples ? (double)stats.capture_ready_total_us / stats.age_samples : 0.0,
+           stats.capture_send_start_us, stats.capture_send_start_max_us,
+           stats.age_samples ? (double)stats.capture_send_start_total_us / stats.age_samples : 0.0,
+           stats.age_samples, stats.age_invalid);
 }

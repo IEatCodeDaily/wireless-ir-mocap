@@ -42,7 +42,12 @@ static int s_driver_task_core = -1;
 static size_t s_dma_buffer_bytes, s_dma_chunk_bytes;
 static unsigned s_preview_hts, s_effective_preview_hts;
 static bool s_direct_dma;
-static bool s_raw_direct_dma; /* Explicit experiment only; JPEG keeps bounce DMA. */
+/* Y8 tracking writes sensor DMA straight into the frame buffer. The bounce
+ * copy cost 76.8 KB per frame over 40 MHz octal PSRAM and halved the cadence
+ * (32 -> 64 fps, qualified 2026-09-16: 60 s sustained, zero capture failures,
+ * zero detector overflow, pattern markers intact). JPEG keeps bounce DMA: its
+ * frames are ~10x smaller and the copy is not on the critical path. */
+static bool s_raw_direct_dma = true;
 static unsigned s_raw_dma_ring_kib; /* 0: resolution-selected ring. */
 static unsigned s_raw_dma_chunk_requested; /* 0: original EOF geometry. */
 size_t ftmcs_camera_raw_dma_chunk_bytes(unsigned width, unsigned height)
