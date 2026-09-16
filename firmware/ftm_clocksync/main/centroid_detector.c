@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -134,9 +135,13 @@ static inline bool moments_before(const moments_t *left,
 
 /* Insert one valid component into the exact first `capacity` entries ordered
  * by (min_y,min_x). Components beyond the output capacity can never become
- * visible on the wire, so sorting all of them only creates O(n^2) noise cost. */
+ * visible on the wire, so sorting all of them only creates O(n^2) noise cost.
+ * Discards are counted: a frame truncated at the cap looks identical on the
+ * wire to a frame that genuinely held `capacity` markers, and silently
+ * dropping real detections is a correctness problem, not a capacity detail. */
 static void select_component(const moments_t *components, int component,
-                             int *selected, int *count, int capacity)
+                             int *selected, int *count, int capacity,
+                             uint32_t *discarded)
 {
     int position = *count;
     while (position > 0 &&
@@ -144,7 +149,11 @@ static void select_component(const moments_t *components, int component,
                           &components[selected[position - 1]])) {
         position--;
     }
-    if (position >= capacity) return;
+    if (position >= capacity) {
+        if (discarded) (*discarded)++;
+        return;
+    }
+    if (*count >= capacity && discarded) (*discarded)++;
     int next_count = *count < capacity ? *count + 1 : *count;
     for (int index = next_count - 1; index > position; index--) {
         selected[index] = selected[index - 1];
@@ -203,9 +212,9 @@ static int uf_union(uf_t *u, int a, int b)
 /* ---- run descriptor: [x0, x1, label] for the previous/next row scan ---- */
 typedef struct { uint16_t x0, x1, label; } run_desc_t;
 
-/* Maximum runs we support per row. At VGA, a sparse marker scene produces very
- * few; we cap generously. The moments + uf tables are sized off this * 2. */
-#define MAX_RUNS_TOTAL 4096
+/* Frame-wide bound, not a per-row limit. Noisy SXGA exhausted 4096 runs in
+ * measured frames; keep exact filtering/geometry while allowing 8192. */
+#define MAX_RUNS_TOTAL 8192
 #define FAST_SELECTED_CAP 64
 
 _Static_assert(MAX_RUNS_TOTAL <= UINT16_MAX,
@@ -213,10 +222,10 @@ _Static_assert(MAX_RUNS_TOTAL <= UINT16_MAX,
 _Static_assert(sizeof(moments_t) <= 32,
                "default moments workspace must stay cache-efficient");
 
-static moments_t *s_run_mom;
-static second_moments_t *s_second_mom;
-static uint16_t *s_parent;
-static uint8_t *s_rank;
+static COREDUMP_DRAM_ATTR moments_t *s_run_mom;
+static COREDUMP_DRAM_ATTR second_moments_t *s_second_mom;
+static COREDUMP_DRAM_ATTR uint16_t *s_parent;
+static COREDUMP_DRAM_ATTR uint8_t *s_rank;
 static int s_valid_inline[FAST_SELECTED_CAP];
 static int *s_valid_idx = s_valid_inline;
 static size_t s_valid_cap = FAST_SELECTED_CAP;
@@ -224,6 +233,8 @@ static run_desc_t *s_prev;
 static run_desc_t *s_curr;
 static size_t s_row_cap;
 static volatile bool s_last_overflow;
+/* Valid components dropped because the caller's output array was full. */
+static volatile uint32_t s_last_discarded;
 
 #if CONFIG_FTMCS_CENTROID_PIE && CONFIG_IDF_TARGET_ESP32S3 && SOC_SIMD_INSTRUCTION_SUPPORTED
 typedef struct __attribute__((aligned(16))) {
@@ -269,6 +280,7 @@ typedef struct {
     bool active;
     uint16_t width;
     uint16_t height;
+    uint16_t next_y;
     centroid_cfg_t cfg;
     uf_t uf;
     run_desc_t *prev;
@@ -276,7 +288,31 @@ typedef struct {
     int prev_n;
 } stream_state_t;
 
-static stream_state_t s_stream;
+static COREDUMP_DRAM_ATTR stream_state_t s_stream;
+bool centroid_detector_release(void)
+{
+    if (s_stream.active) return false;
+    free(s_run_mom); s_run_mom = NULL;
+    free(s_second_mom); s_second_mom = NULL;
+    free(s_parent); s_parent = NULL;
+    free(s_rank); s_rank = NULL;
+    free(s_prev); s_prev = NULL;
+    free(s_curr); s_curr = NULL;
+    if (s_valid_idx != s_valid_inline) free(s_valid_idx);
+    s_valid_idx = s_valid_inline;
+    s_valid_cap = FAST_SELECTED_CAP;
+    s_row_cap = 0;
+    memset(&s_stream, 0, sizeof(s_stream));
+    return true;
+}
+
+static unsigned s_algorithm = 3; /* 0 scalar, 1 SWAR, 2 prefix PIE, 3 PIE between runs */
+bool centroid_detector_set_algorithm(unsigned algorithm)
+{
+    if (s_stream.active || algorithm > 3) return false;
+    s_algorithm = algorithm;
+    return true;
+}
 
 typedef uint32_t alias_u32_t __attribute__((may_alias));
 
@@ -345,6 +381,7 @@ bool centroid_stream_begin(uint16_t width, uint16_t height,
                            const centroid_cfg_t *cfg)
 {
     s_last_overflow = false;
+    s_last_discarded = 0;
     if (!cfg || width == 0 || height == 0 ||
         width > UINT16_MAX / 16 || height > UINT16_MAX / 16 ||
         !ensure_workspace(width / 2 + 2, cfg->check_eccentricity)) return false;
@@ -367,7 +404,11 @@ bool centroid_stream_begin(uint16_t width, uint16_t height,
 
 bool centroid_stream_row(uint16_t y, const uint8_t *row)
 {
-    if (!s_stream.active || !row || y >= s_stream.height) return false;
+    if (!s_stream.active) return false;
+    if (!row || y >= s_stream.height || y != s_stream.next_y) {
+        s_stream.active = false;
+        return false;
+    }
     run_desc_t *curr = s_stream.curr;
     int curr_n = 0;
     const int width = s_stream.width;
@@ -378,17 +419,26 @@ bool centroid_stream_row(uint16_t y, const uint8_t *row)
      * kernel unless the actual row pointer is aligned. The returned offset is
      * a complete-block multiple and the first mixed block is processed by the
      * exact existing scanner below. */
-    if (((uintptr_t)row & 15U) == 0 && width >= 16) {
+    if (s_algorithm >= 2 && ((uintptr_t)row & 15U) == 0 && width >= 16) {
         x = (int)centroid_pie_skip_dark16(row, (size_t)width, &s_pie_ctx);
     }
 #endif
     int prev_scan = 0;
     while (x < width) {
+#if CONFIG_FTMCS_CENTROID_PIE && CONFIG_IDF_TARGET_ESP32S3 && SOC_SIMD_INSTRUCTION_SUPPORTED
+        if (s_algorithm == 3) {
+            while (x < width && (((uintptr_t)(row + x)) & 15U) && row[x] < threshold) x++;
+            if (x + 16 <= width && (((uintptr_t)(row + x)) & 15U) == 0)
+                x += (int)centroid_pie_skip_dark16(row + x, (size_t)(width - x), &s_pie_ctx);
+            if (x >= width) break;
+        }
+#endif
+
         /* Locate the first threshold-qualified pixel in each 8-pixel batch.
          * This is an exact packed unsigned comparison, not downsampling. It
          * also skips pixels in the 128..threshold-1 range which the older
          * high-bit-only test had to revisit one by one. */
-        if (x + 8 <= width) {
+        if (s_algorithm >= 1 && x + 8 <= width) {
             uint32_t lo = threshold_mask4(row + x, threshold);
             uint32_t hi = threshold_mask4(row + x + 4, threshold);
             if ((lo | hi) == 0) {
@@ -440,12 +490,17 @@ bool centroid_stream_row(uint16_t y, const uint8_t *row)
     s_stream.prev = s_stream.curr;
     s_stream.curr = tmp;
     s_stream.prev_n = curr_n;
+    s_stream.next_y++;
     return true;
 }
 
 int centroid_stream_end(centroid_t *out, int out_cap)
 {
-    if (!s_stream.active || !out || out_cap <= 0) return 0;
+    if (!s_stream.active) return 0;
+    if (!out || out_cap <= 0 || s_stream.next_y != s_stream.height) {
+        s_stream.active = false;
+        return 0;
+    }
     int select_cap = out_cap < MAX_RUNS_TOTAL ? out_cap : MAX_RUNS_TOTAL;
     if (!ensure_selected_capacity((size_t)select_cap)) {
         s_stream.active = false;
@@ -475,7 +530,8 @@ int centroid_stream_end(centroid_t *out, int out_cap)
         if (s_stream.cfg.check_eccentricity &&
             moments_eccentricity(&s_run_mom[label], &s_second_mom[label]) >
                 s_stream.cfg.max_eccentricity) continue;
-        select_component(s_run_mom, label, s_valid_idx, &n_valid, select_cap);
+        select_component(s_run_mom, label, s_valid_idx, &n_valid, select_cap,
+                         (uint32_t *)&s_last_discarded);
     }
     int n_out = 0;
     for (int i = 0; i < n_valid && n_out < out_cap; i++) {
@@ -513,6 +569,7 @@ static int centroid_detect_impl(const uint8_t *pixels, bool rgb565,
                                 centroid_t *out, int out_cap)
 {
     s_last_overflow = false;
+    s_last_discarded = 0;
     if (!pixels || !cfg || !out || out_cap <= 0 || width == 0 || height == 0 ||
         width > UINT16_MAX / 16 || height > UINT16_MAX / 16) return 0;
 
@@ -620,7 +677,8 @@ static int centroid_detect_impl(const uint8_t *pixels, bool rgb565,
         if (cfg->check_eccentricity &&
             moments_eccentricity(&run_mom[label], &s_second_mom[label]) >
                 cfg->max_eccentricity) continue;
-        select_component(run_mom, label, valid_idx, &n_valid, select_cap);
+        select_component(run_mom, label, valid_idx, &n_valid, select_cap,
+                         (uint32_t *)&s_last_discarded);
     }
 
     /* Emit centroids (capped at out_cap). */
@@ -664,6 +722,11 @@ int centroid_detect_rgb565(const uint8_t *rgb565, uint16_t width, uint16_t heigh
     return centroid_detect_impl(rgb565, true, width, height, cfg, out, out_cap);
 }
 
+uint32_t centroid_detector_last_discarded(void)
+{
+    return s_last_discarded;
+}
+
 bool centroid_detector_last_overflow(void)
 {
     return s_last_overflow;
@@ -677,9 +740,9 @@ bool centroid_detector_selftest(void)
 #if CONFIG_FTMCS_CENTROID_PIE && CONFIG_IDF_TARGET_ESP32S3 && SOC_SIMD_INSTRUCTION_SUPPORTED
     uint8_t pie_pixels[336] __attribute__((aligned(16)));
 #endif
-    uint8_t *noisy = heap_caps_malloc(320 * 38,
+    uint8_t *noisy = heap_caps_malloc(320 * 76,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!noisy) noisy = malloc(320 * 38);
+    if (!noisy) noisy = malloc(320 * 76);
     if (!noisy) {
         ESP_LOGE(TAG, "selftest scratch allocation failed");
         return false;
@@ -804,17 +867,17 @@ bool centroid_detector_selftest(void)
         goto fail;
     }
 
-    /* 3,040 isolated one-pixel components exceed the former 2,048-run cap.
+    /* 6,080 isolated one-pixel components exceed the former 4,096-run cap.
      * The bounded selector must still return the first two in scan order
      * without degrading the frame into a misleading empty result. */
-    memset(noisy, 0, 320 * 38);
-    for (int y = 0; y < 38; y += 2) {
+    memset(noisy, 0, 320 * 76);
+    for (int y = 0; y < 76; y += 2) {
         for (int x = 0; x < 320; x += 2) noisy[y * 320 + x] = 255;
     }
     cfg.min_area = 1;
     cfg.max_area = 1;
     memset(out, 0, sizeof(out));
-    count = centroid_detect(noisy, 320, 38, &cfg, out, 2);
+    count = centroid_detect(noisy, 320, 76, &cfg, out, 2);
     if (count != 2 || centroid_detector_last_overflow() ||
         out[0].min_x != 0 || out[0].min_y != 0 ||
         out[1].min_x != 2 || out[1].min_y != 0) {
@@ -843,6 +906,33 @@ bool centroid_detector_selftest(void)
         ESP_LOGE(TAG, "eccentricity acceptance selftest failed count=%d", count);
         goto fail;
     }
+    /* Differential check against the independent scalar row scanner. Exercise
+     * alignment, tails, connectivity, threshold equality and output truncation
+     * on deterministic randomized frames; all optimized scans must be exact. */
+    unsigned saved_algorithm = s_algorithm;
+    uint32_t seed = 0xabc12345;
+    for (unsigned trial = 0; trial < 48; ++trial) {
+        unsigned w = 31 + trial % 35, h = 17;
+        for (unsigned i = 0; i < w * h; ++i) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            noisy[i] = (uint8_t)seed;
+        }
+        cfg = (centroid_cfg_t)CENTROID_CFG_DEFAULT();
+        cfg.threshold = (uint8_t)(trial * 37);
+        cfg.min_area = 1; cfg.max_area = 1024;
+        centroid_t reference[16] = {0};
+        int expected = centroid_detect_impl(noisy, false, w, h, &cfg, reference, 16);
+        for (unsigned algorithm = 0; algorithm < 4; ++algorithm) {
+            centroid_t actual[16] = {0}; s_algorithm = algorithm;
+            int found = centroid_detect(noisy, w, h, &cfg, actual, 16);
+            if (found != expected || memcmp(reference, actual, expected * sizeof(centroid_t)) != 0) {
+                s_algorithm = saved_algorithm;
+                ESP_LOGE(TAG, "differential scan failed trial=%u algorithm=%u", trial, algorithm);
+                goto fail;
+            }
+        }
+    }
+    s_algorithm = saved_algorithm;
     free(noisy);
     return true;
 

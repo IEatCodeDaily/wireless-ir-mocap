@@ -323,6 +323,9 @@ static void loop_task(void *arg)
         uint32_t send_time = (uint32_t)(send_end_us - send_start_us);
         stats.frames++;
         stats.markers_total += (uint32_t)count;
+        /* A truncated frame carries the same marker count as a genuinely full
+         * one, so count it explicitly rather than letting the cap hide load. */
+        if (centroid_detector_last_discarded()) stats.marker_truncations++;
         stats.capture_wait_us = capture_wait;
         stats.detection_us = detect_time;
         stats.correction_us = correction_time;
@@ -618,11 +621,11 @@ void live_track_print_stats(void)
            " markers=%" PRIu32
            " capture_fail=%" PRIu32 " slots=%" PRIu32
            " skipped=%" PRIu32 " trigger_fail=%" PRIu32
-           " detector_overflow=%" PRIu32 " tx_drop=%" PRIu32 "\n",
+           " detector_overflow=%" PRIu32 " truncated=%" PRIu32 " tx_drop=%" PRIu32 "\n",
            stats.running, stats.target_fps, measured_fps, stats.frames,
            stats.frames_acquired, stats.markers_total, stats.capture_failures, stats.cadence_slots,
            stats.cadence_skipped, stats.trigger_failures,
-           stats.detector_overflows, stats.transport_drops);
+           stats.detector_overflows, stats.marker_truncations, stats.transport_drops);
     printf("track source: fps=%.2f interval=%" PRIu32 "/%" PRIu32 "/%" PRIu32
            " cadence_phase=%" PRIu32 "/%" PRIu32
            " us (last/min/max; phase last/max; timestamp is software capture-start, not exposure)\n",

@@ -44,6 +44,8 @@ typedef struct {
     uint32_t markers_total;
     uint32_t capture_failures;
     uint32_t detector_overflows;
+    /* Frames whose marker list was truncated at IRP1_MAX_MARKERS. */
+    uint32_t marker_truncations;
     uint32_t transport_drops;
     uint32_t cadence_slots;
     uint32_t cadence_skipped;
@@ -63,6 +65,16 @@ typedef struct {
     uint32_t correction_max_us;
     uint32_t send_us;
     uint32_t send_max_us;
+    /* Local software capture-start to task milestones; not exposure/network
+     * delivery latency. Separate from the wire's saturating 16-bit fields. */
+    uint32_t age_samples;
+    uint32_t age_invalid;
+    uint32_t capture_ready_us;
+    uint32_t capture_ready_max_us;
+    uint32_t capture_send_start_us;
+    uint32_t capture_send_start_max_us;
+    uint64_t capture_ready_total_us;
+    uint64_t capture_send_start_total_us;
 } live_track_stats_t;
 
 live_track_stats_t live_track_get_stats(void);

@@ -78,9 +78,14 @@ int centroid_detect_rgb565(const uint8_t *rgb565, uint16_t width, uint16_t heigh
  * starts. This keeps heap work out of the first leased framebuffer and lets a
  * mode transition fail closed instead of emitting a plausible empty frame. */
 bool centroid_detector_prepare(uint16_t width);
+/* Exclusive owner only, after detection has stopped. Active row streams refuse
+ * release. Reclaims retained workspace before camera/preview reconfiguration. */
+bool centroid_detector_release(void);
 
 /* Incremental row API for DMA/JPEG block pipelines. Rows must be supplied in
- * increasing y order. Uses the same detector workspace and output semantics. */
+ * consecutive y order, starting at zero. Invalid ordering or an incomplete
+ * frame aborts the operation without emitting partial-frame centroids.
+ * Uses the same detector workspace and output semantics. */
 bool centroid_stream_begin(uint16_t width, uint16_t height,
                            const centroid_cfg_t *cfg);
 bool centroid_stream_row(uint16_t y, const uint8_t *gray_row);
@@ -91,11 +96,17 @@ int centroid_stream_end(centroid_t *out, int out_cap);
  * frame; noisy or badly exposed input can otherwise look deceptively fast. */
 bool centroid_detector_last_overflow(void);
 
+/* Valid components the last detect call dropped because the caller's output
+ * array was full. Non-zero means the frame was truncated: on the wire it is
+ * indistinguishable from a frame that genuinely held that many markers. */
+uint32_t centroid_detector_last_discarded(void);
+
 /* Deterministic command-time regression test for the packed threshold scanner.
  * Exercises every optimized threshold (128..255) on aligned and deliberately
  * unaligned rows and verifies exact component geometry/moments. Do not call
  * concurrently with centroid_detect(); both intentionally reuse one workspace. */
 bool centroid_detector_selftest(void);
+bool centroid_detector_set_algorithm(unsigned algorithm);
 
 #ifdef __cplusplus
 }
