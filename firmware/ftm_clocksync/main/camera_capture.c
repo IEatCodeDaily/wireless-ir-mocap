@@ -1843,6 +1843,10 @@ static bool camera_enable_perf_preview_ordinary_owned(void)
     if (actual_hts <= 0 || ((s_res == CAM_RES_QVGA ||
         s_res == CAM_RES_VGA) && actual_hts != 1556)) return false;
     s_effective_preview_hts = (unsigned)actual_hts;
+    /* QVGA JPEG VTS reduction (500/700) was tested 2026-09-16 and produced
+     * zero frames both times (stream timeout) — the sensor/AEC/DVP chain on
+     * these modules cannot run the JPEG path below 984 rows. QVGA ~65 FPS
+     * is the stable ceiling; VGA already matches it at 4x pixels. */
     if (ret || (s->get_reg(s, 0x3034, 0xff) & 15) != 8 ||
         s->get_reg(s, 0x3035, 0xff) != 0x11 || s->get_reg(s, 0x3036, 0xff) != multiplier ||
         s->get_reg(s, 0x3037, 0xff) != 1 || s->get_reg(s, 0x3108, 0xff) != 0x16 ||
