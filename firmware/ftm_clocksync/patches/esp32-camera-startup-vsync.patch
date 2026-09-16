@@ -1,0 +1,82 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -225,6 +225,7 @@
+ 
+ #include "ftmcs_camera_eof_trace.h"
+ #include "ftmcs_deferred_eof.h"
++#include "ftmcs_startup_vsync.h"
+ #include "ftmcs_deferred_content.h"
+ #include "mbedtls/sha256.h"
+ /* Fixed internal storage: 96 * 72 = 6912 record bytes, no heap ownership.
+@@ -431,12 +432,31 @@
+     return false;
+ }
+ 
+-static bool cam_start_frame(int * frame_pos)
++/* Default false preserves the original pulse on every successful start.
++ * Written only under application lifetime ownership with cam_obj == NULL. */
++static bool s_startup_vsync_only;
++bool ftmcs_camera_startup_vsync_set(bool enabled)
++{
++    if (cam_obj) return false;
++    s_startup_vsync_only=enabled;
++    return true;
++}
++bool ftmcs_camera_startup_vsync_get(void) { return s_startup_vsync_only; }
++static bool startup_vsync_omit(const cam_obj_t *cam, ftmcs_frame_start_reason_t reason)
++{
++    return s_startup_vsync_only && reason==FTMCS_START_STEADY &&
++        !cam->jpeg_mode && !cam->psram_mode && cam->width==320 && cam->height==240 &&
++        cam->fb_size==76800 && cam->in_bytes_per_pixel==1 &&
++        cam->fb_bytes_per_pixel==1 && cam->dma_bytes_per_item==1;
++}
++
++static bool cam_start_frame(int * frame_pos, ftmcs_frame_start_reason_t reason)
+ {
+     if (cam_get_next_frame(frame_pos)) {
+         if(ll_cam_start(cam_obj, *frame_pos)){
+-            // Vsync the frame manually
+-            ll_cam_do_vsync(cam_obj);
++            /* Candidate hypothesis: only steady native-Y8 bounce restarts
++             * may omit the synthetic receiver pulse. Never skip initial/idle. */
++            if (!startup_vsync_omit(cam_obj,reason)) ll_cam_do_vsync(cam_obj);
+             uint64_t us = (uint64_t)esp_timer_get_time();
+             cam_obj->frames[*frame_pos].fb.timestamp.tv_sec = us / 1000000UL;
+             cam_obj->frames[*frame_pos].fb.timestamp.tv_usec = us % 1000000UL;
+@@ -591,7 +611,7 @@
+             case CAM_STATE_IDLE: {
+                 if (cam_event == CAM_VSYNC_EVENT) {
+                     //DBG_PIN_SET(1);
+-                    if(cam_start_frame(&frame_pos)){
++                    if(cam_start_frame(&frame_pos, FTMCS_START_IDLE)){
+                         cam_obj->frames[frame_pos].fb.len = 0;
+                         cam_obj->state = CAM_STATE_READ_BUF;
+                     }
+@@ -695,7 +715,7 @@
+                         /* Entire diagnostic episode has no consumer. Even valid
+                          * frames are recycled here, never published to fb_queue. */
+                         cam_obj->frames[frame_pos].en=1;
+-                        if (!cam_start_frame(&frame_pos)) cam_obj->state=CAM_STATE_IDLE;
++                        if (!cam_start_frame(&frame_pos, FTMCS_START_STEADY)) cam_obj->state=CAM_STATE_IDLE;
+                         else cam_obj->frames[frame_pos].fb.len=0;
+                         cnt=0;
+                         continue;
+@@ -756,7 +776,7 @@
+                         }
+                     }
+ 
+-                    if(!cam_start_frame(&frame_pos)){
++                    if(!cam_start_frame(&frame_pos, FTMCS_START_STEADY)){
+                         cam_obj->state = CAM_STATE_IDLE;
+                     } else {
+                         cam_obj->frames[frame_pos].fb.len = 0;
+--- /dev/null
++++ b/managed_components/espressif__esp32-camera/driver/include/ftmcs_startup_vsync.h
+@@ -0,0 +1,7 @@
++#pragma once
++#include <stdbool.h>
++typedef enum { FTMCS_START_IDLE=0, FTMCS_START_STEADY=1 } ftmcs_frame_start_reason_t;
++/* Volatile experiment only. Caller must serialize with driver lifetime.
++ * Mutation requires a fully deinitialized driver. No persistence. */
++bool ftmcs_camera_startup_vsync_set(bool enabled);
++bool ftmcs_camera_startup_vsync_get(void);

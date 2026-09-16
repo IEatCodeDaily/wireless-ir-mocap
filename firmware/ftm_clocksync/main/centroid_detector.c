@@ -139,6 +139,20 @@ static inline bool moments_before(const moments_t *left,
  * Discards are counted: a frame truncated at the cap looks identical on the
  * wire to a frame that genuinely held `capacity` markers, and silently
  * dropping real detections is a correctness problem, not a capacity detail. */
+/* Reject components touching the image border. Lens vignetting and readout
+ * edge artifacts produce fixed bright specks in the corners, which showed up
+ * live as detections pinned to exactly (6,5) (312,4) (6,234) (312,234) on a
+ * 320x240 frame - the four corners - while the real marker moved across the
+ * scene. cfg->border is the margin in pixels at each edge. */
+static inline bool component_in_border(const moments_t *m, uint16_t border,
+                                       int width, int height)
+{
+    if (!border) return false;
+    return m->min_x < border || m->min_y < border ||
+           m->max_x >= (uint16_t)(width - border) ||
+           m->max_y >= (uint16_t)(height - border);
+}
+
 static void select_component(const moments_t *components, int component,
                              int *selected, int *count, int capacity,
                              uint32_t *discarded)
@@ -527,6 +541,8 @@ int centroid_stream_end(centroid_t *out, int out_cap)
         if (s_stream.uf.parent[label] != label) continue;
         if (s_run_mom[label].area < s_stream.cfg.min_area ||
             s_run_mom[label].area > s_stream.cfg.max_area) continue;
+        if (component_in_border(&s_run_mom[label], s_stream.cfg.border,
+                                s_stream.width, s_stream.height)) continue;
         if (s_stream.cfg.check_eccentricity &&
             moments_eccentricity(&s_run_mom[label], &s_second_mom[label]) >
                 s_stream.cfg.max_eccentricity) continue;
@@ -674,6 +690,7 @@ static int centroid_detect_impl(const uint8_t *pixels, bool rgb565,
         if (uf.parent[label] != label) continue;
         if (run_mom[label].area < cfg->min_area ||
             run_mom[label].area > cfg->max_area) continue;
+        if (component_in_border(&run_mom[label], cfg->border, width, height)) continue;
         if (cfg->check_eccentricity &&
             moments_eccentricity(&run_mom[label], &s_second_mom[label]) >
                 cfg->max_eccentricity) continue;

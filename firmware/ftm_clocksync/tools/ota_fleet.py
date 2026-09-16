@@ -1,0 +1,118 @@
+"""Install the canonical image on identified online nodes and verify boot slots.
+
+Run with --build-id matching the new ELF identity. Uses repaired OTA receivers.
+Does not print authentication or change IDs, roles, or saved network settings.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+from urllib.request import Request, urlopen
+from urllib.parse import quote
+
+ROOT=Path(__file__).resolve().parents[3]
+BUILD=ROOT/'firmware/ftm_clocksync/build-perf'
+
+
+def get(url, body=None):
+    request=Request(url, data=None if body is None else json.dumps(body).encode(),
+                    headers={'Content-Type':'application/json'})
+    # Only readback/discovery and idempotent mode-OFF use this helper. The
+    # firmware upload below is never retried automatically.
+    for attempt in range(3):
+        try:
+            with urlopen(request,timeout=6) as response:
+                text=response.read().decode()
+                try: return json.loads(text)
+                except json.JSONDecodeError: return text
+        except Exception as error:
+            if attempt==2: raise
+            print(f'Read/control retry {attempt+1}: {url}: {error}',flush=True)
+            time.sleep(1)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--build-id',required=True)
+    parser.add_argument('--build-dir',type=Path,default=BUILD,help='Canonical build or archived bin/ELF pair for an explicit rollback')
+    parser.add_argument('--nodes',nargs='+',type=int,default=[0,1,2,3])
+    parser.add_argument('--upload-kib-per-second',type=int,choices=[8,16,24,48],default=24)
+    args=parser.parse_args()
+    build=args.build_dir.resolve()
+    if hashlib.sha256((build/'ftm_clocksync.elf').read_bytes()).hexdigest()[:16]!=args.build_id:
+        raise RuntimeError('Requested build ID does not match canonical ELF')
+    image=build/'ftm_clocksync.bin'
+    token=json.loads(re.search(r'^CONFIG_FTMCS_OTA_TOKEN=(.+)$',(BUILD.parent/'sdkconfig').read_text(),re.M)[1])
+    out=ROOT/'test-output/ota-fleet'/str(time.time_ns());out.mkdir(parents=True)
+    (out/'settings.json').write_text(json.dumps({'build_id':args.build_id,'nodes':args.nodes,
+        'upload_kib_per_second':args.upload_kib_per_second,'image_bytes':image.stat().st_size},indent=2))
+    nodes=get('http://127.0.0.1:3001/api/nodes/refresh',{})
+    chosen=[]
+    for node_id in args.nodes:
+        matches=[n for n in nodes if n.get('node_id')==node_id and n.get('online')]
+        if len(matches)!=1: raise RuntimeError(f'Node {node_id} not uniquely online; no uploads started')
+        chosen.append(matches[0])
+    def update(node):
+        node_id=node['node_id'];ip=node['ip_address'];folder=out/f'node{node_id}';folder.mkdir()
+        health_url=f'http://{ip}:8082/health'
+        route='http://127.0.0.1:3001/api/nodes/'+quote(node['port'],safe='')+'/command'
+        before=get(health_url)
+        (folder/'before.json').write_text(json.dumps(before,indent=2))
+        if before.get('node_id')!=node_id: raise RuntimeError('Health node ID mismatch')
+        get(route,{'cmd':'mode off --nomesh'})
+        print(f'Uploading node {node_id}',flush=True)
+        with (folder/'response.json').open('wb') as response,(folder/'transport.log').open('wb') as log:
+            result=subprocess.run(['curl.exe','--config','-','--http1.0','--fail-with-body','--silent','--show-error',
+                '--connect-timeout','5','--max-time','180','--limit-rate',str(args.upload_kib_per_second)+'k','-H','Expect:',
+                '-H','Content-Type: application/octet-stream','--data-binary','@'+str(image),f'http://{ip}:8082/ota'],
+                input=('header = '+json.dumps('X-OTA-Token: '+token)+'\n').encode(),stdout=response,stderr=log,timeout=190)
+        try: accepted=json.loads((folder/'response.json').read_text())
+        except ValueError: accepted={}
+        transport_uncertain=bool(result.returncode or not accepted.get('ok') or accepted.get('build_id')!=args.build_id)
+        # A connection can reset after the image was committed. Never blindly
+        # re-upload: establish exact running image and changed slot below.
+        time.sleep(10)
+        deadline=time.monotonic()+80
+        readback_errors=[]
+        readback_health=[]
+        while True:
+            try:
+                after=get(health_url)
+                readback_health.append(after)
+                (folder/'readback-health.json').write_text(json.dumps(readback_health,indent=2))
+                if after.get('build_id')!=args.build_id:raise RuntimeError('New image not running yet')
+                status=get(route,{'cmd':'status'});mode=get(route,{'cmd':'mode'})
+                break
+            except Exception as error:
+                readback_errors.append(str(error))
+                (folder/'readback-retries.json').write_text(json.dumps(readback_errors,indent=2))
+                if time.monotonic()>=deadline:raise
+                time.sleep(2)
+        if (after.get('node_id')!=node_id or after.get('build_id')!=args.build_id
+                or after.get('partition')==before.get('partition')
+                or not re.search(r'node_id='+str(node_id)+r'\b',status)
+                or f'role={node["role"]} ' not in status or 'gpio=41 identify_gpio=2' not in mode):
+            raise RuntimeError(f'Node {node_id} post-boot identity/role/pin verification failed')
+        report=dict(node_id=node_id,before=before,after=after,status=status,mode=mode,
+                    transport_uncertain=transport_uncertain,transport_returncode=result.returncode,
+                    application_sha256=hashlib.sha256(image.read_bytes()).hexdigest())
+        (folder/'verified.json').write_text(json.dumps(report,indent=2))
+        print(f'VERIFIED node {node_id}: {args.build_id}, strobe GPIO41, identify GPIO2',flush=True)
+        return report
+    errors=[]
+    # Boards share one USB supply. Sequential flash/reboot avoids coincident
+    # power and Wi-Fi peaks; a prior parallel round browned out node 2.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        futures=[pool.submit(update,node) for node in chosen]
+        for future in futures:
+            try: future.result()
+            except Exception as error: errors.append(str(error));print('FAILED:',error,flush=True)
+    print('Evidence:',out,flush=True)
+    return bool(errors)
+
+
+if __name__=='__main__': raise SystemExit(main())

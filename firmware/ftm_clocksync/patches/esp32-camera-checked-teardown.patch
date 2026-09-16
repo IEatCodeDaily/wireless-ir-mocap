@@ -1,0 +1,97 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -725,6 +725,7 @@
+ esp_err_t cam_init(const camera_config_t *config)
+ {
+     CAM_CHECK(NULL != config, "config pointer is invalid", ESP_ERR_INVALID_ARG);
++    CAM_CHECK(cam_obj == NULL, "previous camera teardown incomplete", ESP_ERR_INVALID_STATE);
+ 
+     esp_err_t ret = ESP_OK;
+     cam_obj = (cam_obj_t *)heap_caps_calloc(1, sizeof(cam_obj_t), MALLOC_CAP_DMA);
+@@ -848,13 +849,20 @@
+     /* Cooperatively drain an in-progress CPU copy before freeing its memory.
+      * Cross-core forced task deletion is not a buffer-ownership handshake. */
+     atomic_store_explicit(&s_copy_stopping, true, memory_order_release);
+-    cam_stop();
+     if (cam_obj->task_handle) {
++        cam_stop();
+         cam_event_t wake = CAM_VSYNC_EVENT;
+         xQueueSend(cam_obj->event_queue, &wake, 0);
+         if (xSemaphoreTake(s_copy_stopped, pdMS_TO_TICKS(1000)) != pdTRUE) abort();
+         cam_obj->task_handle = NULL;
+     }
++    /* Join the CPU copier first. Then fence/free interrupt handlers before
++     * destroying their queue or argument. Preserve all storage on failure. */
++    esp_err_t fenced = ll_cam_deinit(cam_obj);
++    if (fenced != ESP_OK) {
++        ESP_LOGE(TAG, "camera teardown fence failed: 0x%x; retaining memory and aborting", fenced);
++        abort();
++    }
+     if (s_copy_stopped) {
+         vSemaphoreDelete(s_copy_stopped);
+         s_copy_stopped = NULL;
+@@ -865,8 +873,6 @@
+     if (cam_obj->frame_buffer_queue) {
+         vQueueDelete(cam_obj->frame_buffer_queue);
+     }
+-
+-    ll_cam_deinit(cam_obj);
+ 
+     if (cam_obj->dma) {
+         free(cam_obj->dma);
+--- a/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
++++ b/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
+@@ -1,3 +1,4 @@
++#include "esp_timer.h"
+ // Copyright 2010-2020 Espressif Systems (Shanghai) PTE LTD
+ //
+ // Licensed under the Apache License, Version 2.0 (the "License");
+@@ -222,20 +223,42 @@
+ 
+ esp_err_t ll_cam_deinit(cam_obj_t *cam)
+ {
++    /* Partial initialization may have a GDMA handle but no cached channel ID.
++     * Resolve it before touching a channel. Failed calls retain their handles. */
++    int channel = -1;
++    if (cam->dma_channel_handle) {
++        esp_err_t err = gdma_get_channel_id(cam->dma_channel_handle, &channel);
++        if (err != ESP_OK) return err;
++        if (channel < 0 || channel >= SOC_GDMA_PAIRS_PER_GROUP) return ESP_ERR_INVALID_STATE;
++        cam->dma_num = channel;
++        LCD_CAM.cam_ctrl1.cam_start = 0;
++        LCD_CAM.lc_dma_int_ena.cam_vsync_int_ena = 0;
++        GDMA.channel[channel].in.int_ena.val = 0;
++        GDMA.channel[channel].in.link.stop = 1;
++        /* A 1 ms fault-policy bound, not proof of FIFO/image completion.
++         * Failure quarantines the allocation via the caller's fail-stop. */
++        const int64_t deadline = esp_timer_get_time() + 1000;
++        while (!GDMA.channel[channel].in.link.park) {
++            if (esp_timer_get_time() >= deadline) return ESP_ERR_TIMEOUT;
++        }
++        GDMA.channel[channel].in.int_clr.val = ~0u;
++    }
++    LCD_CAM.lc_dma_int_ena.cam_vsync_int_ena = 0;
++    LCD_CAM.lc_dma_int_clr.cam_vsync_int_clr = 1;
+     if (cam->cam_intr_handle) {
+-        esp_intr_free(cam->cam_intr_handle);
++        esp_err_t err = esp_intr_free(cam->cam_intr_handle);
++        if (err != ESP_OK) return err;
+         cam->cam_intr_handle = NULL;
+     }
+-
+     if (cam->dma_intr_handle) {
+-        esp_intr_free(cam->dma_intr_handle);
++        esp_err_t err = esp_intr_free(cam->dma_intr_handle);
++        if (err != ESP_OK) return err;
+         cam->dma_intr_handle = NULL;
+     }
+     if (cam->dma_channel_handle) {
+-        // gdma_disconnect(cam->dma_channel_handle); // not needed since code never calls gdma_connect() to connect channel to peripheral
+-        gdma_del_channel(cam->dma_channel_handle);
++        esp_err_t err = gdma_del_channel(cam->dma_channel_handle);
++        if (err != ESP_OK) return err;
+         cam->dma_channel_handle = NULL;
+-        // GDMA.channel[cam->dma_num].in.link.addr = 0x0;
+     }
+     LCD_CAM.cam_ctrl1.cam_start = 0;
+     LCD_CAM.cam_ctrl1.cam_reset = 1;

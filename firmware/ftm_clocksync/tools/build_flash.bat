@@ -51,12 +51,12 @@ REM and the per-resolution descriptor limits.
 REM Windows intermittently terminates parallel Xtensa compiler children without
 REM diagnostics (the same symptom as the reported missing-DLL errors). Configure
 REM through IDF, then invoke Ninja with one job for deterministic compilation.
-if not exist "%BUILD_DIR%\build.ninja" (
-    idf.py -B "%BUILD_DIR%" -DSDKCONFIG="sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults" -DIDF_TARGET=esp32s3 reconfigure
-    if errorlevel 1 (
-        echo [build_flash] CONFIGURE FAILED
-        exit /b 1
-    )
+REM Refresh Kconfig even for an existing build directory; new pin options must
+REM not compile against a stale generated sdkconfig.h.
+python "%IDF_PATH%\tools\idf.py" -B "%BUILD_DIR%" -DSDKCONFIG="sdkconfig" -DSDKCONFIG_DEFAULTS="sdkconfig.defaults" -DIDF_TARGET=esp32s3 reconfigure
+if errorlevel 1 (
+    echo [build_flash] CONFIGURE FAILED
+    exit /b 1
 )
 ninja -C "%BUILD_DIR%" -j 1 all
 if errorlevel 1 (

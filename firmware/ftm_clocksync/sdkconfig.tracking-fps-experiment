@@ -1,0 +1,9 @@
+# REJECTED DMA experiment, retained for reproduction only. Not a rig default.
+# The fleet run produced framebuffer-parity-dependent false detections;
+# the completion-guard trial did not retain a useful FPS improvement.
+# Use with sdkconfig.defaults and the current board/network configuration.
+# Qualification and exact tested binaries: docs/TRACKING_FPS_2026-09-08.md.
+CONFIG_FTMCS_TRACKING_CONTINUOUS_Y8=y
+CONFIG_FTMCS_TRACKING_FAST_SYSCLK=y
+CONFIG_CAMERA_PSRAM_DMA=y
+CONFIG_LWIP_MAX_SOCKETS=20

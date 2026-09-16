@@ -43,10 +43,11 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # --- PSRAM: boards verified with 8 MB embedded octal PSRAM. Required by
 #     esp32-camera for any frame size above CIF, and for the JPEG frame buffers.
-#     N16R8/N8R8-style S3 modules use octal mode at 80 MHz.
+#     40 MHz is a diagnostic tier during corruption qualification; compare
+#     against archived 80 MHz candidates before selecting a final profile.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
-CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_SPEED_40M=y
 CONFIG_SPIRAM_USE_MALLOC=y
 # Keep small allocations (DMA descriptors, task stacks) internal; let the big
 # camera frame buffers spill into PSRAM.
@@ -56,6 +57,7 @@ CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 # the UVC device enumerates but JPEG framebuffer acquisition times out. Keep
 # the component's reliable internal-DMA bounce-buffer path for this canary.
 # CONFIG_CAMERA_PSRAM_DMA is not set
+CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX=32768
 
 # Compile TinyJPEG's luminance-only path. This skips chroma upsampling and
 # YCbCr-to-RGB conversion for telemetry-only centroid detection.
@@ -66,9 +68,9 @@ CONFIG_JD_FORMAT=2
 # --- UVC webcam: VGA MJPEG over USB OTG (usb_device_uvc component) ---
 CONFIG_FTMCS_CAM_XCLK_MHZ=20
 CONFIG_FTMCS_CAMERA_UDP_PORT=7780
-# CONFIG_FTMCS_CENTROID_PIE is not set
-# CONFIG_FTMCS_TRACKING_CONTINUOUS_Y8 is not set
-# CONFIG_FTMCS_TRACKING_FAST_SYSCLK is not set
+CONFIG_FTMCS_CENTROID_PIE=y
+CONFIG_FTMCS_TRACKING_CONTINUOUS_Y8=y
+CONFIG_FTMCS_TRACKING_FAST_SYSCLK=y
 # The component's Kconfig choice defaults to HD (1280x720), which our OV5640
 # pin preset / cam_res_t enum cannot produce cleanly (only VGA 640x480 and
 # SXGA 1280x1024). Force VGA primary so the descriptor matches the sensor.
@@ -117,3 +119,25 @@ CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 # --- FreeRTOS: keep tick at 100 Hz default; use esp_timer for high-res ---
 CONFIG_UVC_TINYUSB_TASK_CORE=0
 CONFIG_UVC_CAM1_TASK_CORE=1
+
+# Separate timing output from the onboard LED.
+CONFIG_FTMCS_STROBE_GPIO=41
+CONFIG_FTMCS_IDENTIFY_GPIO=2
+CONFIG_ESP_TASK_WDT_PANIC=y
+
+# Seven persistent sockets, two TCP-preview sockets, two loopback-probe
+# endpoints, plus simultaneous command/HTTP clients need more than ten.
+CONFIG_LWIP_MAX_SOCKETS=20
+
+# Existing 64KiB crash partition; authenticated Wi-Fi retrieval.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=4
+CONFIG_ESP_COREDUMP_STACK_SIZE=2048
+CONFIG_ESP_COREDUMP_CAPTURE_DRAM=n
+CONFIG_ESP_COREDUMP_LOGS=n
+
+# Match the tested 13 dBm limit before association; retain brownout detection.
+CONFIG_FTMCS_WIFI_BOOT_TX_POWER=52
+CONFIG_ESP_PHY_REDUCE_TX_POWER=y

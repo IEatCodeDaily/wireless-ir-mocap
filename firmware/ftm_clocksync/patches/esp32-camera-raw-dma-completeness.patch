@@ -1,0 +1,53 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -392,7 +392,19 @@
+                             if (cam_obj->jpeg_mode) {
+                                 frame_buffer_event->len = cnt * cam_obj->dma_half_buffer_size;
+                             } else {
+-                                frame_buffer_event->len = cam_obj->recv_size;
++                                /* A VSYNC can end a short raw frame. Never
++                                 * advertise untouched PSRAM tail bytes as a
++                                 * complete image merely from its expected size.
++                                 * Raw DMA EOF blocks divide the frame height. */
++                                size_t completed = (size_t)cnt * cam_obj->dma_half_buffer_size;
++                                if (completed != cam_obj->recv_size) {
++                                    static uint16_t short_raw_count = 0;
++                                    cam_obj->frames[frame_pos].en = 1;
++                                    frame_buffer_event->len = 0;
++                                    CAM_WARN_THROTTLE(short_raw_count, "RAW-DMA-SIZE - incomplete frame discarded");
++                                } else {
++                                    frame_buffer_event->len = cam_obj->recv_size;
++                                }
+                             }
+                         } else if (!cam_obj->jpeg_mode) {
+                             if (frame_buffer_event->len != cam_obj->fb_size) {
+--- a/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
++++ b/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
+@@ -141,10 +141,8 @@
+ 
+ bool IRAM_ATTR ll_cam_stop(cam_obj_t *cam)
+ {
+-    if (cam->jpeg_mode || !cam->psram_mode) {
+-        GDMA.channel[cam->dma_num].in.int_ena.in_suc_eof = 0;
+-        GDMA.channel[cam->dma_num].in.int_clr.in_suc_eof = 1;
+-    }
++    GDMA.channel[cam->dma_num].in.int_ena.in_suc_eof = 0;
++    GDMA.channel[cam->dma_num].in.int_clr.in_suc_eof = 1;
+     GDMA.channel[cam->dma_num].in.link.stop = 1;
+     return true;
+ }
+@@ -153,10 +151,10 @@
+ {
+     LCD_CAM.cam_ctrl1.cam_start = 0;
+ 
+-    if (cam->jpeg_mode || !cam->psram_mode) {
+-        GDMA.channel[cam->dma_num].in.int_clr.in_suc_eof = 1;
+-        GDMA.channel[cam->dma_num].in.int_ena.in_suc_eof = 1;
+-    }
++    /* Raw PSRAM DMA also needs completion events: cam_hal validates
++     * completed blocks before exposing a frame to the detector. */
++    GDMA.channel[cam->dma_num].in.int_clr.in_suc_eof = 1;
++    GDMA.channel[cam->dma_num].in.int_ena.in_suc_eof = 1;
+ 
+     LCD_CAM.cam_ctrl1.cam_reset = 1;
+     LCD_CAM.cam_ctrl1.cam_reset = 0;

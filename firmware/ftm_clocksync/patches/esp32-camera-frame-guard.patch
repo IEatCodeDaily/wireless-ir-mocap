@@ -1,0 +1,83 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -16,6 +16,8 @@
+ #include <string.h>
+ #include <stdalign.h>
+ #include "esp_heap_caps.h"
++#include <stdlib.h>
++#include "esp_attr.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "ll_cam.h"
+@@ -453,6 +455,32 @@
+     return dma;
+ }
+ 
++/* Preserve a bounded tail redzone so a bad capture is detected before it
++ * damages the next heap allocation. Metadata is included in a crash dump. */
++#define FTMCS_FB_GUARD 32u
++static size_t s_guard_offset;
++static COREDUMP_DRAM_ATTR volatile struct {
++    uintptr_t buffer;
++    size_t capacity;
++    size_t bad_offset;
++    uint8_t actual;
++} s_frame_guard_fault;
++
++static void check_frame_guard(const cam_frame_t *frame)
++{
++    if (!frame->fb.buf || !s_guard_offset) return;
++    const uint8_t *allocation = frame->fb.buf - frame->fb_offset;
++    for (size_t i = 0; i < FTMCS_FB_GUARD; ++i) {
++        if (allocation[s_guard_offset + i] != 0xa5) {
++            s_frame_guard_fault.buffer = (uintptr_t)allocation;
++            s_frame_guard_fault.capacity = s_guard_offset;
++            s_frame_guard_fault.bad_offset = i;
++            s_frame_guard_fault.actual = allocation[s_guard_offset + i];
++            abort(); /* Remains enabled in release builds with NDEBUG. */
++        }
++    }
++}
++
+ static esp_err_t cam_dma_config(const camera_config_t *config)
+ {
+     bool ret = ll_cam_dma_sizes(cam_obj);
+@@ -488,6 +516,8 @@
+ 
+     /* Allocate memory for frame buffer */
+     size_t alloc_size = fb_size * sizeof(uint8_t) + dma_align;
++    s_guard_offset = alloc_size;
++    alloc_size += FTMCS_FB_GUARD;
+     uint32_t _caps = MALLOC_CAP_8BIT;
+     if (CAMERA_FB_IN_DRAM == config->fb_location) {
+         _caps |= MALLOC_CAP_INTERNAL;
+@@ -507,6 +537,7 @@
+         cam_obj->frames[x].fb.buf = (uint8_t *)heap_caps_malloc(alloc_size, _caps);
+ #endif
+         CAM_CHECK(cam_obj->frames[x].fb.buf != NULL, "frame buffer malloc failed", ESP_FAIL);
++        memset(cam_obj->frames[x].fb.buf + s_guard_offset, 0xa5, FTMCS_FB_GUARD);
+         if (cam_obj->psram_mode) {
+             //align PSRAM buffer. TODO: save the offset so proper address can be freed later
+             cam_obj->frames[x].fb_offset = dma_align - ((uint32_t)cam_obj->frames[x].fb.buf & (dma_align - 1));
+@@ -671,6 +702,7 @@
+     }
+     if (cam_obj->frames) {
+         for (int x = 0; x < cam_obj->frame_cnt; x++) {
++            check_frame_guard(&cam_obj->frames[x]);
+             free(cam_obj->frames[x].fb.buf - cam_obj->frames[x].fb_offset);
+             if (cam_obj->frames[x].dma) {
+                 free(cam_obj->frames[x].dma);
+@@ -743,6 +775,13 @@
+ #endif
+             vTaskDelay(1); /* immediate yield once resets are done */
+             continue;             /* go to top of loop */
++        }
++
++        for (int x = 0; x < cam_obj->frame_cnt; ++x) {
++            if (&cam_obj->frames[x].fb == dma_buffer) {
++                check_frame_guard(&cam_obj->frames[x]);
++                break;
++            }
+         }
+ 
+         if (cam_obj->jpeg_mode) {

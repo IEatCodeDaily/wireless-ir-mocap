@@ -1,0 +1,11 @@
+# 8 September 2026 full-field QVGA copy-path experiment configuration.
+# Layer with sdkconfig.defaults and the existing board/network configuration.
+# See docs/TRACKING_FPS_2026-09-08.md for tested images and qualification limits.
+CONFIG_FTMCS_TRACKING_CONTINUOUS_Y8=y
+CONFIG_FTMCS_TRACKING_FAST_SYSCLK=y
+# Runtime workload hook keeps raw QVGA/JPEG copy on core1; larger raw on core0.
+CONFIG_CAMERA_CORE0=y
+CONFIG_CAMERA_CORE1=n
+CONFIG_FTMCS_CENTROID_PIE=y
+CONFIG_CAMERA_PSRAM_DMA=n
+CONFIG_LWIP_MAX_SOCKETS=20

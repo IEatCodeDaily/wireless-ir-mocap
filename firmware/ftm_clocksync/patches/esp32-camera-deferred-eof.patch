@@ -1,0 +1,274 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -224,6 +224,7 @@
+ }
+ 
+ #include "ftmcs_camera_eof_trace.h"
++#include "ftmcs_deferred_eof.h"
+ /* Fixed internal storage: 96 * 72 = 6912 record bytes, no heap ownership.
+  * Both traced and trace-off versions of this proposal reserve identical RAM. */
+ DRAM_ATTR volatile bool ftmcs_camera_eof_trace_active;
+@@ -231,6 +232,8 @@
+ static DRAM_ATTR ftmcs_eof_trace_record_t s_eof_trace[FTMCS_EOF_TRACE_CAPACITY];
+ static DRAM_ATTR ftmcs_eof_trace_meta_t s_eof_meta;
+ static DRAM_ATTR portMUX_TYPE s_eof_lock = portMUX_INITIALIZER_UNLOCKED;
++static DRAM_ATTR ftmcs_deferred_result_t s_defer;
++static DRAM_ATTR volatile bool s_defer_enabled;
+ 
+ bool ftmcs_camera_eof_trace_arm(bool enabled)
+ {
+@@ -272,7 +275,8 @@
+         s_eof_meta.chunk_bytes = chunk;
+         s_eof_meta.node_bytes = node;
+         s_eof_meta.ring_bytes = ring;
+-        if (record.kind == FTMCS_TRACE_SHORT_REJECT && record.copied_bytes < expected) {
++        if (s_defer_enabled) ftmcs_deferred_irq(&s_defer,record.kind,record.serial,record.cycles_begin,record.core);
++        if (!s_defer_enabled && record.kind == FTMCS_TRACE_SHORT_REJECT && record.copied_bytes < expected) {
+             s_eof_meta.frozen = true;
+             ftmcs_camera_eof_trace_active = false;
+         }
+@@ -404,6 +408,102 @@
+     }
+ }
+ 
++
++
++bool ftmcs_camera_deferred_prepare(unsigned wait_us)
++{
++    if (cam_obj || !ftmcs_deferred_delay_valid(wait_us)) return false;
++    if (!ftmcs_camera_eof_trace_arm(true)) return false;
++    portENTER_CRITICAL(&s_eof_lock);
++    s_defer = (ftmcs_deferred_result_t){ .enabled=true, .wait_us=wait_us };
++    s_defer_enabled = true;
++    portEXIT_CRITICAL(&s_eof_lock);
++    return true;
++}
++bool ftmcs_camera_deferred_activate(void)
++{
++    if (!cam_obj || cam_obj->jpeg_mode || cam_obj->psram_mode ||
++        cam_obj->width != 320 || cam_obj->height != 240 ||
++        cam_obj->in_bytes_per_pixel != 1 || cam_obj->fb_bytes_per_pixel != 1)
++        return false;
++    portENTER_CRITICAL(&s_eof_lock);
++    bool ok = s_defer.enabled && !s_defer.armed && !s_defer.finished;
++    if (ok) { s_defer.armed=true; s_defer.warmup_left=12; }
++    portEXIT_CRITICAL(&s_eof_lock);
++    return ok;
++}
++void ftmcs_camera_deferred_abort(unsigned reason)
++{
++    portENTER_CRITICAL(&s_eof_lock);
++    ftmcs_deferred_finish(&s_defer, reason);
++    portEXIT_CRITICAL(&s_eof_lock);
++}
++void ftmcs_camera_deferred_result(ftmcs_deferred_result_t *out)
++{
++    portENTER_CRITICAL(&s_eof_lock);
++    *out = s_defer;
++    portEXIT_CRITICAL(&s_eof_lock);
++}
++void ftmcs_camera_deferred_disarm(void)
++{
++    if (cam_obj) return;
++    portENTER_CRITICAL(&s_eof_lock);
++    s_defer.enabled=false; s_defer.armed=false; s_defer.teardown_ok=true;
++    s_defer_enabled=false;
++    ftmcs_camera_eof_trace_active=false;
++    portEXIT_CRITICAL(&s_eof_lock);
++}
++static bool deferred_finished(void)
++{
++    if (!s_defer_enabled) return false;
++    portENTER_CRITICAL(&s_eof_lock);
++    bool finished=s_defer.finished;
++    portEXIT_CRITICAL(&s_eof_lock);
++    return finished;
++}
++static bool deferred_boundary(cam_obj_t *cam, uint32_t chunks, uint32_t bytes)
++{
++    const int64_t now=esp_timer_get_time();
++    portENTER_CRITICAL(&s_eof_lock);
++    bool was_rejected=s_defer.rejected;
++    ftmcs_deferred_boundary(&s_defer,bytes,cam->fb_size,chunks,now,
++        ftmcs_camera_eof_trace_epoch,s_eof_meta.eof_serial,s_eof_meta.serial);
++    bool newly_rejected=!was_rejected && s_defer.rejected;
++    portEXIT_CRITICAL(&s_eof_lock);
++    if (newly_rejected) {
++        /* The rejection lives separately from the rolling trace and is never
++         * canceled by later EOF. No copy, frame enqueue, or cam_take here. */
++        FTMCS_RAW_TRACE(cam,FTMCS_TRACE_SHORT_REJECT,CAM_VSYNC_EVENT,chunks,bytes);
++        FTMCS_RAW_TRACE(cam,FTMCS_TRACE_DEFER_BEGIN,CAM_VSYNC_EVENT,chunks,bytes);
++        cam_diag_raw_reject(bytes,cam->fb_size,cam->dma_half_buffer_size,chunks);
++        for (;;) {
++            portENTER_CRITICAL(&s_eof_lock);
++            ftmcs_deferred_tick(&s_defer,esp_timer_get_time());
++            bool done=s_defer.finished;
++            portEXIT_CRITICAL(&s_eof_lock);
++            if (done || atomic_load_explicit(&s_copy_stopping,memory_order_acquire)) break;
++            /* At most 2 ms nominal spin; IRQs remain enabled. Actual stop can
++             * overshoot under preemption and is recorded, never hidden. */
++        }
++        portENTER_CRITICAL(&s_eof_lock);
++        s_defer.stop_task_us=esp_timer_get_time();
++        portEXIT_CRITICAL(&s_eof_lock);
++        return true;
++    }
++    return deferred_finished();
++}
++static void deferred_task_end(cam_obj_t *cam)
++{
++    if (!s_defer_enabled) return;
++    FTMCS_RAW_TRACE(cam,FTMCS_TRACE_DEFER_END,255,FTMCS_EOF_TRACE_UNKNOWN,FTMCS_EOF_TRACE_UNKNOWN);
++    portENTER_CRITICAL(&s_eof_lock);
++    if (!s_defer.finished) ftmcs_deferred_finish(&s_defer,FTMCS_DEFER_ABORT);
++    s_defer.end_task_us=esp_timer_get_time();
++    s_eof_meta.frozen=true;
++    ftmcs_camera_eof_trace_active=false;
++    portEXIT_CRITICAL(&s_eof_lock);
++}
++
+ //Copy frame from DMA dma_buffer to frame dma_buffer
+ static void cam_task(void *arg)
+ {
+@@ -415,6 +515,7 @@
+     xQueueReset(cam_obj->event_queue);
+ 
+     while (!atomic_load_explicit(&s_copy_stopping, memory_order_acquire)) {
++        if (deferred_finished()) break;
+         if (xQueueReceive(cam_obj->event_queue, (void *)&cam_event, pdMS_TO_TICKS(100)) != pdTRUE) continue;
+         if (atomic_load_explicit(&s_copy_stopping, memory_order_acquire)) break;
+         FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_DEQUEUE, cam_event, (uint32_t)cnt,
+@@ -514,6 +615,24 @@
+                 } else if (cam_event == CAM_VSYNC_EVENT) {
+                     //DBG_PIN_SET(1);
+                     FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_TASK_VSYNC, cam_event, (uint32_t)cnt, frame_buffer_event->len);
++                    if (s_defer_enabled) {
++                        if (cam_obj->jpeg_mode || cam_obj->psram_mode || cam_obj->width != 320 ||
++                            cam_obj->height != 240 || cam_obj->in_bytes_per_pixel != 1 ||
++                            cam_obj->fb_bytes_per_pixel != 1) {
++                            ftmcs_camera_deferred_abort(FTMCS_DEFER_GEOMETRY);
++                            goto copy_done;
++                        }
++                        if (deferred_boundary(cam_obj,(uint32_t)cnt,frame_buffer_event->len))
++                            goto copy_done;
++                        ll_cam_stop(cam_obj);
++                        /* Entire diagnostic episode has no consumer. Even valid
++                         * frames are recycled here, never published to fb_queue. */
++                        cam_obj->frames[frame_pos].en=1;
++                        if (!cam_start_frame(&frame_pos)) cam_obj->state=CAM_STATE_IDLE;
++                        else cam_obj->frames[frame_pos].fb.len=0;
++                        cnt=0;
++                        continue;
++                    }
+                     ll_cam_stop(cam_obj);
+ 
+                     if (cnt || !cam_obj->jpeg_mode || cam_obj->psram_mode) {
+@@ -582,8 +701,10 @@
+         }
+         DBG_PIN_SET(0);
+     }
++copy_done:
++    cam_stop();
++    deferred_task_end(cam_obj);
+     /* No frame, queue or camera access is allowed after this acknowledgment. */
+-    cam_stop();
+     xSemaphoreGive(s_copy_stopped);
+     vTaskDelete(NULL);
+ }
+--- a/managed_components/espressif__esp32-camera/driver/include/ftmcs_camera_eof_trace.h
++++ b/managed_components/espressif__esp32-camera/driver/include/ftmcs_camera_eof_trace.h
+@@ -10,7 +10,8 @@
+     FTMCS_TRACE_DEQUEUE, FTMCS_TRACE_TASK_VSYNC,
+     FTMCS_TRACE_STOP_BEFORE, FTMCS_TRACE_STOP_AFTER,
+     FTMCS_TRACE_START_BEFORE_RESET, FTMCS_TRACE_START_ARM,
+-    FTMCS_TRACE_SYNTH_BEGIN, FTMCS_TRACE_SYNTH_END, FTMCS_TRACE_SHORT_REJECT
++    FTMCS_TRACE_SYNTH_BEGIN, FTMCS_TRACE_SYNTH_END, FTMCS_TRACE_SHORT_REJECT,
++    FTMCS_TRACE_DEFER_BEGIN, FTMCS_TRACE_DEFER_END
+ };
+ typedef struct {
+     uint32_t serial, epoch, eof_serial, flags;
+--- /dev/null
++++ b/managed_components/espressif__esp32-camera/driver/include/ftmcs_deferred_eof.h
+@@ -0,0 +1,82 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __GNUC__
++#define FTMCS_DEFER_INLINE static inline __attribute__((always_inline))
++#else
++#define FTMCS_DEFER_INLINE static inline
++#endif
++
++/* Caller holds s_eof_lock for every state access, including IRQ publication.
++ * No buffer pointer, descriptor ownership, or accepted-frame result exists. */
++enum { FTMCS_DEFER_NONE, FTMCS_DEFER_ZERO, FTMCS_DEFER_EOF,
++       FTMCS_DEFER_VSYNC, FTMCS_DEFER_TIMEOUT, FTMCS_DEFER_QUEUE_ERROR,
++       FTMCS_DEFER_ABORT, FTMCS_DEFER_EPISODE_TIMEOUT, FTMCS_DEFER_GEOMETRY };
++typedef struct {
++    bool enabled, armed, observing, finished, rejected, next_vsync, teardown_ok;
++    uint32_t wait_us, warmup_left, reason, reject_bytes, reject_chunks;
++    uint32_t boundary_epoch, boundary_eof_serial, boundary_trace_serial;
++    uint32_t first_irq_kind, first_irq_serial, first_irq_cycles, first_irq_core;
++    uint32_t irq_eof_seen, irq_vsync_seen, queue_errors;
++    int64_t boundary_task_us, deadline_task_us, stop_task_us, end_task_us;
++} ftmcs_deferred_result_t;
++
++FTMCS_DEFER_INLINE bool ftmcs_deferred_delay_valid(unsigned us)
++{ return us == 0 || us == 100 || us == 500 || us == 2000; }
++
++/* These helpers are also compiled directly by the native fault tests. */
++FTMCS_DEFER_INLINE void ftmcs_deferred_finish(ftmcs_deferred_result_t *p, unsigned reason)
++{
++    if (p->enabled && !p->finished) {
++        p->reason = reason;
++        p->finished = true;
++        p->observing = false;
++    }
++}
++FTMCS_DEFER_INLINE void ftmcs_deferred_boundary(ftmcs_deferred_result_t *p,
++    uint32_t bytes, uint32_t expected, uint32_t chunks, int64_t now,
++    uint32_t epoch, uint32_t eof_serial, uint32_t trace_serial)
++{
++    if (!p->enabled || !p->armed || p->finished) return;
++    if (p->warmup_left) { --p->warmup_left; return; }
++    if (bytes >= expected) return;
++    p->rejected = true; p->observing = true;
++    p->reject_bytes = bytes; p->reject_chunks = chunks;
++    p->boundary_task_us = now; p->deadline_task_us = now + p->wait_us;
++    p->boundary_epoch = epoch; p->boundary_eof_serial = eof_serial;
++    p->boundary_trace_serial = trace_serial;
++    if (!p->wait_us) ftmcs_deferred_finish(p, FTMCS_DEFER_ZERO);
++}
++FTMCS_DEFER_INLINE void ftmcs_deferred_tick(ftmcs_deferred_result_t *p, int64_t now)
++{
++    if (p->observing && now >= p->deadline_task_us)
++        ftmcs_deferred_finish(p, FTMCS_DEFER_TIMEOUT);
++}
++/* IRQ times are per-core cycle samples; never compare them to task_us. */
++FTMCS_DEFER_INLINE void ftmcs_deferred_irq(ftmcs_deferred_result_t *p,
++    unsigned kind, uint32_t serial, uint32_t cycles, uint32_t core)
++{
++    if (!p->enabled || !p->armed) return;
++    if (kind == FTMCS_TRACE_ENQUEUE_FAIL) {
++        ++p->queue_errors;
++        ftmcs_deferred_finish(p, FTMCS_DEFER_QUEUE_ERROR);
++    }
++    if (!p->rejected) return;
++    if (kind == FTMCS_TRACE_EOF_IRQ) ++p->irq_eof_seen;
++    if (kind == FTMCS_TRACE_VSYNC_IRQ) {
++        ++p->irq_vsync_seen; p->next_vsync = true;
++    }
++    if (p->finished || (kind != FTMCS_TRACE_EOF_IRQ && kind != FTMCS_TRACE_VSYNC_IRQ)) return;
++    p->first_irq_kind = kind; p->first_irq_serial = serial;
++    p->first_irq_cycles = cycles; p->first_irq_core = core;
++    ftmcs_deferred_finish(p, kind == FTMCS_TRACE_EOF_IRQ ? FTMCS_DEFER_EOF : FTMCS_DEFER_VSYNC);
++}
++
++/* prepare requires full driver teardown; activate requires native QVGA Y8.
++ * All calls are owned by the serialized diagnostic command, never a stream. */
++bool ftmcs_camera_deferred_prepare(unsigned wait_us);
++bool ftmcs_camera_deferred_activate(void);
++void ftmcs_camera_deferred_abort(unsigned reason);
++void ftmcs_camera_deferred_result(ftmcs_deferred_result_t *out);
++void ftmcs_camera_deferred_disarm(void);

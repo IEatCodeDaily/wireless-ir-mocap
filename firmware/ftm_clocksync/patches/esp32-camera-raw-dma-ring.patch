@@ -1,0 +1,41 @@
+--- a/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
++++ b/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
+@@ -513,10 +513,38 @@
+         lines_per_half_buffer = dma_half_buffer / line_width;
+     }
+ 
++    /* Narrow diagnostic override: native QVGA Y8 in the internal bounce ring.
++     * Only EOF granularity changes; descriptor and complete-frame sizes do not. */
++    if (!cam->jpeg_mode && !cam->psram_mode && cam->width == 320 && cam->height == 240 &&
++        cam->in_bytes_per_pixel == 1 && cam->fb_bytes_per_pixel == 1 && cam->dma_bytes_per_item == 1) {
++        extern size_t ftmcs_camera_raw_dma_chunk_bytes(unsigned width, unsigned height) __attribute__((weak));
++        size_t requested = ftmcs_camera_raw_dma_chunk_bytes ? ftmcs_camera_raw_dma_chunk_bytes(cam->width, cam->height) : 0;
++        if (requested != 0) {
++            if ((requested != 7680 && requested != 3840) ||
++                node_size == 0 || line_width == 0 ||
++                requested < dma_half_buffer_min || requested > dma_half_buffer_max ||
++                requested % node_size != 0 || requested % line_width != 0 ||
++                (line_width * cam->height) % requested != 0) {
++                ESP_LOGE(TAG, "Invalid QVGA raw EOF chunk: %u", (unsigned)requested);
++                return false;
++            }
++            dma_half_buffer = requested;
++            lines_per_half_buffer = requested / line_width;
++        }
++    }
++
+     // Calculate DMA size
+     size_t dma_buffer_max = 2 * dma_half_buffer_max;
+     if (cam->psram_mode) {
+         dma_buffer_max = cam->recv_size / cam->dma_bytes_per_item;
++    }
++    /* Ring capacity is independent of the optional QVGA EOF override. More
++     * owned chunks absorb bursts without changing JPEG or direct PSRAM DMA. */
++    if (!cam->psram_mode && cam->in_bytes_per_pixel == 1 && cam->fb_bytes_per_pixel == 1) {
++        extern size_t ftmcs_camera_raw_dma_ring_bytes(unsigned width, unsigned height) __attribute__((weak));
++        size_t requested = ftmcs_camera_raw_dma_ring_bytes ? ftmcs_camera_raw_dma_ring_bytes(cam->width, cam->height) : 0;
++        if (requested >= 32768 && requested <= 65536 && requested > dma_buffer_max)
++            dma_buffer_max = requested;
+     }
+     size_t dma_buffer_size = dma_buffer_max;
+     if (!cam->psram_mode) {

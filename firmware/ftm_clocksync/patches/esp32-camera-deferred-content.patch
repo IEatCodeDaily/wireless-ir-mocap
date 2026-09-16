@@ -1,0 +1,144 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -225,6 +225,8 @@
+ 
+ #include "ftmcs_camera_eof_trace.h"
+ #include "ftmcs_deferred_eof.h"
++#include "ftmcs_deferred_content.h"
++#include "mbedtls/sha256.h"
+ /* Fixed internal storage: 96 * 72 = 6912 record bytes, no heap ownership.
+  * Both traced and trace-off versions of this proposal reserve identical RAM. */
+ DRAM_ATTR volatile bool ftmcs_camera_eof_trace_active;
+@@ -234,6 +236,66 @@
+ static DRAM_ATTR portMUX_TYPE s_eof_lock = portMUX_INITIALIZER_UNLOCKED;
+ static DRAM_ATTR ftmcs_deferred_result_t s_defer;
+ static DRAM_ATTR volatile bool s_defer_enabled;
++static bool s_content_enabled;
++static int s_content_frame = -1;
++static ftmcs_deferred_content_t s_content;
++bool ftmcs_camera_deferred_content_enable(void)
++{
++    if (cam_obj || !s_defer.enabled || s_defer.armed || s_defer.finished) return false;
++    s_content_enabled=true;
++    return true;
++}
++const ftmcs_deferred_content_t *ftmcs_camera_deferred_content_result(void)
++{
++    return cam_obj ? NULL : &s_content;
++}
++static bool deferred_content_add(unsigned kind,unsigned index,unsigned offset,
++                                 const uint8_t *data,unsigned length)
++{
++    if (s_content.count>=FTMCS_CONTENT_MAX_DIGESTS) return false;
++    ftmcs_content_digest_t *d=&s_content.digest[s_content.count];
++    d->kind=kind;d->index=index;d->offset=offset;d->length=length;
++    if (mbedtls_sha256(data,length,d->sha256,0)!=0) return false;
++    ++s_content.count;
++    return true;
++}
++/* Called only by cam_deinit after copier ack and ll_cam_deinit succeeds,
++ * before any frame/ring allocation is freed. Never called in an IRQ. */
++static void deferred_content_after_fence(cam_obj_t *cam)
++{
++    if (!s_content_enabled) return;
++    s_content.valid=false;s_content.error=1;s_content.count=0;
++    if (!cam || !s_defer.rejected || !s_defer.finished || !s_defer.end_task_us ||
++        s_content_frame<0 || (unsigned)s_content_frame>=cam->frame_cnt ||
++        !cam->frames || !cam->dma_buffer || cam->jpeg_mode || cam->psram_mode ||
++        cam->width!=320 || cam->height!=240 || cam->fb_size!=76800 ||
++        cam->in_bytes_per_pixel!=1 || cam->fb_bytes_per_pixel!=1 || cam->dma_bytes_per_item!=1)
++        return;
++    const unsigned chunk=cam->dma_half_buffer_size;
++    const unsigned ring=cam->dma_buffer_size;
++    const unsigned bytes=s_defer.reject_bytes;
++    if ((chunk!=3840 && chunk!=15360) || !ring || ring>30720 || ring%chunk ||
++        cam->dma_half_buffer_cnt!=ring/chunk || bytes>=76800 || bytes%chunk ||
++        s_defer.reject_chunks!=bytes/chunk) return;
++    camera_fb_t *fb=&cam->frames[s_content_frame].fb;
++    if (!fb->buf || fb->len!=bytes) return;
++    s_content.frame_index=(unsigned)s_content_frame;
++    s_content.epoch=s_defer.boundary_epoch;s_content.rejected_bytes=bytes;
++    s_content.chunk_bytes=chunk;s_content.ring_bytes=ring;
++    s_content.next_slot=s_defer.reject_chunks%cam->dma_half_buffer_cnt;
++    s_content.error=2;
++    if (!deferred_content_add(0,0,0,fb->buf,bytes)) goto invalid;
++    for (unsigned offset=0;offset<bytes;offset+=chunk)
++        if (!deferred_content_add(1,offset/chunk,offset,fb->buf+offset,chunk)) goto invalid;
++    for (unsigned offset=0;offset<ring;offset+=chunk)
++        if (!deferred_content_add(2,offset/chunk,offset,cam->dma_buffer+offset,chunk)) goto invalid;
++    s_content.valid=true;s_content.error=0;
++    return;
++invalid:
++    /* A partial digest list must never look like an accepted snapshot. */
++    s_content.count=0;
++}
++
+ 
+ bool ftmcs_camera_eof_trace_arm(bool enabled)
+ {
+@@ -416,6 +478,8 @@
+     if (!ftmcs_camera_eof_trace_arm(true)) return false;
+     portENTER_CRITICAL(&s_eof_lock);
+     s_defer = (ftmcs_deferred_result_t){ .enabled=true, .wait_us=wait_us };
++    s_content_enabled=false; s_content_frame=-1;
++    memset(&s_content,0,sizeof(s_content));
+     s_defer_enabled = true;
+     portEXIT_CRITICAL(&s_eof_lock);
+     return true;
+@@ -450,6 +514,7 @@
+     portENTER_CRITICAL(&s_eof_lock);
+     s_defer.enabled=false; s_defer.armed=false; s_defer.teardown_ok=true;
+     s_defer_enabled=false;
++    s_content_enabled=false;
+     ftmcs_camera_eof_trace_active=false;
+     portEXIT_CRITICAL(&s_eof_lock);
+ }
+@@ -622,8 +687,10 @@
+                             ftmcs_camera_deferred_abort(FTMCS_DEFER_GEOMETRY);
+                             goto copy_done;
+                         }
+-                        if (deferred_boundary(cam_obj,(uint32_t)cnt,frame_buffer_event->len))
++                        if (deferred_boundary(cam_obj,(uint32_t)cnt,frame_buffer_event->len)) {
++                            if (s_content_enabled && s_defer.rejected) s_content_frame=frame_pos;
+                             goto copy_done;
++                        }
+                         ll_cam_stop(cam_obj);
+                         /* Entire diagnostic episode has no consumer. Even valid
+                          * frames are recycled here, never published to fb_queue. */
+@@ -984,6 +1051,8 @@
+         ESP_LOGE(TAG, "camera teardown fence failed: 0x%x; retaining memory and aborting", fenced);
+         abort();
+     }
++    /* Read discarded bytes only after copier ACK and successful DMA/IRQ fence. */
++    if (s_content_enabled) deferred_content_after_fence(cam_obj);
+     if (s_copy_stopped) {
+         vSemaphoreDelete(s_copy_stopped);
+         s_copy_stopped = NULL;
+--- a/managed_components/espressif__esp32-camera/CMakeLists.txt
++++ b/managed_components/espressif__esp32-camera/CMakeLists.txt
+@@ -77,7 +77,7 @@
+       )
+   endif()
+ 
+-  list(APPEND priv_requires freertos nvs_flash esp_mm)
++  list(APPEND priv_requires freertos nvs_flash esp_mm mbedtls)
+ 
+   set(min_version_for_esp_timer "4.2")
+   if (idf_version VERSION_GREATER_EQUAL min_version_for_esp_timer)
+--- /dev/null
++++ b/managed_components/espressif__esp32-camera/driver/include/ftmcs_deferred_content.h
+@@ -0,0 +1,14 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#define FTMCS_CONTENT_MAX_DIGESTS 29u
++typedef struct { uint32_t kind,index,offset,length; uint8_t sha256[32]; } ftmcs_content_digest_t;
++typedef struct {
++ bool valid;
++ uint32_t error,count,frame_index,epoch,rejected_bytes,chunk_bytes,ring_bytes,next_slot;
++ ftmcs_content_digest_t digest[FTMCS_CONTENT_MAX_DIGESTS];
++} ftmcs_deferred_content_t;
++/* Require prepared episode and deinitialized driver. Task-only. */
++bool ftmcs_camera_deferred_content_enable(void);
++/* Only exposes fixed metadata after complete teardown; no image pointers. */
++const ftmcs_deferred_content_t *ftmcs_camera_deferred_content_result(void);

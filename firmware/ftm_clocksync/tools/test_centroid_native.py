@@ -251,8 +251,8 @@ __declspec(dllexport) int stream_contract_test(int scenario) {
     return 1;
 }
 __declspec(dllexport) int detect_test(const uint8_t *p, int w, int h, int threshold,
-    int minimum, int maximum, int cap, int eccentric, int algorithm, centroid_t *out) {
-    centroid_cfg_t cfg = { (uint8_t)threshold, (uint16_t)minimum, (uint16_t)maximum, eccentric!=0, 0.9f };
+    int minimum, int maximum, int cap, int eccentric, int border, int algorithm, centroid_t *out) {
+    centroid_cfg_t cfg = { (uint8_t)threshold, (uint16_t)minimum, (uint16_t)maximum, (uint16_t)border, eccentric!=0, 0.9f };
     if(!centroid_detector_set_algorithm(algorithm)) return -1;
     int n=centroid_detect(p,w,h,&cfg,out,cap);
     return centroid_detector_last_overflow() ? -2 : n;
@@ -261,7 +261,7 @@ __declspec(dllexport) int detect_test(const uint8_t *p, int w, int h, int thresh
  * one that genuinely held `cap` markers. Returns discarded-component count. */
 __declspec(dllexport) int discarded_test(const uint8_t *p, int w, int h, int threshold,
     int minimum, int maximum, int cap, int algorithm, centroid_t *out) {
-    centroid_cfg_t cfg = { (uint8_t)threshold, (uint16_t)minimum, (uint16_t)maximum, 0, 0.9f };
+    centroid_cfg_t cfg = { (uint8_t)threshold, (uint16_t)minimum, (uint16_t)maximum, 0, 0, 0.9f };
     if(!centroid_detector_set_algorithm(algorithm)) return -1;
     centroid_detect(p,w,h,&cfg,out,cap);
     return (int)centroid_detector_last_discarded();
@@ -275,7 +275,7 @@ __declspec(dllexport) int discarded_test(const uint8_t *p, int w, int h, int thr
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)
     dll = C.CDLL(str(output / 'detector.dll'))
-    dll.detect_test.argtypes = [C.POINTER(C.c_uint8)] + [C.c_int]*8 + [C.POINTER(Centroid)]
+    dll.detect_test.argtypes = [C.POINTER(C.c_uint8)] + [C.c_int]*9 + [C.POINTER(Centroid)]
     assert dll.run_selftest() == 1, 'firmware selftest failed'
     assert dll.release_test() == 1, 'workspace release/restart contract failed'
     for scenario in range(5):
@@ -311,7 +311,7 @@ __declspec(dllexport) int discarded_test(const uint8_t *p, int w, int h, int thr
         C.memmove(pointer, bytes(pixels), len(pixels))
         for algorithm in range(4):
             out = (Centroid * cap)()
-            n = dll.detect_test(pointer, w, h, threshold, minimum, maximum, cap, eccentric, algorithm, out)
+            n = dll.detect_test(pointer, w, h, threshold, minimum, maximum, cap, eccentric, 0, algorithm, out)
             actual = [tuple(getattr(c, name) for name, _ in Centroid._fields_) for c in out[:max(0, n)]]
             assert n >= 0 and actual == expected, (trial, algorithm, n, expected, actual)
             comparisons += 1
@@ -324,7 +324,7 @@ __declspec(dllexport) int discarded_test(const uint8_t *p, int w, int h, int thr
     storage=(C.c_uint8*len(pixels))(*pixels)
     for algorithm in range(4):
         out=(Centroid*6080)()
-        n=dll.detect_test(storage,w,h,220,1,1,6080,False,algorithm,out)
+        n=dll.detect_test(storage,w,h,220,1,1,6080,False,0,algorithm,out)
         actual=[tuple(getattr(c,name) for name,_ in Centroid._fields_) for c in out[:max(0,n)]]
         assert n==6080 and actual==expected, ('high-run oracle',algorithm,n)
         comparisons+=1
@@ -337,11 +337,32 @@ __declspec(dllexport) int discarded_test(const uint8_t *p, int w, int h, int thr
         expected = oracle(pixels, w, h, 220, 1, 100, 20, False)
         storage = (C.c_uint8 * len(pixels))(*pixels)
         out = (Centroid * 20)()
-        n = dll.detect_test(storage, w, h, 220, 1, 100, 20, False, 3, out)
+        n = dll.detect_test(storage, w, h, 220, 1, 100, 20, False, 0, 3, out)
         actual = [tuple(getattr(c, name) for name, _ in Centroid._fields_)
                   for c in out[:max(0, n)]]
         assert actual == expected, ('maximum row width', w, n)
         comparisons += 1
+    # Border rejection: lens vignetting and readout edge artifacts put fixed
+    # bright specks in the corners. Live, node 1 reported detections pinned to
+    # exactly the four corners of a 320x240 frame while the real marker moved
+    # across the scene, so a component touching the margin must be dropped.
+    w, h = 320, 240
+    corners = [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)]
+    centre = (160, 120)
+    pixels = [0] * (w * h)
+    for x, y in corners + [centre]:
+        pixels[y * w + x] = 255
+    storage = (C.c_uint8 * len(pixels))(*pixels)
+    for algorithm in (0, 1, 2, 3):
+        out = (Centroid * 20)()
+        n = dll.detect_test(storage, w, h, 220, 1, 100, 20, False, 0, algorithm, out)
+        assert n == 5, ('border negative control: all 5 blobs expected', algorithm, n)
+        out = (Centroid * 20)()
+        n = dll.detect_test(storage, w, h, 220, 1, 100, 20, False, 4, algorithm, out)
+        assert n == 1, ('border=4 must keep only the centre blob', algorithm, n)
+        assert abs(out[0].x / 16.0 - centre[0]) < 1.0, ('wrong blob kept', algorithm)
+        comparisons += 2
+
     dll.cadence_test.argtypes = [C.c_int64, C.c_int64, C.c_uint32]
     dll.cadence_test.restype = C.c_int64
     cadence_cases = []

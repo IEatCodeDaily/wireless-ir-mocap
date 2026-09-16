@@ -1,0 +1,299 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -223,6 +223,83 @@
+     return -1;
+ }
+ 
++#include "ftmcs_camera_eof_trace.h"
++/* Fixed internal storage: 96 * 72 = 6912 record bytes, no heap ownership.
++ * Both traced and trace-off versions of this proposal reserve identical RAM. */
++DRAM_ATTR volatile bool ftmcs_camera_eof_trace_active;
++DRAM_ATTR volatile uint32_t ftmcs_camera_eof_trace_epoch;
++static DRAM_ATTR ftmcs_eof_trace_record_t s_eof_trace[FTMCS_EOF_TRACE_CAPACITY];
++static DRAM_ATTR ftmcs_eof_trace_meta_t s_eof_meta;
++static DRAM_ATTR portMUX_TYPE s_eof_lock = portMUX_INITIALIZER_UNLOCKED;
++
++bool ftmcs_camera_eof_trace_arm(bool enabled)
++{
++    /* Require complete driver teardown, not merely a logical mode label. */
++    if (cam_obj != NULL) return false;
++    portENTER_CRITICAL(&s_eof_lock);
++    ftmcs_camera_eof_trace_active = false;
++    if (enabled) {
++        s_eof_meta = (ftmcs_eof_trace_meta_t){0};
++        ftmcs_camera_eof_trace_epoch = 0;
++    }
++    s_eof_meta.armed = enabled;
++    ftmcs_camera_eof_trace_active = enabled;
++    portEXIT_CRITICAL(&s_eof_lock);
++    return true;
++}
++
++void IRAM_ATTR ftmcs_camera_eof_trace_append(const ftmcs_eof_trace_record_t *sample,
++    uint32_t expected, uint32_t chunk, uint32_t node, uint32_t ring)
++{
++    portENTER_CRITICAL_SAFE(&s_eof_lock);
++    if (ftmcs_camera_eof_trace_active) {
++        ftmcs_eof_trace_record_t record = *sample;
++        /* Epoch and serial describe software publication, not sensor edges.
++         * Snapshot register reads occurred before this short lock. */
++        if (sample->kind == FTMCS_TRACE_START_ARM)
++            ++ftmcs_camera_eof_trace_epoch;
++        if (sample->kind == FTMCS_TRACE_EOF_IRQ) ++s_eof_meta.eof_serial;
++        record.flags = sample->kind != FTMCS_TRACE_START_ARM && sample->epoch != ftmcs_camera_eof_trace_epoch ? 1u : 0u;
++        record.epoch = ftmcs_camera_eof_trace_epoch;
++        record.eof_serial = s_eof_meta.eof_serial;
++        record.serial = ++s_eof_meta.serial;
++        s_eof_trace[s_eof_meta.next] = record;
++        s_eof_meta.next = (s_eof_meta.next + 1u) % FTMCS_EOF_TRACE_CAPACITY;
++        if (s_eof_meta.count < FTMCS_EOF_TRACE_CAPACITY) ++s_eof_meta.count;
++        else ++s_eof_meta.overwritten;
++        s_eof_meta.epoch = ftmcs_camera_eof_trace_epoch;
++        s_eof_meta.expected_bytes = expected;
++        s_eof_meta.chunk_bytes = chunk;
++        s_eof_meta.node_bytes = node;
++        s_eof_meta.ring_bytes = ring;
++        if (record.kind == FTMCS_TRACE_SHORT_REJECT && record.copied_bytes < expected) {
++            s_eof_meta.frozen = true;
++            ftmcs_camera_eof_trace_active = false;
++        }
++    }
++    portEXIT_CRITICAL_SAFE(&s_eof_lock);
++}
++
++void ftmcs_camera_eof_trace_meta(ftmcs_eof_trace_meta_t *out)
++{
++    portENTER_CRITICAL(&s_eof_lock);
++    *out = s_eof_meta;
++    portEXIT_CRITICAL(&s_eof_lock);
++}
++
++bool ftmcs_camera_eof_trace_read(uint32_t ordinal, ftmcs_eof_trace_record_t *out)
++{
++    if (cam_obj != NULL) return false;
++    portENTER_CRITICAL(&s_eof_lock);
++    bool ok = ordinal < s_eof_meta.count;
++    if (ok) {
++        uint32_t oldest = (s_eof_meta.next + FTMCS_EOF_TRACE_CAPACITY - s_eof_meta.count) % FTMCS_EOF_TRACE_CAPACITY;
++        *out = s_eof_trace[(oldest + ordinal) % FTMCS_EOF_TRACE_CAPACITY];
++    }
++    portEXIT_CRITICAL(&s_eof_lock);
++    return ok;
++}
++
+ #include "ftmcs_camera_pipeline_diag.h"
+ /* IDF builds this target with -mdisable-hardware-atomics. Use its supported
+  * short task/ISR critical sections; never allocate or print under this lock. */
+@@ -308,8 +385,10 @@
+ 
+ void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)
+ {
++    FTMCS_RAW_TRACE(cam, FTMCS_TRACE_ENQUEUE_BEGIN, cam_event, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     cam_diag_inc(cam_event == CAM_IN_SUC_EOF_EVENT ? FTMCS_CAM_EOF : FTMCS_CAM_VSYNC);
+     if (xQueueSendFromISR(cam->event_queue, (void *)&cam_event, HPTaskAwoken) != pdTRUE) {
++        FTMCS_RAW_TRACE(cam, FTMCS_TRACE_ENQUEUE_FAIL, cam_event, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+         cam_diag_inc(FTMCS_CAM_EVENT_OVERFLOW);
+         ll_cam_stop(cam);
+         cam->state = CAM_STATE_IDLE;
+@@ -320,6 +399,8 @@
+         CAM_WARN_THROTTLE(ovf_cnt,
+                           cam_event==CAM_IN_SUC_EOF_EVENT ? "EV-EOF-OVF" : "EV-VSYNC-OVF");
+ #endif
++    } else {
++        FTMCS_RAW_TRACE(cam, FTMCS_TRACE_ENQUEUE_OK, cam_event, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     }
+ }
+ 
+@@ -336,6 +417,8 @@
+     while (!atomic_load_explicit(&s_copy_stopping, memory_order_acquire)) {
+         if (xQueueReceive(cam_obj->event_queue, (void *)&cam_event, pdMS_TO_TICKS(100)) != pdTRUE) continue;
+         if (atomic_load_explicit(&s_copy_stopping, memory_order_acquire)) break;
++        FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_DEQUEUE, cam_event, (uint32_t)cnt,
++                        cam_obj->frames[frame_pos].fb.len);
+         DBG_PIN_SET(1);
+         switch (cam_obj->state) {
+ 
+@@ -430,6 +513,7 @@
+ 
+                 } else if (cam_event == CAM_VSYNC_EVENT) {
+                     //DBG_PIN_SET(1);
++                    FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_TASK_VSYNC, cam_event, (uint32_t)cnt, frame_buffer_event->len);
+                     ll_cam_stop(cam_obj);
+ 
+                     if (cnt || !cam_obj->jpeg_mode || cam_obj->psram_mode) {
+@@ -458,6 +542,7 @@
+                             }
+                         } else if (!cam_obj->jpeg_mode) {
+                             if (frame_buffer_event->len != cam_obj->fb_size) {
++                                FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_SHORT_REJECT, cam_event, (uint32_t)cnt, frame_buffer_event->len);
+                                 cam_diag_raw_reject(frame_buffer_event->len, cam_obj->fb_size,
+                                                     pixels_per_dma, (uint32_t)cnt);
+                                 cam_obj->frames[frame_pos].en = 1;
+--- /dev/null
++++ b/managed_components/espressif__esp32-camera/driver/include/ftmcs_camera_eof_trace.h
+@@ -0,0 +1,41 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#define FTMCS_EOF_TRACE_CAPACITY 96u
++#define FTMCS_EOF_TRACE_UNKNOWN UINT32_MAX
++/* Numeric names are included in the OFF-only text readout legend. */
++enum {
++    FTMCS_TRACE_VSYNC_IRQ=1, FTMCS_TRACE_EOF_IRQ,
++    FTMCS_TRACE_ENQUEUE_BEGIN, FTMCS_TRACE_ENQUEUE_OK, FTMCS_TRACE_ENQUEUE_FAIL,
++    FTMCS_TRACE_DEQUEUE, FTMCS_TRACE_TASK_VSYNC,
++    FTMCS_TRACE_STOP_BEFORE, FTMCS_TRACE_STOP_AFTER,
++    FTMCS_TRACE_START_BEFORE_RESET, FTMCS_TRACE_START_ARM,
++    FTMCS_TRACE_SYNTH_BEGIN, FTMCS_TRACE_SYNTH_END, FTMCS_TRACE_SHORT_REJECT
++};
++typedef struct {
++    uint32_t serial, epoch, eof_serial, flags;
++    uint32_t cycles_begin, cycles_end;
++    uint32_t lcd_raw, lcd_status, dma_raw, dma_status, dma_enabled;
++    uint32_t eof_descriptor, current_descriptor, previous_descriptor, link;
++    uint32_t copied_chunks, copied_bytes;
++    uint8_t kind, event, core, state;
++} ftmcs_eof_trace_record_t;
++#ifdef __cplusplus
++static_assert(sizeof(ftmcs_eof_trace_record_t)==72, "trace record storage budget");
++#else
++_Static_assert(sizeof(ftmcs_eof_trace_record_t)==72, "trace record storage budget");
++#endif
++typedef struct {
++    uint32_t count, next, serial, overwritten, epoch, eof_serial;
++    uint32_t expected_bytes, chunk_bytes, node_bytes, ring_bytes;
++    bool armed, frozen;
++} ftmcs_eof_trace_meta_t;
++/* Cheap DRAM gate only. Updates occur while stopped or under the trace lock;
++ * append rechecks it under the lock. No lock-free snapshot validity implied. */
++extern volatile bool ftmcs_camera_eof_trace_active;
++extern volatile uint32_t ftmcs_camera_eof_trace_epoch;
++bool ftmcs_camera_eof_trace_arm(bool enabled);
++void ftmcs_camera_eof_trace_append(const ftmcs_eof_trace_record_t *record,
++    uint32_t expected, uint32_t chunk, uint32_t node, uint32_t ring);
++void ftmcs_camera_eof_trace_meta(ftmcs_eof_trace_meta_t *out);
++bool ftmcs_camera_eof_trace_read(uint32_t ordinal, ftmcs_eof_trace_record_t *out);
+--- a/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
++++ b/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
+@@ -24,6 +24,7 @@
+ #include "ll_cam.h"
+ #include "cam_hal.h"
+ #include "esp_rom_gpio.h"
++#include "esp_cpu.h"
+ 
+ #if (ESP_IDF_VERSION_MAJOR >= 5)
+ #include "driver/gpio.h"
+@@ -70,6 +71,37 @@
+     esp_rom_printf("  in_state             : %lu\n", GDMA.channel[cam->dma_num].in.state.in_state);
+ }
+ 
++/* Non-atomic observational register snapshot. No FIFO pop, register clear,
++ * DMA stop, task wake, or data-buffer read occurs inside this helper. */
++void IRAM_ATTR ll_cam_raw_eof_trace(cam_obj_t *cam, unsigned kind, unsigned event,
++                                  uint32_t copied_chunks, uint32_t copied_bytes)
++{
++    if (!ftmcs_camera_eof_trace_active || !cam || cam->jpeg_mode || cam->psram_mode ||
++        cam->width != 320 || cam->height != 240 ||
++        cam->in_bytes_per_pixel != 1 || cam->fb_bytes_per_pixel != 1) return;
++    ftmcs_eof_trace_record_t record = {0};
++    record.cycles_begin = esp_cpu_get_cycle_count();
++    record.epoch = ftmcs_camera_eof_trace_epoch;
++    record.lcd_raw = LCD_CAM.lc_dma_int_raw.val;
++    record.lcd_status = LCD_CAM.lc_dma_int_st.val;
++    record.dma_raw = GDMA.channel[cam->dma_num].in.int_raw.val;
++    record.dma_status = GDMA.channel[cam->dma_num].in.int_st.val;
++    record.dma_enabled = GDMA.channel[cam->dma_num].in.int_ena.val;
++    record.eof_descriptor = GDMA.channel[cam->dma_num].in.suc_eof_des_addr;
++    record.current_descriptor = GDMA.channel[cam->dma_num].in.dscr;
++    record.previous_descriptor = GDMA.channel[cam->dma_num].in.dscr_bf0;
++    record.link = GDMA.channel[cam->dma_num].in.link.val;
++    record.cycles_end = esp_cpu_get_cycle_count();
++    record.copied_chunks = copied_chunks;
++    record.copied_bytes = copied_bytes;
++    record.kind = (uint8_t)kind;
++    record.event = (uint8_t)event;
++    record.core = (uint8_t)xPortGetCoreID();
++    record.state = (uint8_t)cam->state;
++    ftmcs_camera_eof_trace_append(&record, cam->fb_size, cam->dma_half_buffer_size,
++                                  cam->dma_node_buffer_size, cam->dma_buffer_size);
++}
++
+ void ll_cam_dma_reset(cam_obj_t *cam)
+ {
+ 
+@@ -106,6 +138,8 @@
+         return;
+     }
+ 
++    if (status.cam_vsync_int_st)
++        FTMCS_RAW_TRACE(cam, FTMCS_TRACE_VSYNC_IRQ, CAM_VSYNC_EVENT, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     LCD_CAM.lc_dma_int_clr.val = status.val;
+ 
+     if (status.cam_vsync_int_st) {
+@@ -128,6 +162,8 @@
+         return;
+     }
+ 
++    if (status.in_suc_eof)
++        FTMCS_RAW_TRACE(cam, FTMCS_TRACE_EOF_IRQ, CAM_IN_SUC_EOF_EVENT, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     GDMA.channel[cam->dma_num].in.int_clr.val = status.val;
+ 
+     if (status.in_suc_eof) {
+@@ -141,16 +177,19 @@
+ 
+ bool IRAM_ATTR ll_cam_stop(cam_obj_t *cam)
+ {
++    FTMCS_RAW_TRACE(cam, FTMCS_TRACE_STOP_BEFORE, 255, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     if (cam->jpeg_mode || !cam->psram_mode) {
+         GDMA.channel[cam->dma_num].in.int_ena.in_suc_eof = 0;
+         GDMA.channel[cam->dma_num].in.int_clr.in_suc_eof = 1;
+     }
+     GDMA.channel[cam->dma_num].in.link.stop = 1;
++    FTMCS_RAW_TRACE(cam, FTMCS_TRACE_STOP_AFTER, 255, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     return true;
+ }
+ 
+ bool ll_cam_start(cam_obj_t *cam, int frame_pos)
+ {
++    FTMCS_RAW_TRACE(cam, FTMCS_TRACE_START_BEFORE_RESET, 255, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     LCD_CAM.cam_ctrl1.cam_start = 0;
+ 
+     if (cam->jpeg_mode || !cam->psram_mode) {
+@@ -173,6 +212,7 @@
+         GDMA.channel[cam->dma_num].in.link.addr = ((uint32_t)&cam->frames[frame_pos].dma[0]) & 0xfffff;
+     }
+ 
++    FTMCS_RAW_TRACE(cam, FTMCS_TRACE_START_ARM, 255, 0, 0);
+     GDMA.channel[cam->dma_num].in.link.start = 1;
+ 
+     LCD_CAM.cam_ctrl.cam_update = 1;
+@@ -447,9 +487,11 @@
+ 
+ void ll_cam_do_vsync(cam_obj_t *cam)
+ {
++    FTMCS_RAW_TRACE(cam, FTMCS_TRACE_SYNTH_BEGIN, 255, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     gpio_matrix_in(cam->vsync_pin, CAM_V_SYNC_IDX, !cam->vsync_invert);
+     ets_delay_us(10);
+     gpio_matrix_in(cam->vsync_pin, CAM_V_SYNC_IDX, cam->vsync_invert);
++    FTMCS_RAW_TRACE(cam, FTMCS_TRACE_SYNTH_END, 255, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+ }
+ 
+ uint8_t ll_cam_get_dma_align(cam_obj_t *cam)
+--- a/managed_components/espressif__esp32-camera/target/private_include/ll_cam.h
++++ b/managed_components/espressif__esp32-camera/target/private_include/ll_cam.h
+@@ -163,3 +163,15 @@
+ 
+ // implemented in cam_hal
+ void ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken);
++
++#include "ftmcs_camera_eof_trace.h"
++#if CONFIG_IDF_TARGET_ESP32S3
++void ll_cam_raw_eof_trace(cam_obj_t *cam, unsigned kind, unsigned event,
++                          uint32_t copied_chunks, uint32_t copied_bytes);
++#define FTMCS_RAW_TRACE(cam,kind,event,chunks,bytes) do { \
++    if (ftmcs_camera_eof_trace_active) \
++        ll_cam_raw_eof_trace((cam),(kind),(event),(chunks),(bytes)); \
++} while (0)
++#else
++#define FTMCS_RAW_TRACE(cam,kind,event,chunks,bytes) ((void)0)
++#endif

@@ -174,7 +174,7 @@ static int cmd_cam(int argc, char **argv)
         printf("sensor test pattern %s: %s\n", value, ok ? "OK" : "FAILED");
         return ok ? 0 : 1;
     }
-    if (strcmp(sub, "perf") == 0 || strcmp(sub, "tx") == 0 || strcmp(sub, "txpacer") == 0 || strcmp(sub, "txretry") == 0 || strcmp(sub, "diag") == 0 || strcmp(sub, "txbackoff") == 0 || strcmp(sub, "algo") == 0 || strcmp(sub, "jpegclock") == 0 || strcmp(sub, "rawclock") == 0 || strcmp(sub, "rawbuffers") == 0 || strcmp(sub, "qdiv") == 0 || strcmp(sub, "jpegbuffers") == 0 || strcmp(sub, "jpeghts") == 0 || strcmp(sub, "rawdma") == 0 || strcmp(sub, "hirate") == 0 || strcmp(sub, "rawhts") == 0 || strcmp(sub, "minarea") == 0 || strcmp(sub, "rawring") == 0 || strcmp(sub, "rawchunk") == 0 || strcmp(sub, "radiopower") == 0) {
+    if (strcmp(sub, "perf") == 0 || strcmp(sub, "tx") == 0 || strcmp(sub, "txpacer") == 0 || strcmp(sub, "txretry") == 0 || strcmp(sub, "diag") == 0 || strcmp(sub, "txbackoff") == 0 || strcmp(sub, "algo") == 0 || strcmp(sub, "jpegclock") == 0 || strcmp(sub, "rawclock") == 0 || strcmp(sub, "rawbuffers") == 0 || strcmp(sub, "qdiv") == 0 || strcmp(sub, "jpegbuffers") == 0 || strcmp(sub, "jpeghts") == 0 || strcmp(sub, "rawdma") == 0 || strcmp(sub, "hirate") == 0 || strcmp(sub, "rawhts") == 0 || strcmp(sub, "minarea") == 0 || strcmp(sub, "border") == 0 || strcmp(sub, "rawring") == 0 || strcmp(sub, "rawchunk") == 0 || strcmp(sub, "radiopower") == 0) {
         if (strobe_gpio_get_mode() != STROBE_OFF) { printf("Error: stop capture before tuning performance\n"); return 1; }
         const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
         bool ok = false;
@@ -215,6 +215,10 @@ static int cmd_cam(int argc, char **argv)
         } else if (strcmp(sub, "rawclock") == 0) {
             unsigned mhz=0; char extra;
             ok = sscanf(value, "%u%c", &mhz, &extra) == 1 && camera_set_tracking_vco(mhz);
+        } else if (strcmp(sub, "border") == 0) {
+            /* Edge margin; rejects vignette/readout corner artifacts. */
+            unsigned px=0; char extra;
+            ok = sscanf(value, "%u%c", &px, &extra) == 1 && mode_ctrl_set_border(px);
         } else if (strcmp(sub, "minarea") == 0) {
             /* Smallest accepted blob; the IR marker is often 2-3 px. */
             unsigned area=0; char extra;

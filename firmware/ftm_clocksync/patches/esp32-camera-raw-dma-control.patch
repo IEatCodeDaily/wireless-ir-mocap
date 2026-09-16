@@ -1,0 +1,12 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -619,6 +619,9 @@
+     cam_obj->jpeg_mode = config->pixel_format == PIXFORMAT_JPEG;
+ #if CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3
+     cam_obj->psram_mode = g_psram_dma_mode;
++    extern bool ftmcs_camera_psram_dma(const camera_config_t *) __attribute__((weak));
++    if (ftmcs_camera_psram_dma)
++        cam_obj->psram_mode = ftmcs_camera_psram_dma(config);
+ #else
+     cam_obj->psram_mode = false;
+ #endif

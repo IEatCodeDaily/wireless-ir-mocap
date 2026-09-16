@@ -44,13 +44,14 @@ typedef struct {
     uint8_t  threshold;      /* pixels >= this are "bright" (default 220) */
     uint16_t min_area;       /* reject components smaller than this (default 4) */
     uint16_t max_area;       /* reject components larger than this (default 4096) */
+    uint16_t border;         /* ignore this many pixels at each image edge (0 = off) */
     bool     check_eccentricity;   /* if true, reject eccentricity > max_ecc */
     float    max_eccentricity;     /* only used when check_eccentricity is true */
 } centroid_cfg_t;
 
 /* Sensible defaults (match the Python detector). */
 #define CENTROID_CFG_DEFAULT() { \
-    .threshold = 220, .min_area = 4, .max_area = 4096, \
+    .threshold = 220, .min_area = 4, .max_area = 4096, .border = 0, \
     .check_eccentricity = false, .max_eccentricity = 0.9f }
 
 /* Detect centroids in a grayscale image.

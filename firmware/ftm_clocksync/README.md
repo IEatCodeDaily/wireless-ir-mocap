@@ -1,252 +1,169 @@
-# FTM-assisted clock synchronisation firmware (ESP32-S3)
+# ESP32 S3 camera firmware
 
-Wi-Fi FTM (Fine Timing Measurement) based clock synchronisation for the thesis
-*"Fully Wireless Asynchronous Infrared Multi-Camera Tracking Using Wi-Fi FTM
--Assisted Clock Synchronization and Sliding-Window Spatiotemporal Estimation."*
+Reviewed 5 September 2026 against `c67ae5c`. One image supports runtime node IDs, a designated FTM responder, camera preview, native-Y8 centroid detection, IRP1 telemetry and USB CDC/UVC. The 8 August two-board FTM milestone is historical; this project is no longer a clock-only implementation.
 
-This is **Phase 4** of `research_focus.md`: a standalone clock-sync milestone
-that does not yet include camera capture, centroid detection, or the
-reconstruction estimator. One ESP-IDF project, two runtime roles:
+## Network roles
 
-| Role | Wi-Fi | FTM | Purpose |
-|---|---|---|---|
-| **HUB** | SoftAP, fixed channel, `WIFI_PS_NONE` | **Responder** (`ap.ftm_responder=true`) | Master clock reference |
-| **NODE** | Station joined to hub, `WIFI_PS_NONE` | **Initiator** (`esp_wifi_ftm_initiate_session`) | Fits affine model to hub clock |
+Nodes join the Windows/server-managed hotspot for control and camera data. Set a unique `node_id` on every board. Set `ftm_role 1` on the designated responder and `ftm_role 0` on initiators, then restart as instructed by the console. The responder remains joined to the hotspot and also provides the FTM responder interface. Initiators range against its announced BSSID. The PC relays MLAN and collects data; ordinary hotspot support alone does not make the PC a validated FTM responder.
 
-Designed for **1 hub + up to 8 nodes**; demonstrated on **2 boards** (1 hub + 1 node).
+Lowest-ID election is no longer the implemented role-selection rule. Configure exactly one responder and record its node ID/BSSID. In the 5 September discovery, nodes 0 and 1 were initiators and node 2 was RESPONDER; this is a three-node setup, not four-node validation.
 
-## Status: working on hardware
+## Modes and clock domains
 
-Verified 2026-08-08 on two ESP32-S3 boards (COM6 hub, COM7 node), ESP-IDF v5.3.2.
-Representative measured output (boards ~0.7 m apart, line of sight):
+The 8 September dedicated-output configuration uses **GPIO41 for timing strobes**
+and **GPIO2 for the identify LED**. `mode` reports both configured pins. `identify`
+blinks GPIO2 without changing the GPIO41 timing mode. Verify the live build/pin
+response before moving probes; earlier builds used GPIO2 for both functions.
+See [measurement evidence and wiring](../../docs/TIMESYNC_MEASUREMENT_2026-09-08.md).
+The corrected 1HZ test uses the Wi-Fi MAC clock domain: responder node 2 emits
+the reference second and initiators map it with their FTM fit. `mode` reports
+`clock_ready` and `reference`; an invalid initiator model is distinct from a
+ready responder reference. Measure all four pins to include reference jitter.
 
-```
-session 7:  frames=30 good=30 status=0 rtt_est=5ns dist=0.75m -> inliers=45 resid_std=7.2ns drift=1.38ppm
-session 8:  frames=30 good=30 status=0 rtt_est=7ns dist=1.05m -> inliers=64 resid_std=9.1ns drift=1.35ppm
-```
+The firmware-only experiment commands are `timing config BACKEND SOURCE`
+(while mode is OFF), `mode 1hz --nomesh`, `mode off --nomesh`, then `timing dump`.
+Backends: `task`, `high`, `esp`, `gpt`, `gptpair`, `mcpwm` (default).
+Sources: `ftm` (default), `frozen` (holdover experiment), `tsf` (hotspot clock
+comparison, not FTM validation), `mac` (unsynchronized negative control).
+Settings are volatile. The epoch repair extends 48-bit FTM timestamps using
+a fresh coarse responder MAC epoch; this avoids the 281.475-second rollover
+phase bug. The coarse packet does not supply fine synchronization.
+See [experiment log](../../docs/TIMESYNC_EXPERIMENT_LOG_2026-09-08.md) and
+[complete method inventory](../../docs/TIMESYNC_METHOD_RESULTS_2026-09-08.md).
 
-* FTM sessions complete reliably (e.g. 31/31 valid readings per session).
-* Raw RTT ≈ 5–7 ns; RSSI ≈ −38 dBm at close range.
-* **Affine-fit residual std ≈ 7–10 ns, R² = 1.000000.** This is the clock-model
-  quality metric. It is ~100 000× better than the 1 ms sub-millisecond goal and
-  ~1 000× better than 1 µs. **Caveat:** fit residual is model quality, *not* the
-  true end-to-end sync error; the true error is measured with the GPIO pulse
-  (see *Verification*).
-* Estimated oscillator drift ≈ 1.2–1.4 ppm, in the expected range for an ESP32
-  crystal, and tracked session-to-session.
+| Mode/path | Timing and data |
+|---|---|
+| `mode live 0` | Free-running native-Y8 capture, RLE centroids, UDP IRP1. This is what Studio Tracking currently starts. |
+| `mode live <fps>` with nonzero cadence | FTM-model-gated slot scheduler, FREX software trigger and local framebuffer timestamp. Requires a valid model; responder self-clock behavior needs validation. |
+| Frame and UDP synchronized previews | FREX triggered on hotspot STA TSF cadence in `sync_capture.c`. Preview metadata reports TSF-domain tick/capture estimates. |
+| `mode 1hz` (alias `mode timesync`) | Model-gated strobe pulse for external measurement. The console accepts both names; Studio provides the timesync control. |
+| USB UVC | Composite camera plus CDC console. Available formats/resolutions are constrained by descriptors and firmware profile validation. |
+| `mode off` | Stop the active camera/test path. Use `--nomesh` for one-node commands. |
 
-> **Naming note (per `research_focus.md`):** call this *FTM-**assisted***
-> synchronisation. FTM is specified for ranging; its synchronisation
-> performance is demonstrated here experimentally, not guaranteed.
+Use the [current status](../../docs/CURRENT_STATUS.md) and [known issues](../../docs/KNOWN_ISSUES.md) when interpreting these modes. Preview synchronization is not a validation of the live path.
 
-## How the clock model works
+## Build
 
-Each FTM frame yields the four raw timestamps `T1,T2,T3,T4` in picoseconds
-(`wifi_ftm_report_entry_t`, ESP-IDF v5.3). For frame `i`:
+Build outside OneDrive. From this directory, run `tools\build_flash.bat build` under `cmd.exe`. The helper sources `tools\ftmcs_env.bat` if needed, applies managed-component patches idempotently, and builds `build-perf` with Ninja using one job. It does not flash unless the first argument is `flash`.
 
-```
-rtt_i    = (T4 - T1) - (T3 - T2)      # round-trip path time (ps)
-remote_i = T1 + rtt_i/2               # hub clock at the instant of node RX
-local_i  = T2                         # node clock at that instant
-```
+The environment helper names `C:\tmp\esp-idf-5.5.1`; during this audit that checkout reported **IDF 5.5.5**. The directory name is not reliable version evidence. Record `idf.py --version`, the IDF revision, toolchain version, sdkconfig and application binary hash for a result. The old 5.3 instructions describe the August milestone.
 
-A sliding window of recent `(local, remote)` pairs is kept (default 64). Before
-fitting, a robust line-of-sight filter rejects frames whose `rtt` is a
-median-absolute-deviation (MAD) outlier. Ordinary least squares on the centred
-inliers gives the affine model:
+Example explicit flash command, only when a new image is intended: `tools\build_flash.bat flash COM12 COM7 COM13`. Port numbers are session-specific. The normal helper and refreshed Studio UART bundle both use `build-perf`. Rebuild Studio after rebuilding firmware; old executables still embed stale build-lan artifacts. The [8 September OTA repair](../../docs/OTA_REPAIR_2026-09-08.md) requires a one-time UART installation on boards with the crashing older receiver. Check the bundle and application identity before using UART or OTA.
 
-```
-hub_time = a * node_time + b          # a ≈ 1 + drift
-```
+## Timing interpretation
 
-Outputs per session: slope `a`, offset `b`, drift ppm, **residual std (ns)**,
-residual max (ns), R², RTT median/p95, inlier count. See `clock_model.c`.
+The affine model fits FTM pairs `(T2, T1 + RTT/2)` in picoseconds. A small residual shows consistency of the fitted samples; it is not an independent clock-error or exposure-skew measurement. The mapping between FTM local timestamps and `esp_timer` must be validated before applying the fit to that timer for a thesis claim.
 
-This is the same proven recipe used by the open-source `abbbe/fts` project
-(see *Provenance*).
+The camera driver's framebuffer timestamp is assigned from `esp_timer_get_time()` in `cam_start_frame` after the low-level start/VSYNC calls. It is a software capture timestamp. Its relationship to optical exposure start/midpoint and rolling-shutter row timing needs measurement. FREX-command GPIO edges also do not, by themselves, measure optical exposure.
 
-## Repository layout
+IRP1 carries node-local `capture_us`, bounded stage durations, model revision/uncertainty, boot nonce and centroid coordinates. It does not currently carry a globally mapped timestamp or the full clock transform. See `main/centroid_packet.h` for authoritative offsets. The legacy Python viewer still accepts obsolete short-v1/v2 layouts and is not the current 34-byte-v1 decoder.
 
-```
-firmware/ftm_clocksync/
-  CMakeLists.txt            top-level (includes ESP-IDF project.cmake)
-  sdkconfig.defaults        common config: FTM on, BT off, 16 MB flash, quiet wifi
-  sdkconfig.hub             HUB role DEFAULTS (role=hub; seeds build-hub/sdkconfig)
-  sdkconfig.node            NODE role DEFAULTS (role=node; seeds build-node/sdkconfig)
-  main/
-    app_main.c              entry: init order + role dispatch
-    wifi_setup.c/.h         AP (hub) / STA (node) bring-up, PS_NONE
-    ftm_sync.c/.h           FTM session loop + WIFI_EVENT_FTM_REPORT handler
-    clock_model.c/.h        affine regression + MAD LOS filter + mapping fns
-    node_config.c/.h        runtime node_id in NVS + console commands
-    console_cmd.c/.h        UART0 command REPL (node_id / status / restart)
-    telemetry.c/.h          serial CSV rows + per-session UDP model packet
-    sync_pulse.c/.h         model-driven 1 Hz GPIO pulse (scope verification)
-    Kconfig.projbuild       all runtime knobs (role, SSID, channel, FTM params...)
-  tools/
-    build_flash.bat         build+flash both roles (see Usage)
-    ftmcs_env.bat           self-contained ESP-IDF v5.3 env (no system python)
-    collect.py              PC collector: serial + UDP -> timestamped CSV
-  logs/                     gitignored collector output
+## Verification and known limitations
+
+Run the software checks listed in [TESTING](../../docs/TESTING.md). `tools/frame_sync_test.py` consumes an older `T` JPEG stream and must not be assumed compatible with native-Y8 or SCF1. `tools/usb_sync_test.py` needs serial frame logging enabled and non-conflicting port ownership. `tools/analyze_timesync.py` needs a real logic-analyzer export; generating a report without edges is not a passing synchronization test.
+
+No logic analyzer was available during the audit. Three nodes were discovered, but control/stream failures prevented their integration suites from establishing throughput or synchronized exposure. A fresh firmware build does not qualify the flashed hardware.
+
+The MLAN firmware currently emits `0xff` in byte 9 while the Rust relay requires sender ID for announcements. This protocol mismatch remains unresolved; see the [protocol contract](../../docs/MOCAP_LAN_PROTOCOL.md).
+
+## Loaded pipeline and recovery experiment (8 September)
+
+`timing monitor on` starts the configured 1 Hz clock output on GPIO41 while
+LIVE tracking continues; `timing monitor off` restores frame-grab pulses.
+This measures clock-output timing under detection load, not optical exposure
+alignment. Start camera mode before enabling the monitor.
+
+Run from the repository root on the current experiment laptop:
+
+```powershell
+& ./test-output/saleae-automation-env/Scripts/python.exe firmware/ftm_clocksync/tools/test_live_pipeline.py --mode tracking --seconds 60 --monitor --nodes 0 1 2 3
 ```
 
-## Dynamic node id (no per-board reflashing)
+Studio must be running on port 3001 and Logic automation on 10430. The script
+records MCAP, raw analyzer data when capture succeeds, health before/after,
+statistics and background Cua screenshots under `test-output/pipeline/`.
+`--sample-rate` defaults to 16000000; record any fallback explicitly. An analyzer
+ReadTimeout is a failed measurement, never a zero-error clock result.
+For image preview use `--mode preview --transport udp --seconds 30` without
+`--monitor`. Analyze a saved run with `tools/summarize_live_pipeline.py RUN_DIR`
+using the same Python environment.
 
-`node_id` is **runtime and persistent** (NVS), not compiled in. Flash the same
-node firmware image to every camera node, then assign each its id once over USB:
+`recovery status` and HTTP `/health` expose retained fault/count, reset reason
+and safe-boot state. Guarded stalls restart into OFF; recovery does not silently
+resume a failed stream. `recovery test stall` intentionally reboots a node;
+`recovery test cancel` checks that cancelling a deadline prevents a reset.
+Faults: 1 command connection, 2 mode transition, 3 camera stream, 4 injected stall,
+5 uncapped live capture stalled, 6 control probe. RTC evidence survives software
+reboot but not power loss. Keep socket capacity at least the tested configuration:
+preview and the loopback probe exceed the old ten-socket budget.
 
-```
-ftmcs> node_id            # show current id
-node_id = 1  (hub=0)
-ftmcs> node_id 3          # persist a new id
-node_id set to 3. Run 'restart' to apply.
-ftmcs> restart
-... reboots ...
-I (540) node_config: loaded node_id=3 from NVS
-```
+See [loaded pipeline evidence and limitations](../../docs/PIPELINE_TIMESYNC_2026-09-08.md)
+for actual results. Earlier audit limitations above refer to the earlier audit,
+not the subsequently attached logic analyzer.
 
-The id survives reboots and power cycles. `CONFIG_FTMCS_NODE_ID` in Kconfig is
-only the **fallback default** used to seed NVS on the very first boot. The id
-drives telemetry tagging and FTM-session staggering across nodes.
 
-Console commands (type `help` at the `ftmcs>` prompt):
-- `node_id [N]` — show or set the node id (0..15; hub=0)
-- `status` — role, node id, SSID/channel, and current clock-model summary
-- `restart` — reboot (applies a new node id / re-scan)
+Tracking throughput profile: `sdkconfig.tracking-fast-copy.defaults` records
+the selected 87.5 MHz sensor / 35 MHz pixel clock and camera core-1 settings
+with validated CPU frame copy (direct PSRAM DMA disabled). The installed
+`a12710b93010e136` firmware measured 51.0â€“53.5 FPS across four nodes; paired
+node-1 improvement was 5.3%. See the [FPS experiment log](../../docs/TRACKING_FPS_2026-09-08.md)
+for reproduction settings and qualification limits. The older direct-DMA
+experiment profile is rejected and must not be used as the validated profile.
 
-> Per-frame `F,T1..T4` CSV rows are OFF by default because their ~30 Hz rate
-> makes the console unreadable; the per-session `S` summary (1/s) is always
-> printed. For full dataset capture, enable `CONFIG_FTMCS_TELEMETRY_PER_FRAME`
-> in menuconfig (then don't use the console during capture). The collector
-> script works either way.
+The [9 September FPS experiment log](../../docs/FPS_MAXIMIZATION_2026-09-09.md)
+records newer candidates, including rejected sensor timings. To run the complete
+four-node, five-resolution tracking and UDP preview matrix from this repository
+root with the existing environment:
 
-## Hardware
-
-* 2× ESP32-S3, 8 MB octal PSRAM, 16 MB flash, CH343 USB-serial.
-  * HUB  → COM6, MAC `e0:72:a1:d3:80:50`
-  * NODE → COM7, MAC `e0:72:a1:d3:7c:f4`
-* (For 4 nodes: add 2 more boards, set a distinct `CONFIG_FTMCS_NODE_ID` per
-  node via a copied sdkconfig, and rebuild into `build-node2`, etc.)
-
-## Prerequisites
-
-* ESP-IDF **v5.3** at `C:\tmp\esp-idf` (verified). The FTM API and the
-  `t1..t4` fields in `wifi_ftm_report_entry_t` are confirmed in the v5.3
-  headers. `tools/ftmcs_env.bat` hard-codes the matching toolchain paths under
-  `C:\Users\raisa\.espressif`; edit it if your install lives elsewhere.
-* `pyserial` for `collect.py`: `pip install pyserial`.
-* Builds **must run under `cmd.exe`**, not MSys/Git-Bash (ESP-IDF refuses MSys).
-  The ZCode/bash shell invokes the `.bat` files through `cmd /c` internally.
-
-## Usage
-
-### 1. Build and flash both roles
-
-From a Windows `cmd` window (or via the build helpers which call `cmd`):
-
-```bat
-cd E:\OneDrive\College\Thesis v2\firmware\ftm_clocksync
-tools\build_flash.bat           :: build HUB+NODE, flash COM6 + COM7
-tools\build_flash.bat build     :: build only
-tools\build_flash.bat hub       :: build+flash hub only
-tools\build_flash.bat node      :: build+flash node only
+```powershell
+.\test-output\saleae-automation-env\Scripts\python.exe firmware/ftm_clocksync/tools/run_fps_plan.py firmware/ftm_clocksync/tools/fps_qualification_plan.json
 ```
 
-Override ports with env vars: `set HUB_PORT=COM10 && tools\build_flash.bat`.
+This command changes active camera modes and stops at the first failed gate. It
+does not flash firmware. It records the installed identity, validates every
+preview JPEG, measures distinct source frames and capture timestamps, and saves
+background Cua screenshots. The plan omits analyzer capture, so its FPS results
+alone do not qualify clock jitter. Add a separate `test_live_pipeline.py` run
+with `--monitor --sample-rate 24000000 --analyzer-seconds 5` for physical timing;
+the requested sample rate must be accepted by the connected analyzer.
 
-### 2. Collect timing data
+Diagnostic builds can retain a panic in the existing 64 KiB `coredump`
+partition. Retrieve it without UART using
+`python firmware/ftm_clocksync/tools/fetch_node_crash.py --node 2` from the
+repository root. The helper uses the local OTA credential without printing it;
+unauthenticated `/crash` requests are refused. Downloads do not erase the dump.
+Decode with IDF's `esp-coredump --chip esp32s3 info_corefile -t raw -c DUMP.bin
+MATCHING.elf`, using the immutable ELF for the crashed image. A stored dump may
+predate the running firmware. The four-task limit and lack of whole-heap capture
+bound diagnostic storage; a missing/truncated dump is not evidence of no crash.
 
-```bat
-python tools\collect.py --port COM6 COM7 --udp 0.0.0.0:7777 -o logs
+
+### September 9 candidate qualification
+
+The saved four-node plan below is a historical `360aff5add6c74d5` plan, not the current canary. Consult `docs/CURRENT_STATUS.md` before flashing or running it. The qualification plan pins its expected health build ID and explicitly restores all tested volatile settings; edit the ID only after building and archiving a replacement. Run from the repository root with the test Python environment:
+
+```powershell
+.\test-output\saleae-automation-env\Scripts\python.exe firmware/ftm_clocksync/tools/run_fps_plan.py firmware/ftm_clocksync/tools/fps_qualification_plan.json
 ```
 
-This writes one timestamped CSV per serial source plus `udp_models_*.csv`, and
-on Ctrl-C prints the latest model per node. To receive UDP model packets the PC
-must join the hub SoftAP (`FTMCS-HUB` / `ftmcs-sync`); the DHCP pool starts at
-`192.168.4.2`, which is the configured `CONFIG_FTMCS_TELEMETRY_UDP_HOST`.
+This requires all four nodes online on the pinned firmware and Studio running. It stops at the first failed trial and retains evidence. It does not flash nodes. Run `check_raw_sensor_matrix.py --nodes 0 1 2 3 --raw-dma off --perf on` before throughput qualification to check native image integrity at every resolution. `cam framecheck <qvga|vga|hd|sxga|fhd>` owns the camera exclusively, checks sensor-bar consistency, and shuts capture down afterward. A decodable JPEG alone is insufficient proof of correct image contents; use `check_udp_sensor_pattern.py` for JPEG profiles too.
 
-### 3. Watch the serial console directly
+Direct raw DMA and shortened VGA JPEG line timing remain experimental and were rejected by image-content checks. Keep `cam rawdma off` and `cam jpeghts 0` for the selected profiles. Fleet OTA runs sequentially to reduce simultaneous activity. After an interrupted upload, read health/build/slot before retrying. A brownout is distinct from a watchdog or memory fault; software qualification does not prove power stability.
 
-Any serial monitor at 115200 baud shows the boot, Wi-Fi join, and per-session
-summary lines. The telemetry rows are tagged:
 
-```
-# comment / schema header lines
-F,<role>,<node_id>,<session>,<frame>,<T1>,<T2>,<T3>,<T4>,<rtt_ps>,<remote_ps>,<local_ps>,<rssi>
-S,<role>,<node_id>,<session>,<n>,<n_inlier>,<a>,<b>,<offset_ps>,<resid_ns_std>,<resid_ns_max>,<r2>,<rtt_med_ns>,<rtt_p95_ns>,<model_rev>,<valid>
-M,<role>,<node_id>,<model_rev>,<drift_ppm>,<resid_ns_std>,<resid_ns_max>,<rtt_med_ns>,<age_us>   (UDP only)
-```
+### Automatic tracking profile candidate (not yet fleet-qualified)
 
-## Verification (ground truth)
+The next canary selects the internal raw DMA ring from incoming dimensions:
+64 KiB for VGA and 32 KiB for other resolutions, preserving EOF chunk size.
+`cam rawring 0` selects this policy; `32`, `48`, and `64` retain explicit
+volatile controls. `cam rawclock 0` selects VGA VCO400 and larger-mode VCO560.
+QVGA starts with divider8 (100 MHz sensor clock / 25 MHz output clock);
+`cam qdiv 0` retains the earlier 87.5/35 MHz comparison profile.
+All tuning commands require capture OFF. JPEG preview keeps its existing UDP
+path, timing and buffering. Current deployment and qualification evidence are
+recorded in `docs/CURRENT_STATUS.md` and the dated FPS log.
 
-Two complementary methods, per the project decision:
 
-1. **Fit-residual reporting (now).** The `S` rows give residual std/max in ns.
-   This proves the *clock model* fits the FTM data cleanly. It does **not** by
-   itself prove the true sync error because the model and the truth share the
-   same FTM data. Use it for characterisation and dataset collection today.
-2. **Synchronised GPIO pulse + scope/LA (when hardware is available).** Each
-   board toggles `CONFIG_FTMCS_SYNC_PULSE_GPIO` (default GPIO4) once per
-   *predicted global second*. The hub pulses on its own clock; a node maps the
-   next hub second back to its local clock via the affine model and toggles
-   then. The measured skew between hub and node rising edges on a 2-channel
-   scope or logic analyser is the **true end-to-end sync error** — the figure
-   that actually proves the sub-millisecond (indeed sub-microsecond) claim.
+### Volatile radio-power stability experiment
 
-   `sync_pulse.c` schedules with `esp_timer` (software timer, ~tens of µs
-   jitter), which is already far below 1 ms. A GPTimer/MCPWM hardware-disciplined
-   variant (<100 ns, as in `abbbe/fts`) is the documented upgrade path and is
-   **not** built here.
-
-## Scaling to 4+ nodes
-
-* Flash the **same node firmware image** to every camera node, then assign each a
-  distinct id over USB with `node_id N` + `restart` (see *Dynamic node id*). Each
-  node offsets its FTM session start by `node_id * interval / 8`, so multiple
-  initiators do not collide on the shared channel (`ftm_sync.c`).
-* Hub `max_connection = 8`; the responder handles multiple staggered initiators
-  on one fixed channel.
-* `collect.py` auto-detects multiple serial streams and UDP sources and
-  partitions by `node_id`.
-
-## Configuration (menuconfig)
-
-All knobs are under *FTM Clock Sync* in `make menuconfig` / `idf.py menuconfig`:
-role, node id, SSID/password, channel, FTM frame count & burst period, session
-interval, sliding-window size, UDP telemetry enable/host/port, sync-pulse GPIO.
-Sensible defaults are baked into `sdkconfig.defaults` and the role files.
-
-## Risks and fallbacks (from `research_focus.md`)
-
-* **FTM sessions stalling after minutes** (community-reported): the node loop
-  retries on failure, ends the session on timeout, and still logs an `S` row so
-  the dataset records every attempt.
-* **UDP/FTM coexistence**: UDP is one packet per session (default ~1/s) and can
-  be disabled (`CONFIG_FTMCS_TELEMETRY_UDP_ENABLE=n`) for an A/B comparison of
-  the residual with and without the extra airtime.
-* **Serial is always-on and network-independent**: telemetry never depends on
-  UDP stability, so collection works with zero network setup.
-
-## Out of scope (deliberate)
-
-Camera capture, on-device centroid detection (exists in Python under
-`indoor-infrared-mocap-main`), open Wi-Fi UDP coordination, the timestamp-aware
-sliding-window bundle-adjustment estimator, and IR optics. This is the
-standalone clock-sync milestone.
-
-## Provenance
-
-Honours `References/IMPLEMENTATION_PROVENANCE.md`. Supporting sources:
-
-* **FTS-PROJECT** — `abbbe/fts` (GitHub), ESP32 Wi-Fi FTM time sync. The affine
-  least-squares model over `(T1 + rtt/2, T2)` pairs with a sliding window is the
-  engineering lead; this firmware is an independent ESP-IDF v5.3 implementation
-  of the same approach. Cite as software/project, not peer-reviewed evidence.
-* **ESP-IDF-FTM** — Espressif Wi-Fi FTM documentation and the v5.3
-  `esp_wifi_types_generic.h` header (verified verbatim: `wifi_ftm_initiator_cfg_t`,
-  `wifi_ftm_report_entry_t` with `t1..t4`, `wifi_event_ftm_report_t`).
-* See `References/REFERENCE_REGISTRY.md` (FTS-PROJECT, ESP-IDF-FTM rows).
-
-Record for every future result: firmware path + command, config (channel, frame
-count, interval, window), schema, RSSI/distance, duration, ESP-IDF version,
-and the source links above.
+Build442f adds `cam radiopower <8..84>` while modeOFF; values are quarter-dBm and the Wi-Fi driver maps them to supported levels. `cam radiopower 52` selects13dBm; `cam stats` reports actual power and RSSI. The firmware does not persist or automatically lower RF power. Performance and timing qualification must record the actual setting. After a brownout, automatic camera boot modes are held OFF; explicit host commands remain available. This holds the load after a reset and does not prevent the voltage event itself.

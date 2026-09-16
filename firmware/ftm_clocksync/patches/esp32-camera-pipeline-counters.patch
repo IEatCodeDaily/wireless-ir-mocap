@@ -1,0 +1,143 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -223,6 +223,56 @@
+     return -1;
+ }
+ 
++#include "ftmcs_camera_pipeline_diag.h"
++/* IDF builds this target with -mdisable-hardware-atomics. Use its supported
++ * short task/ISR critical sections; never allocate or print under this lock. */
++static DRAM_ATTR bool s_diag_enabled;
++static DRAM_ATTR uint32_t s_diag[FTMCS_CAM_DIAG_COUNT];
++static DRAM_ATTR ftmcs_camera_reject_diag_t s_reject_diag;
++static DRAM_ATTR portMUX_TYPE s_diag_lock = portMUX_INITIALIZER_UNLOCKED;
++static inline void IRAM_ATTR cam_diag_inc(unsigned field)
++{
++    portENTER_CRITICAL_SAFE(&s_diag_lock);
++    if (s_diag_enabled) ++s_diag[field];
++    portEXIT_CRITICAL_SAFE(&s_diag_lock);
++}
++/* Called by the copy task after rejecting a raw frame. Record what the task
++ * consumed; this does not establish whether another DMA completion was pending.
++ * Never copy unconfirmed bytes or relax the complete-frame acceptance check. */
++static void cam_diag_raw_reject(uint32_t bytes, uint32_t expected,
++                                uint32_t chunk, uint32_t eof_chunks)
++{
++    portENTER_CRITICAL(&s_diag_lock);
++    if (s_diag_enabled) {
++        ++s_diag[FTMCS_CAM_RAW_SIZE_REJECT];
++        s_reject_diag.last_bytes = bytes;
++        s_reject_diag.expected_bytes = expected;
++        s_reject_diag.chunk_bytes = chunk;
++        s_reject_diag.eof_chunks = eof_chunks;
++        if (!bytes) ++s_reject_diag.empty;
++        else if (bytes < expected && expected - bytes == chunk)
++            ++s_reject_diag.short_one_chunk;
++        else ++s_reject_diag.other;
++    }
++    portEXIT_CRITICAL(&s_diag_lock);
++}
++void ftmcs_camera_pipeline_diag_enable(bool enabled)
++{
++    portENTER_CRITICAL(&s_diag_lock);
++    s_diag_enabled = enabled;
++    portEXIT_CRITICAL(&s_diag_lock);
++}
++void ftmcs_camera_pipeline_diag_read(ftmcs_camera_pipeline_diag_t *out)
++{
++    out->time_us = esp_timer_get_time();
++    portENTER_CRITICAL(&s_diag_lock);
++    out->enabled = s_diag_enabled;
++    for (unsigned i = 0; i < FTMCS_CAM_DIAG_COUNT; ++i)
++        out->count[i] = s_diag[i];
++    out->reject = s_reject_diag;
++    portEXIT_CRITICAL(&s_diag_lock);
++}
++
+ static bool cam_get_next_frame(int * frame_pos)
+ {
+     if(!cam_obj->frames[*frame_pos].en){
+@@ -247,15 +297,20 @@
+             uint64_t us = (uint64_t)esp_timer_get_time();
+             cam_obj->frames[*frame_pos].fb.timestamp.tv_sec = us / 1000000UL;
+             cam_obj->frames[*frame_pos].fb.timestamp.tv_usec = us % 1000000UL;
++            cam_diag_inc(FTMCS_CAM_STARTED);
+             return true;
+         }
++    } else {
++        cam_diag_inc(FTMCS_CAM_NO_BUFFER);
+     }
+     return false;
+ }
+ 
+ void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)
+ {
++    cam_diag_inc(cam_event == CAM_IN_SUC_EOF_EVENT ? FTMCS_CAM_EOF : FTMCS_CAM_VSYNC);
+     if (xQueueSendFromISR(cam->event_queue, (void *)&cam_event, HPTaskAwoken) != pdTRUE) {
++        cam_diag_inc(FTMCS_CAM_EVENT_OVERFLOW);
+         ll_cam_stop(cam);
+         cam->state = CAM_STATE_IDLE;
+ #if CAM_LOG_SPAM_EVERY_FRAME
+@@ -403,6 +458,8 @@
+                             }
+                         } else if (!cam_obj->jpeg_mode) {
+                             if (frame_buffer_event->len != cam_obj->fb_size) {
++                                cam_diag_raw_reject(frame_buffer_event->len, cam_obj->fb_size,
++                                                    pixels_per_dma, (uint32_t)cnt);
+                                 cam_obj->frames[frame_pos].en = 1;
+                                 ESP_CAMERA_ETS_PRINTF(DRAM_STR("cam_hal: FB-SIZE: %u != %u\r\n"), frame_buffer_event->len, (unsigned) cam_obj->fb_size);
+                             }
+@@ -412,6 +469,7 @@
+                             //pop frame buffer from the queue
+                             camera_fb_t * fb2 = NULL;
+                             if(xQueueReceive(cam_obj->frame_buffer_queue, &fb2, 0) == pdTRUE) {
++                                cam_diag_inc(FTMCS_CAM_QUEUE_REPLACE);
+                                 //push the new frame to the end of the queue
+                                 if (xQueueSend(cam_obj->frame_buffer_queue, (void *)&frame_buffer_event, 0) != pdTRUE) {
+                                     cam_obj->frames[frame_pos].en = 1;
+@@ -843,6 +901,7 @@
+                     /* DMA may bypass cache, ensure full frame is visible */
+                     cam_drop_psram_cache(dma_buffer->buf, dma_buffer->len);
+                 }
++                cam_diag_inc(FTMCS_CAM_RETURNED);
+                 return dma_buffer;
+             }
+ 
+@@ -863,6 +922,7 @@
+             cam_drop_psram_cache(dma_buffer->buf, dma_buffer->len);
+         }
+ 
++        cam_diag_inc(FTMCS_CAM_RETURNED);
+         return dma_buffer;
+     }
+ }
+--- /dev/null
++++ b/managed_components/espressif__esp32-camera/driver/include/ftmcs_camera_pipeline_diag.h
+@@ -0,0 +1,27 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++enum {
++    FTMCS_CAM_VSYNC, FTMCS_CAM_EOF, FTMCS_CAM_EVENT_OVERFLOW,
++    FTMCS_CAM_STARTED, FTMCS_CAM_NO_BUFFER, FTMCS_CAM_RAW_SIZE_REJECT,
++    FTMCS_CAM_QUEUE_REPLACE, FTMCS_CAM_RETURNED, FTMCS_CAM_DIAG_COUNT
++};
++typedef struct {
++    uint32_t last_bytes, expected_bytes, chunk_bytes, eof_chunks;
++    uint32_t empty, short_one_chunk, other;
++} ftmcs_camera_reject_diag_t;
++typedef struct {
++    int64_t time_us;
++    bool enabled;
++    uint32_t count[FTMCS_CAM_DIAG_COUNT];
++    ftmcs_camera_reject_diag_t reject;
++} ftmcs_camera_pipeline_diag_t;
++
++/* VSYNC counts controller events, including possible events from the driver's
++ * software GPIO-matrix VSYNC pulse. It is not a physical sensor-edge counter.
++ * Enable only while camera is stopped. Counters are monotonic for this boot;
++ * use unsigned differences between snapshots, not benchmark/lifetime ratios.
++ * Counters are copied under a short task/ISR lock, not a hardware-edge latch. */
++void ftmcs_camera_pipeline_diag_enable(bool enabled);
++void ftmcs_camera_pipeline_diag_read(ftmcs_camera_pipeline_diag_t *out);

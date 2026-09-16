@@ -1,0 +1,26 @@
+--- a/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
++++ b/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
+@@ -543,7 +543,9 @@
+             cam->dma_half_buffer_cnt = cam->dma_buffer_size / cam->dma_half_buffer_size;
+             cam->dma_node_buffer_size = cam->dma_half_buffer_size;
+         } else {
+-            cam->dma_half_buffer_cnt = 16;
++            /* Absorb larger JPEG bursts without raising the minimum JPEG
++             * size accepted by the driver's first-EOF completion path. */
++            cam->dma_half_buffer_cnt = CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX >= 32768 ? 32 : 16;
+             cam->dma_buffer_size = cam->dma_half_buffer_cnt * 1024;
+             cam->dma_half_buffer_size = cam->dma_buffer_size / cam->dma_half_buffer_cnt;
+             cam->dma_node_buffer_size = cam->dma_half_buffer_size;
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -488,6 +488,10 @@
+         return ESP_FAIL;
+     }
+ 
++    extern void ftmcs_camera_dma_configured(size_t, size_t, bool) __attribute__((weak));
++    if (ftmcs_camera_dma_configured)
++        ftmcs_camera_dma_configured(cam_obj->dma_buffer_size, cam_obj->dma_half_buffer_size, cam_obj->psram_mode);
++
+     cam_obj->dma_node_cnt = (cam_obj->dma_buffer_size) / cam_obj->dma_node_buffer_size; // Number of DMA nodes
+     cam_obj->frame_copy_cnt = cam_obj->recv_size / cam_obj->dma_half_buffer_size; // Number of interrupted copies, ping-pong copy
+     if (cam_obj->psram_mode) {

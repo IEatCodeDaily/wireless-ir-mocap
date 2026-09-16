@@ -1,0 +1,26 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -623,13 +623,18 @@
+     CAM_CHECK_GOTO(ret == ESP_OK, "cam intr alloc failed", err);
+ 
+ 
++    extern int ftmcs_camera_task_core(const camera_config_t *) __attribute__((weak));
++    int task_core = tskNO_AFFINITY;
+ #if CONFIG_CAMERA_CORE0
+-    xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle, 0);
++    task_core = 0;
+ #elif CONFIG_CAMERA_CORE1
+-    xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle, 1);
+-#else
+-    xTaskCreate(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle);
+-#endif
++    task_core = 1;
++#endif
++    if (ftmcs_camera_task_core) task_core = ftmcs_camera_task_core(config);
++    if (task_core != 0 && task_core != 1) task_core = tskNO_AFFINITY;
++    BaseType_t task_ok = xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK,
++        NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle, task_core);
++    CAM_CHECK_GOTO(task_ok == pdPASS, "cam task alloc failed", err);
+ 
+     ESP_LOGI(TAG, "cam config ok");
+     return ESP_OK;

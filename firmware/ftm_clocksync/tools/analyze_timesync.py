@@ -8,9 +8,10 @@ Phase-1 tool (research_focus.md). Feed it:
   2. Optionally, `mode status` console output (or telemetry S/M rows) per node
      with --telemetry <node=FILE> to correlate measured skew with drift/rtt.
 
-Output: per-edge table, per-node edge-period stats, pairwise inter-node skew
+Output: per-node edge-period stats, pairwise inter-node skew
 (mean, std, p95, max) over the common capture window, and the correlation of
-skew vs drift_ppm. Exit code 0 even when nothing matches (prints why).
+skew and model telemetry. Exit 0 means the GPIO criterion passed; 1 means
+criterion failed; 2 means insufficient or invalid data. This is not an exposure test.
 
 Usage:
   python analyze_timesync.py --channel node1=la_node1.csv --channel node2=la_node2.csv \
@@ -69,7 +70,9 @@ def parse_edges(path: Path, column: int | None) -> list[float]:
             col = 1 if n_cols > 1 else 0
             edges = [float(r[col]) for r in body if len(r) > col]
             return edges
-        prev = "0"
+        # The first row describes an existing level, not an observed edge.
+        # A capture beginning high must not gain an invented rise at time zero.
+        prev = None
         for r in body:
             if len(r) <= val_col:
                 continue
@@ -169,24 +172,30 @@ def main() -> int:
     ap.add_argument("--window-start", type=float, default=None)
     ap.add_argument("--window-end", type=float, default=None)
     ap.add_argument("--json", type=Path, default=None, help="also write JSON report")
+    ap.add_argument("--min-edges", type=int, default=30)
     args = ap.parse_args()
 
-    if not args.channel:
-        ap.error("give at least one --channel node=file")
+    if len(args.channel) < 2 or args.min_edges < 3:
+        ap.error("give at least two --channel node=file; --min-edges must be >=3")
 
     series: dict[str, list[float]] = {}
     for spec in args.channel:
         name, _, rest = spec.partition("=")
         col = None
-        if ":" in rest:
-            rest, _, col_s = rest.partition(":")
-            col = int(col_s)
+        # A Windows drive colon is part of the filename, not a column suffix.
+        suffix = re.search(r":(\d+)$", rest)
+        if suffix:
+            col = int(suffix.group(1))
+            rest = rest[:suffix.start()]
+        if not name or not rest or name in series:
+            ap.error("channel names must be unique and nonempty: NAME=FILE")
         edges = parse_edges(Path(rest), col)
         if args.window_start is not None:
             edges = [t for t in edges if t >= args.window_start]
         if args.window_end is not None:
             edges = [t for t in edges if t <= args.window_end]
-        edges.sort()
+        if any(not math.isfinite(t) for t in edges) or any(b <= a for a, b in zip(edges, edges[1:])):
+            ap.error(f"{name}: edge times must be finite and strictly increasing")
         series[name] = edges
 
     names = sorted(series)
@@ -231,18 +240,25 @@ def main() -> int:
         for name, t in telem.items():
             print(f"  {name}: {t}")
 
-    sub_ms = all(v["max_ns"] < 1000 for v in report["skew"].values()) if report["skew"] else None
-    verdict = ("PASS: all pairwise skews < 1 ms (sub-millisecond claim holds)"
-               if sub_ms else
-               ("FAIL: at least one pair exceeds 1 ms" if report["skew"]
-                else "INCONCLUSIVE: no comparable edges"))
+    complete = (len(report['skew']) == len(names) * (len(names) - 1) // 2
+                and all(len(e) >= args.min_edges for e in series.values())
+                and all(v['n'] >= args.min_edges - 2 for v in report['skew'].values()))
+    cadence = all(0.9 <= b - a <= 1.1 for e in series.values() for a, b in zip(e, e[1:]))
+    sub_ms = complete and all(v['max_ns'] < 1_000_000 for v in report['skew'].values())
+    code = 2 if not complete else (0 if cadence and sub_ms else 1)
+    verdict = ('INCONCLUSIVE: insufficient comparable edges across all channels' if not complete
+               else 'FAIL: GPIO cadence or <1 ms skew criterion failed' if code
+               else 'PASS: observed GPIO cadence ~1 Hz and pairwise skew <1 ms; not exposure validation')
+    report['criterion_ns'] = 1_000_000
+    report['cadence_ok'] = cadence
+    report['exit_code'] = code
     print(f"\n{verdict}")
     report["verdict"] = verdict
 
     if args.json:
         args.json.write_text(json.dumps(report, indent=1))
         print(f"JSON report: {args.json}")
-    return 0
+    return code
 
 
 if __name__ == "__main__":

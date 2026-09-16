@@ -1,0 +1,11 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -527,6 +527,8 @@
+     size_t fb_size = cam_obj->fb_size;
+     if (cam_obj->psram_mode) {
+         dma_align = ll_cam_get_dma_align(cam_obj);
++        /* Cache invalidation must not discard adjacent allocator metadata. */
++        if (dma_align < dcache_line_size()) dma_align = dcache_line_size();
+         if (cam_obj->fb_size < cam_obj->recv_size) {
+             fb_size = cam_obj->recv_size;
+         }

@@ -40,6 +40,10 @@ static uint8_t       s_threshold = 180;
  * frames. Tunable from the console (`cam minarea <n>`) since blob size
  * the console (`cam minarea <n>`) rather than fixed. */
 static uint16_t      s_min_area = 1;
+/* Reject blobs touching the frame edge. Lens vignetting and readout edge
+ * artifacts gave node 1 detections pinned to exactly the four image corners
+ * while the real marker moved across the scene. `cam border <n>`; 0 = off. */
+static uint16_t      s_border = 4;
 static cam_res_t     s_live_resolution = CAM_RES_QVGA;
 static uint32_t      s_live_fps;
 static uint16_t      s_uvc_width;
@@ -149,7 +153,9 @@ static bool apply_locked(strobe_mode_t mode, uint16_t value)
             centroid_cfg_t cfg = CENTROID_CFG_DEFAULT();
             cfg.threshold = s_threshold;
         cfg.min_area = s_min_area;
+        cfg.border = s_border;
             cfg.min_area = s_min_area;
+            cfg.border = s_border;
             /* QVGA is the throughput mode for on-node detection. Unlike USB
              * preview, centroid telemetry needs no image payload and benefits
              * directly from scanning/capturing one quarter as many pixels. */
@@ -308,6 +314,15 @@ bool mode_ctrl_set_min_area(unsigned area)
 }
 
 unsigned mode_ctrl_get_min_area(void) { return s_min_area; }
+
+bool mode_ctrl_set_border(unsigned border)
+{
+    if (border > 64) return false;
+    s_border = (uint16_t)border;
+    return true;
+}
+
+unsigned mode_ctrl_get_border(void) { return s_border; }
 
 void mode_ctrl_set_live_resolution(cam_res_t resolution)
 {
