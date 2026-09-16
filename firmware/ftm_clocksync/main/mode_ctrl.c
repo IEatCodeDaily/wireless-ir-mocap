@@ -27,7 +27,12 @@
 static const char *TAG = "mode_ctrl";
 
 static strobe_mode_t s_current = STROBE_OFF;
-static uint8_t       s_threshold = 220;   /* default; matches CENTROID_CFG_DEFAULT */
+/* Detection threshold. 220 was the original default, but measured against a
+ * real IR marker it sat at the edge of the blob: node 0 detected 0.04
+ * markers/frame at 220 and 0.52 at 180, node 1 0.00 and 0.44. The marker
+ * peaks at 255 when present, so 180 keeps ample margin over the ~133 scene
+ * floor while catching the blob edges. `cam detect <n>` retunes per rig. */
+static uint8_t       s_threshold = 180;
 /* Minimum connected-component size. The IR marker images as a 4-5 px blob at
  * QVGA, and at the installed working distance it images as a 1-2 px dot, so
  * the stock 4-px floor discarded every detection. Measured at 30 fps:
