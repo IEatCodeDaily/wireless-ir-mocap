@@ -482,12 +482,20 @@ fn send_idempotent_cmd_with_retry(
 /* Paced tracking rate the serial capture loop can actually sustain.
  * Requesting more only skips slots and collapses to a subharmonic; measured
  * skipped-slot counts per run on node 0: QVGA 60->636 vs 30->158, VGA 60->644
- * vs 20->1, HD 30->313 vs 10->5, at the same achieved fps. */
+ * vs 20->1, HD 30->313 vs 10->5, at the same achieved fps.
+ *
+ * Re-measured after PSRAM was raised 40->80 MHz, which cut detect roughly in
+ * half and lifted the ceilings (node 0 and node 1, two runs each):
+ *   VGA  target 25 -> 24.7-24.9 fps, <=4 skipped   (30 -> 15.0 fps, 238 skipped)
+ *   QVGA target 30 -> 29.7 fps                     (35 -> 17.5, 40 -> 20.0)
+ *   HD   target 12 -> 11.1 fps, 13 skipped
+ * Each sits just under its cliff: one step higher and the loop misses slots
+ * and halves. */
 fn paced_tracking_fps(resolution: &str) -> u32 {
     match resolution {
         "qvga" => 30,
-        "vga" => 20,
-        _ => 10,
+        "vga" => 25,
+        _ => 12,
     }
 }
 

@@ -43,11 +43,19 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # --- PSRAM: boards verified with 8 MB embedded octal PSRAM. Required by
 #     esp32-camera for any frame size above CIF, and for the JPEG frame buffers.
-#     40 MHz is a diagnostic tier during corruption qualification; compare
-#     against archived 80 MHz candidates before selecting a final profile.
+#     40 MHz was a diagnostic tier held during corruption qualification. That
+#     comparison is now done (2026-09-17): 80 MHz measured clean across a
+#     3-minute soak, so it is the selected profile. Drop back to 40 MHz only
+#     with fresh evidence of corruption, and record it here.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
-CONFIG_SPIRAM_SPEED_40M=y
+# Frame buffers live in PSRAM and are traversed twice per frame: cam_task
+# CPU-copies the internal DMA ring into the framebuffer, then the centroid
+# detector reads it back. At 40 MHz that cost QVGA tracking a third of its
+# frame rate - measured 20.1 -> 29.7 fps and detect 8.0 -> 3.7 ms on the move
+# to 80 MHz, with a 3-minute soak holding 1.00 markers/frame and zero capture
+# failures. Octal PSRAM on this module is rated for it.
+CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
 # Keep small allocations (DMA descriptors, task stacks) internal; let the big
 # camera frame buffers spill into PSRAM.
