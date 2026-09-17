@@ -489,12 +489,17 @@ fn send_idempotent_cmd_with_retry(
  *   VGA  target 25 -> 24.7-24.9 fps, <=4 skipped   (30 -> 15.0 fps, 238 skipped)
  *   QVGA target 30 -> 29.7 fps                     (35 -> 17.5, 40 -> 20.0)
  *   HD   target 12 -> 11.1 fps, 13 skipped
+ *
+ * Re-measured again after the paced Y8 path moved to two framebuffers, which
+ * overlaps sensor readout with detection and drops grab from 27.7 ms to ~70 us:
+ *   VGA  target 35 -> 34.7 fps, 3 skipped   (40 falls back to 19.9, 297 skipped)
+ *   QVGA target 40 -> 39.6 fps, 5 skipped   (50 falls back to 18.8, 276 skipped)
  * Each sits just under its cliff: one step higher and the loop misses slots
  * and halves. */
 fn paced_tracking_fps(resolution: &str) -> u32 {
     match resolution {
-        "qvga" => 30,
-        "vga" => 25,
+        "qvga" => 40,
+        "vga" => 35,
         _ => 12,
     }
 }

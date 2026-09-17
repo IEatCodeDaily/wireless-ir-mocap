@@ -47,7 +47,17 @@ static size_t s_dma_buffer_bytes, s_dma_chunk_bytes;
  *
  *   bufs=1  target 25 -> 24.8 fps, grab 27.7 ms
  *   bufs=2  target 25 -> 24.6 fps, grab   70 us
- *   bufs=2  target 35 -> 34.7 fps, grab   70 us, 1.00 markers/frame, capfail=0
+ *   bufs=2  target 35 -> 34.7 fps, grab   70 us, capfail=0
+ *
+ * The 27.7 ms -> 70 us drop is NOT a 400x speedup: readout still costs a full
+ * sensor frame, it just stops blocking because the next frame is already in
+ * flight while the detector scans the current one. Verified the extra frames
+ * are real and not a buffer re-delivered twice - over 20 s across 3 cameras
+ * the server accepted 1049 packets at bufs=1 and 2100 at bufs=2, exactly 2.00x,
+ * with mocap_centroid_sequence_gaps_total = 0 in both. The server drops any
+ * packet whose sequence is not newer, so duplicates would lower that count,
+ * not raise it. The sensor's own capture timestamps agree: median interval
+ * 28.6 ms = 34.95 fps against a measured 34.69.
  *
  * The single buffer was kept on the theory that one trigger per buffer is
  * needed for exposure sync. Measuring the thing that actually matters - the
