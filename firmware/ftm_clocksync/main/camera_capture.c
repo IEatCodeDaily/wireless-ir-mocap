@@ -40,6 +40,22 @@
 static const char *TAG = "camera_capture";
 static int s_driver_task_core = -1;
 static size_t s_dma_buffer_bytes, s_dma_chunk_bytes;
+/* Framebuffers for paced Y8 capture. `cam syncbufs`.
+ *
+ * 1 (default) keeps one FREX trigger bound to one exposure. 2 lets the sensor
+ * fill frame N+1 while the detector scans N, which is a large throughput win
+ * and a real sync loss - measured at VGA, same scene, node 0:
+ *
+ *   bufs=1  target 25 -> 24.8 fps, grab 27.7 ms, cadence phase 4.4 ms (max 55)
+ *   bufs=2  target 25 -> 24.6 fps, grab   70 us, cadence phase 35.4 ms (max 73)
+ *   bufs=2  target 35 -> 34.7 fps, grab   70 us
+ *
+ * Frame age rose 25.6 -> 37.9 ms with the second buffer. This rig exists to
+ * triangulate from simultaneous exposures, and FTM sync holds the clocks to
+ * ~3 ns; a 35 ms exposure-phase error is ~35 mm of inter-camera skew for a
+ * marker moving 1 m/s, which throws away the thing the sync bought. Stay at 1
+ * unless a capture is throughput-bound and timing-insensitive. */
+static unsigned s_raw_sync_buffers = 1;
 static unsigned s_preview_hts, s_effective_preview_hts;
 static bool s_direct_dma;
 /* Direct Y8 DMA doubled QVGA tracking cadence (32 -> 64 fps) but CORRUPTS the
@@ -953,8 +969,13 @@ static bool camera_config_buffering_ordinary_owned(bool synchronized)
     camera_config_t cfg = PRESETS[preset]->cfg;
     uint16_t w, h;
     cfg.frame_size = res_to_framesize(res, &w, &h);
+    /* Two Y8 buffers in synchronized mode let the sensor fill frame N+1 while
+     * the detector still scans N. GRAB_WHEN_EMPTY keeps a FREX trigger bound
+     * to one exposure - the driver only starts a new frame into a free buffer,
+     * so no trigger is ever serviced by a stale image. Under test; s_raw_sync_buffers
+     * is the A/B knob (`cam syncbufs`). */
     cfg.fb_count = synchronized
-        ? (grayscale ? 1 : 2)
+        ? (grayscale ? s_raw_sync_buffers : 2)
         : (grayscale ? s_raw_buffer_count : s_jpeg_buffer_count ? s_jpeg_buffer_count : res == CAM_RES_QVGA ? 4 : 2);
     cfg.grab_mode = synchronized && grayscale
         ? CAMERA_GRAB_WHEN_EMPTY : CAMERA_GRAB_LATEST;
@@ -1310,6 +1331,15 @@ bool camera_set_raw_buffer_count(unsigned count)
     bool result = camera_set_raw_buffer_count_ordinary_owned(count);
     camera_sensor_mutation_end();
     return result;
+}
+bool camera_set_raw_sync_buffers(unsigned count)
+{
+    if (count < 1 || count > 3) return false;
+    if (!camera_sensor_mutation_begin()) { return false; }
+    s_profile_dirty = true;
+    s_raw_sync_buffers = count;
+    camera_sensor_mutation_end();
+    return true;
 }
 static unsigned s_tracking_vco_mhz = 0; /* Automatic per-resolution selection. */
 static bool camera_set_tracking_vco_ordinary_owned(unsigned mhz)

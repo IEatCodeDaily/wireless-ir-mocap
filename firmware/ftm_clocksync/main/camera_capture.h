@@ -183,6 +183,8 @@ bool camera_check_raw_pattern(cam_res_t resolution);
 bool camera_set_jpeg_buffer_count(unsigned count);
 bool camera_set_qvga_pclk_div(unsigned divisor);
 bool camera_set_tracking_vco(unsigned mhz);
+/* Paced-Y8 framebuffer count: 1 = strict sync, 2 = overlap capture/detect. */
+bool camera_set_raw_sync_buffers(unsigned count);
 bool camera_set_preview_vco(unsigned mhz);
 bool camera_set_preview_hts(unsigned hts);
 bool camera_enable_perf_preview(void);
