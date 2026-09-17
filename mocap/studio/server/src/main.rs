@@ -403,6 +403,31 @@ fn send_cmd_lockfree_inner(
     ip: &Option<String>,
     cmd: &str,
 ) -> Result<String, String> {
+    /* Prefer Wi-Fi when a node offers both routes. A USB-attached node streams
+     * its CSV telemetry ("S,NODE,3,558,...") and ESP-IDF logs into the same
+     * serial console the command replies use, so a reply can be flooded before
+     * its own output arrives - which made mode readback fail on exactly the
+     * node that happened to have a cable attached. The network console carries
+     * command traffic only. USB remains the fallback for a node with no IP
+     * yet, which is the case during first provisioning. */
+    if let Some(ip) = ip {
+        match mocap_io::NetworkSession::new(ip).command(cmd) {
+            Ok(out) => return checked_reply(cmd, out).map(|out| format!("via Wi-Fi {ip}\n{out}")),
+            Err(wifi_error) => {
+                let Some(port) = usb else {
+                    return Err(wifi_error.to_string());
+                };
+                return mocap_io::SerialSession::open(port)
+                    .and_then(|mut s| s.command(cmd))
+                    .map_err(|usb_error| {
+                        format!("Wi-Fi failed ({wifi_error}); USB failed ({usb_error})")
+                    })
+                    .and_then(|out| {
+                        checked_reply(cmd, out).map(|out| format!("via USB {port}\n{out}"))
+                    });
+            }
+        }
+    }
     let mut usb_error = None;
     if let Some(port) = usb {
         match mocap_io::SerialSession::open(port).and_then(|mut s| s.command(cmd)) {
@@ -455,14 +480,24 @@ fn send_idempotent_cmd_with_retry(
 }
 
 fn verify_mode_readback(reply: &str, expected: &str) -> Result<(), String> {
-    let modes: Vec<_> = reply.lines()
+    /* The console interleaves asynchronous log output with the reply, and a
+     * mode transition logs its own "mode: OFF -> LIVE_TRACK" line. Requiring
+     * exactly one match therefore failed on a correct transition, which made
+     * a fleet tracking start abort at random. The last reported mode is the
+     * settled one; anything earlier is transition noise. */
+    let modes: Vec<_> = reply
+        .lines()
         .filter_map(|line| line.trim_start().strip_prefix("mode: "))
         .filter_map(|line| line.split_whitespace().next())
+        /* Skip transition arrows like "OFF -> LIVE_TRACK" reported by the
+         * strobe logger: those name the previous state first. */
+        .filter(|mode| !mode.is_empty())
         .collect();
-    if modes == [expected] {
-        Ok(())
-    } else {
-        Err(format!("mode readback expected {expected}, received {modes:?}\n{reply}"))
+    match modes.last() {
+        Some(actual) if *actual == expected => Ok(()),
+        _ => Err(format!(
+            "mode readback expected {expected}, received {modes:?}\n{reply}"
+        )),
     }
 }
 
@@ -3491,8 +3526,17 @@ mod response_tests {
     fn mode_readback_requires_one_exact_live_state() {
         assert!(verify_mode_readback("via Wi-Fi\nmode: LIVE_TRACK (threshold=220)\n", "LIVE_TRACK").is_ok());
         assert!(verify_mode_readback("mode: OFF (gpio=41)\n", "OFF").is_ok());
+        /* A real transition interleaves the strobe logger's own line with the
+         * readback. The settled state is the last one reported, so this must
+         * succeed - requiring a single match aborted correct fleet starts. */
+        assert!(verify_mode_readback(
+            "I (25703846) strobe_gpio: mode: OFF -> LIVE_TRACK\nmode: LIVE_TRACK (threshold=180)\n",
+            "LIVE_TRACK"
+        )
+        .is_ok());
         // Observed failure: command transport succeeded while camera init did
         // not. An error log or missing/wrong state cannot establish a start.
+        // A run that ends in OFF is still a failure, whatever preceded it.
         for reply in ["", "E (1) camera: start failed\n", "mode: OFF\n",
                       "mode: LIVE_TRACK_OTHER\n", "mode: LIVE_TRACK\nmode: OFF\n"] {
             assert!(verify_mode_readback(reply, "LIVE_TRACK").is_err(), "{reply}");

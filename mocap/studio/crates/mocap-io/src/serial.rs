@@ -228,7 +228,13 @@ impl SerialSession {
         self.port.write_all(format!("{}\n", cmd).as_bytes())?;
         self.port.flush()?;
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        /* Camera mode changes reinitialise the sensor, which takes several
+         * seconds at VGA and longer at higher resolutions. A 3 s cap cut the
+         * reply off mid-init, so the caller saw a truncated response with no
+         * prompt and reported "command returned 1" on a command that was in
+         * fact still running. The loop still exits as soon as the prompt
+         * arrives, so a fast command pays nothing for the larger ceiling. */
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 256];
         let mut idle = 0u32;
