@@ -1360,8 +1360,17 @@ static bool camera_enable_fast_tracking_ordinary_owned(void)
          * Unlike the QVGA 87.5/35 profile this does not oversubscribe DVP
          * when output width is 1280 or 1920. Validate before using frames. */
         if (!s->set_pll || !s->get_reg) return false;
+        /* VGA measured 2026-09-17 on node 0, same scene, `cam rawclock N`:
+         *   VCO 400 (old default) PCLK 20 MHz  grab 44.4 ms  12.0 fps
+         *   VCO 480               PCLK 24 MHz  grab 37.2 ms  15.0 fps
+         *   VCO 560               PCLK 28 MHz  grab 31.9 ms  14.2 fps
+         *   VCO 640               PCLK 32 MHz  grab 28.2 ms  14.9 fps
+         * Grab time is the dominant stage and scales with PCLK. 640 was
+         * verified for content, not just rate: capture_fail=0, truncated=0,
+         * detector_overflow=0 and 1.00 markers/frame, so it is not the kind of
+         * "faster" that was really comb corruption. */
         const unsigned selected_vco = s_tracking_vco_mhz ? s_tracking_vco_mhz :
-                                      s_res == CAM_RES_VGA ? 400U : 560U;
+                                      s_res == CAM_RES_VGA ? 640U : 560U;
         const uint32_t multiplier = (s_perf_profile ? selected_vco : 560U) / CONFIG_FTMCS_CAM_XCLK_MHZ;
         /* HD/FHD need a complete wide output line. Keep SCLK=PCLK for those
          * modes; their previous 2:1 profiles dropped frames or stalled. VGA
@@ -1384,6 +1393,11 @@ static bool camera_enable_fast_tracking_ordinary_owned(void)
                  s_w, s_h,
                  (unsigned long)(CONFIG_FTMCS_CAM_XCLK_MHZ * multiplier * 1000U / (8U * sys_div)),
                  (unsigned long)(CONFIG_FTMCS_CAM_XCLK_MHZ * multiplier * 1000U / (4U * sys_div * pclk_div)));
+        /* VTS trim rejected 2026-09-17: writing 0x380e/0x380f (700/550/450
+         * rows) after set_pll stopped DVP output entirely - camera init never
+         * completed and `cam tune` reported no live registers. Shortening the
+         * frame this way also fights the driver's own timing programming and
+         * the AEC row clamp. Raise PCLK instead; that is what VCO 640 does. */
         return true;
     }
     if (s_res != CAM_RES_QVGA) return false;

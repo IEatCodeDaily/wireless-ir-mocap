@@ -261,11 +261,24 @@ static void loop_task(void *arg)
         /* Frame-content trace: detection can only find what the capture path
          * actually delivered, so record the brightest pixel the detector was
          * given. A bright marker in preview but a dark peak here means the
-         * tracking capture, not the detector, lost the signal. */
+         * tracking capture, not the detector, lost the signal.
+         *
+         * Only scan when nothing was detected. The detector's SIMD path skips
+         * dark pixels wholesale, so it never touches most of the frame, while
+         * this census read every byte out of PSRAM and doubled detect time on
+         * exactly the frames that were already working. A frame with an
+         * accepted component reports that component's peak instead, which is
+         * the same number the diagnostic cares about. */
         {
             uint8_t peak = 0;
-            for (size_t i = 0; i < gray_len; ++i) {
-                if (gray[i] > peak) peak = gray[i];
+            if (count > 0) {
+                for (int i = 0; i < count; i++) {
+                    if (centroids[i].peak_luma > peak) peak = centroids[i].peak_luma;
+                }
+            } else {
+                for (size_t i = 0; i < gray_len; ++i) {
+                    if (gray[i] > peak) peak = gray[i];
+                }
             }
             if (peak > stats.frame_peak_luma) stats.frame_peak_luma = peak;
             stats.frame_peak_last = peak;
