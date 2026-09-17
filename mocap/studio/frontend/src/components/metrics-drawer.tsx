@@ -75,10 +75,53 @@ export function MetricsDrawer() {
   const [busy, setBusy] = useState(false);
   const [lines, setLines] = useState<DiagnosticsLine[]>([]);
   const lineIdRef = useRef(0);
+  /* Drawer width is dragged, not fixed: 320 px was too narrow to read a
+   * `cam stats` reply without wrapping every line. Persisted so the size
+   * survives a reload. */
+  const [width, setWidth] = useState(() => {
+    const saved = Number(localStorage.getItem("mocap.drawerWidth"));
+    return Number.isFinite(saved) && saved >= 280 ? Math.min(saved, 1200) : 380;
+  });
+  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
-  /* Subscribe to the studio event stream for command/reply diagnostics. The
-   * server only emits these while a subscriber is connected. */
   useEffect(() => {
+    localStorage.setItem("mocap.drawerWidth", String(width));
+  }, [width]);
+
+  /* Pointer events on window, not the handle: a fast drag outruns the 6 px
+   * handle and would otherwise drop the gesture. */
+  useEffect(() => {
+    const onMove = (event: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const delta = drag.startX - event.clientX;
+      setWidth(Math.min(1200, Math.max(280, drag.startWidth + delta)));
+    };
+    const onUp = () => {
+      dragRef.current = null;
+      document.body.style.userSelect = "";
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, []);
+
+  /* Subscribe to the studio event stream for command/reply diagnostics, and
+   * seed from the server's backlog so a drawer opened after traffic already
+   * happened shows history instead of an empty pane. */
+  useEffect(() => {
+    let cancelled = false;
+    void api.getDiagnostics().then((backlog) => {
+      if (cancelled || backlog.length === 0) return;
+      setLines((previous) =>
+        previous.length > 0
+          ? previous
+          : backlog.slice(-300).map((line) => ({ ...line, id: ++lineIdRef.current })),
+      );
+    });
     const onEvent = (raw: Event) => {
       const event = (raw as CustomEvent<{ event: string; payload: unknown }>).detail;
       if (event.event !== "diagnostics") return;
@@ -91,7 +134,10 @@ export function MetricsDrawer() {
       });
     };
     window.addEventListener(STUDIO_EVENT, onEvent);
-    return () => window.removeEventListener(STUDIO_EVENT, onEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(STUDIO_EVENT, onEvent);
+    };
   }, []);
 
   const refresh = useCallback(async () => {
@@ -155,7 +201,32 @@ export function MetricsDrawer() {
   }
 
   return (
-    <aside className="fixed right-0 top-0 z-40 flex h-screen w-80 flex-col border-l border-border bg-card shadow-xl">
+    <aside
+      className="fixed right-0 top-0 z-40 flex h-screen flex-col border-l border-border bg-card shadow-xl"
+      style={{ width }}
+    >
+      {/* Drag handle. role=separator with arrow keys so the drawer is
+        * resizable without a pointer. */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize metrics drawer"
+        aria-valuenow={width}
+        aria-valuemin={280}
+        aria-valuemax={1200}
+        tabIndex={0}
+        onPointerDown={(event) => {
+          dragRef.current = { startX: event.clientX, startWidth: width };
+          document.body.style.userSelect = "none";
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowLeft") setWidth((w) => Math.min(1200, w + 24));
+          else if (event.key === "ArrowRight") setWidth((w) => Math.max(280, w - 24));
+          else return;
+          event.preventDefault();
+        }}
+        className="absolute left-0 top-0 h-full w-1.5 cursor-col-resize hover:bg-primary/40 focus:bg-primary/60 focus:outline-none"
+      />
       <div className="flex items-center justify-between border-b border-border px-3 py-2">
         <div className="flex items-center gap-1">
           <button

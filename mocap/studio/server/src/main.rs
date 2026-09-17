@@ -357,11 +357,15 @@ fn checked_reply(cmd: &str, out: String) -> Result<String, String> {
 static DIAGNOSTICS: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> =
     std::sync::OnceLock::new();
 
+/* Recent diagnostics, kept regardless of subscribers. The broadcast channel
+ * has no history, so a drawer opened after a command ran showed an empty list
+ * and looked frozen until fresh traffic happened to arrive. This backlog lets
+ * it render immediately on open. */
+static DIAGNOSTICS_LOG: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const DIAGNOSTICS_LOG_CAP: usize = 300;
+
 fn diagnostics_emit(direction: &str, target: &str, text: &str) {
-    let Some(sender) = DIAGNOSTICS.get() else { return };
-    if sender.receiver_count() == 0 {
-        return;
-    }
     let payload = serde_json::json!({
         "event": "diagnostics",
         "payload": {
@@ -376,8 +380,32 @@ fn diagnostics_emit(direction: &str, target: &str, text: &str) {
         }
     });
     if let Ok(message) = serde_json::to_string(&payload) {
-        let _ = sender.send(message);
+        if let Ok(mut log) = DIAGNOSTICS_LOG.lock() {
+            if log.len() >= DIAGNOSTICS_LOG_CAP {
+                log.pop_front();
+            }
+            log.push_back(message.clone());
+        }
+        /* Broadcast is best-effort: with no drawer attached this is a no-op,
+         * but the backlog above was already updated. */
+        if let Some(sender) = DIAGNOSTICS.get() {
+            let _ = sender.send(message);
+        }
     }
+}
+
+/* Backlog for a drawer that just opened. */
+async fn diagnostics_backlog() -> impl IntoResponse {
+    let lines: Vec<serde_json::Value> = DIAGNOSTICS_LOG
+        .lock()
+        .map(|log| {
+            log.iter()
+                .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .filter_map(|event| event.get("payload").cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(lines)
 }
 
 fn send_cmd_lockfree(
@@ -3485,6 +3513,7 @@ async fn main() {
             Json(state.udp_camera.metrics())
         }))
         .route("/api/camera/configure", post(configure_previews))
+        .route("/api/diagnostics", get(diagnostics_backlog))
         .route("/api/camera/tune", post(tune_cameras))
         .route("/api/camera/stop", post(stop_previews))
         .route("/api/server/shutdown", post(shutdown_server))
@@ -3513,6 +3542,7 @@ async fn main() {
 #[cfg(test)]
 mod response_tests {
     use super::{
+        diagnostics_emit, DIAGNOSTICS, DIAGNOSTICS_LOG, DIAGNOSTICS_LOG_CAP,
         calibration_capture_fps, checked_reply, intrinsic_set_command, newer_sequence_delta,
         paced_tracking_fps,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
@@ -3571,6 +3601,35 @@ mod response_tests {
         ] {
             assert!(checked_reply("cam diagnostic", reply.into()).is_err(), "{reply}");
         }
+    }
+
+    /* The drawer looked frozen because diagnostics_emit returned early when
+     * nothing was subscribed, so a drawer opened after a command ran had no
+     * history to show. The backlog must fill with zero subscribers. */
+    #[test]
+    fn diagnostics_are_recorded_with_no_subscriber() {
+        if let Ok(mut log) = DIAGNOSTICS_LOG.lock() {
+            log.clear();
+        }
+        assert!(
+            DIAGNOSTICS.get().is_none_or(|s| s.receiver_count() == 0),
+            "test assumes no live drawer subscriber"
+        );
+        diagnostics_emit("->", "192.0.2.1", "cam stats");
+        let recorded = DIAGNOSTICS_LOG.lock().map(|l| l.len()).unwrap_or(0);
+        assert_eq!(recorded, 1, "emit must record even with no subscriber");
+    }
+
+    #[test]
+    fn diagnostics_backlog_is_bounded() {
+        if let Ok(mut log) = DIAGNOSTICS_LOG.lock() {
+            log.clear();
+        }
+        for i in 0..(DIAGNOSTICS_LOG_CAP + 50) {
+            diagnostics_emit("->", "t", &format!("cmd {i}"));
+        }
+        let len = DIAGNOSTICS_LOG.lock().map(|l| l.len()).unwrap_or(0);
+        assert_eq!(len, DIAGNOSTICS_LOG_CAP, "backlog must stay bounded");
     }
 
     #[test]

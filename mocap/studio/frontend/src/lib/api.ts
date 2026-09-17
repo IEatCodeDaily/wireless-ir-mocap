@@ -207,6 +207,13 @@ async function getCameraFrame(
 
 export const api = {
   getNodes: () => getJson<NodeState[]>("/api/nodes"),
+  /* Diagnostics the server kept while no drawer was listening. Optional: the
+   * live stream still works if this fails, so it resolves to [] instead of
+   * throwing. */
+  getDiagnostics: () =>
+    getJson<
+      { direction: "sent" | "reply" | "error"; target: string; text: string; at_ms: number }[]
+    >("/api/diagnostics").catch(() => []),
   refreshNodes: async () => {
     const response = await fetch("/api/nodes/refresh", { method: "POST" });
     if (!response.ok) throw new Error(await response.text());
