@@ -42,20 +42,29 @@ static int s_driver_task_core = -1;
 static size_t s_dma_buffer_bytes, s_dma_chunk_bytes;
 /* Framebuffers for paced Y8 capture. `cam syncbufs`.
  *
- * 1 (default) keeps one FREX trigger bound to one exposure. 2 lets the sensor
- * fill frame N+1 while the detector scans N, which is a large throughput win
- * and a real sync loss - measured at VGA, same scene, node 0:
+ * 2 (default) lets the sensor fill frame N+1 while the detector scans N.
+ * Measured at VGA, node 0, same scene:
  *
- *   bufs=1  target 25 -> 24.8 fps, grab 27.7 ms, cadence phase 4.4 ms (max 55)
- *   bufs=2  target 25 -> 24.6 fps, grab   70 us, cadence phase 35.4 ms (max 73)
- *   bufs=2  target 35 -> 34.7 fps, grab   70 us
+ *   bufs=1  target 25 -> 24.8 fps, grab 27.7 ms
+ *   bufs=2  target 25 -> 24.6 fps, grab   70 us
+ *   bufs=2  target 35 -> 34.7 fps, grab   70 us, 1.00 markers/frame, capfail=0
  *
- * Frame age rose 25.6 -> 37.9 ms with the second buffer. This rig exists to
- * triangulate from simultaneous exposures, and FTM sync holds the clocks to
- * ~3 ns; a 35 ms exposure-phase error is ~35 mm of inter-camera skew for a
- * marker moving 1 m/s, which throws away the thing the sync bought. Stay at 1
- * unless a capture is throughput-bound and timing-insensitive. */
-static unsigned s_raw_sync_buffers = 1;
+ * The single buffer was kept on the theory that one trigger per buffer is
+ * needed for exposure sync. Measuring the thing that actually matters - the
+ * SPREAD of capture phase ACROSS cameras, since the estimator groups
+ * observations within sync_window_s = 20 ms of capture timestamp - reversed
+ * that (three nodes, three repeats each):
+ *
+ *   bufs=1 spread: 20.12, 20.26, 20.12, 20.14 ms  <- 4/4 runs miss the window
+ *   bufs=2 spread:  0.02,  0.15,  0.05,  0.09 ms
+ *
+ * With one buffer a node that latches into the slow-grab phase captures a
+ * whole slot later than its peers. With two, every node lags by the same
+ * constant, and a uniform offset cancels in triangulation because each packet
+ * carries its own capture timestamp rather than a slot index. So two buffers
+ * are both faster and better synchronized. Set 1 only to reproduce the old
+ * strict one-trigger-one-buffer behaviour. */
+static unsigned s_raw_sync_buffers = 2;
 static unsigned s_preview_hts, s_effective_preview_hts;
 static bool s_direct_dma;
 /* Direct Y8 DMA doubled QVGA tracking cadence (32 -> 64 fps) but CORRUPTS the
