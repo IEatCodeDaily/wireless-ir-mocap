@@ -31,6 +31,7 @@
 
 #include "argtable3/argtable3.h"
 #include "esp_console.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 
@@ -395,6 +396,15 @@ static int cmd_cam(int argc, char **argv)
     }
     if (strcmp(sub, "stats") == 0) {
         camera_print_profile();
+        /* Frame buffers live in PSRAM, so a board whose PSRAM is smaller or
+         * misdetected fails only the large allocations (Y8 VGA is 307 KB while
+         * Y8 QVGA is 77 KB). Report the largest free block so an ESP_FAIL from
+         * camera init can be attributed instead of guessed at. */
+        printf("heap: psram_free=%u psram_largest=%u internal_free=%u internal_largest=%u\n",
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         int8_t power=-1;
         wifi_ap_record_t ap;
         esp_wifi_get_max_tx_power(&power);

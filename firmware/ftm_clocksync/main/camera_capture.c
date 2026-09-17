@@ -61,7 +61,21 @@ size_t ftmcs_camera_raw_dma_ring_bytes(unsigned width, unsigned height)
     /* Use incoming dimensions; s_res can still describe the previous mode. */
     unsigned kib = s_raw_dma_ring_kib ? s_raw_dma_ring_kib :
                    (width == 640 && height == 480 ? 64U : 32U);
-    return (size_t)kib * 1024;
+    size_t want = (size_t)kib * 1024;
+    if (s_raw_dma_ring_kib) {
+        return want;  /* explicit override wins, including for A/B testing */
+    }
+    /* The ring is DMA-capable internal RAM, which is scarce and fragments
+     * differently per board: one node in this rig tops out at a 48 KB largest
+     * free block while an identical sibling offers 80 KB, so the 64 KiB VGA
+     * ring failed camera init there with ESP_FAIL and Y8 VGA could not start
+     * at all. Halve until it fits (measured: 32 KiB starts and tracks on that
+     * board) rather than refusing to capture. */
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    while (want > 8 * 1024 && want + want / 4 > largest) {
+        want /= 2;
+    }
+    return want;
 }
 bool ftmcs_camera_psram_dma(const camera_config_t *config)
 {
