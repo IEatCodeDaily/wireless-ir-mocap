@@ -1704,6 +1704,12 @@ bool camera_set_tracking_subsample(uint8_t factor)
 
 static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps)
 {
+    /* Y8 stays refused. Tried 2026-09-17: the 1600x500 turbo envelope programs
+     * fine for JPEG but crashed the node when applied to QVGA Y8 (device
+     * rebooted mid-start, uptime reset to 8 s). The ROI/binning registers this
+     * writes are qualified only against the JPEG DVP path on these modules.
+     * The raw path's lever is PCLK (see the VCO table in fast_tracking), not
+     * this envelope. */
     if (!s_inited || s_is_gray) return false;
     if (s_res == CAM_RES_QVGA) {
         sensor_t *s = esp_camera_sensor_get();
