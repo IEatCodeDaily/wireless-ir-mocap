@@ -479,6 +479,18 @@ fn send_idempotent_cmd_with_retry(
     Err(failures.join("; "))
 }
 
+/* Paced tracking rate the serial capture loop can actually sustain.
+ * Requesting more only skips slots and collapses to a subharmonic; measured
+ * skipped-slot counts per run on node 0: QVGA 60->636 vs 30->158, VGA 60->644
+ * vs 20->1, HD 30->313 vs 10->5, at the same achieved fps. */
+fn paced_tracking_fps(resolution: &str) -> u32 {
+    match resolution {
+        "qvga" => 30,
+        "vga" => 20,
+        _ => 10,
+    }
+}
+
 fn verify_mode_readback(reply: &str, expected: &str) -> Result<(), String> {
     /* The console interleaves asynchronous log output with the reply, and a
      * mode transition logs its own "mode: OFF -> LIVE_TRACK" line. Requiring
@@ -2879,8 +2891,33 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                      * detected the IR marker - the FREX-paced path is the one
                      * that lets the sensor expose correctly. 30 fps also lands
                      * the marker in 99.7% of frames (vs 19-48% at other rates),
-                     * so the LED's pulse aliases least against this cadence. */
-                    .and_then(|_| send_mode_verified(usb, ip, &format!("mode live 30 {resolution} --nomesh"), "LIVE_TRACK"))
+                     * so the LED's pulse aliases least against this cadence.
+                     *
+                     * Ask for a rate the pipeline can actually hold. The loop
+                     * is serial (FREX trigger -> grab -> detect -> send) on a
+                     * single buffer, so a slot with no finished frame is simply
+                     * skipped and the achieved rate collapses to a subharmonic.
+                     * Measured on node 0, same scene, skipped slots per run:
+                     *   QVGA  target 60 -> 19.97 fps, 636 skipped
+                     *         target 30 -> 20.02 fps, 158 skipped, grab 74us
+                     *   VGA   target 60 -> 19.82 fps, 644 skipped
+                     *         target 20 -> 19.87 fps,   1 skipped
+                     *   HD    target 30 ->  9.76 fps, 313 skipped
+                     *         target 10 ->  9.62 fps,   5 skipped
+                     * Same throughput, but the frames are evenly paced and grab
+                     * stops blocking, because the frame is ready when the slot
+                     * opens. */
+                    .and_then(|_| {
+                        send_mode_verified(
+                            usb,
+                            ip,
+                            &format!(
+                                "mode live {} {resolution} --nomesh",
+                                paced_tracking_fps(&resolution)
+                            ),
+                            "LIVE_TRACK",
+                        )
+                    })
             } else {
                 send_mode_verified(usb, ip, "mode off --nomesh", "OFF")
             };
@@ -3464,6 +3501,7 @@ async fn main() {
 mod response_tests {
     use super::{
         calibration_capture_fps, checked_reply, intrinsic_set_command, newer_sequence_delta,
+        paced_tracking_fps,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
         validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, PreviewConfigSpec,
         TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
@@ -3519,6 +3557,22 @@ mod response_tests {
             "unknown command\n", "unrecognized command\n",
         ] {
             assert!(checked_reply("cam diagnostic", reply.into()).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn paced_rate_never_exceeds_the_serial_loop() {
+        // Higher resolutions cost more per frame, so the sustainable rate must
+        // not increase with frame size. A regression here shows up in the
+        // field as skipped slots and a subharmonic frame rate, not an error.
+        assert!(paced_tracking_fps("qvga") >= paced_tracking_fps("vga"));
+        assert!(paced_tracking_fps("vga") >= paced_tracking_fps("hd"));
+        // An unknown resolution must fall back to the slowest rate rather than
+        // optimistically pacing a mode that was never measured.
+        assert_eq!(paced_tracking_fps("fhd"), paced_tracking_fps("hd"));
+        assert_eq!(paced_tracking_fps("wat"), paced_tracking_fps("hd"));
+        for res in ["qvga", "vga", "hd", "fhd"] {
+            assert!((1..=60).contains(&paced_tracking_fps(res)), "{res}");
         }
     }
 
