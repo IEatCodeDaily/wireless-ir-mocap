@@ -1134,17 +1134,6 @@ async fn autotune_cadence(
  * Each record is a 29-byte header (node_id u8, width u32, height u32, tick_us
  * u64, capture_us u64, length u32) followed by that many image bytes. */
 async fn sync_snapshot(State(state): State<AppState>) -> ApiResult<Response> {
-    /* Register every known node before reading. receive_loop discards packets
-     * from an unregistered (node_id, source) without counting them, so a fleet
-     * started outside the frame-fetch path would look completely silent here
-     * even while every node transmits. */
-    for node in state.registry.lock().snapshot() {
-        if let (Some(id), Some(ip)) = (node.node_id, node.ip.as_ref()) {
-            if let Ok(addr) = ip.parse() {
-                state.udp_camera.ensure_stream(id, addr);
-            }
-        }
-    }
     let frames = state.udp_camera.snapshot_all();
     if frames.is_empty() {
         return Err(ApiError(

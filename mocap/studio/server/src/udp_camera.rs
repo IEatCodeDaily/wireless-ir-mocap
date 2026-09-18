@@ -228,21 +228,6 @@ impl UdpCameraHub {
     /// Begin a new controlled sender/configuration generation. Completed
     /// fragments from the previous mode can still be queued in Winsock; the
     /// generation gate prevents them from satisfying a new preview request.
-    /* Register a stream without disturbing it.
-     *
-     * receive_loop drops any datagram whose (node_id, source) has no generation
-     * entry - silently, without counting it as invalid - so a node that was
-     * started outside the frame-fetch path streams into a void. reset_stream()
-     * would register it but also bumps the generation and clears `latest`,
-     * which is right when a client is (re)subscribing and wrong for a passive
-     * observer. This only fills the gap when nothing is there yet. */
-    pub fn ensure_stream(&self, node_id: u8, source: IpAddr) {
-        let (lock, _ready) = &*self.shared;
-        if let Ok(mut state) = lock.lock() {
-            state.generations.entry((node_id, source)).or_insert(1);
-        }
-    }
-
     pub fn reset_stream(&self, node_id: u8, source: IpAddr) -> Result<u64, String> {
         let (lock, ready) = &*self.shared;
         let mut state = lock
@@ -294,11 +279,22 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                     .0
                     .lock()
                     .ok()
-                    .and_then(|state| {
-                        state
+                    .map(|mut state| {
+                        /* Adopt an unseen sender instead of discarding it.
+                         *
+                         * Only the frame-fetch path used to create generation
+                         * entries, so a fleet started any other way streamed
+                         * into a void: nodes reported tx_sent climbing with
+                         * send_errors=0 while the hub showed streams: [] and
+                         * invalid: 0, because this arm dropped every datagram
+                         * silently. Registering on first sight keeps that
+                         * traffic observable; reset_stream() still bumps the
+                         * generation when a client (re)subscribes, which is
+                         * what actually fences stale senders. */
+                        *state
                             .generations
-                            .get(&(fragment.node_id, fragment.source))
-                            .copied()
+                            .entry((fragment.node_id, fragment.source))
+                            .or_insert(1)
                     }) else { continue; };
                 if let Some(frame) = accept_fragment(&mut assemblies, fragment, generation) {
                     let (lock, ready) = &*shared;
