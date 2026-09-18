@@ -1930,9 +1930,10 @@ fn validate_preview_config(config: &PreviewConfigSpec) -> Result<(), String> {
         if !config.prefer_jpeg && ((width, height) != (320,240) || config.synchronized) {
             return Err("UDP raw Y8 is available for free-running QVGA only".into());
         }
-        if config.synchronized && (width != 320 || height != 240) {
-            return Err("synchronized UDP preview is initially limited to QVGA".into());
-        }
+        /* Synchronized UDP above QVGA was refused with "initially limited to
+         * QVGA", which was a placeholder rather than a measured limit: driving
+         * the nodes directly, `mode udp 60 vga sync` reports
+         * `sync: running=1 udp=1 frex=1 grab_fail=0` and streams correctly. */
         if config.capture_fps > 120 {
             return Err("UDP preview capture rate must be at most 120 FPS (0 selects the default)".into());
         }

@@ -90,12 +90,23 @@ static void reset_stats(void)
 static inline uint64_t us_to_ps(uint64_t us) { return us * 1000000ULL; }
 static inline uint64_t ps_to_us(uint64_t ps) { return ps / 1000000ULL; }
 
-/* The QVGA high-rate stream profile rewrites PLL and VTS timing for throughput.
- * On the installed OV5640 modules that profile returns an all-black JPEG (every
- * frame compresses to the same 2126-byte constant on every node), while VGA —
- * which never takes this path — images correctly. Default it off so preview
- * works, and keep it switchable for throughput experiments. */
-static bool s_high_rate_qvga = false;
+/* Synchronized UDP capture applies the high-rate sensor envelope by default.
+ *
+ * Historically this defaulted to false because the high-rate profile produced
+ * an all-black JPEG - every frame compressing to the same 2126-byte constant.
+ * That was the preview-exposure bug, not this profile: the preview PLL ran
+ * QVGA/VGA at VCO 800 MHz while only HD used 560, and OV5640 exposure is
+ * counted in row periods, so the short row period starved the sensor of light.
+ * Fixed by using one preview VCO for every resolution.
+ *
+ * With that fixed the profile is what synchronized throughput depends on.
+ * Without it the trigger fires on time but the sensor has no frame ready:
+ * measured grabs 141 in 12 s with zero drops anywhere downstream, i.e. ~15 fps
+ * whatever cadence was requested. Enabling it took QVGA sync 15.0 -> 60.0 fps
+ * at a requested 60.
+ *
+ * `cam hirate off` restores the stock envelope for comparison. */
+static bool s_high_rate_qvga = true;
 
 bool sync_capture_set_high_rate_qvga(bool enable)
 {
@@ -108,7 +119,11 @@ bool sync_capture_high_rate_qvga(void) { return s_high_rate_qvga; }
 static bool configure_udp_sensor(cam_res_t res, uint32_t cadence_fps)
 {
     if (!camera_start(res) || !camera_config_sync_mode()) return false;
-    if (res == CAM_RES_QVGA && s_high_rate_qvga) {
+    /* The high-rate envelope was gated to QVGA, so VGA and HD synchronized
+     * previews ran stock sensor timing and stalled at ~13 fps however fast the
+     * cadence asked. The envelope is a sensor timing profile, not a
+     * QVGA-specific one; apply it at whatever resolution is synchronized. */
+    if (s_high_rate_qvga) {
         uint32_t sensor_rate = cadence_fps <= 20 ? 60 : cadence_fps;
         if (!camera_enable_high_rate_stream(sensor_rate)) return false;
         /* Reapply the persisted/user-selected profile after the high-rate
