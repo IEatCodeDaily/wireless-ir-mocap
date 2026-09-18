@@ -385,7 +385,11 @@ static void loop_task(void *arg)
             clamp_u16(correction_end_us - scan_end_us),
             clamp_u16(scan_end_us - detect_start_us),
             reference_clock ? 0 : model.model_rev,
-            reference_clock ? 0 : clamp_u16((model.resid_ns_std + 999U) / 1000U));
+            reference_clock ? 0 : clamp_u16((model.resid_ns_std + 999U) / 1000U),
+            /* Rolling shutter: capture_us stamps row 0, so the host needs the
+             * row period to place each marker's own instant. Read live rather
+             * than cached - a preview can reprogram HTS underneath tracking. */
+            camera_row_period_ns());
         if (!sent) stats.transport_drops++;
         uint64_t send_end_us = (uint64_t)esp_timer_get_time();
 

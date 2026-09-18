@@ -71,7 +71,8 @@ bool centroid_packet_send(const centroid_t *centroids, int count,
                           uint64_t capture_us,
                           uint16_t frame_ready_us, uint16_t preprocess_us,
                           uint16_t detection_us,
-                          uint16_t clock_rev, uint16_t clock_uncertainty_us)
+                          uint16_t clock_rev, uint16_t clock_uncertainty_us,
+                          uint32_t row_period_ns)
 {
     if (s_sock < 0) return false;
     if (count > IRP1_MAX_MARKERS) count = IRP1_MAX_MARKERS;
@@ -94,6 +95,8 @@ bool centroid_packet_send(const centroid_t *centroids, int count,
     put_u16le(p, clock_rev);                        p += 2;
     put_u16le(p, clock_uncertainty_us);             p += 2;
     put_u32le(p, s_boot_nonce);                     /* sender boot identity */
+    p += 4;
+    put_u32le(p, row_period_ns);                    /* rolling-shutter row time */
     p += 4;
 
     for (int i = 0; i < count; i++) {

@@ -26,6 +26,7 @@ const CENTROID_SCHEMA: &[u8] = br#"{
     "host_time_ns":{"type":"integer"},"camera_id":{"type":"integer"},
     "source_ip":{"type":"string"},"sequence":{"type":"integer"},
     "boot_nonce":{"type":"integer"},"capture_us":{"type":"integer"},
+    "row_period_ns":{"type":"integer"},
     "width":{"type":"integer"},"height":{"type":"integer"},
     "frame_ready_us":{"type":"integer"},"detection_us":{"type":"integer"},
     "preprocess_us":{"type":"integer"},"flags":{"type":"integer"},
@@ -53,6 +54,9 @@ pub struct CentroidRecord {
     pub sequence: u32,
     pub boot_nonce: u32,
     pub capture_us: u64,
+    /// Rolling-shutter row period; marker y * this = its offset from capture_us.
+    /// Without it a recording cannot be reprocessed into correct capture times.
+    pub row_period_ns: u32,
     pub width: u16,
     pub height: u16,
     pub frame_ready_us: u16,
@@ -293,6 +297,7 @@ mod tests {
             sequence: 1,
             boot_nonce: 2,
             capture_us: 3,
+            row_period_ns: 25_750,
             width: 320,
             height: 240,
             frame_ready_us: 4,

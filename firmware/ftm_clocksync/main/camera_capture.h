@@ -134,6 +134,11 @@ bool camera_read_live_exposure(uint32_t *out_rows, uint16_t *out_gain_q4,
 bool camera_set_tracking_hts(unsigned hts);
 unsigned camera_tracking_hts(void);
 
+/* Rolling-shutter row period (ns), 0 when no Y8 profile is programmed or the
+ * sensor's line length cannot be read. Marker on row r is captured
+ * r * row_period after the frame's capture timestamp. */
+uint32_t camera_row_period_ns(void);
+
 /* Raise the OV5640 JPEG pixel clock without changing geometry. QVGA uses the
  * fully tuned profile above; larger modes retain their driver crop/scaling. */
 bool camera_enable_high_rate_stream(uint32_t requested_fps);

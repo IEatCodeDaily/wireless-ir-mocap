@@ -337,6 +337,11 @@ static int            s_preset = 0;        /* 1-based, 0 = not yet detected */
 static cam_res_t      s_res = CAM_RES_VGA;
 static uint16_t       s_w = 0, s_h = 0;
 static bool           s_is_gray = false;   /* native Y8 (true) vs JPEG (false) */
+/* SCLK actually programmed by the active Y8 profile, in kHz. The row period
+ * a rolling-shutter consumer needs is HTS/SCLK, and SCLK is only known where
+ * the PLL is written, so record it there instead of re-deriving the whole
+ * multiplier tree from registers. 0 = no Y8 profile programmed yet. */
+static uint32_t       s_tracking_sclk_khz;
 static uint32_t       s_tracking_pclk_mhz = 40;
 static bool           s_sync_configured = false;
 /* The most recently grabbed frame buffer. Kept here so camera_release() can
@@ -1442,6 +1447,9 @@ static bool camera_enable_fast_tracking_ordinary_owned(void)
                  s_w, s_h,
                  (unsigned long)(CONFIG_FTMCS_CAM_XCLK_MHZ * multiplier * 1000U / (8U * sys_div)),
                  (unsigned long)(CONFIG_FTMCS_CAM_XCLK_MHZ * multiplier * 1000U / (4U * sys_div * pclk_div)));
+        /* Row period = HTS/SCLK, so the rolling-shutter timestamp depends on
+         * the clock this branch just programmed. */
+        s_tracking_sclk_khz = CONFIG_FTMCS_CAM_XCLK_MHZ * multiplier * 1000U / (8U * sys_div);
         /* VTS trim rejected 2026-09-17: writing 0x380e/0x380f (700/550/450
          * rows) after set_pll stopped DVP output entirely - camera init never
          * completed and `cam tune` reported no live registers. Shortening the
@@ -1634,6 +1642,7 @@ static bool camera_set_tracking_pclk_ordinary_owned(uint32_t requested_mhz, uint
         return false;
     }
     if (actual_mhz) *actual_mhz = programmed_mhz;
+    s_tracking_sclk_khz = sysclk_khz;
     /* Retain the requested tier. The fast profile deliberately reports a
      * 35 MHz DVP clock for the 40 MHz tuning tier; storing the
      * value would silently fall back to the slower profile on the next mode
@@ -1663,6 +1672,9 @@ bool camera_set_tracking_pclk(uint32_t requested_mhz, uint32_t *actual_mhz)
  * pixel clocks; 1556 is the short-line throughput profile that starves IR
  * marker exposure. Runtime knob: `cam rawhts <n>`. */
 static uint16_t s_tracking_hts = 2060;
+
+/* SCLK is recorded where each Y8 PLL profile is programmed; see the
+ * declaration near the top of this file. */
 
 /* Report what the sensor actually resolved, not what was requested. With AEC
  * and AGC on, the requested values read back as -1 (auto), so there is no way
@@ -1697,6 +1709,41 @@ bool camera_set_tracking_hts(unsigned hts)
     if (hts < 800 || hts > 4095) return false;
     s_tracking_hts = (uint16_t)hts;
     return true;
+}
+
+/* Rolling-shutter row period in nanoseconds, 0 when unknown.
+ *
+ * OV5640 exposes rows sequentially, so a marker on row r is captured
+ * r * row_period after row 0. At VGA (HTS 2060, SCLK 80 MHz) that is 25.75 us
+ * per row and 12.4 ms across the frame - most of the host's 20 ms grouping
+ * window - so this has to travel with the observation instead of being
+ * assumed zero.
+ *
+ * Read from the live HTS register rather than s_tracking_hts: a preview
+ * reprograms the sensor's line length, and a stale requested value would put
+ * every marker timestamp wrong. The arithmetic check is the sensor's own
+ * frame interval: row_period * VTS must match the measured source interval
+ * (2060 * 984 / 80 MHz = 25.34 ms, measured 25.30-25.57 ms on node 0).
+ *
+ * Cached for a second because the readback is seven I2C transactions - about
+ * 1 ms of a 28.6 ms tracking budget if it ran per frame. HTS only changes on
+ * a mode/preview transition, so a stale second costs at most one second of
+ * frames timestamped with the previous line length. */
+uint32_t camera_row_period_ns(void)
+{
+    static uint32_t cached_ns;
+    static int64_t  cached_at_us;
+    const int64_t now_us = esp_timer_get_time();
+    if (cached_at_us && now_us - cached_at_us < 1000000) return cached_ns;
+
+    uint32_t rows = 0;
+    uint16_t gain = 0, hts = 0, vts = 0;
+    cached_at_us = now_us;
+    cached_ns = 0;
+    if (!s_tracking_sclk_khz) return 0;
+    if (!camera_read_live_exposure(&rows, &gain, &hts, &vts) || !hts) return 0;
+    cached_ns = (uint32_t)(((uint64_t)hts * 1000000ULL) / s_tracking_sclk_khz);
+    return cached_ns;
 }
 
 unsigned camera_tracking_hts(void) { return s_tracking_hts; }

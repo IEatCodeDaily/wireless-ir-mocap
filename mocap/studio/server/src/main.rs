@@ -109,6 +109,8 @@ struct ServerMetrics {
     centroid_invalid: AtomicU64,
     centroid_wrong_source: AtomicU64,
     centroid_sequence_gaps: AtomicU64,
+    /// Observations that arrived after their capture-time group had closed.
+    centroid_late: AtomicU64,
     /* Shared-instant yield in ppm; see the estimator ingest site. */
     quorum_yield_ppm: AtomicU64,
     centroid_received_by_node: [AtomicU64; 16],
@@ -632,6 +634,9 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
             "# HELP mocap_centroid_sequence_gaps_total Missing node sequence numbers.\n",
             "# TYPE mocap_centroid_sequence_gaps_total counter\n",
             "mocap_centroid_sequence_gaps_total {}\n",
+            "# HELP mocap_centroid_late_total Observations arriving after their capture-time group closed.\n",
+            "# TYPE mocap_centroid_late_total counter\n",
+            "mocap_centroid_late_total {}\n",
             "# HELP mocap_recording_active Whether an MCAP writer is active.\n",
             "# TYPE mocap_recording_active gauge\n",
             "mocap_recording_active {}\n",
@@ -652,6 +657,7 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
         metrics.centroid_wrong_source.load(Ordering::Relaxed),
         metrics.quorum_yield_ppm.load(Ordering::Relaxed),
         metrics.centroid_sequence_gaps.load(Ordering::Relaxed),
+        metrics.centroid_late.load(Ordering::Relaxed),
         u8::from(recording.active),
         recording.written,
         recording.dropped,
@@ -3433,6 +3439,11 @@ fn start_background(state: AppState) {
         let mut expected_sources = HashMap::<u8, IpAddr>::new();
         let mut sources_refreshed = Instant::now() - Duration::from_secs(2);
         let mut streams = HashMap::<(u8, IpAddr), TrackingRxStream>::new();
+        // Offset from the nodes' shared hub clock to this receiver's epoch.
+        // One offset for every node: they are already on one hub timeline, and
+        // a per-node offset would cancel exactly the inter-camera differences
+        // that grouping exists to measure.
+        let mut hub_offset: Option<f64> = None;
         let mut invalid_packets = 0u64;
         let mut wrong_sources = 0u64;
         loop {
@@ -3522,6 +3533,7 @@ fn start_background(state: AppState) {
                             sequence: pkt.sequence,
                             boot_nonce: pkt.boot_nonce,
                             capture_us: pkt.capture_us,
+                            row_period_ns: pkt.row_period_ns,
                             width: frame_width,
                             height: frame_height,
                             frame_ready_us: pkt.frame_ready_us,
@@ -3562,8 +3574,45 @@ fn start_background(state: AppState) {
 
                     // 3D estimator: feed this camera's markers, publish pose3d
                     // on a synchronized-window flush.
-                    // Arrival-time fallback only: not a synchronized exposure timestamp.
+                    //
+                    // Group on the node's own capture instant, not on arrival:
+                    // arrival time measures Wi-Fi queuing, so the 20 ms sync
+                    // window was grouping by network jitter rather than by
+                    // when the cameras actually saw the marker. capture_us is
+                    // in the shared hub clock (live_track maps it through the
+                    // FTM model), and marker_capture_us adds the marker's own
+                    // rolling-shutter row offset on top.
+                    //
+                    // Arrival time stays the fallback for a node whose clock
+                    // model is not valid: its capture_us is a raw boot-relative
+                    // stamp that cannot be compared with any other node's.
                     let host_s = receive_epoch.elapsed().as_secs_f64();
+                    let clock_valid = pkt.flags & 0x01 != 0;
+                    let capture_s = pkt
+                        .markers
+                        .first()
+                        .filter(|_| clock_valid)
+                        .map(|m| pkt.marker_capture_us(m) / 1.0e6)
+                        .map(|capture| {
+                            // Rebase the hub clock onto the host's own epoch so
+                            // both bases share a scale and the fallback below
+                            // cannot jump the estimator's timeline by decades.
+                            // Differences between nodes - the only thing
+                            // grouping depends on - survive unchanged.
+                            //
+                            // Re-derived when the two bases disagree by more
+                            // than a second, which is what a reference-node
+                            // reboot (new hub epoch) looks like.
+                            let offset = *hub_offset.get_or_insert(host_s - capture);
+                            if (capture + offset - host_s).abs() > 1.0 {
+                                hub_offset = Some(host_s - capture);
+                                tracing::warn!(
+                                    camera_id = pkt.camera_id,
+                                    "hub clock epoch jumped; rebasing capture timestamps"
+                                );
+                            }
+                            capture + hub_offset.unwrap_or(0.0)
+                        });
                     let observations: Vec<Observation> = pkt
                         .markers
                         .iter()
@@ -3577,7 +3626,10 @@ fn start_background(state: AppState) {
                         let mut guard = state.estimator.lock();
                         match guard.as_mut() {
                             Some(est) => {
-                                let out = est.ingest(host_s, &observations).last().copied();
+                                let out = est
+                                    .ingest(capture_s.unwrap_or(host_s), &observations)
+                                    .last()
+                                    .copied();
                                 /* Quorum yield, not per-node fps, is what a
                                  * capture cadence has to be tuned against: a
                                  * node can report a healthy rate while the
@@ -3591,6 +3643,10 @@ fn start_background(state: AppState) {
                                         .quorum_yield_ppm
                                         .store((yield_frac * 1.0e6) as u64, Ordering::Relaxed);
                                 }
+                                state
+                                    .metrics
+                                    .centroid_late
+                                    .store(est.late_observations(), Ordering::Relaxed);
                                 out
                             }
                             None => None,
@@ -3604,7 +3660,13 @@ fn start_background(state: AppState) {
                                 "id": tm.id,
                                 "position": tm.position,
                                 "hits": tm.hits,
-                                "time_basis": "host_monotonic_arrival",
+                                "time_basis": if capture_s.is_some() {
+                                    "node_capture_hub_clock"
+                                } else {
+                                    "host_monotonic_arrival"
+                                },
+                                // Row-corrected capture time, still not a
+                                // measured optical exposure midpoint.
                                 "synchronized_exposure": false,
                             }),
                         );

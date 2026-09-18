@@ -1,18 +1,22 @@
 //! IRP1 centroid-packet parser (one UDP datagram per camera frame, sent by the
 //! firmware's LIVE_TRACK mode). See firmware/main/centroid_packet.h.
 //!
-//! Header (34 bytes in v1): magic "IRP1"(LE) | version u8 | camera_id u8 | flags u8 |
+//! Header (38 bytes in v2): magic "IRP1"(LE) | version u8 | camera_id u8 | flags u8 |
 //! marker_count u8 | sequence u32 | capture_ts u64 | frame_ready u16 |
 //! detection u16 | tx_enqueue u16 | clock_rev u16 | clock_uncertainty u16 |
-//! boot_nonce u32.
+//! boot_nonce u32 | row_period_ns u32.
 //! Then marker_count * 8 bytes: x_q16 u16 | y_q16 u16 |
 //! area u16 | peak u8 | flags u8.  Centroids are in 1/16 px (q4 fixed point).
+//!
+//! capture_ts stamps row 0. The sensor is rolling shutter, so each marker's
+//! own capture instant is capture_ts + y_px * row_period_ns; see
+//! `Irp1Packet::marker_capture_us`.
 
 use serde::Serialize;
 
 pub const IRP1_MAGIC: u32 = 0x3150_5249; // 'IRP1' little-endian
-pub const IRP1_VERSION: u8 = 1;
-pub const IRP1_HEADER_LEN: usize = 34;
+pub const IRP1_VERSION: u8 = 2;
+pub const IRP1_HEADER_LEN: usize = 38;
 pub const IRP1_MARKER_LEN: usize = 8;
 pub const IRP1_MAX_MARKERS: usize = 31;
 
@@ -47,7 +51,27 @@ pub struct Irp1Packet {
     pub clock_rev: u16,
     pub clock_uncertainty_us: u16,
     pub boot_nonce: u32,
+    /// Rolling-shutter row period; 0 when the node could not read its sensor.
+    pub row_period_ns: u32,
     pub markers: Vec<Irp1Marker>,
+}
+
+impl Irp1Packet {
+    /// Capture instant of one marker, in the same microsecond domain as
+    /// `capture_us`, which stamps row 0 only.
+    ///
+    /// The sensor exposes rows in sequence, so a marker at y is captured
+    /// y * row_period later. At VGA that spans 12.4 ms across the frame, more
+    /// than half the host's 20 ms sync window: two cameras seeing the same
+    /// marker at different image heights are NOT observing the same instant,
+    /// and grouping them as if they were is a pure timing error.
+    ///
+    /// Falls back to the frame timestamp when the node reported no row period
+    /// (older firmware, or a sensor readback failure), which is the previous
+    /// behaviour rather than a wrong correction.
+    pub fn marker_capture_us(&self, marker: &Irp1Marker) -> f64 {
+        self.capture_us as f64 + f64::from(marker.y()) * f64::from(self.row_period_ns) / 1000.0
+    }
 }
 
 /// Parse one IRP1 datagram. Returns None if too short or the magic mismatches.
@@ -92,6 +116,7 @@ pub fn parse(datagram: &[u8]) -> Option<Irp1Packet> {
         clock_rev: u16::from_le_bytes(datagram[26..28].try_into().ok()?),
         clock_uncertainty_us: u16::from_le_bytes(datagram[28..30].try_into().ok()?),
         boot_nonce: u32::from_le_bytes(datagram[30..34].try_into().ok()?),
+        row_period_ns: u32::from_le_bytes(datagram[34..38].try_into().ok()?),
         markers,
     })
 }
@@ -137,5 +162,45 @@ mod tests {
         bytes[4] = IRP1_VERSION;
         bytes[30..32].copy_from_slice(&0x1234u16.to_le_bytes());
         assert!(parse(&bytes).is_none());
+    }
+
+    #[test]
+    fn rejects_v1_header_length() {
+        // v1 was 34 bytes with no row period. Accepting it would silently
+        // reintroduce rolling-shutter-blind timestamps.
+        let mut bytes = vec![0u8; 34];
+        bytes[0..4].copy_from_slice(&IRP1_MAGIC.to_le_bytes());
+        bytes[4] = 1;
+        assert!(parse(&bytes).is_none());
+    }
+
+    #[test]
+    fn marker_capture_applies_row_period() {
+        let mut bytes = packet(2);
+        bytes[12..20].copy_from_slice(&1_000_000u64.to_le_bytes()); // capture_us
+        bytes[34..38].copy_from_slice(&25_750u32.to_le_bytes()); // 25.75 us/row
+        // marker 0 at y=0, marker 1 at y=400 px (q4: 6400)
+        bytes[IRP1_HEADER_LEN + 2..IRP1_HEADER_LEN + 4].copy_from_slice(&0u16.to_le_bytes());
+        bytes[IRP1_HEADER_LEN + IRP1_MARKER_LEN + 2..IRP1_HEADER_LEN + IRP1_MARKER_LEN + 4]
+            .copy_from_slice(&6400u16.to_le_bytes());
+        let pkt = parse(&bytes).unwrap();
+        assert_eq!(pkt.row_period_ns, 25_750);
+
+        let top = pkt.marker_capture_us(&pkt.markers[0]);
+        let low = pkt.marker_capture_us(&pkt.markers[1]);
+        assert_eq!(top, 1_000_000.0); // row 0 is the frame stamp itself
+        // 400 rows * 25.75 us = 10.3 ms later, i.e. over half a 20 ms window:
+        // the correction this whole field exists for cannot be rounding noise.
+        assert!((low - top - 10_300.0).abs() < 1.0, "row offset was {}", low - top);
+    }
+
+    #[test]
+    fn marker_capture_falls_back_without_row_period() {
+        let mut bytes = packet(1);
+        bytes[12..20].copy_from_slice(&5_000u64.to_le_bytes());
+        bytes[IRP1_HEADER_LEN + 2..IRP1_HEADER_LEN + 4].copy_from_slice(&6400u16.to_le_bytes());
+        let pkt = parse(&bytes).unwrap();
+        assert_eq!(pkt.row_period_ns, 0);
+        assert_eq!(pkt.marker_capture_us(&pkt.markers[0]), 5_000.0);
     }
 }

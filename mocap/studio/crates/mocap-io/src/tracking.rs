@@ -327,6 +327,7 @@ pub struct Estimator {
     last_flush: Option<f64>,
     flushes: u64,
     flushes_with_quorum: u64,
+    late_observations: u64,
 }
 
 impl Estimator {
@@ -343,7 +344,15 @@ impl Estimator {
             last_flush: None,
             flushes: 0,
             flushes_with_quorum: 0,
+            late_observations: 0,
         }
+    }
+
+    /// Observations dropped for arriving after their group had already closed.
+    /// A rising count means the sync window is shorter than the network's
+    /// reordering, not that a camera is failing.
+    pub fn late_observations(&self) -> u64 {
+        self.late_observations
     }
 
     /// Add one camera packet's observations at host time `t_s`. Returns
@@ -361,7 +370,17 @@ impl Estimator {
     }
 
     pub fn ingest(&mut self, t_s: f64, observations: &[Observation]) -> Vec<TrackedMarker> {
-        if !t_s.is_finite() || self.last_flush.is_some_and(|f| t_s < f) {
+        if !t_s.is_finite() {
+            return Vec::new();
+        }
+        // An observation older than the last flush cannot join a group that is
+        // already closed. This is normal now that grouping uses capture time:
+        // packets arrive in network order, not exposure order. Dropping it is
+        // the lazy correct answer for a 20 ms window - reopening the group
+        // would mean retrodicting the Kalman state (Bar-Shalom 2002), which is
+        // only worth it if the count below shows it happening often.
+        if self.last_flush.is_some_and(|f| t_s < f) {
+            self.late_observations += 1;
             return Vec::new();
         }
         // Expire a group before adding fresh data, so one missing camera cannot
