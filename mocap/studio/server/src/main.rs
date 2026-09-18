@@ -859,7 +859,6 @@ async fn stop_previews(State(state): State<AppState>) -> ApiResult<String> {
             .lock()
             .snapshot()
             .iter()
-            .filter(|node| !node.role.eq_ignore_ascii_case("RESPONDER"))
             .filter(|node| {
                 config.target_node_ids.is_empty()
                     || node
@@ -991,13 +990,6 @@ async fn tune_cameras(
         .snapshot()
         .iter()
         .filter(|node| node.node_id.is_some())
-        /* Never enrol a camera-less board in a video preview. The FTM responder
-         * has no sensor, so a `mode udp` aimed at it produces no frames but
-         * still floods the shared console: observed the responder streaming UDP
-         * while every node's command latency went from ~0 s to ~56 s, which is
-         * what makes the UI hang on "Applying". An empty target_node_ids means
-         * "all nodes" and used to include it. */
-        .filter(|node| !node.role.eq_ignore_ascii_case("RESPONDER"))
         .filter(|node| {
             config.target_node_ids.is_empty()
                 || config.target_node_ids.contains(&node.node_id.unwrap())
@@ -1075,7 +1067,6 @@ async fn configure_previews(
         .lock()
         .snapshot()
         .iter()
-        .filter(|node| !node.role.eq_ignore_ascii_case("RESPONDER"))
         .filter(|node| {
             node.node_id.is_some_and(|id| {
                 config.target_node_ids.is_empty() || config.target_node_ids.contains(&id)
@@ -3615,22 +3606,6 @@ mod response_tests {
     /* The drawer looked frozen because diagnostics_emit returned early when
      * nothing was subscribed, so a drawer opened after a command ran had no
      * history to show. The backlog must fill with zero subscribers. */
-    /* A camera preview aimed at the camera-less FTM responder produces no
-     * frames but still floods the shared console: the responder was observed
-     * streaming UDP while every node's command latency went 0 s -> 56 s, which
-     * is what hangs the UI on "Applying". Selection must drop it, including
-     * when target_node_ids is empty ("all nodes"). */
-    #[test]
-    fn responders_are_never_selected_for_a_camera_preview() {
-        let roles = ["NODE", "RESPONDER", "node", "responder"];
-        let kept: Vec<&str> = roles
-            .iter()
-            .copied()
-            .filter(|role| !role.eq_ignore_ascii_case("RESPONDER"))
-            .collect();
-        assert_eq!(kept, vec!["NODE", "node"], "responder must be filtered out");
-    }
-
     #[test]
     fn diagnostics_are_recorded_with_no_subscriber() {
         if let Ok(mut log) = DIAGNOSTICS_LOG.lock() {
