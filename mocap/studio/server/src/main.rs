@@ -109,6 +109,8 @@ struct ServerMetrics {
     centroid_invalid: AtomicU64,
     centroid_wrong_source: AtomicU64,
     centroid_sequence_gaps: AtomicU64,
+    /* Shared-instant yield in ppm; see the estimator ingest site. */
+    quorum_yield_ppm: AtomicU64,
     centroid_received_by_node: [AtomicU64; 16],
     centroid_rejected_by_node: [AtomicU64; 16],
     centroid_sequence_gaps_by_node: [AtomicU64; 16],
@@ -624,6 +626,9 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
             "# HELP mocap_centroid_wrong_source_total Packets failing node/address binding.\n",
             "# TYPE mocap_centroid_wrong_source_total counter\n",
             "mocap_centroid_wrong_source_total {}\n",
+            "# HELP mocap_quorum_yield_ppm Sync windows with >=2 cameras, in ppm.\n",
+            "# TYPE mocap_quorum_yield_ppm gauge\n",
+            "mocap_quorum_yield_ppm {}\n",
             "# HELP mocap_centroid_sequence_gaps_total Missing node sequence numbers.\n",
             "# TYPE mocap_centroid_sequence_gaps_total counter\n",
             "mocap_centroid_sequence_gaps_total {}\n",
@@ -645,6 +650,7 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
         metrics.centroid_rejected.load(Ordering::Relaxed),
         metrics.centroid_invalid.load(Ordering::Relaxed),
         metrics.centroid_wrong_source.load(Ordering::Relaxed),
+        metrics.quorum_yield_ppm.load(Ordering::Relaxed),
         metrics.centroid_sequence_gaps.load(Ordering::Relaxed),
         u8::from(recording.active),
         recording.written,
@@ -979,6 +985,144 @@ struct PreviewSession {
  * sensor register writes on an already-running stream. Routing a slider through
  * the full reconfigure made every adjustment restart the preview, which is what
  * made live tuning feel unresponsive. This path sends only `cam tune set`. */
+/* Measure candidate tracking cadences and keep the one with the best shared-
+ * instant yield.
+ *
+ * A static rule does not work here, and I have the measurements to prove it: I
+ * tried rejecting cadences whose slot period lands near a multiple of the
+ * sensor frame period, which correctly predicted the VGA failures (ratios
+ * 0.987, 1.012 and 1.973 all lost half their frames) and then mispredicted
+ * QVGA entirely - ratio 3.333 delivers HALF RATE with zero stale, and ratio
+ * 6.667 behaves differently on different nodes. The envelope is not derivable
+ * from the mode table either: synchronized QVGA silently runs a turbo profile
+ * (1600x500 = 10.00 ms) rather than its stock timing.
+ *
+ * So measure instead of predict. Each candidate is applied, given time to
+ * settle, and scored on quorum yield - the fraction of sync windows in which at
+ * least two cameras saw the marker. Per-node fps is deliberately not the score:
+ * a node can hold a healthy rate while the cameras disagree about which
+ * instants they captured, and only shared instants can be triangulated.
+ *
+ * ponytail: sequential sweep, a few seconds per candidate. Fine at 3-4
+ * candidates on session start; make it a background re-probe if it ever needs
+ * to run continuously during a take. */
+#[derive(Deserialize)]
+struct CadenceAutoTuneSpec {
+    #[serde(default)]
+    candidates_fps: Vec<u32>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    dwell_ms: Option<u64>,
+    #[serde(default)]
+    target_node_ids: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct CadenceTrial {
+    fps: u32,
+    quorum_yield: f64,
+    centroid_packets: u64,
+}
+
+#[derive(Serialize)]
+struct CadenceAutoTuneReport {
+    best_fps: u32,
+    best_quorum_yield: f64,
+    /* Which measurement actually chose best_fps. */
+    scored_on: String,
+    trials: Vec<CadenceTrial>,
+}
+
+async fn autotune_cadence(
+    State(state): State<AppState>,
+    Json(spec): Json<CadenceAutoTuneSpec>,
+) -> ApiResult<Json<CadenceAutoTuneReport>> {
+    let candidates = if spec.candidates_fps.is_empty() {
+        vec![30, 35, 60]
+    } else {
+        spec.candidates_fps.clone()
+    };
+    /* Long enough for the sensor to settle after a cadence change; the fleet
+     * needs a few seconds before its rate is representative. */
+    let dwell = Duration::from_millis(spec.dwell_ms.unwrap_or(6000).clamp(1500, 30000));
+
+    let mut trials: Vec<CadenceTrial> = Vec::new();
+    for fps in candidates {
+        let spec_for_fps = TrackingStartSpec {
+            fps: Some(fps),
+            target_node_ids: spec.target_node_ids.clone(),
+            resolution: spec.resolution.clone(),
+        };
+        if start_tracking(State(state.clone()), Some(Json(spec_for_fps)))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        tokio::time::sleep(dwell).await;
+
+        let packets_before = state.metrics.centroid_received.load(Ordering::Relaxed);
+        tokio::time::sleep(dwell).await;
+        let packets = state
+            .metrics
+            .centroid_received
+            .load(Ordering::Relaxed)
+            .saturating_sub(packets_before);
+        let quorum_yield =
+            state.metrics.quorum_yield_ppm.load(Ordering::Relaxed) as f64 / 1.0e6;
+
+        trials.push(CadenceTrial {
+            fps,
+            quorum_yield,
+            centroid_packets: packets,
+        });
+    }
+
+    let best = trials
+        .iter()
+        .max_by(|a, b| {
+            a.quorum_yield
+                .partial_cmp(&b.quorum_yield)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                /* Tie on yield: prefer the cadence that actually delivered more
+                 * observations, so a stalled cadence scoring 1.0 on two lucky
+                 * windows cannot win. This is also the path taken before the
+                 * rig is calibrated, when every yield is 0 because no estimator
+                 * exists to group observations into shared instants. */
+                .then_with(|| a.centroid_packets.cmp(&b.centroid_packets))
+        })
+        .ok_or_else(|| ApiError("no cadence candidate could be measured".to_string()))?;
+
+    let (best_fps, best_quorum_yield) = (best.fps, best.quorum_yield);
+    /* Say which signal actually decided it: quorum yield is the signal that
+     * matters, but it is identically zero until extrinsics are solved, and a
+     * caller must not read a packet-count decision as a triangulation result. */
+    let scored_on = if trials.iter().any(|t| t.quorum_yield > 0.0) {
+        "quorum_yield"
+    } else {
+        "centroid_packets (no calibrated rig: quorum yield unavailable)"
+    };
+
+    /* Leave the fleet on the winner rather than wherever the sweep ended. */
+    let _ = start_tracking(
+        State(state.clone()),
+        Some(Json(TrackingStartSpec {
+            fps: Some(best_fps),
+            target_node_ids: spec.target_node_ids.clone(),
+            resolution: spec.resolution.clone(),
+        })),
+    )
+    .await;
+
+    Ok(Json(CadenceAutoTuneReport {
+        best_fps,
+        best_quorum_yield,
+        scored_on: scored_on.to_string(),
+        trials,
+    }))
+}
+
 async fn tune_cameras(
     State(state): State<AppState>,
     Json(config): Json<PreviewConfigSpec>,
@@ -2835,10 +2979,15 @@ fn next_recording_path() -> String {
 }
 
 async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
-    set_tracking_selected(state, enabled, Vec::new(), "qvga".into()).await
+    set_tracking_selected(state, enabled, Vec::new(), "qvga".into(), None).await
 }
 
-async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>, resolution: String) -> ApiResult<String> {
+/* `fps_override` exists for the cadence auto-tuner: the default rate comes from
+ * the paced_tracking_fps table, but the safe cadence is not predictable from
+ * resolution alone (measured: synchronized QVGA runs a turbo envelope, and
+ * cadences that look safe on paper lose half their frames), so the tuner has to
+ * be able to drive a measured value. None keeps the table default. */
+async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>, resolution: String, fps_override: Option<u32>) -> ApiResult<String> {
     if !matches!(resolution.as_str(), "qvga" | "vga" | "hd" | "sxga" | "fhd") {
         return Err(ApiError("tracking resolution must be qvga, vga, hd, sxga, or fhd".into()));
     }
@@ -2955,7 +3104,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                             ip,
                             &format!(
                                 "mode live {} {resolution} --nomesh",
-                                paced_tracking_fps(&resolution)
+                                fps_override.unwrap_or_else(|| paced_tracking_fps(&resolution))
                             ),
                             "LIVE_TRACK",
                         )
@@ -3102,10 +3251,12 @@ struct TrackingStartSpec {
     target_node_ids: Vec<u8>,
     #[serde(default)]
     resolution: Option<String>,
+    #[serde(default)]
+    fps: Option<u32>,
 }
 async fn start_tracking(State(s): State<AppState>, body: Option<Json<TrackingStartSpec>>) -> ApiResult<String> {
     let spec = body.map(|Json(spec)| spec).unwrap_or_default();
-    set_tracking_selected(s, true, spec.target_node_ids, spec.resolution.unwrap_or_else(|| "qvga".into())).await
+    set_tracking_selected(s, true, spec.target_node_ids, spec.resolution.unwrap_or_else(|| "qvga".into()), spec.fps).await
 }
 async fn stop_tracking(State(s): State<AppState>) -> ApiResult<String> {
     set_tracking(s, false).await
@@ -3365,7 +3516,23 @@ fn start_background(state: AppState) {
                     let pose3d: Option<TrackedMarker> = {
                         let mut guard = state.estimator.lock();
                         match guard.as_mut() {
-                            Some(est) => est.ingest(host_s, &observations).last().copied(),
+                            Some(est) => {
+                                let out = est.ingest(host_s, &observations).last().copied();
+                                /* Quorum yield, not per-node fps, is what a
+                                 * capture cadence has to be tuned against: a
+                                 * node can report a healthy rate while the
+                                 * cameras disagree about which instants they
+                                 * captured, and only the shared instants can
+                                 * be triangulated. Exported so the cadence can
+                                 * be judged on measurements. */
+                                if let Some(yield_frac) = est.quorum_yield() {
+                                    state
+                                        .metrics
+                                        .quorum_yield_ppm
+                                        .store((yield_frac * 1.0e6) as u64, Ordering::Relaxed);
+                                }
+                                out
+                            }
                             None => None,
                         }
                     };
@@ -3516,6 +3683,7 @@ async fn main() {
         .route("/api/camera/configure", post(configure_previews))
         .route("/api/diagnostics", get(diagnostics_backlog))
         .route("/api/camera/tune", post(tune_cameras))
+        .route("/api/tracking/autotune", post(autotune_cadence))
         .route("/api/camera/stop", post(stop_previews))
         .route("/api/server/shutdown", post(shutdown_server))
         .route("/api/tracking/start", post(start_tracking))

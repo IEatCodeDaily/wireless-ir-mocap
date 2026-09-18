@@ -20,8 +20,7 @@ pub struct Intrinsics {
     pub cy: f64,
 }
 
-/// Camera pose: world-from-camera. `R`/`t` follow the OpenCV convention used
-/// by camera-extrinsic.json (column-major world = R * camera + t).
+/// Camera pose in the OpenCV convention: camera = R * world + t.
 #[derive(Debug, Clone, Copy)]
 pub struct CameraPose {
     pub r: Matrix3<f64>,
@@ -50,7 +49,7 @@ impl CameraPose {
 ///
 /// `pixel` is (x, y) in pixels, undistorted (nodes apply distortion
 /// correction before sending, `intrinsic_corrected` flag). With the OpenCV
-/// convention world = R * camera + t (what solve_extrinsics.py emits), a
+/// convention camera = R * world + t (what solve_extrinsics.py emits), a
 /// camera-frame direction maps to world via R^T:
 /// dir_camera = [(u-cx)/fx, (v-cy)/fy, 1], dir_world = R^T dir_camera.
 pub fn backproject(intr: &Intrinsics, pose: &CameraPose, pixel: (f64, f64)) -> Ray {
@@ -90,18 +89,28 @@ pub struct Ray {
 /// sum_i |((p - o_i) - ((p - o_i) . d_i) d_i)|^2, giving
 /// sum (I - d_i d_i^T) p = sum (I - d_i d_i^T) o_i.
 pub fn intersect_rays(rays: &[Ray]) -> Option<Vector3<f64>> {
-    if rays.is_empty() {
+    if rays.len() < 2 {
         return None;
     }
     let mut a = Matrix3::zeros();
     let mut b = Vector3::zeros();
     for r in rays {
+        if !r.origin.iter().chain(r.dir.iter()).all(|x| x.is_finite())
+            || (r.dir.norm_squared() - 1.0).abs() > 1.0e-6 {
+            return None;
+        }
         let ddt = r.dir * r.dir.transpose();
         let m = Matrix3::identity() - ddt;
         a += m;
         b += m * r.origin;
     }
-    a.try_inverse().map(|inv| inv * b)
+    let eig = a.symmetric_eigen().eigenvalues;
+    if eig.min() <= eig.max() * 1.0e-8 { return None; }
+    let point = a.cholesky()?.solve(&b);
+    if !point.iter().all(|v| v.is_finite()) || rays.iter().any(|r| (point - r.origin).dot(&r.dir) <= 0.0) {
+        return None;
+    }
+    Some(point)
 }
 
 /// Measurement matrix H = [I3 | 0] (observe position only) for a 6-state
@@ -119,7 +128,7 @@ fn h_pos() -> Matrix3x6<f64> {
 pub struct KalmanMarker3D {
     pub x: Vector6<f64>,
     pub p: Matrix6<f64>,
-    q: Matrix6<f64>,
+    acceleration_variance: f64,
     r: Matrix3<f64>,
 }
 
@@ -130,33 +139,42 @@ impl KalmanMarker3D {
         Self {
             x,
             p: Matrix6::identity() * 1.0e3,
-            q: Matrix6::identity() * process_std.powi(2),
+            acceleration_variance: process_std.powi(2),
             r: Matrix3::identity() * meas_std.powi(2),
         }
     }
 
     /// Predict by dt (constant-velocity transition).
     pub fn predict(&mut self, dt: f64) {
+        if !dt.is_finite() || dt <= 0.0 { return; }
+        let mut q = Matrix6::zeros();
+        for axis in 0..3 {
+            q[(axis, axis)] = dt.powi(3) / 3.0;
+            q[(axis, axis + 3)] = dt.powi(2) / 2.0;
+            q[(axis + 3, axis)] = dt.powi(2) / 2.0;
+            q[(axis + 3, axis + 3)] = dt;
+        }
+        q *= self.acceleration_variance;
         let mut f = Matrix6::identity();
         f[(0, 3)] = dt;
         f[(1, 4)] = dt;
         f[(2, 5)] = dt;
         self.x = &f * &self.x;
-        self.p = &f * &self.p * f.transpose() + &self.q;
+        self.p = &f * &self.p * f.transpose() + q;
     }
 
     /// Update with an observed 3D position.
     pub fn update(&mut self, z: &Vector3<f64>) {
         let h = h_pos();
         let s: Matrix3<f64> = &h * &self.p * h.transpose() + &self.r;
-        let Some(s_inv) = s.try_inverse() else {
+        let Some(chol) = s.cholesky() else {
             return;
         };
-        let k = self.p * h.transpose() * s_inv; // 6x3
+        let k = chol.solve(&(h * self.p)).transpose(); // 6x3
         let y = z - (&h * &self.x);
         self.x += &k * &y;
         let ikh = Matrix6::identity() - &k * &h;
-        self.p = &ikh * &self.p;
+        self.p = ikh * self.p * ikh.transpose() + k * self.r * k.transpose();
     }
 
     pub fn position(&self) -> Vector3<f64> {
@@ -307,6 +325,8 @@ pub struct Estimator {
     min_cameras: usize,
     pending: Vec<(f64, Observation)>,
     last_flush: Option<f64>,
+    flushes: u64,
+    flushes_with_quorum: u64,
 }
 
 impl Estimator {
@@ -321,40 +341,54 @@ impl Estimator {
             min_cameras: 2,
             pending: Vec::new(),
             last_flush: None,
+            flushes: 0,
+            flushes_with_quorum: 0,
         }
     }
 
     /// Add one camera packet's observations at host time `t_s`. Returns
     /// tracked markers when a synchronized window flushes, else empty.
     /// Empty `observations` (cameras see nothing) ages all tracks.
+    /* Fraction of sync windows in which at least `min_cameras` saw the marker.
+     * This is what a capture cadence should be tuned to maximise: per-node fps
+     * can look healthy while the cameras disagree about which instants they
+     * captured. Returns None until a window has actually been flushed. */
+    pub fn quorum_yield(&self) -> Option<f64> {
+        if self.flushes == 0 {
+            return None;
+        }
+        Some(self.flushes_with_quorum as f64 / self.flushes as f64)
+    }
+
     pub fn ingest(&mut self, t_s: f64, observations: &[Observation]) -> Vec<TrackedMarker> {
+        if !t_s.is_finite() || self.last_flush.is_some_and(|f| t_s < f) {
+            return Vec::new();
+        }
+        // Expire a group before adding fresh data, so one missing camera cannot
+        // hold every other camera indefinitely. Storage is bounded by rig size.
+        let mut expired = Vec::new();
+        if self.pending.first().is_some_and(|(t, _)| t_s - t > self.sync_window_s) {
+            let group_time = self.pending.iter().map(|(t, _)| *t).fold(f64::NEG_INFINITY, f64::max);
+            expired = self.flush(group_time);
+        }
         if observations.is_empty() {
-            if self.last_flush.map_or(false, |f| t_s - f > 0.05) {
-                for track in &mut self.tracks {
-                    track.misses += 1;
-                }
-                self.tracks.retain(|t| t.misses < self.max_misses);
-                self.last_flush = Some(t_s);
+            if self.last_flush.is_some_and(|f| t_s - f > 0.05) {
+                return self.flush(t_s);
             }
-            return self.snapshot();
+            return if expired.is_empty() { self.snapshot() } else { expired };
         }
         for o in observations {
-            if self.rig.pose(o.camera_id).is_some() {
-                self.pending.push((t_s, *o));
+            if self.rig.pose(o.camera_id).is_some() && o.pixel.0.is_finite() && o.pixel.1.is_finite() {
+                // Keep the first sample in this short group; a fast camera must
+                // not shift the deadline or erase the sample paired with peers.
+                if !self.pending.iter().any(|(_, p)| p.camera_id == o.camera_id) {
+                    self.pending.push((t_s, *o));
+                }
             }
         }
-        let covered = self
-            .rig
-            .cameras
-            .iter()
+        let covered = self.rig.cameras.iter()
             .all(|(id, _, _)| self.pending.iter().any(|(_, o)| o.camera_id == *id));
-        let stale = !self.pending.is_empty()
-            && self.pending.iter().all(|(t, _)| t_s - t > 0.5);
-        if covered || stale {
-            self.flush(t_s)
-        } else {
-            Vec::new()
-        }
+        if covered { self.flush(t_s) } else { expired }
     }
 
     fn flush(&mut self, now_s: f64) -> Vec<TrackedMarker> {
@@ -366,12 +400,22 @@ impl Estimator {
                 .pending
                 .iter()
                 .rev()
-                .find(|(_t, o)| o.camera_id == *id && now_s - _t <= self.sync_window_s + 0.5)
+                .find(|(_t, o)| o.camera_id == *id && now_s >= *_t && now_s - _t <= self.sync_window_s)
             {
                 rays.push(backproject(intr, pose, o.pixel));
             }
         }
         self.pending.clear();
+
+        /* rays.len() is the number of cameras that saw this instant, which is
+         * the quantity triangulation actually depends on - not any single
+         * node's frame rate. A cadence that halves one node's rate costs far
+         * more shared instants than its fps suggests, so this is the signal to
+         * tune capture cadence against. */
+        self.flushes += 1;
+        if rays.len() >= self.min_cameras {
+            self.flushes_with_quorum += 1;
+        }
 
         let mut out = Vec::new();
         if rays.len() >= self.min_cameras {
@@ -408,6 +452,7 @@ impl Estimator {
         } else {
             for track in &mut self.tracks {
                 track.kalman.predict(now_s - track.last_seen);
+                track.last_seen = now_s;
                 track.misses += 1;
             }
         }
@@ -464,6 +509,44 @@ mod estimator_tests {
                 (2, Intrinsics { fx: 500.0, fy: 500.0, cx: 160.0, cy: 120.0 }, look_at([-500.0, 0.0, 1000.0])),
             ],
         }
+    }
+
+    /* The failure this metric exists to catch: one camera running at half the
+     * other's rate. Per-node fps and error counters both look survivable, but
+     * half the sync windows then have only one camera and cannot triangulate.
+     * A cadence tuner keyed on fps alone would not see this. */
+    #[test]
+    fn quorum_yield_falls_when_one_camera_halves_its_rate() {
+        let obs = |cam: u8| Observation { camera_id: cam, pixel: (160.0, 120.0) };
+
+        let mut healthy = Estimator::new(test_rig());
+        for i in 0..20 {
+            let t = i as f64 * 0.033;
+            healthy.ingest(t, &[obs(1), obs(2)]);
+        }
+        let healthy_yield = healthy.quorum_yield().expect("windows were flushed");
+
+        let mut degraded = Estimator::new(test_rig());
+        for i in 0..20 {
+            let t = i as f64 * 0.033;
+            /* Camera 2 only reports on even ticks: half rate, no errors. */
+            if i % 2 == 0 {
+                degraded.ingest(t, &[obs(1), obs(2)]);
+            } else {
+                degraded.ingest(t, &[obs(1)]);
+            }
+        }
+        let degraded_yield = degraded.quorum_yield().expect("windows were flushed");
+
+        assert!(
+            degraded_yield < healthy_yield,
+            "half-rate camera must lower quorum yield: {degraded_yield} vs {healthy_yield}"
+        );
+    }
+
+    #[test]
+    fn quorum_yield_is_none_before_any_flush() {
+        assert!(Estimator::new(test_rig()).quorum_yield().is_none());
     }
 
     #[test]
@@ -596,4 +679,56 @@ let mut est = Estimator::new(rig.clone());
         let _ = est.ingest(5.0, &[]);
         assert!(est.tracks.is_empty(), "track must retire after 5 misses");
     }
+    fn observations(rig: &Rig) -> Vec<Observation> {
+        rig.cameras.iter().map(|(id, intr, pose)| Observation {
+            camera_id: *id, pixel: project(intr, pose, &Vector3::zeros()).unwrap(),
+        }).collect()
+    }
+
+    #[test]
+    fn distant_frames_do_not_triangulate() {
+        let rig = test_rig(); let obs = observations(&rig);
+        let mut est = Estimator::new(rig);
+        assert!(est.ingest(0.0, &obs[..1]).is_empty());
+        assert!(est.ingest(0.5, &obs[1..]).is_empty());
+        assert!(est.tracks.is_empty());
+    }
+
+    #[test]
+    fn missing_camera_does_not_starve_two_view_tracking() {
+        let mut rig = test_rig(); let obs = observations(&rig);
+        let mut third = rig.cameras[0]; third.0 = 3; rig.cameras.push(third);
+        let mut est = Estimator::new(rig); let mut outputs = 0;
+        for i in 0..400 {
+            let out = est.ingest(i as f64 * 0.01, &obs[i % 2..i % 2 + 1]);
+            outputs += usize::from(!out.is_empty());
+            assert!(est.pending.len() <= 3);
+        }
+        assert!(outputs > 50, "only {outputs} outputs");
+    }
+
+    #[test]
+    fn rejects_behind_camera_and_degenerate_rays() {
+        let origin = Vector3::new(-1.0, 0.0, 0.0);
+        let rays = [Ray { origin, dir: Vector3::new(-1.0,0.0,1.0).normalize() },
+            Ray { origin: -origin, dir: Vector3::new(1.0,0.0,1.0).normalize() }];
+        assert!(intersect_rays(&rays).is_none());
+        assert!(intersect_rays(&[rays[0], rays[0]]).is_none());
+    }
+
+    #[test]
+    fn prediction_is_invariant_to_time_partition() {
+        let mut one = KalmanMarker3D::new(Vector3::zeros(), 50.0, 3.0);
+        let mut split = KalmanMarker3D::new(Vector3::zeros(), 50.0, 3.0);
+        one.predict(0.1);
+        for _ in 0..10 { split.predict(0.01); }
+        assert!((one.p - split.p).norm() < 1e-8);
+        let rig = test_rig(); let obs = observations(&rig);
+        let mut est = Estimator::new(rig);
+        est.ingest(0.0, &obs);
+        est.tracks[0].kalman.x[3] = 100.0;
+        est.ingest(0.1, &[]); est.ingest(0.2, &[]);
+        assert!((est.tracks[0].kalman.position().x - 20.0).abs() < 1e-8);
+    }
+
 }
