@@ -1995,8 +1995,22 @@ static bool camera_enable_perf_preview_ordinary_owned(void)
     if (!s_inited || s_is_gray) return false;
     sensor_t *s = esp_camera_sensor_get();
     if (!s || s->id.PID != 0x5640 || !s->set_pll || !s->get_reg || !s->set_reg) return false;
-    const unsigned selected_vco = s_preview_vco_mhz ? s_preview_vco_mhz :
-                                  s_res == CAM_RES_QVGA || s_res == CAM_RES_VGA ? 800U : 560U;
+    /* VCO 560 MHz for every preview resolution.
+     *
+     * This used to select 800 MHz for QVGA/VGA and 560 only for HD, which is
+     * precisely why "240p and 480p are black but 720p is fine": a faster sensor
+     * clock shortens the row period, and OV5640 exposure is counted in row
+     * periods, so the low-resolution previews were starved of light while HD -
+     * the only mode already on 560 - stayed correctly exposed.
+     *
+     * Measured on node 0, same scene, decoded luminance (0-255):
+     *   480p  VCO 800 -> mean   7.0, 38 distinct values   (black)
+     *   480p  VCO 560 -> mean 139.5, 256 distinct values  (correct)
+     *   240p  VCO 800 -> mean  15.8
+     *   240p  VCO 560 -> mean  62.9, 255 distinct values
+     *
+     * `cam jpegclock <mhz>` still overrides it for throughput experiments. */
+    const unsigned selected_vco = s_preview_vco_mhz ? s_preview_vco_mhz : 560U;
     const int multiplier = selected_vco / CONFIG_FTMCS_CAM_XCLK_MHZ;
     /* JPEG bursts are shorter than full Y8 rows. Retain full-field crop and
      * binning while separating sensor cadence from the bounded DVP clock. */
