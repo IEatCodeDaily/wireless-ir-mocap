@@ -209,8 +209,16 @@ static int cmd_cam(int argc, char **argv)
             ok = sscanf(value, "%u%c", &n, &extra) == 1 && camera_set_raw_sync_buffers(n);
         } else if (strcmp(sub, "rawexp") == 0) {
             /* Real AEC row count (set_aec_value), not the AE bias level that
-             * `cam tune set exposure` goes through. VTS must exceed exposure
-             * rows, so this is the knob that can shorten the frame period. */
+             * `cam tune set exposure` goes through - that path calls
+             * set_ae_level (a -5..+5 bias), so a row count sent there is
+             * clamped and silently ignored.
+             *
+             * Measured 2026-09-17: this does set exposure_rows (885 -> 400
+             * confirmed) but does NOT shorten the frame period. VTS is a fixed
+             * 984 from the driver's VGA table, not derived from exposure, and
+             * live_track re-applies auto exposure when the loop starts, so the
+             * value only survives while tracking is stopped. Kept because it
+             * is the only way to pin real exposure rows for a measurement. */
             unsigned rows=0; char extra;
             ok = sscanf(value, "%u%c", &rows, &extra) == 1 && rows <= 4095 &&
                  camera_set_tracking_exposure((uint16_t)rows);
