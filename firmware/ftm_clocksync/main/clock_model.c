@@ -216,6 +216,27 @@ static void refit_locked(void)
      *    => remote = a*local + (ref_remote - a*ref_local + b_c) */
     double b_abs = ((double)ref_remote - a * (double)ref_local) + b_c;
 
+    /* Reject a fit built on degenerate ranging. A real FTM round trip is never
+     * zero: light alone needs ~6.7 ns for a 1 m path, and the measured healthy
+     * nodes report 9.4-17.2 ns. A node whose median RTT collapses to 0 is not
+     * ranging - it is returning placeholder t1..t4 values, and a model fitted
+     * to them is confidently wrong rather than absent.
+     *
+     * Observed on node 1: rtt_med_ns = 0.0 with an implausibly tight residual
+     * (0.47 ns vs 3.5-9.1 ns on healthy nodes), which then mis-converted the
+     * capture timestamp in synchronized mode. That produced negative capture
+     * latency (-19453 and -60317 us, i.e. a frame apparently captured before
+     * the trigger that requested it), so sync_capture discarded those frames
+     * and the node delivered 4.5-24 fps against ~30 on its peers.
+     *
+     * Leaving the model invalid is the safe failure: synchronized capture waits
+     * for a valid model instead of acting on a bad one, and the existing
+     * clock_fail path already reports it. */
+    if (!(rtt_med > 0.0) || !isfinite(rtt_med)) {
+        s_model.valid = false;
+        return;
+    }
+
     m.valid = true;
     m.model_rev = s_model.model_rev + 1;
     m.slope = a;

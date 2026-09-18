@@ -58,6 +58,7 @@ static volatile uint32_t s_stats_frames_published;
 static volatile uint32_t s_stats_transport_drops;
 static volatile uint32_t s_stats_transport_sent;
 static volatile int32_t s_stats_last_latency_us;
+static volatile uint32_t s_stats_epoch_rejects;
 
 #define TRIGGER_HISTORY_LEN 16
 static int64_t s_trigger_history[TRIGGER_HISTORY_LEN];
@@ -81,6 +82,7 @@ static void reset_stats(void)
     s_stats_transport_drops = 0;
     s_stats_transport_sent = 0;
     s_stats_last_latency_us = 0;
+    s_stats_epoch_rejects = 0;
     taskENTER_CRITICAL(&s_trigger_lock);
     memset(s_trigger_history, 0, sizeof(s_trigger_history));
     s_trigger_history_head = 0;
@@ -444,6 +446,22 @@ static void scheduler_task(void *arg)
             }
             int64_t latency_us = cap_us - tick_us;
             s_stats_last_latency_us = (int32_t)latency_us;
+            /* Frames carrying a timestamp from before this cadence started
+             * (queued across a mode switch, or from a driver buffer that was
+             * never re-stamped) arrive with an absurd latency - measured
+             * +2,834,232 us and -60,317 us on one node. Those are not late
+             * frames, they are frames from another epoch, and retrying the
+             * grab only re-reads the same queue. Count them separately so the
+             * cause is visible instead of being hidden in `stale`, and drain
+             * the queue rather than spending all three attempts on it. */
+            if (frex_ok && (latency_us < -100000 || latency_us > 100000)) {
+                camera_release(frame);
+                frame = NULL;
+                frame_len = 0;
+                s_stats_epoch_rejects++;
+                consecutive_bad++;
+                continue;
+            }
             if (frex_ok && (latency_us < 0 || latency_us > 20000)) {
                 camera_release(frame);
                 frame = NULL;
@@ -788,6 +806,7 @@ void sync_capture_get_stats(sync_capture_stats_t *out)
         out->transport_inflight = transport.inflight;
     }
     out->last_latency_us = s_stats_last_latency_us;
+    out->epoch_rejects = s_stats_epoch_rejects;
 }
 
 bool sync_capture_set_raw_preview_max(bool enabled)

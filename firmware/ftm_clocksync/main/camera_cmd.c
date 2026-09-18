@@ -443,7 +443,7 @@ static int cmd_cam(int argc, char **argv)
         printf("sync: running=%u udp=%u frex=%u period_us=%lu frames=%lu "
                "grabs=%lu grab_fail=%lu stale=%lu recover=%lu/%lu clock_fail=%lu clock_gen=%lu "
                "wait_bad=%lu trigger_fail=%lu trigger_slots=%lu tx_drop=%lu tx_sent=%lu tx_replaced=%lu "
-               "tx_pending=%lu tx_inflight=%lu last_latency=%ld\n",
+               "tx_pending=%lu tx_inflight=%lu last_latency=%ld epoch_rejects=%lu\n",
                ss.running, ss.udp, ss.frex, (unsigned long)ss.period_us,
                (unsigned long)ss.frames_published,
                (unsigned long)ss.grab_attempts,
@@ -461,7 +461,8 @@ static int cmd_cam(int argc, char **argv)
                (unsigned long)ss.transport_replaced,
                (unsigned long)ss.transport_pending,
                (unsigned long)ss.transport_inflight,
-               (long)ss.last_latency_us);
+               (long)ss.last_latency_us,
+               (unsigned long)ss.epoch_rejects);
         return 0;
     }
     if (strcmp(sub, "fslog") == 0) {

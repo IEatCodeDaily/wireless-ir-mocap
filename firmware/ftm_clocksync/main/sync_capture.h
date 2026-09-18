@@ -82,6 +82,7 @@ typedef struct {
     uint32_t transport_pending;
     uint32_t transport_inflight;
     int32_t last_latency_us;
+    uint32_t epoch_rejects;
 } sync_capture_stats_t;
 
 void sync_capture_get_stats(sync_capture_stats_t *out);
