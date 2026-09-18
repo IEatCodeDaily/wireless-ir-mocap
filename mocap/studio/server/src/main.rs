@@ -3895,11 +3895,18 @@ mod response_tests {
         }
     }
 
+    /* Both diagnostics tests clear and count the same global backlog, so run
+     * them one at a time: in parallel each one's clear() truncates the other's
+     * emits and either can fail. Serializing beats giving the log a test-only
+     * injection seam. */
+    static DIAGNOSTICS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /* The drawer looked frozen because diagnostics_emit returned early when
      * nothing was subscribed, so a drawer opened after a command ran had no
      * history to show. The backlog must fill with zero subscribers. */
     #[test]
     fn diagnostics_are_recorded_with_no_subscriber() {
+        let _serial = DIAGNOSTICS_TEST_LOCK.lock();
         if let Ok(mut log) = DIAGNOSTICS_LOG.lock() {
             log.clear();
         }
@@ -3914,6 +3921,7 @@ mod response_tests {
 
     #[test]
     fn diagnostics_backlog_is_bounded() {
+        let _serial = DIAGNOSTICS_TEST_LOCK.lock();
         if let Ok(mut log) = DIAGNOSTICS_LOG.lock() {
             log.clear();
         }
