@@ -94,6 +94,30 @@ static inline uint64_t model_to_node(const clock_model_t *model, uint64_t hub_ps
 {
     return (uint64_t)(((double)hub_ps - model->offset_ps) / model->slope);
 }
+/* The FTM reference node has no model of its own and never will: a node cannot
+ * range itself, so `clock_model_get().valid` stays false on the responder
+ * forever. Its local clock IS the hub clock by definition, which is exactly the
+ * identity model - slope 1, offset 0.
+ *
+ * Without this the paced loop at wait_next_slot() spins on `!model.valid` and
+ * never grabs a frame, which cost the fleet its responder's camera entirely
+ * (measured: 0.00 fps paced, while the same node ran 38.07 fps unpaced and
+ * served 272 UDP preview frames - the camera was never the problem).
+ *
+ * strobe_gpio.c already encodes this rule as `!reference && !m.valid`; this
+ * keeps live_track consistent with it rather than adding a second convention. */
+static clock_model_t tracking_clock_model(void)
+{
+    clock_model_t model = clock_model_get();
+    if (!model.valid && wifi_is_master()) {
+        model.valid = true;
+        model.slope = 1.0;
+        model.offset_ps = 0.0;
+        model.drift_ppm = 0.0;
+    }
+    return model;
+}
+
 static inline uint16_t clamp_u16(uint64_t value)
 {
     return (uint16_t)(value > UINT16_MAX ? UINT16_MAX : value);
@@ -116,7 +140,7 @@ static bool wait_next_slot(uint64_t period_ps, uint64_t *last_slot_index,
         uint64_t now_local_us = (uint64_t)esp_timer_get_time();
         uint64_t now_hub_ps;
         clock_model_t model = {0};
-        model = clock_model_get();
+        model = tracking_clock_model();
         if (!model.valid) {
             vTaskDelay(pdMS_TO_TICKS(25));
             continue;
@@ -328,7 +352,7 @@ static void loop_task(void *arg)
         uint64_t correction_end_us = (uint64_t)esp_timer_get_time();
 
         bool reference_clock = false; /* no node master; model is the authority */
-        clock_model_t model = clock_model_get();
+        clock_model_t model = tracking_clock_model();
         bool clock_valid = model.valid;
         uint64_t send_start_us = (uint64_t)esp_timer_get_time();
         bool sent = centroid_packet_send(
