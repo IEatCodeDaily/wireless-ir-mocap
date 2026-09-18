@@ -126,7 +126,25 @@ static bool configure_udp_sensor(cam_res_t res, uint32_t cadence_fps)
      * cadence asked. The envelope is a sensor timing profile, not a
      * QVGA-specific one; apply it at whatever resolution is synchronized. */
     if (s_high_rate_qvga) {
-        uint32_t sensor_rate = cadence_fps <= 20 ? 60 : cadence_fps;
+        /* The sensor envelope must outrun the trigger cadence, never match it.
+         *
+         * This used to be `cadence_fps <= 20 ? 60 : cadence_fps`, which gave
+         * slow cadences headroom and gave everything else exactly none: asking
+         * for 30 fps programmed the sensor for 30 too, so each trigger arrived
+         * just before a frame was ready and the node captured every second slot.
+         * Measured on all four nodes: requested 30 -> 15.9, requested 45 ->
+         * 15.8, both exactly half, with a 66667 us period between the slots
+         * actually used. Requested 60 -> 63.5, because 60 was the one value
+         * that happened to sit under the sensor's real ceiling.
+         *
+         * Doubling restores the margin at every cadence and costs nothing: the
+         * trigger still decides when a frame is taken, the sensor just always
+         * has one ready. Clamped to the profile's ceiling, measured at ~65 fps
+         * for QVGA, so a fast cadence does not ask for timing the sensor cannot
+         * produce. */
+        uint32_t sensor_rate = cadence_fps * 2;
+        if (sensor_rate < 60) sensor_rate = 60;
+        if (sensor_rate > 120) sensor_rate = 120;
         if (!camera_enable_high_rate_stream(sensor_rate)) return false;
         /* Reapply the persisted/user-selected profile after the high-rate
          * timing registers. JPEG quality and color/exposure are independent
@@ -753,7 +771,14 @@ bool sync_capture_stop(void)
         return false;
     }
     frex_sync_disable();
-    if (camera_server_running() && !camera_server_stop()) return false;
+    /* Every other failure here logs; this one did not, so a node that could not
+     * release its TCP camera worker refused every subsequent mode command in
+     * silence - accepting the command, staying running=0, and reporting no
+     * reason. Observed on the USB node, which needed a restart to recover. */
+    if (camera_server_running() && !camera_server_stop()) {
+        ESP_LOGE(TAG, "TCP camera worker did not stop; camera ownership preserved");
+        return false;
+    }
     if (camera_udp_running()) camera_udp_stop();
     camera_stop();
     ESP_LOGI(TAG, "scheduler stopped");

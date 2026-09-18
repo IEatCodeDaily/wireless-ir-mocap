@@ -1131,10 +1131,31 @@ async fn autotune_cadence(
  * Pulling /frame per node costs a round trip each and the slots drift apart
  * before the last node is read.
  *
+ * `?after=<tick_us>` returns only frames newer than that trigger instant, and
+ * 204 when there are none. Without it a poller re-reads whichever node happens
+ * to have refreshed and silently misses the rest: measured per-node observed
+ * rates of 0.1-14.7 fps against a true 15.7, which looks exactly like a
+ * synchronization fault and is not one.
+ *
  * Each record is a 29-byte header (node_id u8, width u32, height u32, tick_us
  * u64, capture_us u64, length u32) followed by that many image bytes. */
-async fn sync_snapshot(State(state): State<AppState>) -> ApiResult<Response> {
-    let frames = state.udp_camera.snapshot_all();
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    #[serde(default)]
+    after: Option<u64>,
+}
+
+async fn sync_snapshot(
+    State(state): State<AppState>,
+    Query(query): Query<SnapshotQuery>,
+) -> ApiResult<Response> {
+    let mut frames = state.udp_camera.snapshot_all();
+    if let Some(after) = query.after {
+        frames.retain(|frame| frame.tick_us > after);
+        if frames.is_empty() {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+    }
     if frames.is_empty() {
         /* Say which stage is empty. "No node is streaming" was actively
          * misleading once: the hub held 22695 complete frames across four
