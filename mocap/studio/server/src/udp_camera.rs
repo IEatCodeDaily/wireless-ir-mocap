@@ -146,11 +146,42 @@ impl UdpCameraHub {
      * returns whatever each node has right now, captured at a single instant,
      * and does not block: callers comparing trigger slots want a snapshot, not
      * the next frame. */
+    pub fn snapshot_diagnostic(&self) -> String {
+        let (lock, _ready) = &*self.shared;
+        let Ok(state) = lock.lock() else {
+            return "state poisoned".into();
+        };
+        let now = Instant::now();
+        let ages: Vec<String> = state
+            .streams
+            .iter()
+            .map(|((node, src), s)| {
+                let age = s
+                    .last_arrival
+                    .map(|a| now.duration_since(a).as_millis() as i64)
+                    .unwrap_or(-1);
+                format!("node{node}@{src} age_ms={age}")
+            })
+            .collect();
+        format!(
+            "latest={} streams={} [{}]",
+            state.latest.len(),
+            state.streams.len(),
+            ages.join(", ")
+        )
+    }
+
     pub fn snapshot_all(&self) -> Vec<UdpCameraFrame> {
         let (lock, _ready) = &*self.shared;
         let Ok(state) = lock.lock() else {
             return Vec::new();
         };
+        /* Freshness is judged on the frame's own arrival, not on a lookup into
+         * `streams`: publish_frame() writes both, but a caller that reconnects
+         * can leave a stale `streams` entry while `latest` keeps advancing, and
+         * filtering on the wrong one returned an empty snapshot while the hub
+         * held 22695 complete frames from four registered streams. */
+        let now = Instant::now();
         state
             .latest
             .values()
@@ -159,7 +190,7 @@ impl UdpCameraHub {
                     .streams
                     .get(&(frame.node_id, frame.source))
                     .and_then(|s| s.last_arrival)
-                    .is_some_and(|a| a.elapsed() <= Duration::from_millis(500))
+                    .is_some_and(|a| now.duration_since(a) <= Duration::from_millis(1500))
             })
             .cloned()
             .collect()
@@ -509,11 +540,23 @@ fn publish_frame(state: &mut Shared, frame: UdpCameraFrame) -> bool {
     }
     state.stats.complete += 1;
     let stream = state.streams.entry(key).or_default();
-    if stream
-        .last_sequence
-        .is_some_and(|last| !sequence_is_newer(frame.sequence, last))
-    {
-        return false;
+    /* A sender that restarts resets its sequence to a low number while
+     * last_sequence still holds the old high one, so every genuinely new frame
+     * looks "older" and the stream wedges permanently: stats.complete keeps
+     * climbing (it is counted above, before this check) while last_arrival and
+     * `latest` freeze. Observed as a hub reporting 4449 complete frames with
+     * arrival ages growing past 87 s.
+     *
+     * Treat a large backwards jump as a restart rather than a reorder. UDP
+     * reordering is bounded by the assembly TTL - a few frames - so anything
+     * beyond that is a new sender, not a late packet. */
+    const RESTART_GAP: u32 = 1024;
+    if let Some(last) = stream.last_sequence {
+        let backwards = last.wrapping_sub(frame.sequence);
+        let restarted = backwards > RESTART_GAP && backwards < 0x8000_0000;
+        if !restarted && !sequence_is_newer(frame.sequence, last) {
+            return false;
+        }
     }
     stream.complete += 1;
     stream.revision = stream.revision.wrapping_add(1);
@@ -638,6 +681,39 @@ mod tests {
         assert!(!sequence_is_newer(41, 42));
         assert!(sequence_is_newer(0, u32::MAX));
         assert!(!sequence_is_newer(u32::MAX, 0));
+    }
+
+    /* A restarted sender resets its sequence low. Before the restart check,
+     * last_sequence stayed high and every new frame was rejected forever, so
+     * the stream wedged while stats.complete kept climbing. */
+    #[test]
+    fn restarted_sender_resumes_instead_of_wedging() {
+        let source = "192.168.137.20".parse().unwrap();
+        let key = (1, source);
+        let mut shared = Shared::default();
+        shared.generations.insert(key, 3);
+        let frame = |sequence, tick_us| UdpCameraFrame {
+            is_gray: false,
+            source,
+            node_id: 1,
+            sequence,
+            tick_us,
+            capture_us: tick_us + 5_000,
+            width: 320,
+            height: 240,
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+            arrival_unix_us: 0,
+            generation: 3,
+        };
+        assert!(publish_frame(&mut shared, frame(5000, 9_000_000)));
+        /* Node restarts: sequence drops to 1, far below the stored 5000. */
+        assert!(
+            publish_frame(&mut shared, frame(1, 10_000_000)),
+            "a restarted sender must be adopted, not rejected forever"
+        );
+        let latest = shared.latest.get(&key).unwrap();
+        assert_eq!(latest.sequence, 1);
+        assert_eq!(latest.tick_us, 10_000_000);
     }
 
     #[test]

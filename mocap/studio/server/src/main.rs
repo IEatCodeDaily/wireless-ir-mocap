@@ -1136,9 +1136,14 @@ async fn autotune_cadence(
 async fn sync_snapshot(State(state): State<AppState>) -> ApiResult<Response> {
     let frames = state.udp_camera.snapshot_all();
     if frames.is_empty() {
-        return Err(ApiError(
-            "no node is currently streaming; configure a synchronized preview first".into(),
-        ));
+        /* Say which stage is empty. "No node is streaming" was actively
+         * misleading once: the hub held 22695 complete frames across four
+         * registered streams while this still returned 400, and the real cause
+         * was the freshness filter, not the fleet. */
+        let diag = state.udp_camera.snapshot_diagnostic();
+        return Err(ApiError(format!(
+            "no fresh frame available; receiver reports {diag}"
+        )));
     }
     let mut body: Vec<u8> = Vec::new();
     for frame in &frames {
