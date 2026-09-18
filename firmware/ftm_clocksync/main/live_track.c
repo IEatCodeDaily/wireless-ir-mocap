@@ -354,10 +354,32 @@ static void loop_task(void *arg)
         bool reference_clock = false; /* no node master; model is the authority */
         clock_model_t model = tracking_clock_model();
         bool clock_valid = model.valid;
+        /* Ship the capture instant in the shared hub domain, not raw local
+         * time. `capture_us` comes from the camera driver's own esp_timer
+         * stamp, which is boot-relative: recorded side by side the nodes'
+         * epochs differed by minutes (measured 180 s across four nodes), so
+         * capture_us could not be compared between cameras at all.
+         *
+         * Triangulation is unaffected either way - the server groups on packet
+         * arrival time (main.rs ingests host_s) - but a recording whose
+         * timestamps only make sense per-node cannot be reprocessed offline,
+         * which is exactly what an MCAP is for. The model already maps
+         * local -> hub, and on the FTM reference node it is the identity, so
+         * one conversion puts every node on one timeline.
+         *
+         * Falls back to the raw value when no model is valid, so a node that
+         * has not yet ranged still reports something monotonic rather than 0;
+         * IRP1_FLAG_CLOCK_VALID already tells the consumer which it is. */
+        uint64_t capture_hub_us = clock_valid
+            ? ps_to_us(model_to_hub(&model, us_to_ps((uint64_t)capture_us)))
+            : (uint64_t)capture_us;
         uint64_t send_start_us = (uint64_t)esp_timer_get_time();
         bool sent = centroid_packet_send(
             centroids, count, clock_valid ? IRP1_FLAG_CLOCK_VALID : 0,
-            (uint64_t)capture_us,
+            capture_hub_us,
+            /* These stay in local time on purpose: they are durations measured
+             * on this node, and mapping both endpoints would only add the
+             * model's noise to an interval that is already correct. */
             clamp_u16(frame_ready_us > (uint64_t)capture_us
                           ? frame_ready_us - (uint64_t)capture_us : 0),
             clamp_u16(correction_end_us - scan_end_us),
