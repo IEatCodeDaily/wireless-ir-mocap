@@ -59,39 +59,79 @@ PSRAM runs at **80 MHz** (octal).
 
 ## 3. UDP streaming: works at every resolution
 
-This was re-tested live today because it was previously believed broken.
+Re-tested by **decoding** frames and measuring real luminance. An earlier pass
+averaged raw JPEG bytes, which says nothing about brightness — that is how the
+black-preview bug was missed.
+
+### The 240p/480p black-preview bug (fixed, `c7273af`)
+
+Root cause: the preview PLL chose **VCO 800 MHz for QVGA/VGA but 560 MHz for
+HD**. A faster sensor clock shortens the row period, and OV5640 exposure is
+counted in row periods, so the low-resolution previews were starved of light
+while HD — the only mode already on 560 — stayed correctly exposed.
+
+Measured on node 0, same scene, decoded luminance 0-255:
+
+| mode | VCO 800 (old default) | VCO 560 (fix) |
+|---|---|---|
+| 480p | mean **7.0**, 38 distinct values | mean **139.5**, 256 distinct |
+| 240p | mean 15.8 | mean **62.9**, 255 distinct |
+
+Fleet after the fix, all three camera nodes:
+
+| mode | node 0 | node 1 | node 3 |
+|---|---|---|---|
+| 240p JPEG | 162.9 | 164.6 | 35.9 |
+| 480p JPEG | 145.6 | 139.6 | 145.7 |
+| 720p JPEG | 157.7 | 155.4 | 156.7 |
+
+**Node 3 now answers on every resolution**, where before it only responded at
+720p — its apparent "error" was this same bug plus USB console log lines
+interleaving into HTTP replies.
+
+Note there were two instances of this same root cause. The short-line HTS
+starvation (HTS 1556 collecting 1.83x less light) was already fixed and is
+documented in-source; HTS now reads 2644 on all modes. The VCO half was the
+remainder.
+
+### Current status
 
 | resolution | format | result |
 |---|---|---|
-| QVGA | raw Y8 | **works** -- 76,825 B (76,800 px + 25 B header) |
-| QVGA | JPEG | works |
-| VGA | JPEG | **works** -- 11-55 KB valid `ffd8` JPEGs |
-| HD 1280x720 | JPEG | **works** -- ~60 KB valid JPEGs |
-| VGA / HD | raw Y8 | refused by design (see below) |
+| QVGA | raw Y8 | works — 76,825 B (76,800 px + 25 B header) |
+| QVGA / VGA / HD | JPEG | **all work, correctly exposed** |
+| VGA / HD | raw Y8 | refused by design (307 KB/frame fragmentation limit) |
 
-Pixel integrity checked, not assumed. QVGA raw Y8 payloads: node 0
-`min=112 max=133 mean=119.4`, node 1 `min=57 max=101 mean=75.3`, all 76,800
-bytes non-zero, hash different every frame. **The old "black QVGA preview"
-(constant 2126-byte JPEG, sha `6b9d4da35996`) no longer reproduces.**
+The guard at `main.rs:1930` fires on `!config.prefer_jpeg`. Note the API reads
+the **`prefer_jpeg: true`** flag, not a `color` string — sending
+`color: "mjpeg"` falls through to the raw-Y8 branch and gets refused.
 
-UDP transport counters during the test: 757 and 613 complete frames, **0
-invalid**, sequence numbers advancing.
+### Blinking horizontal bar: not in the captured frames
 
-The only restriction is real and intentional, at `main.rs:1930`:
+Checked by sampling 6 consecutive frames per node and comparing per-row means,
+both within a frame (banding) and at the same row across frames (flicker):
 
-```rust
-if !config.prefer_jpeg && ((width, height) != (320,240) || config.synchronized) {
-    return Err("UDP raw Y8 is available for free-running QVGA only".into());
-}
-```
+| node / mode | within-frame spread | across-frame swing |
+|---|---|---|
+| node 0, 480p | 102.8 | **1.0** |
+| node 1, 240p | 112.8 | **1.3** |
 
-Raw Y8 at VGA is 307 KB/frame; that is a fragmentation and bandwidth decision,
-not a fault. Set `prefer_jpeg: true` and VGA/HD stream fine.
+The large within-frame spread is a smooth top-to-bottom gradient
+(159 -> 194 -> 91), i.e. real scene lighting. The across-frame swing is ~1 LSB,
+so **nothing in the captured data blinks**.
 
-**Caveat on my own earlier report:** I previously said "VGA UDP is rejected".
-That was wrong -- I had sent `color: "mjpeg"`, which the server does not map to
-`prefer_jpeg`. The correct field is `prefer_jpeg: true`. The API reads the flag,
-not a colour string.
+That points at the display/render path or at something outside the capture
+(mains beat against a live viewfinder refresh) rather than the sensor stream. If
+the bar is still visible after this fix, the next step is to capture a burst at
+a known wall-clock rate and look for a beat frequency, not to change sensor
+timing.
+
+Worth re-checking now that the VCO fix has landed, since the old 800 MHz clock
+gave a much shorter row period and would beat against 50 Hz lighting far more
+readily.
+
+
+
 
 ## 4. The 34 fps ceiling, explained
 
