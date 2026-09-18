@@ -27,7 +27,7 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 
 pub fn valid_packet(packet: &[u8]) -> Option<u8> {
     if packet.len() < 24
-        || packet.len() > 32
+        || packet.len() > 40
         || &packet[..4] != b"MLAN"
         || packet[4] != 1
         || usize::from(packet[6]) != packet.len()
@@ -41,6 +41,7 @@ pub fn valid_packet(packet: &[u8]) -> Option<u8> {
         1 => 24,
         2 => 32,
         3 => 28,
+        4 => 40,
         _ => return None,
     };
     if packet.len() != expected || packet[8] >= 16 || (packet[9] >= 16 && packet[9] != 0xff) {
@@ -49,6 +50,11 @@ pub fn valid_packet(packet: &[u8]) -> Option<u8> {
     if packet[5] == 2
         && (packet[9] != packet[8] || packet[26] == 0 || packet[26] > 14 || packet[27] > 1)
     {
+        return None;
+    }
+    // Clock epoch: six-byte responder BSSID, two reserved zero bytes,
+    // then an extended MAC clock in microseconds. Relay it unchanged.
+    if packet[5] == 4 && (packet[26] != 0 || packet[27] != 0) {
         return None;
     }
     let crc_offset = packet.len() - 4;
@@ -155,6 +161,7 @@ mod tests {
         assert_eq!(valid_packet(&packet(1, 24)), Some(2));
         assert_eq!(valid_packet(&packet(2, 32)), Some(2));
         assert_eq!(valid_packet(&packet(3, 28)), Some(2));
+        assert_eq!(valid_packet(&packet(4, 40)), Some(2));
     }
 
     #[test]
@@ -163,5 +170,23 @@ mod tests {
         corrupt[12] ^= 1;
         assert_eq!(valid_packet(&corrupt), None);
         assert_eq!(valid_packet(&packet(2, 28)), None);
+        assert_eq!(valid_packet(&packet(4, 32)), None);
+        assert_eq!(valid_packet(&packet(5, 40)), None);
+    }
+
+    #[test]
+    fn validates_clock_epoch_payload_and_crc() {
+        let mut epoch = packet(4, 40);
+        epoch[20..26].copy_from_slice(&[2, 4, 6, 8, 10, 12]);
+        epoch[28..36].copy_from_slice(&0x1234_5678_9abcu64.to_le_bytes());
+        let crc = crc32_ieee(&epoch[..36]);
+        epoch[36..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(valid_packet(&epoch), Some(2));
+        epoch[28] ^= 1;
+        assert_eq!(valid_packet(&epoch), None);
+        epoch[26] = 1;
+        let crc = crc32_ieee(&epoch[..36]);
+        epoch[36..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(valid_packet(&epoch), None);
     }
 }

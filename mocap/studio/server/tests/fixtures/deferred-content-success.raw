@@ -1,0 +1,229 @@
+I (183788) camera_capture: trying preset 1 (S3-EYE/Freenove)...
+I (184649) camera_capture: sensor orientation: hmirror=1 vflip=1 (180 degrees); night_mode=off
+I (184651) camera_capture: DETECTED: sensor=OV5640 pid=0x5640 preset=1 (S3-EYE/Freenove)
+I (184652) camera_capture: camera stopped
+I (185478) camera_capture: sensor orientation: hmirror=1 vflip=1 (180 degrees); night_mode=off
+I (185495) camera_capture: tuning: q=20 exp=-1 gain=-1 wb=0 bri=0 con=0 sat=0 sharp=0 (ok)
+I (185495) camera_capture: camera reinitialized: 320x240 Y8
+I (185512) camera_capture: native-Y8 sampling=2x timing=1556x1000 output=320x240
+I (185512) ov5640: Set PLL: bypass: 0, multiplier: 40, sys_div: 1, pre_div: 1, root_2x: 0, pclk_root_div: 1, pclk_manual: 1, pclk_div: 8
+I (185512) ov5640: Calculated XVCLK: 20000000 Hz, REFIN: 20000000 Hz, VCO: 800000000 Hz, PLL_CLK: 320000000 Hz, SYSCLK: 80000000 Hz, PCLK: 20000000 Hz
+I (185521) camera_capture: native-Y8 tracking clocks: requested_pclk=40 multiplier=40 pclk_div=8 SYSCLK=100.000 PCLK=25.000 MHz profile=fast-sysclk
+I (185531) camera_capture: sensor orientation: hmirror=1 vflip=1 (180 degrees); night_mode=off
+I (185532) camera_capture: OV5640 native-Y8 QVGA DVP profile active (PCLK=25 MHz)
+I (185547) camera_capture: tuning: q=20 exp=-1 gain=-1 wb=0 bri=0 con=0 sat=0 sharp=0 (ok)
+I (185551) camera_capture: stationary color squares active: 0x503d readback=0x82
+I (185878) camera_capture: camera stopped
+deferred_content valid=1 epoch=18 frame_index=0 bytes=61440 chunk=15360 ring=30720 next_slot=0 count=7 spatial_only=1 temporal_identity=unknown
+deferred_content_hash kind=0 index=0 offset=0 length=61440 sha256=e397db6e031c15459c430957056c08ea0ba688f419608504bc21401c0f2a23d1
+deferred_content_hash kind=1 index=0 offset=0 length=15360 sha256=52d9444141af52b891ae13cafd7ffdcd4dea1a99fde7060a7449475aba93ab38
+deferred_content_hash kind=1 index=1 offset=15360 length=15360 sha256=5ffa5e67109ab1dc9c4c36d6d1e2a88a383b62983b42c199c4e46a6a3f2b9d44
+deferred_content_hash kind=1 index=2 offset=30720 length=15360 sha256=6d452af5498eb8669d44cbbf603e7f94881e3bebf30e2161198f128f04dd6484
+deferred_content_hash kind=1 index=3 offset=46080 length=15360 sha256=c624f1d9717247bfa84fd73e8d038f27aa5d39531ecfa1f6798d8d419ed7b6f0
+deferred_content_hash kind=2 index=0 offset=0 length=15360 sha256=ee1e120f1584371c162788a4cd8fac6d48bf41aba2ac4d40fc140b4bd886b019
+deferred_content_hash kind=2 index=1 offset=15360 length=15360 sha256=c624f1d9717247bfa84fd73e8d038f27aa5d39531ecfa1f6798d8d419ed7b6f0
+deferred_content_isp phase=before_warmup valid=1 status=0 failed_reg=0 pid=22080 snapshot_nonatomic=1
+deferred_content_isp_time phase=before_warmup before_us=184327918 after_us=184384903
+deferred_content_isp_reg phase=before_warmup address=12296 value=2
+deferred_content_isp_reg phase=before_warmup address=12340 value=24
+deferred_content_isp_reg phase=before_warmup address=12341 value=17
+deferred_content_isp_reg phase=before_warmup address=12342 value=40
+deferred_content_isp_reg phase=before_warmup address=12343 value=1
+deferred_content_isp_reg phase=before_warmup address=12552 value=22
+deferred_content_isp_reg phase=before_warmup address=13312 value=5
+deferred_content_isp_reg phase=before_warmup address=13313 value=187
+deferred_content_isp_reg phase=before_warmup address=13314 value=4
+deferred_content_isp_reg phase=before_warmup address=13315 value=0
+deferred_content_isp_reg phase=before_warmup address=13316 value=5
+deferred_content_isp_reg phase=before_warmup address=13317 value=187
+deferred_content_isp_reg phase=before_warmup address=13318 value=0
+deferred_content_isp_reg phase=before_warmup address=13568 value=0
+deferred_content_isp_reg phase=before_warmup address=13569 value=55
+deferred_content_isp_reg phase=before_warmup address=13570 value=80
+deferred_content_isp_reg phase=before_warmup address=13571 value=0
+deferred_content_isp_reg phase=before_warmup address=13578 value=0
+deferred_content_isp_reg phase=before_warmup address=13579 value=248
+deferred_content_isp_reg phase=before_warmup address=14336 value=0
+deferred_content_isp_reg phase=before_warmup address=14337 value=8
+deferred_content_isp_reg phase=before_warmup address=14338 value=0
+deferred_content_isp_reg phase=before_warmup address=14339 value=2
+deferred_content_isp_reg phase=before_warmup address=14340 value=10
+deferred_content_isp_reg phase=before_warmup address=14341 value=55
+deferred_content_isp_reg phase=before_warmup address=14342 value=7
+deferred_content_isp_reg phase=before_warmup address=14343 value=161
+deferred_content_isp_reg phase=before_warmup address=14344 value=1
+deferred_content_isp_reg phase=before_warmup address=14345 value=64
+deferred_content_isp_reg phase=before_warmup address=14346 value=0
+deferred_content_isp_reg phase=before_warmup address=14347 value=240
+deferred_content_isp_reg phase=before_warmup address=14348 value=6
+deferred_content_isp_reg phase=before_warmup address=14349 value=20
+deferred_content_isp_reg phase=before_warmup address=14350 value=3
+deferred_content_isp_reg phase=before_warmup address=14351 value=232
+deferred_content_isp_reg phase=before_warmup address=14352 value=0
+deferred_content_isp_reg phase=before_warmup address=14353 value=4
+deferred_content_isp_reg phase=before_warmup address=14354 value=0
+deferred_content_isp_reg phase=before_warmup address=14355 value=2
+deferred_content_isp_reg phase=before_warmup address=14356 value=49
+deferred_content_isp_reg phase=before_warmup address=14357 value=49
+deferred_content_isp_reg phase=before_warmup address=14368 value=7
+deferred_content_isp_reg phase=before_warmup address=14369 value=7
+deferred_content_isp_reg phase=before_warmup address=16384 value=137
+deferred_content_isp_reg phase=before_warmup address=16385 value=2
+deferred_content_isp_reg phase=before_warmup address=16388 value=2
+deferred_content_isp_reg phase=before_warmup address=16389 value=24
+deferred_content_isp_reg phase=before_warmup address=17152 value=16
+deferred_content_isp_reg phase=before_warmup address=17684 value=170
+deferred_content_isp_reg phase=before_warmup address=17696 value=11
+deferred_content_isp_reg phase=before_warmup address=20480 value=167
+deferred_content_isp_reg phase=before_warmup address=20481 value=163
+deferred_content_isp_reg phase=before_warmup address=20483 value=8
+deferred_content_isp_reg phase=before_warmup address=20511 value=0
+deferred_content_isp_reg phase=before_warmup address=20541 value=130
+deferred_content_isp_reg phase=before_warmup address=21248 value=16
+deferred_content_isp_reg phase=before_warmup address=21249 value=16
+deferred_content_isp_reg phase=before_warmup address=21250 value=25
+deferred_content_isp_reg phase=before_warmup address=21251 value=24
+deferred_content_isp_reg phase=before_warmup address=21252 value=16
+deferred_content_isp_reg phase=before_warmup address=21253 value=16
+deferred_content_isp_reg phase=before_warmup address=21254 value=8
+deferred_content_isp_reg phase=before_warmup address=21255 value=22
+deferred_content_isp_reg phase=before_warmup address=21256 value=0
+deferred_content_isp_reg phase=before_warmup address=21257 value=16
+deferred_content_isp_reg phase=before_warmup address=21258 value=16
+deferred_content_isp_reg phase=before_warmup address=21259 value=4
+deferred_content_isp_reg phase=before_warmup address=21260 value=6
+deferred_content_isp_reg phase=before_warmup address=21261 value=24
+deferred_content_isp_reg phase=before_warmup address=21262 value=22
+deferred_content_isp_reg phase=before_warmup address=21263 value=6
+deferred_content_isp_reg phase=before_warmup address=21632 value=1
+deferred_content_isp_reg phase=before_warmup address=21633 value=0
+deferred_content_isp_reg phase=before_warmup address=21634 value=30
+deferred_content_isp_reg phase=before_warmup address=21635 value=59
+deferred_content_isp_reg phase=before_warmup address=21636 value=88
+deferred_content_isp_reg phase=before_warmup address=21637 value=102
+deferred_content_isp_reg phase=before_warmup address=21638 value=113
+deferred_content_isp_reg phase=before_warmup address=21639 value=125
+deferred_content_isp_reg phase=before_warmup address=21640 value=131
+deferred_content_isp_reg phase=before_warmup address=21641 value=143
+deferred_content_isp_reg phase=before_warmup address=21642 value=152
+deferred_content_isp_reg phase=before_warmup address=21643 value=166
+deferred_content_isp_reg phase=before_warmup address=21644 value=184
+deferred_content_isp_reg phase=before_warmup address=21645 value=202
+deferred_content_isp_reg phase=before_warmup address=21646 value=215
+deferred_content_isp_reg phase=before_warmup address=21647 value=227
+deferred_content_isp_reg phase=before_warmup address=21648 value=29
+deferred_content_isp_reg phase=before_warmup address=21888 value=6
+deferred_content_isp_reg phase=before_warmup address=21891 value=64
+deferred_content_isp_reg phase=before_warmup address=21892 value=16
+deferred_content_isp_reg phase=before_warmup address=21894 value=32
+deferred_content_isp_reg phase=before_warmup address=21895 value=0
+deferred_content_isp_reg phase=before_warmup address=21896 value=0
+deferred_content_isp_reg phase=before_warmup address=22017 value=0
+deferred_content_isp_reg phase=before_warmup address=22018 value=2
+deferred_content_isp_reg phase=before_warmup address=22019 value=0
+deferred_content_isp_reg phase=before_warmup address=22020 value=2
+deferred_content_isp_reg phase=before_warmup address=22021 value=0
+deferred_content_isp_reg phase=before_warmup address=22022 value=0
+deferred_content_isp phase=before_teardown valid=1 status=0 failed_reg=0 pid=22080 snapshot_nonatomic=1
+deferred_content_isp_time phase=before_teardown before_us=184591422 after_us=184646218
+deferred_content_isp_reg phase=before_teardown address=12296 value=2
+deferred_content_isp_reg phase=before_teardown address=12340 value=24
+deferred_content_isp_reg phase=before_teardown address=12341 value=17
+deferred_content_isp_reg phase=before_teardown address=12342 value=40
+deferred_content_isp_reg phase=before_teardown address=12343 value=1
+deferred_content_isp_reg phase=before_teardown address=12552 value=22
+deferred_content_isp_reg phase=before_teardown address=13312 value=5
+deferred_content_isp_reg phase=before_teardown address=13313 value=187
+deferred_content_isp_reg phase=before_teardown address=13314 value=4
+deferred_content_isp_reg phase=before_teardown address=13315 value=0
+deferred_content_isp_reg phase=before_teardown address=13316 value=5
+deferred_content_isp_reg phase=before_teardown address=13317 value=187
+deferred_content_isp_reg phase=before_teardown address=13318 value=0
+deferred_content_isp_reg phase=before_teardown address=13568 value=0
+deferred_content_isp_reg phase=before_teardown address=13569 value=55
+deferred_content_isp_reg phase=before_teardown address=13570 value=80
+deferred_content_isp_reg phase=before_teardown address=13571 value=0
+deferred_content_isp_reg phase=before_teardown address=13578 value=0
+deferred_content_isp_reg phase=before_teardown address=13579 value=248
+deferred_content_isp_reg phase=before_teardown address=14336 value=0
+deferred_content_isp_reg phase=before_teardown address=14337 value=8
+deferred_content_isp_reg phase=before_teardown address=14338 value=0
+deferred_content_isp_reg phase=before_teardown address=14339 value=2
+deferred_content_isp_reg phase=before_teardown address=14340 value=10
+deferred_content_isp_reg phase=before_teardown address=14341 value=55
+deferred_content_isp_reg phase=before_teardown address=14342 value=7
+deferred_content_isp_reg phase=before_teardown address=14343 value=161
+deferred_content_isp_reg phase=before_teardown address=14344 value=1
+deferred_content_isp_reg phase=before_teardown address=14345 value=64
+deferred_content_isp_reg phase=before_teardown address=14346 value=0
+deferred_content_isp_reg phase=before_teardown address=14347 value=240
+deferred_content_isp_reg phase=before_teardown address=14348 value=6
+deferred_content_isp_reg phase=before_teardown address=14349 value=20
+deferred_content_isp_reg phase=before_teardown address=14350 value=3
+deferred_content_isp_reg phase=before_teardown address=14351 value=232
+deferred_content_isp_reg phase=before_teardown address=14352 value=0
+deferred_content_isp_reg phase=before_teardown address=14353 value=4
+deferred_content_isp_reg phase=before_teardown address=14354 value=0
+deferred_content_isp_reg phase=before_teardown address=14355 value=2
+deferred_content_isp_reg phase=before_teardown address=14356 value=49
+deferred_content_isp_reg phase=before_teardown address=14357 value=49
+deferred_content_isp_reg phase=before_teardown address=14368 value=7
+deferred_content_isp_reg phase=before_teardown address=14369 value=7
+deferred_content_isp_reg phase=before_teardown address=16384 value=137
+deferred_content_isp_reg phase=before_teardown address=16385 value=2
+deferred_content_isp_reg phase=before_teardown address=16388 value=2
+deferred_content_isp_reg phase=before_teardown address=16389 value=24
+deferred_content_isp_reg phase=before_teardown address=17152 value=16
+deferred_content_isp_reg phase=before_teardown address=17684 value=170
+deferred_content_isp_reg phase=before_teardown address=17696 value=11
+deferred_content_isp_reg phase=before_teardown address=20480 value=167
+deferred_content_isp_reg phase=before_teardown address=20481 value=163
+deferred_content_isp_reg phase=before_teardown address=20483 value=8
+deferred_content_isp_reg phase=before_teardown address=20511 value=0
+deferred_content_isp_reg phase=before_teardown address=20541 value=130
+deferred_content_isp_reg phase=before_teardown address=21248 value=16
+deferred_content_isp_reg phase=before_teardown address=21249 value=16
+deferred_content_isp_reg phase=before_teardown address=21250 value=25
+deferred_content_isp_reg phase=before_teardown address=21251 value=24
+deferred_content_isp_reg phase=before_teardown address=21252 value=16
+deferred_content_isp_reg phase=before_teardown address=21253 value=16
+deferred_content_isp_reg phase=before_teardown address=21254 value=8
+deferred_content_isp_reg phase=before_teardown address=21255 value=22
+deferred_content_isp_reg phase=before_teardown address=21256 value=0
+deferred_content_isp_reg phase=before_teardown address=21257 value=16
+deferred_content_isp_reg phase=before_teardown address=21258 value=16
+deferred_content_isp_reg phase=before_teardown address=21259 value=4
+deferred_content_isp_reg phase=before_teardown address=21260 value=6
+deferred_content_isp_reg phase=before_teardown address=21261 value=24
+deferred_content_isp_reg phase=before_teardown address=21262 value=22
+deferred_content_isp_reg phase=before_teardown address=21263 value=6
+deferred_content_isp_reg phase=before_teardown address=21632 value=1
+deferred_content_isp_reg phase=before_teardown address=21633 value=0
+deferred_content_isp_reg phase=before_teardown address=21634 value=30
+deferred_content_isp_reg phase=before_teardown address=21635 value=59
+deferred_content_isp_reg phase=before_teardown address=21636 value=88
+deferred_content_isp_reg phase=before_teardown address=21637 value=102
+deferred_content_isp_reg phase=before_teardown address=21638 value=113
+deferred_content_isp_reg phase=before_teardown address=21639 value=125
+deferred_content_isp_reg phase=before_teardown address=21640 value=131
+deferred_content_isp_reg phase=before_teardown address=21641 value=143
+deferred_content_isp_reg phase=before_teardown address=21642 value=152
+deferred_content_isp_reg phase=before_teardown address=21643 value=166
+deferred_content_isp_reg phase=before_teardown address=21644 value=184
+deferred_content_isp_reg phase=before_teardown address=21645 value=202
+deferred_content_isp_reg phase=before_teardown address=21646 value=215
+deferred_content_isp_reg phase=before_teardown address=21647 value=227
+deferred_content_isp_reg phase=before_teardown address=21648 value=29
+deferred_content_isp_reg phase=before_teardown address=21888 value=6
+deferred_content_isp_reg phase=before_teardown address=21891 value=64
+deferred_content_isp_reg phase=before_teardown address=21892 value=16
+deferred_content_isp_reg phase=before_teardown address=21894 value=32
+deferred_content_isp_reg phase=before_teardown address=21895 value=0
+deferred_content_isp_reg phase=before_teardown address=21896 value=0
+deferred_content_isp_reg phase=before_teardown address=22017 value=0
+deferred_content_isp_reg phase=before_teardown address=22018 value=2
+deferred_content_isp_reg phase=before_teardown address=22019 value=0
+deferred_content_isp_reg phase=before_teardown address=22020 value=2
+deferred_content_isp_reg phase=before_teardown address=22021 value=0
+deferred_content_isp_reg phase=before_teardown address=22022 value=0
+deferred_eof wait_us=0 reason=1 rejected=1 bytes=61440 chunks=4 epoch=18 eof_serial=81 trace_serial=524 first_irq_kind=0 first_irq_serial=0 first_irq_cycles=0 first_irq_core=0 eof_seen=0 next_vsync=0 queue_errors=0 boundary_task_us=184590867 deadline_task_us=184590867 stop_task_us=184590903 end_task_us=184590927 teardown_ok=1 attribution=ambiguous frames_published=0

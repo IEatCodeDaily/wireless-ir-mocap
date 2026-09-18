@@ -53,12 +53,15 @@ impl NetworkSession {
         let _command_guard = gate
             .lock()
             .map_err(|_| anyhow!("network command gate poisoned for {}", self.host))?;
-        // H1: connect with a 500ms timeout (not the OS default ~21s).
+        // Allow an initial SYN retransmission on this host's 1s initial RTO.
+        // The old 500ms bound failed healthy-node controls on a single lost
+        // handshake packet. Keep the wait bounded and never replay commands.
         let sa = (self.host.as_str(), CMD_PORT)
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| anyhow!("resolve failed for {}", self.host))?;
-        let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(500))?;
+        let mut stream = TcpStream::connect_timeout(&sa, Duration::from_secs(2))
+            .map_err(|error| anyhow!("TCP connect to {sa} failed: {error}"))?;
         stream.set_read_timeout(Some(Duration::from_millis(500)))?;
         stream.set_write_timeout(Some(Duration::from_millis(500)))?;
 

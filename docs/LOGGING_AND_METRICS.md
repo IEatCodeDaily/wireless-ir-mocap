@@ -47,3 +47,12 @@ experiment corpus.
 For large cross-session analysis, batch-convert MCAP channels to partitioned
 Parquet and query them with DuckDB. This avoids putting an OLAP database in the
 real-time ingestion path while preserving fast columnar analysis.
+
+
+## Clock semantics and audit status
+
+Reviewed 5 September 2026, revised 18 September 2026. `host_time_ns` is host epoch arrival time. `capture_us` is the frame's capture timestamp for **row 0**, mapped through the node's FTM clock model into the shared hub domain (`IRP1_FLAG_CLOCK_VALID` says whether that mapping was valid; when it is not, the value is a raw boot-relative stamp comparable only within that node). `row_period_ns` is the rolling-shutter row period: a marker at image row y was exposed `y * row_period_ns` after `capture_us`, which at the VGA tracking envelope spans 12.4 ms from the top of the frame to the bottom. Stage `*_us` fields are bounded wire-format durations, not a series of globally synchronized absolute timestamps. Do not subtract these fields from host epoch time to report capture-to-output latency without a validated clock mapping.
+
+MCAP records all accepted marker observations, while the native live estimator currently uses only the first marker per camera. Since 18 September the estimator groups observations by row-corrected capture time rather than host arrival time, so the sync window measures when the cameras looked instead of when packets landed; observations that arrive after their group has closed are dropped and counted in `mocap_centroid_late_total`. That is still not a measured optical exposure midpoint. Capture-time replay, additional image/calibration/pose channels, and Parquet conversion are architectural directions, not established end-to-end validation in this audit. Rerun is a visualization sink, not an independent spatial reference.
+
+The tracking test on 5 September finalized an empty MCAP (zero enqueued/written/dropped/write errors) after transport failures. An earlier API status reported a different recording with 1,222 writes, but that prior session was not independently located and validated. Neither status proves synchronized optical capture or calibrated accuracy. Preserve process executable hash, firmware identity, settings and calibration with every future measurement. See [test results](TESTING.md) and [known issues](KNOWN_ISSUES.md).

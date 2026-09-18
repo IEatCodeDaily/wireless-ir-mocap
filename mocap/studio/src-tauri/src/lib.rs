@@ -969,7 +969,7 @@ fn start_recording(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn stop_recording() -> Result<(String, u64), String> {
+fn stop_recording() -> Result<mocap_io::recording::RecordingStatus, String> {
     mocap_io::recording::stop().map_err(|e| e.to_string())
 }
 
@@ -1036,21 +1036,35 @@ pub fn run() {
                 let mut buf = [0u8; 1024];
                 loop {
                     match socket.recv_from(&mut buf) {
-                        Ok((n, _addr)) => {
+                        Ok((n, addr)) => {
                             if let Some(pkt) = mocap_io::irp1::parse(&buf[..n]) {
                                 // Phase 5: log to recording if active.
                                 if mocap_io::recording::is_recording() {
-                                    let rec_markers: Vec<(f32, f32, u16, u8)> = pkt
+                                    let rec_markers = pkt
                                         .markers
                                         .iter()
-                                        .map(|m| (m.x(), m.y(), m.area, m.peak))
+                                        .map(|m| mocap_io::recording::RecordedMarker {
+                                            x: m.x(), y: m.y(), area: m.area,
+                                            peak: m.peak, flags: m.flags,
+                                        })
                                         .collect();
-                                    mocap_io::recording::log_centroids(
-                                        pkt.camera_id,
-                                        pkt.sequence,
-                                        pkt.capture_us,
-                                        &rec_markers,
-                                    );
+                                    mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
+                                        host_time_ns: mocap_io::recording::CentroidRecord::now_ns(),
+                                        camera_id: pkt.camera_id,
+                                        source_ip: addr.ip().to_string(),
+                                        sequence: pkt.sequence,
+                                        boot_nonce: pkt.boot_nonce,
+                                        capture_us: pkt.capture_us,
+                                        width: 320,
+                                        height: 240,
+                                        frame_ready_us: pkt.frame_ready_us,
+                                        detection_us: pkt.detection_us,
+                                        preprocess_us: pkt.preprocess_us,
+                                        flags: pkt.flags,
+                                        clock_rev: pkt.clock_rev,
+                                        clock_uncertainty_us: pkt.clock_uncertainty_us,
+                                        markers: rec_markers,
+                                    });
                                 }
                                 let markers: Vec<MarkerDto> = pkt
                                     .markers

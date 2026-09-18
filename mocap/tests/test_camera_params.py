@@ -32,21 +32,21 @@ def sample_intrinsic_data():
 def sample_extrinsic_data():
     return [{
         "camera_id": 0,
-        "rotation": [
+        "R": [
             [1, 0, 0],
             [0, 1, 0],
             [0, 0, 1]
         ],
-        "position": [0, 0, 0]
+        "t": [0, 0, 0]
     },
     {
         "camera_id": 1, 
-        "rotation": [
+        "R": [
             [1, 0, 0],
             [0, 1, 0],
             [0, 0, 1]
         ],
-        "position": [0, 0, 0]
+        "t": [0, 0, 0]
     }
     ]  
 
@@ -85,8 +85,8 @@ class TestCameraParamsManager:
             assert np.array_equal(params_manager.intrinsic[key].distortion, sample_intrinsic_params[key].distortion)
         
         for key in sample_extrinsic_params:
-            assert np.array_equal(params_manager.extrinsic[key].position, sample_extrinsic_params[key].position)
-            assert np.array_equal(params_manager.extrinsic[key].rotation, sample_extrinsic_params[key].rotation)
+            assert np.array_equal(params_manager.extrinsic[key].t, sample_extrinsic_params[key].t)
+            assert np.array_equal(params_manager.extrinsic[key].R, sample_extrinsic_params[key].R)
         
     def test_load_intrinsic_params(self, params_manager, sample_intrinsic_params):            
         # Test loading

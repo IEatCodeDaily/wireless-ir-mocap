@@ -5,19 +5,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const BOOTLOADER: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../firmware/ftm_clocksync/build-lan/bootloader/bootloader.bin"
+    "/../../../firmware/ftm_clocksync/build-perf/bootloader/bootloader.bin"
 ));
 const PARTITIONS: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../firmware/ftm_clocksync/build-lan/partition_table/partition-table.bin"
+    "/../../../firmware/ftm_clocksync/build-perf/partition_table/partition-table.bin"
 ));
 const OTA_DATA: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../firmware/ftm_clocksync/build-lan/ota_data_initial.bin"
+    "/../../../firmware/ftm_clocksync/build-perf/ota_data_initial.bin"
 ));
 const APPLICATION: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../firmware/ftm_clocksync/build-lan/ftm_clocksync.bin"
+    "/../../../firmware/ftm_clocksync/build-perf/ftm_clocksync.bin"
 ));
 
 fn validate_port(port: &str) -> Result<String, String> {
@@ -75,7 +75,7 @@ fn validate_firmware(firmware: &[u8]) -> Result<(), String> {
      * was built against this exact application image. */
     if firmware != APPLICATION {
         return Err(
-            "application does not match Studio's embedded UART firmware bundle; rebuild Studio against the selected build-lan artifacts"
+            "application does not match Studio's embedded UART firmware bundle; rebuild Studio after building the canonical build-perf firmware"
                 .into(),
         );
     }

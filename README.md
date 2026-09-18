@@ -1,46 +1,38 @@
-# wireless-ir-mocap
+# Wireless IR motion capture
 
-Wireless IR multi-camera motion capture: ESP32-S3 + OV5640 camera nodes with Wi-Fi FTM clock sync, synchronized frame capture, and a Rust PC studio (thesis project).
+ESP32-S3 + OV5640 camera nodes, Wi-Fi FTM clock modeling, FREX capture, native centroid detection, and a Rust/React Studio. This is an experimental thesis system. Sub-millisecond **exposure** synchronization, end-to-end latency, physical 3D accuracy and live rigid-body pose are not yet established.
 
-> Status (Sep 2026): protocol v1 — firmware + IRP telemetry both v1, MLAN (UDP) coordination replacing ESP-NOW, standalone Rust studio server. Verified on hardware 2026-08-27 (3 nodes UART-flashed, 47 backend tests green).
+Reviewed 5 September 2026 against revision `c67ae5c` plus the audit compatibility fixes. Start with [current status](docs/CURRENT_STATUS.md), [test results and commands](docs/TESTING.md), and [known issues](docs/KNOWN_ISSUES.md).
 
-## Repository layout
+## Layout
 
-| Path | What |
+| Directory | Purpose |
 |---|---|
-| `firmware/ftm_clocksync/` | Unified ESP32-S3 firmware image (one binary, runtime role via `node_id` in NVS). Wi-Fi FTM clock sync, MLAN UDP coordination (protocol doc: `docs/MOCAP_LAN_PROTOCOL.md`), on-node RLE centroid detector, FREX Mode 2 synchronized exposure, composite CDC+UVC USB OTG, OTA server (token-authenticated). |
-| `mocap/` | Offline IR tracking pipeline + experiments (Python: `irtracking/`, `scripts`, `tests`). |
-| `mocap/studio/` | PC studio: standalone Rust HTTP server (`server/`, port 3001: REST + WebSocket + static frontend + MLAN relay), `crates/mocap-io/` (IRP1 parser, node registry, serial/network sessions, MCAP recording), Vite + React frontend, Tauri desktop shell. |
+| `firmware/ftm_clocksync/` | Unified ESP-IDF firmware; runtime node ID and designated `ftm_role` responder; native Y8 detection and IRP1 telemetry; separate synchronized preview paths. |
+| `mocap/irtracking/`, `mocap/scripts/`, `mocap/tests/` | Offline Python tracking and simulation experiments. |
+| `mocap/studio/server/` | Standalone Rust HTTP/WebSocket server, calibration subprocesses and device control. |
+| `mocap/studio/crates/mocap-io/` | Parsing, discovery, recording and single-marker reconstruction. |
+| `mocap/studio/frontend/` | React/Vite frontend served by the standalone server. |
+| `mocap/studio/src-tauri/` | Optional desktop prototype; compiles after recording API repair, but is not the supported browser-runtime path. |
 
-The `simulation/` (Blender synthetic scenes + datasets) and `experiments/outputs/` (generated results) are kept locally but are gitignored — this repo holds code only.
+The thesis notes, heavy simulation scenes and historical result corpus remain in `E:/OneDrive/College/Thesis v2`. They are not reproduced by cloning this code repository. Code builds belong on `E:/Projects/wireless-ir-mocap`, outside OneDrive.
 
-## Firmware highlights
+## Start Studio
 
-- **Wi-Fi FTM** raw T1–T4 timestamps → affine clock model (`hub = a·node + b`) fit by robust least-squares (MAD LOS filter) over a sliding window; ~2–5 ns residuals across nodes.
-- **Modes** (one strobe GPIO, runtime via `mode`, broadcast fleet-wide over MLAN): `live` (on-node centroid extraction → IRP1 UDP), `frame`/`udp` (synchronized capture via FREX Mode 2, TCP gray or UDP MJPEG), `timesync` (1 Hz validation pulse), `uvc` (composite USB webcam + CDC console), `off`.
-- **Composite CDC+UVC**: one USB OTG cable carries UVC video (OpenCV-visible) **and** a CDC ACM serial console mirroring the full `esp_console` registry. Flashing works over the same port via ROM download (BOOT+RESET).
-- Build with ESP-IDF v5.3.x. See `firmware/ftm_clocksync/README.md`.
+From `mocap/studio/frontend`, run `pnpm install --frozen-lockfile` and `pnpm build`. From `mocap/studio`, run `cargo build -p studio-server`, then run the resulting `target/debug/studio-server.exe`. Open `http://127.0.0.1:3001`.
 
-## PC studio highlights
+For frontend development, run `pnpm dev` in `frontend`; port 3002 proxies API and WebSocket requests to the server on 3001. No FastAPI backend is used. Intrinsic/extrinsic solves still require Python with NumPy and OpenCV; set `MOCAP_PYTHON` to that interpreter if `python` does not resolve correctly.
 
-- **Standalone server** (`cargo build -p studio-server`, run `launch-studio.ps1`): serves the API + frontend on `http://127.0.0.1:3001`, relays MLAN coordination, receives IRP1 centroids (UDP 7777), records MCAP sessions with loss accounting, flashes UART + OTA.
-- **Frontend** (`mocap/studio/frontend`, pnpm): Nodes / Tracking / Camera / Intrinsic / Extrinsic / Pattern / Firmware pages.
-- **Offline pipeline** (Python, Poetry, `mocap/`): association, triangulation, multirate fusion, benchmarks.
+`launch-studio.ps1` manages Windows Mobile Hotspot and replaces an existing Studio instance. It prefers a release binary when one exists, so a new debug build does not automatically become the running server. Check the executable path and hash when collecting evidence.
 
-## Clone & build
+The server UART bundle now embeds `firmware/ftm_clocksync/build-perf`, matching the firmware helper. Rebuild Studio after firmware changes and verify bundle identity before any flash. Older Studio executables still embed the stale build-lan image. See [the 8 September OTA repair](docs/OTA_REPAIR_2026-09-08.md). See the [firmware guide](firmware/ftm_clocksync/README.md).
 
-```bash
-git clone https://github.com/IEatCodeDaily/wireless-ir-mocap.git
-cd wireless-ir-mocap
+## Actual timing behavior
 
-# firmware
-cd firmware/ftm_clocksync && idf.py set-target esp32s3 && idf.py build
+Studio Tracking starts `mode live 0 --nomesh`: free-running native-Y8 capture. Paced `mode live <fps>` has an FTM-model scheduler, while frame/UDP previews use hotspot TSF. IRP1 `capture_us` is node-local; the live Rust estimator currently groups by host receipt time and takes only the first marker. These are implementation limits, not validated synchronized multi-marker tracking. [Details](docs/KNOWN_ISSUES.md).
 
-# studio server (Windows target for launch-studio.ps1)
-cd mocap/studio && cargo build -p studio-server
+## Verification
 
-# frontend (Windows toolchain required: node_modules holds Windows rollup natives)
-cd frontend && pnpm install && pnpm build
-```
+The 5 September audit exercised Rust workspace tests, the complete Python test directory, JavaScript metrics tests, frontend builds, firmware tools, firmware compilation and available three-node hardware suites. It found both passing checks and unresolved failures. Consult the dated [test ledger](docs/TESTING.md) before making performance claims. Historical FTM fit residuals are not exposure-skew measurements.
 
-See `firmware/ftm_clocksync/README.md` for flashing, node-id assignment, and the command console; `docs/MOCAP_LAN_PROTOCOL.md` for the coordination protocol.
+Latest measured work: [pipeline optimization and UDP implementation](docs/PIPELINE_OPTIMIZATION_2026-09-08.md), [resolution baseline](docs/RESOLUTION_BENCHMARK_2026-09-08.md), and [architecture review](docs/ARCHITECTURE_REVIEW_2026-09-08.md).

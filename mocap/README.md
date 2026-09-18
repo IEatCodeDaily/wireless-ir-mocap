@@ -1,29 +1,23 @@
-# Infrared Indoor Localization
+# Offline tracking and Mocap Studio
 
-> **Warning**: This is an ongoing project. Many functionalities are still under development and may not be fully operational.
+Reviewed 5 September 2026. `irtracking/` is the offline Python library; `studio/server/` and `studio/frontend/` implement the current standalone Studio. The former `studio/backend` FastAPI package no longer exists. The old `sim_crossmatch_test.py` and `sim_kalman_test.py` still import it and fail; use the current benchmark scripts and record that migration gap.
 
-An indoor localization system initially design for drone swarm using infrared on a multi-camera setup. It uses the outside in approach to localize each objects within the detection area.
+## Python environment
 
-Embedded real-time design: [ESP32-S3 low-latency marker pipeline](docs/ESP32_S3_LOW_LATENCY_MARKER_PIPELINE.md)
+The manifest targets Python 3.10. Install the project and the optional dev dependency group with Poetry, for example `poetry install --with dev`, or create a separate interpreter environment and install the required analysis packages plus pytest. The existing local `.venv` is a WSL/Linux environment and cannot be launched as `.venv/Scripts/python.exe` from Windows.
 
-Consolidated evidence and result manifest: [research note](docs/RESEARCH_NOTE.md)
+Run `python -m pytest tests -ra` from this directory. The pytest path is now the actual package root (`.`). The audit installed pytest in the existing WSL environment, corrected obsolete fixtures, replaced empty old-package tests with real capture/reconstruction checks, and made the None-guard regression discoverable. The new bright-spot test intentionally remains failing evidence of a detector defect; see [testing](../docs/TESTING.md).
 
-Resolution versus tracking-area sensitivity: [scenario benchmark](docs/RESOLUTION_AREA_SCENARIOS.md)
+For scripts launched as files, use `PYTHONPATH=.` (PowerShell: `$env:PYTHONPATH='.'`) or install the package. Full experimental matrices can take substantially longer than unit tests. Never overwrite the historical result corpus with a fresh run.
 
-Mixed-resolution accuracy/update-rate trade-off: [Pareto benchmark](docs/MIXED_RATE_PARETO.md)
+## Experiments
 
-Camera-specification rerun: [OV5640 and OV9281 Pareto benchmark](docs/SENSOR_MODE_PARETO.md)
+Current drivers live in `scripts/`: centroid and occlusion simulation, multirate fusion/ablation, resolution-area sensitivity, sensor-mode Pareto, OV9281 tradeoffs, mixed-sensor cost benefit, known-association comparison and anonymous-marker comparison. Their historical notes and result JSON/CSV files live in the thesis workspace at `E:/OneDrive/College/Thesis v2/docs/notes` and `experiments/outputs`.
 
-OV9281 confidence intervals and deployment trade-offs: [mixed-rate decision analysis](docs/OV9281_TRADEOFF_ANALYSIS.md)
+The old async simulations remain comparison evidence. They do not establish the behavior of the native Rust estimator or the physical camera array. Correct-association trials, anonymous-marker trials, sensor specification assumptions and measured hardware timings must stay separately labeled.
 
-OV5640/OV9281 purchasing trade-off: [mixed-sensor cost-benefit analysis](docs/MIXED_SENSOR_COST_BENEFIT.md)
+## Studio
 
-Asynchronous EKF versus synchronized DLT tracking: [matched algorithm comparison](docs/TRACKING_ALGORITHM_COMPARISON.md)
+Follow the [repository setup](../README.md). Runtime calibration uses `studio/server/tools/calibrate_intrinsics.py` and `solve_extrinsics.py`; the current extrinsic solver uses a common static checkerboard with per-camera solvePnP. The more elaborate continuous-time moving-marker calibration remains offline.
 
-Anonymous markers, clutter, occlusion, reflections, and identity continuity: [Stage-B multi-marker benchmark](docs/ANONYMOUS_MULTIMARKER_BENCHMARK.md)
-
-Short paper draft: [asynchronous mixed-rate tracking](docs/SHORT_PAPER_ASYNC_MIXED_RATE_TRACKING.md)
-
-# Setup Guide
-1. Install opencv with SFM and CUDA by following the README guide in `opencv_build/` directory. (Non SFM opencv support will be implemented later. you might not need to do this step anymore)
-2. Go wild, nothing is implemented properly yet. everything is in the sandbox.
+`scripts/mcap_to_rerun.py` converts MCAP observations to a derived Rerun recording. MCAP is authoritative; capture timestamps remain node-local unless a separately validated mapping is provided. A position visualization is not evidence of orientation estimation or physical accuracy.

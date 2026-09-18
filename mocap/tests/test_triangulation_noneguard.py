@@ -38,5 +38,9 @@ def _demo():
     print("triangulation regression: ok")
 
 
+def test_triangulation_noneguard():
+    _demo()
+
+
 if __name__ == "__main__":
     _demo()

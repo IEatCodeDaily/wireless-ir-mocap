@@ -99,6 +99,14 @@ fn load_saved_intrinsics() -> Result<serde_json::Value, String> {
 pub fn load_saved_intrinsics_for_tracking(
     studio: &Path,
 ) -> Result<serde_json::Value, String> {
+    load_intrinsics(studio, None)
+}
+
+pub fn load_saved_intrinsics_at_resolution(studio: &Path, resolution: &str) -> Result<serde_json::Value, String> {
+    load_intrinsics(studio, Some(resolution))
+}
+
+fn load_intrinsics(studio: &Path, resolution: Option<&str>) -> Result<serde_json::Value, String> {
     let directory = studio.join("calibrations");
     let mut per_node: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let entries = fs::read_dir(&directory)
@@ -113,13 +121,17 @@ pub fn load_saved_intrinsics_for_tracking(
             .map_err(|error| format!("read {}: {error}", path.display()))?;
         let record: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|error| format!("parse {}: {error}", path.display()))?;
+        if resolution.is_some_and(|res| record.get("resolution").and_then(|v| v.as_str()) != Some(res)) {
+            continue;
+        }
         let node_id = match record.get("node_id").and_then(|v| v.as_u64()) {
             Some(id) if id <= 15 => id,
             _ => continue,
         };
         let solution = record.get("solution").cloned().unwrap_or(serde_json::Value::Null);
-        // Later files for the same node win (alphabetical: qvga after others).
-        per_node.insert(node_id.to_string(), solution);
+        if per_node.insert(node_id.to_string(), solution).is_some() {
+            return Err(format!("ambiguous intrinsics for node {node_id}; select one matching resolution"));
+        }
     }
     if per_node.is_empty() {
         return Err(
@@ -271,4 +283,26 @@ mod tests {
         big.frames[0].jpeg_base64 = "a".repeat(13 * 1024 * 1024);
         assert!(big.validate().is_err());
     }
+    #[test]
+    fn tracking_intrinsics_match_resolution_and_reject_ambiguity() {
+        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("mocap-calibration-test-{}-{suffix}", std::process::id()));
+        let directory = root.join("calibrations"); fs::create_dir_all(&directory).unwrap();
+        let qvga = directory.join("node-1-qvga.json");
+        let vga = directory.join("node-1-vga.json");
+        let duplicate = directory.join("node-1-copy.json");
+        let record = |resolution: &str, focal: f64| serde_json::json!({"node_id":1, "resolution":resolution,
+            "solution":{"k":[[focal,0,160],[0,focal,120],[0,0,1]]}}).to_string();
+        fs::write(&qvga, record("qvga", 500.0)).unwrap();
+        fs::write(&vga, record("vga", 1000.0)).unwrap();
+        let selected = load_saved_intrinsics_at_resolution(&root, "qvga").unwrap();
+        assert_eq!(selected["1"]["k"][0][0], 500.0);
+        assert!(load_saved_intrinsics_at_resolution(&root, "hd").is_err());
+        assert!(load_saved_intrinsics_for_tracking(&root).is_err());
+        fs::write(&duplicate, record("qvga", 600.0)).unwrap();
+        assert!(load_saved_intrinsics_at_resolution(&root, "qvga").is_err());
+        for file in [qvga,vga,duplicate] { fs::remove_file(file).unwrap(); }
+        fs::remove_dir(directory).unwrap(); fs::remove_dir(root).unwrap();
+    }
+
 }
