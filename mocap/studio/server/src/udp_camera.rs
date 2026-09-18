@@ -20,13 +20,15 @@ const DATAGRAM_LEN: usize = 1200;
 const PAYLOAD_LEN: usize = DATAGRAM_LEN - HEADER_LEN;
 const FLAG_JPEG: u8 = 0x01;
 const FLAG_SYNCED: u8 = 0x02;
-const MAX_FRAME_LEN: usize = 4_000_000;
-const ASSEMBLY_TTL: Duration = Duration::from_millis(250);
-const MAX_ASSEMBLIES_PER_STREAM: usize = 8;
-const MAX_ASSEMBLIES_TOTAL: usize = 24;
+const FLAG_Y8: u8 = 0x04;
+const MAX_FRAME_LEN: usize = 256 * 1024;
+const ASSEMBLY_TTL: Duration = Duration::from_millis(600);
+const MAX_ASSEMBLIES_PER_STREAM: usize = 3;
+const MAX_ASSEMBLIES_TOTAL: usize = 12;
 
 #[derive(Clone, Debug)]
 pub struct UdpCameraFrame {
+    pub is_gray: bool,
     pub source: IpAddr,
     pub node_id: u8,
     pub sequence: u32,
@@ -36,7 +38,7 @@ pub struct UdpCameraFrame {
     pub height: usize,
     pub data: Vec<u8>,
     pub arrival_unix_us: u64,
-    generation: u64,
+    pub generation: u64,
 }
 
 #[derive(Default)]
@@ -73,6 +75,7 @@ pub struct UdpCameraHub {
 }
 
 struct Assembly {
+    is_gray: bool,
     source: IpAddr,
     node_id: u8,
     sequence: u32,
@@ -89,6 +92,7 @@ struct Assembly {
 }
 
 struct Fragment<'a> {
+    is_gray: bool,
     source: IpAddr,
     node_id: u8,
     sequence: u32,
@@ -103,6 +107,19 @@ struct Fragment<'a> {
 }
 
 impl UdpCameraHub {
+    /// Receiver counters, independent of how often a browser requests frames.
+    pub fn metrics(&self) -> serde_json::Value {
+        let state = self.shared.0.lock().unwrap();
+        let streams: Vec<_> = state.streams.iter().map(|((node_id, source), stats)| {
+            serde_json::json!({"node_id": node_id, "source": source.to_string(),
+                "generation": state.generations.get(&(*node_id, *source)).copied().unwrap_or(0),
+                "complete": stats.complete, "expired": stats.expired,
+                "last_sequence": stats.last_sequence})
+        }).collect();
+        serde_json::json!({"streams": streams, "complete": state.stats.complete,
+            "expired": state.stats.expired, "invalid": state.stats.invalid})
+    }
+
     pub fn bind() -> Result<Self, String> {
         let socket = UdpSocket::bind(("0.0.0.0", PORT))
             .map_err(|error| format!("bind synchronized camera UDP :{PORT}: {error}"))?;
@@ -118,25 +135,50 @@ impl UdpCameraHub {
         Ok(Self { shared })
     }
 
-    /// Wait for a frame newer than the one visible when this call starts.
+    /// Wait after the client's last frame, or after call entry for legacy pulls.
     /// This gives each browser pull its own loss-tolerant subscription without
     /// globally consuming frames or inflating FPS by replaying the latest one.
+    /* Every node's newest frame, read under one lock hold.
+     *
+     * wait_next() serves one node per call, so sampling a fleet costs a round
+     * trip per node and the frames drift apart before the last one is read -
+     * which makes it useless for judging whether capture is synchronized. This
+     * returns whatever each node has right now, captured at a single instant,
+     * and does not block: callers comparing trigger slots want a snapshot, not
+     * the next frame. */
+    pub fn snapshot_all(&self) -> Vec<UdpCameraFrame> {
+        let (lock, _ready) = &*self.shared;
+        let Ok(state) = lock.lock() else {
+            return Vec::new();
+        };
+        state
+            .latest
+            .values()
+            .filter(|frame| {
+                state
+                    .streams
+                    .get(&(frame.node_id, frame.source))
+                    .and_then(|s| s.last_arrival)
+                    .is_some_and(|a| a.elapsed() <= Duration::from_millis(500))
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn wait_next(
         &self,
         node_id: u8,
         expected_source: IpAddr,
         timeout: Duration,
+        after: Option<(u64, u32)>,
     ) -> Result<UdpCameraFrame, String> {
         let (lock, ready) = &*self.shared;
         let mut state = lock
             .lock()
             .map_err(|_| "synchronized camera UDP state unavailable".to_string())?;
         let key = (node_id, expected_source);
-        let baseline_revision = state
-            .streams
-            .get(&key)
-            .map(|stats| stats.revision)
-            .unwrap_or(0);
+        let baseline = after.or_else(|| state.latest.get(&key)
+            .map(|frame| (frame.generation, frame.sequence)));
         let baseline_complete = state
             .streams
             .get(&key)
@@ -145,11 +187,9 @@ impl UdpCameraHub {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(frame) = state.latest.get(&key) {
-                if state
-                    .streams
-                    .get(&key)
-                    .is_some_and(|stats| stats.revision > baseline_revision)
-                {
+                let fresh = state.streams.get(&key).and_then(|s| s.last_arrival)
+                    .is_some_and(|arrival| arrival.elapsed() <= Duration::from_millis(500));
+                if fresh && baseline.is_none_or(|cursor| frame_after_cursor(frame, cursor)) {
                     return Ok(frame.clone());
                 }
             }
@@ -188,6 +228,21 @@ impl UdpCameraHub {
     /// Begin a new controlled sender/configuration generation. Completed
     /// fragments from the previous mode can still be queued in Winsock; the
     /// generation gate prevents them from satisfying a new preview request.
+    /* Register a stream without disturbing it.
+     *
+     * receive_loop drops any datagram whose (node_id, source) has no generation
+     * entry - silently, without counting it as invalid - so a node that was
+     * started outside the frame-fetch path streams into a void. reset_stream()
+     * would register it but also bumps the generation and clears `latest`,
+     * which is right when a client is (re)subscribing and wrong for a passive
+     * observer. This only fills the gap when nothing is there yet. */
+    pub fn ensure_stream(&self, node_id: u8, source: IpAddr) {
+        let (lock, _ready) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.generations.entry((node_id, source)).or_insert(1);
+        }
+    }
+
     pub fn reset_stream(&self, node_id: u8, source: IpAddr) -> Result<u64, String> {
         let (lock, ready) = &*self.shared;
         let mut state = lock
@@ -235,7 +290,7 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                     }
                     continue;
                 };
-                let generation = shared
+                let Some(generation) = shared
                     .0
                     .lock()
                     .ok()
@@ -244,8 +299,7 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                             .generations
                             .get(&(fragment.node_id, fragment.source))
                             .copied()
-                    })
-                    .unwrap_or(0);
+                    }) else { continue; };
                 if let Some(frame) = accept_fragment(&mut assemblies, fragment, generation) {
                     let (lock, ready) = &*shared;
                     if let Ok(mut state) = lock.lock() {
@@ -286,7 +340,9 @@ fn parse_fragment(bytes: &[u8], source: IpAddr) -> Option<Fragment<'_>> {
         || u32::from_le_bytes(bytes[0..4].try_into().ok()?) != MAGIC
         || bytes[4] != VERSION
         || bytes[7] as usize != HEADER_LEN
-        || bytes[6] & (FLAG_JPEG | FLAG_SYNCED) != (FLAG_JPEG | FLAG_SYNCED)
+        || !matches!(bytes[6] & (FLAG_JPEG | FLAG_Y8), FLAG_JPEG | FLAG_Y8)
+        || bytes[6] & !(FLAG_JPEG | FLAG_SYNCED | FLAG_Y8) != 0
+        || ((bytes[6] & FLAG_SYNCED != 0) != (u64::from_le_bytes(bytes[12..20].try_into().ok()?) > 0))
     {
         return None;
     }
@@ -296,16 +352,15 @@ fn parse_fragment(bytes: &[u8], source: IpAddr) -> Option<Fragment<'_>> {
     let index = u16::from_le_bytes(bytes[36..38].try_into().ok()?) as usize;
     let count = u16::from_le_bytes(bytes[38..40].try_into().ok()?) as usize;
     let expected_count = frame_len.checked_add(PAYLOAD_LEN - 1)? / PAYLOAD_LEN;
+    let is_gray = bytes[6] & FLAG_Y8 != 0;
     if frame_len < 4
         || frame_len > MAX_FRAME_LEN
         || frame_len > width.saturating_mul(height).saturating_mul(3)
         || count == 0
         || count != expected_count
         || index >= count
-        /* SCF1 is currently a deliberately bounded QVGA diagnostic path.
-         * Reject larger unauthenticated LAN allocations before reserving an
-         * assembly; higher resolutions remain on USB. */
-        || (width, height) != (320, 240)
+        || !matches!((width, height), (320,240) | (640,480) | (1280,720) | (1280,1024) | (1920,1080))
+        || (is_gray && ((width, height) != (320,240) || frame_len != width * height))
     {
         return None;
     }
@@ -318,6 +373,7 @@ fn parse_fragment(bytes: &[u8], source: IpAddr) -> Option<Fragment<'_>> {
         return None;
     }
     Some(Fragment {
+        is_gray,
         source,
         node_id: bytes[5],
         sequence: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
@@ -374,6 +430,7 @@ fn accept_fragment(
         assemblies.insert(
             key,
             Assembly {
+                is_gray: fragment.is_gray,
                 source: fragment.source,
                 node_id: fragment.node_id,
                 sequence: fragment.sequence,
@@ -395,6 +452,7 @@ fn accept_fragment(
         || assembly.sequence != fragment.sequence
         || assembly.tick_us != fragment.tick_us
         || assembly.capture_us != fragment.capture_us
+        || assembly.is_gray != fragment.is_gray
         || assembly.width != fragment.width
         || assembly.height != fragment.height
         || assembly.fragment_count != fragment.count
@@ -402,7 +460,8 @@ fn accept_fragment(
     {
         return None;
     }
-    assembly.updated = Instant::now();
+    // Keep the first-fragment time: duplicates must not extend an incomplete
+    // frame's lifetime indefinitely.
     if !assembly.received[fragment.index] {
         let offset = fragment.index * PAYLOAD_LEN;
         assembly.data[offset..offset + fragment.payload.len()].copy_from_slice(fragment.payload);
@@ -413,10 +472,11 @@ fn accept_fragment(
         return None;
     }
     let complete = assemblies.remove(&key)?;
-    if !jpeg_matches_geometry(&complete.data, complete.width, complete.height) {
+    if !complete.is_gray && !jpeg_matches_geometry(&complete.data, complete.width, complete.height) {
         return None;
     }
     Some(UdpCameraFrame {
+        is_gray: complete.is_gray,
         source: complete.source,
         node_id: complete.node_id,
         sequence: complete.sequence,
@@ -435,6 +495,15 @@ fn accept_fragment(
 
 fn sequence_is_newer(candidate: u32, current: u32) -> bool {
     candidate != current && candidate.wrapping_sub(current) < 0x8000_0000
+}
+
+fn frame_after_cursor(frame: &UdpCameraFrame, (generation, sequence): (u64, u32)) -> bool {
+    if frame.generation == generation {
+        sequence_is_newer(frame.sequence, sequence)
+    } else {
+        let delta = frame.generation.wrapping_sub(generation);
+        delta > 0 && delta < (1u64 << 63)
+    }
 }
 
 fn publish_frame(state: &mut Shared, frame: UdpCameraFrame) -> bool {
@@ -546,6 +615,7 @@ mod tests {
             ("192.168.137.55", 41),
         ] {
             let fragment = Fragment {
+                is_gray: false,
                 source: source.parse().unwrap(),
                 node_id: 1,
                 sequence,
@@ -581,6 +651,7 @@ mod tests {
         let mut shared = Shared::default();
         shared.generations.insert(key, 3);
         let frame = |sequence, tick_us| UdpCameraFrame {
+            is_gray: false,
             source,
             node_id: 1,
             sequence,
@@ -597,5 +668,79 @@ mod tests {
         let latest = shared.latest.get(&key).unwrap();
         assert_eq!(latest.sequence, 42);
         assert_eq!(latest.tick_us, 2_000_000);
+        let hub = UdpCameraHub { shared: Arc::new((Mutex::new(shared), Condvar::new())) };
+        let metrics = hub.metrics();
+        assert_eq!(metrics["streams"][0]["complete"], 1);
+        assert_eq!(metrics["streams"][0]["last_sequence"], 42);
+        assert_eq!(metrics["streams"][0]["generation"], 3);
+        // A frame arriving while the client decodes its preceding frame is
+        // immediately available; a repeat cursor cannot replay it.
+        assert_eq!(hub.wait_next(1, source, Duration::ZERO, Some((3,41))).unwrap().sequence, 42);
+        assert!(hub.wait_next(1, source, Duration::ZERO, Some((3,42))).is_err());
+        assert!(hub.wait_next(1, source, Duration::ZERO, None).is_err());
+        assert!(hub.wait_next(2, source, Duration::ZERO, Some((3,41))).is_err());
+        assert!(frame_after_cursor(&frame(0, 1), (3,u32::MAX)));
+        hub.shared.0.lock().unwrap().streams.get_mut(&key).unwrap().last_arrival =
+            Some(Instant::now()-Duration::from_secs(1));
+        assert!(hub.wait_next(1, source, Duration::ZERO, Some((3,41))).is_err());
+        hub.reset_stream(1, source).unwrap();
+        assert_eq!(hub.metrics()["streams"].as_array().unwrap().len(), 0);
+        let mut restarted=frame(1, 3_000_000);
+        restarted.generation=4;
+        publish_frame(&mut hub.shared.0.lock().unwrap(), restarted);
+        assert_eq!(hub.wait_next(1, source, Duration::ZERO, Some((3,42))).unwrap().sequence, 1);
     }
+    fn packet(flags: u8, width: u16, height: u16, payload: &[u8], index: usize) -> Vec<u8> {
+        let start = index * PAYLOAD_LEN;
+        let end = (start + PAYLOAD_LEN).min(payload.len());
+        let mut bytes = vec![0; HEADER_LEN];
+        bytes[..4].copy_from_slice(&MAGIC.to_le_bytes()); bytes[4] = VERSION;
+        bytes[5] = 1; bytes[6] = flags; bytes[7] = HEADER_LEN as u8;
+        bytes[28..32].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes[32..34].copy_from_slice(&width.to_le_bytes());
+        bytes[34..36].copy_from_slice(&height.to_le_bytes());
+        bytes[36..38].copy_from_slice(&(index as u16).to_le_bytes());
+        bytes[38..40].copy_from_slice(&(payload.len().div_ceil(PAYLOAD_LEN) as u16).to_le_bytes());
+        bytes.extend_from_slice(&payload[start..end]); bytes
+    }
+
+    #[test]
+    fn raw_udp_reassembles_out_of_order_without_duplicate_completion() {
+        let payload: Vec<u8> = (0..320*240).map(|n| (n % 251) as u8).collect();
+        let source = "127.0.0.1".parse().unwrap(); let mut assemblies = HashMap::new();
+        let count = payload.len().div_ceil(PAYLOAD_LEN);
+        for index in (1..count).rev() {
+            let bytes = packet(FLAG_Y8, 320, 240, &payload, index);
+            for _ in 0..2 {
+                let f = parse_fragment(&bytes, source).unwrap();
+                assert!(accept_fragment(&mut assemblies, f, 1).is_none());
+            }
+        }
+        let bytes = packet(FLAG_Y8, 320, 240, &payload, 0);
+        let frame = accept_fragment(&mut assemblies, parse_fragment(&bytes, source).unwrap(), 1).unwrap();
+        assert_eq!(frame.data, payload); assert!(frame.is_gray); assert_eq!(frame.tick_us, 0);
+        assert!(assemblies.is_empty());
+    }
+
+    #[test]
+    fn rejects_ambiguous_format_false_sync_and_oversized_frames() {
+        let source = "127.0.0.1".parse().unwrap();
+        let payload = vec![4; 320*240];
+        for flags in [0, FLAG_Y8 | FLAG_JPEG, FLAG_Y8 | FLAG_SYNCED, 0x80 | FLAG_Y8] {
+            assert!(parse_fragment(&packet(flags,320,240,&payload,0), source).is_none());
+        }
+        assert!(parse_fragment(&packet(FLAG_Y8,320,240,&payload[..100],0), source).is_none());
+        assert!(parse_fragment(&packet(FLAG_JPEG,1920,1080,&vec![0; MAX_FRAME_LEN+1],0), source).is_none());
+    }
+
+    #[test]
+    fn duplicate_fragment_does_not_extend_deadline() {
+        let bytes = packet(FLAG_Y8, 320, 240, &vec![4; 320*240], 0);
+        let source = "127.0.0.1".parse().unwrap(); let mut assemblies = HashMap::new();
+        accept_fragment(&mut assemblies, parse_fragment(&bytes, source).unwrap(), 1);
+        let before = assemblies.values().next().unwrap().updated;
+        accept_fragment(&mut assemblies, parse_fragment(&bytes, source).unwrap(), 1);
+        assert_eq!(before, assemblies.values().next().unwrap().updated);
+    }
+
 }

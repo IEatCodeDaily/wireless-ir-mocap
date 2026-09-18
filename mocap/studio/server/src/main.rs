@@ -1123,6 +1123,51 @@ async fn autotune_cadence(
     }))
 }
 
+/* Newest frame from every streaming node in one response.
+ *
+ * Exists for synchronization ground truth: filming a running stopwatch with all
+ * cameras at once is evidence independent of the firmware's own counters, but
+ * only if the frames can be grouped by the trigger slot that commanded them.
+ * Pulling /frame per node costs a round trip each and the slots drift apart
+ * before the last node is read.
+ *
+ * Each record is a 29-byte header (node_id u8, width u32, height u32, tick_us
+ * u64, capture_us u64, length u32) followed by that many image bytes. */
+async fn sync_snapshot(State(state): State<AppState>) -> ApiResult<Response> {
+    /* Register every known node before reading. receive_loop discards packets
+     * from an unregistered (node_id, source) without counting them, so a fleet
+     * started outside the frame-fetch path would look completely silent here
+     * even while every node transmits. */
+    for node in state.registry.lock().snapshot() {
+        if let (Some(id), Some(ip)) = (node.node_id, node.ip.as_ref()) {
+            if let Ok(addr) = ip.parse() {
+                state.udp_camera.ensure_stream(id, addr);
+            }
+        }
+    }
+    let frames = state.udp_camera.snapshot_all();
+    if frames.is_empty() {
+        return Err(ApiError(
+            "no node is currently streaming; configure a synchronized preview first".into(),
+        ));
+    }
+    let mut body: Vec<u8> = Vec::new();
+    for frame in &frames {
+        body.push(frame.node_id);
+        body.extend_from_slice(&(frame.width as u32).to_le_bytes());
+        body.extend_from_slice(&(frame.height as u32).to_le_bytes());
+        body.extend_from_slice(&frame.tick_us.to_le_bytes());
+        body.extend_from_slice(&frame.capture_us.to_le_bytes());
+        body.extend_from_slice(&(frame.data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&frame.data);
+    }
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+        body,
+    )
+        .into_response())
+}
+
 async fn tune_cameras(
     State(state): State<AppState>,
     Json(config): Json<PreviewConfigSpec>,
@@ -3684,6 +3729,7 @@ async fn main() {
         .route("/api/diagnostics", get(diagnostics_backlog))
         .route("/api/camera/tune", post(tune_cameras))
         .route("/api/tracking/autotune", post(autotune_cadence))
+        .route("/api/camera/snapshot", get(sync_snapshot))
         .route("/api/camera/stop", post(stop_previews))
         .route("/api/server/shutdown", post(shutdown_server))
         .route("/api/tracking/start", post(start_tracking))
