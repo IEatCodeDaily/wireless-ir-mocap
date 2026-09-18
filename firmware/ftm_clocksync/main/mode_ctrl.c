@@ -39,7 +39,7 @@ static uint8_t       s_threshold = 180;
  * min_area 4 and 2 found 0 markers, min_area 1 found 165 across 163 bright
  * frames. Tunable from the console (`cam minarea <n>`) since blob size
  * the console (`cam minarea <n>`) rather than fixed. */
-static uint16_t      s_min_area = 1;
+static uint16_t      s_min_area = 12;
 /* Reject blobs touching the frame edge. Lens vignetting and readout edge
  * artifacts gave node 1 detections pinned to exactly the four image corners
  * while the real marker moved across the scene. `cam border <n>`; 0 = off. */
