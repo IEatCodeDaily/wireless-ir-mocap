@@ -3,6 +3,16 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
 import {
+  MJPEG_CAPTURE_FPS,
+  normalizePreviewConfig,
+  previewMaxFps,
+  type CaptureTiming,
+  type ColorMode,
+  type PreviewConfig,
+  type PreviewResolution,
+  type WhiteBalanceMode,
+} from "./preview-config";
+import {
   api,
   type CameraFrame,
   type CameraTransport,
@@ -20,26 +30,6 @@ import {
 } from "@/components/ui/select";
 import { Usb, Wifi, Lightbulb, Play, Square, Info } from "lucide-react";
 
-type ColorMode = "gray" | "color";
-type CaptureTiming = "unsynchronized" | "synchronized";
-type PreviewResolution = "qvga" | "vga" | "hd" | "sxga" | "fhd";
-type WhiteBalanceMode = "auto" | "sunny" | "cloudy" | "office" | "home" | "off";
-
-interface PreviewConfig {
-  transport: CameraTransport;
-  timing: CaptureTiming;
-  color: ColorMode;
-  resolution: PreviewResolution;
-  fpsCap: number;
-  jpegQuality: number;
-  exposureLines: number;
-  gain: number;
-  whiteBalance: WhiteBalanceMode;
-  brightness: number;
-  contrast: number;
-  saturation: number;
-  sharpness: number;
-}
 
 interface AppliedPreviewConfig extends PreviewConfig {
   session: number;
@@ -72,45 +62,6 @@ const WHITE_BALANCE_CODE: Record<WhiteBalanceMode, number> = {
   off: 5,
 };
 
-const MJPEG_CAPTURE_FPS: Record<PreviewResolution, readonly number[]> = {
-  qvga: [120, 100, 90, 60, 50, 30, 25, 20, 15, 10, 5],
-  vga: [90, 60, 50, 30, 25, 20, 15, 10, 5],
-  hd: [60, 50, 30, 25, 20, 15, 10, 5],
-  sxga: [30, 25, 20, 15, 10, 5],
-  fhd: [30, 25, 20, 15, 10, 5],
-};
-
-function previewMaxFps(settings: PreviewConfig) {
-  if (settings.color === "gray") return 5;
-  if (settings.timing === "synchronized") return 120;
-  // A requested cap is not a guaranteed sensor or network delivery rate.
-  return 120;
-}
-
-function normalizePreviewConfig(settings: PreviewConfig): PreviewConfig {
-  const next = { ...settings };
-  next.transport = "udp";
-  if (next.color === "gray") next.resolution = "qvga";
-  if (next.timing === "synchronized") {
-    next.color = "color";
-    next.resolution = "qvga";
-  }
-  if (next.timing === "synchronized") {
-    /* FREX controls the physical shutter. Leaving exposure, gain, or white
-     * balance automatic makes those loops fight the externally triggered
-     * cadence and visibly pump brightness/color. These are deterministic
-     * starting values and remain fully editable in Sensor tuning. */
-    if (next.exposureLines < 0) next.exposureLines = 256;
-    if (next.gain < 0) next.gain = 16;
-    if (next.whiteBalance === "auto") next.whiteBalance = "office";
-  }
-  const maximum = previewMaxFps(next);
-  if (next.fpsCap > maximum) next.fpsCap = maximum;
-  if (next.transport !== "udp" && next.timing === "synchronized" && next.color === "color" && next.fpsCap > 0) {
-    next.fpsCap = MJPEG_CAPTURE_FPS[next.resolution].find((fps) => fps <= next.fpsCap) ?? 5;
-  }
-  return next;
-}
 
 function TrackingLimitTooltip() {
   return (
