@@ -49,8 +49,29 @@ pub struct RecordedFrame {
     pub jpeg: Vec<u8>,
 }
 
+/// Detected markers for one camera at one capture instant.
+///
+/// Tracking does not produce images - it produces centroids on the IRP1 UDP
+/// path, which is a latency-sensitive receive loop. Recording must cost it no
+/// more than the camera path: clone, enqueue, return.
+pub struct RecordedCentroids {
+    pub node_id: u8,
+    pub capture_us: u64,
+    pub width: u16,
+    pub height: u16,
+    /// (x, y) in pixels, already row-corrected by the caller if applicable.
+    pub points: Vec<(f32, f32)>,
+}
+
+/// What the writer thread consumes. One queue keeps ordering and back-pressure
+/// in one place rather than two competing budgets.
+pub enum Sample {
+    Frame(RecordedFrame),
+    Centroids(RecordedCentroids),
+}
+
 struct Inner {
-    sender: SyncSender<RecordedFrame>,
+    sender: SyncSender<Sample>,
     path: PathBuf,
     source: String,
 }
@@ -116,11 +137,21 @@ impl FrameRecorder {
             .unwrap_or(0);
         let path = dir.join(format!("{source}-{stamp}.rrd"));
 
-        let stream = rerun::RecordingStreamBuilder::new(format!("mocap_{source}"))
+        /* rerun 0.38's ApplicationId only converts From<&'static str>, so a
+         * runtime-built String cannot be used. The source set is fixed and
+         * small, so map it to a static rather than leaking a String. */
+        let app_id: &'static str = match source {
+            "preview" => "mocap_preview",
+            "intrinsic" => "mocap_intrinsic",
+            "extrinsic" => "mocap_extrinsic",
+            "tracking" => "mocap_tracking",
+            _ => "mocap",
+        };
+        let stream = rerun::RecordingStreamBuilder::new(app_id)
             .save(&path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
 
-        let (sender, receiver) = sync_channel::<RecordedFrame>(QUEUE_DEPTH);
+        let (sender, receiver) = sync_channel::<Sample>(QUEUE_DEPTH);
 
         /* The writer owns the stream. Every expensive operation - JPEG bytes
          * into the log, timeline bookkeeping, disk - happens here, never on
@@ -129,23 +160,53 @@ impl FrameRecorder {
             .name("rerun-writer".into())
             .spawn(move || {
                 let mut first_tick: Option<u64> = None;
-                while let Ok(frame) = receiver.recv() {
-                    let base = *first_tick.get_or_insert(frame.tick_us);
-                    /* Log against the TRIGGER tick, not arrival: that is what
-                     * makes a dropped frame a visible gap when scrubbing
-                     * instead of an invisible one. */
-                    stream.set_duration_secs(
-                        "tick",
-                        (frame.tick_us.saturating_sub(base)) as f64 / 1e6,
-                    );
-                    stream.set_time_sequence("trigger", frame.tick_us as i64);
+                while let Ok(sample) = receiver.recv() {
+                    match sample {
+                        Sample::Frame(frame) => {
+                            let base = *first_tick.get_or_insert(frame.tick_us);
+                            /* Log against the TRIGGER tick, not arrival: that
+                             * is what makes a dropped frame a visible gap when
+                             * scrubbing instead of an invisible one. */
+                            stream.set_duration_secs(
+                                "tick",
+                                (frame.tick_us.saturating_sub(base)) as f64 / 1e6,
+                            );
+                            stream.set_time_sequence("trigger", frame.tick_us as i64);
 
-                    let entity = format!("camera/node{}/image", frame.node_id);
-                    let image = rerun::EncodedImage::from_file_contents(frame.jpeg.clone());
-                    let _ = stream.log(entity, &image);
+                            let entity = format!("camera/node{}/image", frame.node_id);
+                            let image =
+                                rerun::EncodedImage::from_file_contents(frame.jpeg.clone());
+                            let _ = stream.log(entity, &image);
 
-                    let bytes = rerun::Scalars::single(frame.jpeg.len() as f64);
-                    let _ = stream.log(format!("camera/node{}/bytes", frame.node_id), &bytes);
+                            let bytes = rerun::Scalars::single(frame.jpeg.len() as f64);
+                            let _ = stream
+                                .log(format!("camera/node{}/bytes", frame.node_id), &bytes);
+                        }
+                        Sample::Centroids(c) => {
+                            /* Centroids share the capture clock with frames, so
+                             * logging them on the same timeline lets the viewer
+                             * overlay detections on the image that produced
+                             * them. */
+                            let base = *first_tick.get_or_insert(c.capture_us);
+                            stream.set_duration_secs(
+                                "tick",
+                                (c.capture_us.saturating_sub(base)) as f64 / 1e6,
+                            );
+                            stream.set_time_sequence("trigger", c.capture_us as i64);
+
+                            let points: Vec<[f32; 2]> =
+                                c.points.iter().map(|&(x, y)| [x, y]).collect();
+                            let count = points.len() as f64;
+                            let _ = stream.log(
+                                format!("camera/node{}/centroids", c.node_id),
+                                &rerun::Points2D::new(points),
+                            );
+                            let _ = stream.log(
+                                format!("camera/node{}/marker_count", c.node_id),
+                                &rerun::Scalars::single(count),
+                            );
+                        }
+                    }
                 }
                 stream.flush_blocking();
             })
@@ -175,12 +236,23 @@ impl FrameRecorder {
     /// Hand a frame to the recorder. MUST stay cheap: this runs on the publish
     /// path for every frame from every camera.
     pub fn record(&self, frame: RecordedFrame) {
+        self.submit(Sample::Frame(frame));
+    }
+
+    /// Hand detected markers to the recorder. MUST stay cheap: this runs on the
+    /// IRP1 UDP receive loop, which is more latency-sensitive than the camera
+    /// path - a stall here delays every subsequent datagram.
+    pub fn record_centroids(&self, centroids: RecordedCentroids) {
+        self.submit(Sample::Centroids(centroids));
+    }
+
+    fn submit(&self, sample: Sample) {
         if !self.is_active() {
             return;
         }
         let Ok(guard) = self.inner.lock() else { return };
         let Some(inner) = guard.as_ref() else { return };
-        match inner.sender.try_send(frame) {
+        match inner.sender.try_send(sample) {
             Ok(()) => {
                 self.recorded.fetch_add(1, Ordering::Relaxed);
             }
@@ -201,6 +273,16 @@ pub type SharedRecorder = Arc<FrameRecorder>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn centroids(node: u8, capture: u64) -> RecordedCentroids {
+        RecordedCentroids {
+            node_id: node,
+            capture_us: capture,
+            width: 320,
+            height: 240,
+            points: vec![(10.0, 20.0), (30.0, 40.0)],
+        }
+    }
 
     fn frame(node: u8, tick: u64) -> RecordedFrame {
         RecordedFrame {
@@ -247,11 +329,11 @@ mod tests {
         /* Drive a real channel of the same shape with no reader, and prove
          * try_send sheds rather than waits. If this ever blocks, the publish
          * path blocks with it. */
-        let (sender, receiver) = sync_channel::<RecordedFrame>(4);
+        let (sender, receiver) = sync_channel::<Sample>(4);
         let mut sent = 0;
         let mut shed = 0;
         for tick in 0..64 {
-            match sender.try_send(frame(0, tick)) {
+            match sender.try_send(Sample::Frame(frame(0, tick))) {
                 Ok(()) => sent += 1,
                 Err(TrySendError::Full(_)) => shed += 1,
                 Err(TrySendError::Disconnected(_)) => break,
@@ -260,6 +342,44 @@ mod tests {
         assert_eq!(sent, 4, "channel accepted more than its bound");
         assert_eq!(shed, 60, "frames past the bound must be shed, not queued");
         drop(receiver);
+    }
+
+    #[test]
+    fn centroid_submit_never_blocks_the_tracking_loop() {
+        /* The IRP1 receive loop is more latency-sensitive than the camera path:
+         * a stall here delays every subsequent datagram, so tracking would slow
+         * down whenever the disk hiccups. Prove the enqueue sheds instead of
+         * waiting, and that it stays fast when the queue is already full. */
+        let (sender, receiver) = sync_channel::<Sample>(4);
+        for _ in 0..4 {
+            sender
+                .try_send(Sample::Centroids(centroids(0, 1)))
+                .expect("should accept up to the bound");
+        }
+
+        let start = std::time::Instant::now();
+        let mut shed = 0;
+        for _ in 0..1000 {
+            if sender.try_send(Sample::Centroids(centroids(0, 2))).is_err() {
+                shed += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+
+        assert_eq!(shed, 1000, "a full queue must shed every extra sample");
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "1000 sheds took {elapsed:?} - the tracking loop would be stalled"
+        );
+        drop(receiver);
+    }
+
+    #[test]
+    fn idle_recorder_ignores_centroids_too() {
+        let recorder = FrameRecorder::new();
+        recorder.record_centroids(centroids(0, 1));
+        assert_eq!(recorder.recorded(), 0);
+        assert_eq!(recorder.dropped(), 0);
     }
 
     #[test]
