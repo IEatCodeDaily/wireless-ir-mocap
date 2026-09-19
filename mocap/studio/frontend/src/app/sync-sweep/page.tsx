@@ -36,11 +36,20 @@ interface SyncTrial {
   reason: string;
 }
 
+interface SyncProfile {
+  resolution: string;
+  fps: number;
+  spread_median_us: number | null;
+  full_slot_yield: number;
+  full_slots_per_s: number;
+}
+
 interface SyncSweepReport {
   estimator_window_us: number;
   cameras: number[];
   trials: SyncTrial[];
   best: Record<string, number>;
+  profiles: SyncProfile[];
 }
 
 const VERDICT_STYLE: Record<string, string> = {
@@ -211,6 +220,19 @@ export default function SyncSweepPage() {
                   <div className="text-lg font-semibold tabular-nums">
                     {report.best[res] ? `${report.best[res]} fps` : "none passed"}
                   </div>
+                  {/* The spread is the evidence behind the number: an fps
+                      recommendation with no measured spread is just a guess. */}
+                  {report.profiles
+                    ?.filter((p) => p.resolution === res)
+                    .map((p) => (
+                      <div key={p.resolution} className="text-xs text-muted-foreground">
+                        {p.spread_median_us === null
+                          ? "no spread measured"
+                          : `${microseconds(p.spread_median_us)} spread`}
+                        {" · "}
+                        {Math.round(p.full_slot_yield * 100)}% complete
+                      </div>
+                    ))}
                 </div>
               ))}
             </div>

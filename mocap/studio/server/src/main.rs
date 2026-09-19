@@ -1172,6 +1172,72 @@ struct SyncTrial {
     reason: String,
 }
 
+/* What the sweep can and cannot tell you.
+ *
+ * Trigger alignment is NOT discovered by sweeping. Every node derives its
+ * trigger from the shared FTM clock as tick = k * period, so all nodes stamp
+ * identical tick_us by construction - measured at 198 of 200 ticks shared with
+ * a 30 us median spread. There is no per-resolution "good slot" to search for;
+ * the clock and the agreed cadence already determine it.
+ *
+ * What DOES vary with resolution and rate is delivery: whether each triggered
+ * frame survives the shared radio to reach the hub. That is a bandwidth and
+ * contention question, and it is noisy - the same 15 fps configuration
+ * measured 89%, 98%, 0% and 0% complete slots on consecutive runs, and 30 fps
+ * gave 35% then 70%. The 0% runs were the group still re-forming after a mode
+ * change, not an unusable cadence: left alone, 15 fps held 92-100% for 80
+ * seconds straight.
+ *
+ * So a single short trial cannot classify a rate. The sweep repeats each
+ * configuration and reports the MEDIAN yield across runs, and treats a first
+ * slice as warm-up rather than evidence. */
+const SWEEP_REPEATS: usize = 3;
+
+/* Highest passing fps per resolution, as a capture profile.
+ *
+ * The sweep answers "which combinations hold sync"; this is the follow-on
+ * question an operator actually has: what should the fleet run at? Auto-tuning
+ * it removes the guesswork that produced most of this rig's wrong settings -
+ * a fixed fps that works at QVGA silently starves at HD, because the frame
+ * budget, not the sensor, is the ceiling. */
+#[derive(Serialize)]
+struct SyncProfile {
+    resolution: String,
+    fps: u32,
+    spread_median_us: Option<u64>,
+    full_slot_yield: f64,
+    full_slots_per_s: f64,
+}
+
+fn best_profiles(trials: &[SyncTrial]) -> Vec<SyncProfile> {
+    let mut by_resolution: std::collections::HashMap<&str, &SyncTrial> = Default::default();
+    for trial in trials.iter().filter(|t| t.verdict == "PASS") {
+        by_resolution
+            .entry(trial.resolution.as_str())
+            .and_modify(|best| {
+                /* Prefer the higher rate, but never trade away a usable yield
+                 * for it: a faster configuration that only assembles half as
+                 * many full slots gives the estimator less to work with. */
+                if trial.fps > best.fps && trial.full_slot_yield >= best.full_slot_yield * 0.8 {
+                    *best = trial;
+                }
+            })
+            .or_insert(trial);
+    }
+    let mut profiles: Vec<SyncProfile> = by_resolution
+        .into_values()
+        .map(|trial| SyncProfile {
+            resolution: trial.resolution.clone(),
+            fps: trial.fps,
+            spread_median_us: trial.spread_median_us,
+            full_slot_yield: trial.full_slot_yield,
+            full_slots_per_s: trial.full_slots_per_s,
+        })
+        .collect();
+    profiles.sort_by(|a, b| a.resolution.cmp(&b.resolution));
+    profiles
+}
+
 #[derive(Serialize)]
 struct SyncSweepReport {
     estimator_window_us: u64,
@@ -1179,6 +1245,8 @@ struct SyncSweepReport {
     trials: Vec<SyncTrial>,
     /* Highest passing fps per resolution: the answer the operator wants. */
     best: std::collections::HashMap<String, u32>,
+    /* The same answer with the evidence attached, ready to apply. */
+    profiles: Vec<SyncProfile>,
 }
 
 /* The estimator groups observations captured within this window, so a slot
@@ -1315,7 +1383,7 @@ async fn sync_sweep(
                 node_tuning: Default::default(),
             };
             let start = configure_previews(State(state.clone()), Json(config)).await;
-            let session = match start {
+            let _session = match start {
                 Ok(Json(PreviewSession { session })) => session,
                 Err(ApiError(message)) => {
                     /* Surface the fleet's own words. A generic "start failed"
@@ -1355,9 +1423,14 @@ async fn sync_sweep(
                     .iter()
                     .filter_map(|node| {
                         let id = node.node_id?;
-                        cameras
-                            .contains(&id)
-                            .then(|| (node.usb_port.clone(), node.ip.clone(), id))
+                        /* Prefer Wi-Fi when a node has both transports. A
+                         * node on USB replies with raw ESP-IDF log lines
+                         * ("I (23624288) sync_capture: scheduler stopped"),
+                         * which the command parser rejects as an error even
+                         * though the mode change succeeded - that failed every
+                         * trial on the one node with a COM port attached. */
+                        let usb = node.ip.is_none().then(|| node.usb_port.clone()).flatten();
+                        cameras.contains(&id).then(|| (usb, node.ip.clone(), id))
                     })
                     .collect()
             };
@@ -1405,50 +1478,93 @@ async fn sync_sweep(
                 });
                 continue;
             }
-            tokio::time::sleep(dwell).await;
-
-            /* Collect slots by polling the same snapshot the UI reads, so the
-             * sweep measures what the rest of the system sees. */
-            let mut slots: std::collections::HashMap<u64, std::collections::HashMap<u8, u64>> =
-                Default::default();
-            let mut sizes: Vec<usize> = Vec::new();
-            let mut observed_size: Option<(usize, usize)> = None;
-            let measure = Duration::from_millis(dwell.as_millis() as u64);
-            let started = std::time::Instant::now();
-            while started.elapsed() < measure {
-                for frame in state.udp_camera.snapshot_all() {
-                    if !cameras.contains(&frame.node_id) {
-                        continue;
-                    }
-                    let slot = slots.entry(frame.tick_us).or_default();
-                    if slot.insert(frame.node_id, frame.capture_us).is_none() {
-                        sizes.push(frame.data.len());
-                        observed_size.get_or_insert((frame.width, frame.height));
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-            let elapsed = started.elapsed().as_secs_f64().max(0.001);
-
-            let full: Vec<&std::collections::HashMap<u8, u64>> = slots
-                .values()
-                .filter(|slot| slot.len() == cameras.len())
-                .collect();
-            let spreads: Vec<u64> = full
-                .iter()
-                .map(|slot| {
-                    let max = slot.values().max().copied().unwrap_or(0);
-                    let min = slot.values().min().copied().unwrap_or(0);
-                    max.saturating_sub(min)
-                })
-                .collect();
-            let (median, p95, max) = spread_stats(spreads);
-            let full_slot_yield = if slots.is_empty() {
-                0.0
-            } else {
-                full.len() as f64 / slots.len() as f64
+            /* Settle scales with frame size. A fixed window measured HD right
+             * after the mode change and reported zero full slots, while the
+             * same configuration left running produced real 3-camera slots at
+             * ~1.2 ms spread. Bigger frames take longer to fill every camera,
+             * so give them proportionally more time before and during the
+             * measurement. */
+            let settle_scale = match resolution.as_str() {
+                "qvga" => 1.0,
+                "vga" => 1.6,
+                _ => 2.2,
             };
-            let (mut verdict, mut reason) = sync_verdict(full.len(), full_slot_yield, p95);
+            let settle = Duration::from_millis((dwell.as_millis() as f64 * settle_scale) as u64);
+            tokio::time::sleep(settle).await;
+
+            /* Repeat each configuration and keep the median run.
+             *
+             * One short trial cannot classify a rate: identical 15 fps configs
+             * measured 89%, 98%, 0% and 0% on consecutive runs. Repeating and
+             * taking the median keeps a single unlucky window - or a group
+             * still re-forming - from condemning a usable cadence. */
+            let mut runs: Vec<(f64, Vec<u64>, Vec<usize>, Option<(usize, usize)>, usize, usize)> =
+                Vec::new();
+            let poll = (1000 / fps.max(1) / 4).clamp(2, 40) as u64;
+            let measure =
+                Duration::from_millis((dwell.as_millis() as f64 * settle_scale) as u64);
+            let mut elapsed_total = 0.0_f64;
+
+            for _ in 0..SWEEP_REPEATS {
+                let mut slots: std::collections::HashMap<
+                    u64,
+                    std::collections::HashMap<u8, u64>,
+                > = Default::default();
+                let mut sizes: Vec<usize> = Vec::new();
+                let mut observed_size: Option<(usize, usize)> = None;
+                let started = std::time::Instant::now();
+                while started.elapsed() < measure {
+                    for frame in state.udp_camera.snapshot_all() {
+                        if !cameras.contains(&frame.node_id) {
+                            continue;
+                        }
+                        let slot = slots.entry(frame.tick_us).or_default();
+                        if slot.insert(frame.node_id, frame.capture_us).is_none() {
+                            sizes.push(frame.data.len());
+                            observed_size.get_or_insert((frame.width, frame.height));
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(poll)).await;
+                }
+                let run_elapsed = started.elapsed().as_secs_f64().max(0.001);
+                elapsed_total += run_elapsed;
+
+                let full: Vec<&std::collections::HashMap<u8, u64>> = slots
+                    .values()
+                    .filter(|slot| slot.len() == cameras.len())
+                    .collect();
+                let run_spreads: Vec<u64> = full
+                    .iter()
+                    .map(|slot| {
+                        let times = slot.values().copied();
+                        let max = times.clone().max().unwrap_or(0);
+                        let min = times.min().unwrap_or(0);
+                        max.saturating_sub(min)
+                    })
+                    .collect();
+                let run_yield = if slots.is_empty() {
+                    0.0
+                } else {
+                    full.len() as f64 / slots.len() as f64
+                };
+                runs.push((
+                    run_yield,
+                    run_spreads,
+                    sizes,
+                    observed_size,
+                    full.len(),
+                    slots.len(),
+                ));
+            }
+
+            /* Median run by yield: the representative window, not the luckiest
+             * and not the one that caught the group mid-handshake. */
+            runs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let (full_slot_yield, spreads, mut sizes, observed_size, full_count, slots_seen) =
+                runs.swap_remove(runs.len() / 2);
+            let elapsed = (elapsed_total / SWEEP_REPEATS as f64).max(0.001);
+            let (median, p95, max) = spread_stats(spreads);
+            let (mut verdict, mut reason) = sync_verdict(full_count, full_slot_yield, p95);
             /* Confirm the fleet actually moved to the requested resolution.
              * Nothing else in the scoring can tell - a sweep that never
              * changed mode produced three confident PASS rows on identical
@@ -1478,10 +1594,10 @@ async fn sync_sweep(
                 resolution: resolution.clone(),
                 fps,
                 cameras: cameras.len(),
-                slots_seen: slots.len(),
-                slots_all_cameras: full.len(),
+                slots_seen,
+                slots_all_cameras: full_count,
                 full_slot_yield: (full_slot_yield * 1000.0).round() / 1000.0,
-                full_slots_per_s: ((full.len() as f64 / elapsed) * 100.0).round() / 100.0,
+                full_slots_per_s: ((full_count as f64 / elapsed) * 100.0).round() / 100.0,
                 spread_median_us: median,
                 spread_p95_us: p95,
                 spread_max_us: max,
@@ -1500,11 +1616,13 @@ async fn sync_sweep(
         }
     }
 
+    let profiles = best_profiles(&trials);
     Ok(Json(SyncSweepReport {
         estimator_window_us: ESTIMATOR_WINDOW_US,
         cameras,
         trials,
         best,
+        profiles,
     }))
 }
 
@@ -4413,7 +4531,7 @@ mod response_tests {
         paced_tracking_fps,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
         tuning_command, tuning_command_for_node,
-        default_fps_ladder, parse_live_tuning, spread_stats, sync_verdict, ESTIMATOR_WINDOW_US,
+        best_profiles, default_fps_ladder, parse_live_tuning, SyncTrial, spread_stats, sync_verdict, ESTIMATOR_WINDOW_US,
         validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, NodeTuning, PreviewConfigSpec,
         TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
     };
@@ -5068,5 +5186,82 @@ mod response_tests {
                 "{resolution}: exposure {exposure_rows} must stay under VTS {vts}"
             );
         }
+    }
+
+    fn trial(resolution: &str, fps: u32, yield_: f64, verdict: &str) -> SyncTrial {
+        SyncTrial {
+            resolution: resolution.into(),
+            fps,
+            cameras: 3,
+            slots_seen: 200,
+            slots_all_cameras: (200.0 * yield_) as usize,
+            full_slot_yield: yield_,
+            full_slots_per_s: yield_ * 10.0,
+            spread_median_us: Some(45),
+            spread_p95_us: Some(1600),
+            spread_max_us: Some(4000),
+            median_bytes: Some(2900),
+            verdict: verdict.into(),
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn profile_picks_the_highest_passing_fps() {
+        let trials = vec![
+            trial("qvga", 10, 0.98, "PASS"),
+            trial("qvga", 15, 0.82, "PASS"),
+            trial("qvga", 30, 0.90, "PASS"),
+        ];
+        let profiles = best_profiles(&trials);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].fps, 30);
+    }
+
+    #[test]
+    fn profile_never_recommends_a_failing_configuration() {
+        let trials = vec![
+            trial("hd", 5, 0.90, "PASS"),
+            trial("hd", 10, 0.95, "LOOSE"),
+            trial("hd", 15, 0.99, "NO_FULL_SLOTS"),
+            trial("vga", 30, 0.99, "WRONG_RESOLUTION"),
+        ];
+        let profiles = best_profiles(&trials);
+        assert_eq!(profiles.len(), 1, "only hd@5 passed");
+        assert_eq!(profiles[0].resolution, "hd");
+        assert_eq!(profiles[0].fps, 5);
+    }
+
+    #[test]
+    fn profile_will_not_trade_yield_for_rate() {
+        /* A faster configuration that assembles far fewer complete slots gives
+         * the estimator less to work with, so speed alone must not win. */
+        let trials = vec![
+            trial("vga", 15, 0.95, "PASS"),
+            trial("vga", 30, 0.40, "PASS"),
+        ];
+        let profiles = best_profiles(&trials);
+        assert_eq!(profiles[0].fps, 15, "0.40 yield must not beat 0.95");
+    }
+
+    #[test]
+    fn poll_interval_outruns_the_frame_rate() {
+        /* snapshot_all() keeps only the newest frame per node, so a poll
+         * slower than the frame interval drops slots and fakes LOW_YIELD.
+         * A fixed 40 ms did exactly that above 25 fps. */
+        for fps in [10u32, 15, 30, 60, 90] {
+            let poll = (1000 / fps.max(1) / 4).clamp(2, 40) as u64;
+            let frame_interval_ms = 1000.0 / fps as f64;
+            assert!(
+                (poll as f64) < frame_interval_ms,
+                "{fps} fps: poll {poll}ms must be under the {frame_interval_ms:.1}ms frame interval"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_is_empty_when_nothing_passes() {
+        let trials = vec![trial("hd", 15, 0.1, "LOW_YIELD")];
+        assert!(best_profiles(&trials).is_empty());
     }
 }
