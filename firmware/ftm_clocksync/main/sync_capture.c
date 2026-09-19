@@ -142,9 +142,42 @@ static bool configure_udp_sensor(cam_res_t res, uint32_t cadence_fps)
          * has one ready. Clamped to the profile's ceiling, measured at ~65 fps
          * for QVGA, so a fast cadence does not ask for timing the sensor cannot
          * produce. */
-        uint32_t sensor_rate = cadence_fps * 2;
+        /* The sensor envelope must outrun the trigger AND avoid landing on an
+         * integer multiple of it.
+         *
+         * Doubling alone is not enough. Measured at 720p/15 fps: 15*2=30,
+         * floored to 60, gives slot/frame_period = 4.000 exactly, so every
+         * trigger arrives at the same sensor phase and the node rejects more
+         * frames than it keeps (stale=6274 against frames=6036). The earlier
+         * beat analysis found rejection spikes whenever that ratio sits within
+         * ~0.03 of an integer, which a pure doubling guarantees.
+         *
+         * Multiply by 2.5 instead: the ratio becomes x.5 for every cadence, the
+         * furthest point from an integer, while still giving the sensor more
+         * than enough headroom over the trigger.
+         * ponytail: fixed 2.5x; make it adaptive only if a sensor profile
+         * appears whose ceiling forces a ratio back onto an integer. */
+        uint32_t sensor_rate = (cadence_fps * 5U) / 2U;
         if (sensor_rate < 60) sensor_rate = 60;
         if (sensor_rate > 120) sensor_rate = 120;
+        /* Re-check after clamping: the floor and ceiling can themselves land
+         * on an integer ratio (60/15 = 4, 120/120 = 1). Nudge DOWNWARD off the
+         * integer, but never below the cadence itself - subtracting half the
+         * cadence at the 120 fps ceiling would leave the sensor slower than
+         * the trigger, which starves capture entirely. */
+        if (cadence_fps > 0 && sensor_rate % cadence_fps == 0) {
+            uint32_t nudge = cadence_fps / 2;
+            if (nudge == 0) nudge = 1;
+            if (sensor_rate > cadence_fps + nudge) {
+                sensor_rate -= nudge;
+            } else if (sensor_rate + nudge <= 120) {
+                sensor_rate += nudge;
+            } else {
+                /* Pinned at the ceiling with no room either way: accept the
+                 * integer ratio rather than starve the trigger. */
+                sensor_rate = 120;
+            }
+        }
         if (!camera_enable_high_rate_stream(sensor_rate)) return false;
         /* Reapply the persisted/user-selected profile after the high-rate
          * timing registers. JPEG quality and color/exposure are independent
@@ -511,7 +544,13 @@ static void scheduler_task(void *arg)
             s_stats_frex = frex_ok;
             if (!frex_ok) {
                 s_stats_recovery_failures++;
-                ESP_LOGE(TAG, "synchronized sensor recovery failed");
+                /* Name the half that failed. "recovery failed" alone cost a
+                 * debugging session: the fleet stopped with frex=0 after a few
+                 * hundred frames and the log could not say whether the sensor
+                 * rebuild or the FREX re-arm was at fault. */
+                ESP_LOGE(TAG,
+                         "synchronized sensor recovery failed (sensor_rebuilt=%d frex_rearmed=%d)",
+                         (int)recovered, (int)(recovered && frex_sync_active()));
                 s_running = false;
             }
             consecutive_bad = 0;

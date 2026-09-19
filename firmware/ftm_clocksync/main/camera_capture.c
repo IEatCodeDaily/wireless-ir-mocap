@@ -1096,6 +1096,12 @@ static bool camera_set_tracking_exposure_ordinary_owned(uint16_t lines)
     if (!s || !s->set_exposure_ctrl || !s->set_aec_value) return false;
     int ctrl = s->set_exposure_ctrl(s, 0);
     int value = s->set_aec_value(s, lines);
+    /* Record it in the tuning state as well as the live registers. Every
+     * sensor rebuild runs camera_apply_tuning(), which re-enables AUTO
+     * exposure when exposure_lines < 0 - so a live-only write survived until
+     * the next rebuild and then silently reverted. Observed as brightness
+     * oscillating 6 <-> 251 on a supposedly fixed exposure while AEC hunted. */
+    s_tuning.exposure_lines = (int)lines;
     ESP_LOGI(TAG, "tracking exposure: fixed %u lines (%s)", lines,
              ctrl == 0 && value == 0 ? "ok" : "failed");
     return ctrl == 0 && value == 0;
@@ -1109,12 +1115,45 @@ bool camera_set_tracking_exposure(uint16_t lines)
     return result;
 }
 
+static bool camera_set_tracking_gain_ordinary_owned(uint8_t gain)
+{
+    if (!s_inited) return false;
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s || !s->set_gain_ctrl || !s->set_agc_gain) return false;
+    int ctrl = s->set_gain_ctrl(s, 0);
+    int value = s->set_agc_gain(s, gain);
+    /* Persist for the same reason as exposure: a rebuild re-enables auto gain
+     * when s_tuning.gain < 0, undoing a live-only write. */
+    s_tuning.gain = (int)gain;
+    ESP_LOGI(TAG, "tracking gain: fixed %u (%s)", gain,
+             ctrl == 0 && value == 0 ? "ok" : "failed");
+    return ctrl == 0 && value == 0;
+}
+
+/* Live AGC gain, the companion to camera_set_tracking_exposure().
+ *
+ * Exposure alone cannot expose for a bright subject when gain stays pinned
+ * high for IR markers: the sensor saturates regardless. Gain was previously
+ * reachable only through camera_apply_tuning(), whose `cam tune` entry point
+ * routes exposure to set_ae_level and is therefore unusable for real values. */
+bool camera_set_tracking_gain(uint8_t gain)
+{
+    if (!camera_sensor_mutation_begin()) { return false; }
+    bool result = camera_set_tracking_gain_ordinary_owned(gain);
+    camera_sensor_mutation_end();
+    return result;
+}
+
 static bool camera_set_jpeg_quality_ordinary_owned(uint8_t quality)
 {
     if (!s_inited || s_is_gray || quality > 63) return false;
     sensor_t *s = esp_camera_sensor_get();
     if (!s || !s->set_quality) return false;
     int ret = s->set_quality(s, quality);
+    /* Persist alongside the live write: camera_apply_tuning() re-applies
+     * s_tuning.jpeg_quality on every sensor rebuild, so a live-only change
+     * silently reverts the next time the sync loop rebuilds the sensor. */
+    s_tuning.jpeg_quality = quality;
     ESP_LOGI(TAG, "JPEG quality=%u (%s)", quality, ret == 0 ? "ok" : "failed");
     return ret == 0;
 }

@@ -90,6 +90,8 @@ bool camera_get_effective_orientation(bool *hmirror, bool *vflip);
 
 /* Apply a short, fixed exposure for high-rate illuminated-marker tracking. */
 bool camera_set_tracking_exposure(uint16_t lines);
+/* Fixed AGC gain (0-64), applied live like the exposure setter above. */
+bool camera_set_tracking_gain(uint8_t gain);
 
 /* Change OV5640 sensor-side JPEG compression while capture is running.
  * Larger values produce smaller/faster frames (valid range 0..63). */

@@ -27,9 +27,30 @@ from collections import defaultdict
 BASE = "http://127.0.0.1:3001"
 HDRS = {"Content-Type": "application/json", "x-mocap-studio": "1"}
 OUT = r"E:\Projects\wireless-ir-mocap\test-output\stopwatch"
-CAMS = {0: "192.168.137.219", 1: "192.168.137.222",
-        2: "192.168.137.29", 3: "COM5"}
 REC_HDR = 29  # u8 + u32 + u32 + u64 + u64 + u32
+_SNAPSHOT_ERRORS = set()
+
+
+def discover_cams():
+    """Map node id -> address, from the Studio rather than a hardcoded list.
+
+    DHCP hands out new addresses whenever the hotspot restarts, so a baked-in
+    table goes stale silently and the capture then talks to nothing.
+    """
+    with urllib.request.urlopen(f"{BASE}/api/nodes", timeout=20) as resp:
+        nodes = json.load(resp)
+    cams = {}
+    for node in nodes:
+        node_id = node.get("node_id")
+        if node_id is None or not node.get("online"):
+            continue
+        # Prefer the network address; fall back to the serial port for
+        # USB-attached nodes, which the command API accepts either way.
+        cams[int(node_id)] = node.get("ip_address") or node.get("port")
+    return cams
+
+
+CAMS = discover_cams()
 
 
 def cmd(ip, text, timeout=90):
@@ -49,12 +70,27 @@ def start_fleet(resolution):
     after the reset never re-register, so captures came back with one node out
     of four. Starting the nodes directly and letting the snapshot endpoint
     register them (ensure_stream) keeps all four in the same session.
+
+    Does NOT stop the fleet first, and does not re-issue the mode on a node
+    that is already capturing. `mode off` followed by a restart leaves the
+    sensor mid-teardown, and re-applying `mode udp` to a running node tears
+    down its FREX state the same way: the fleet was verifiably streaming
+    (24 kB snapshots) right up to the re-issue, then went frex=0 and stopped.
     """
-    for ip in CAMS.values():
-        cmd(ip, "mode off")
-    time.sleep(3)
-    for ip in CAMS.values():
+    running = set()
+    for node_id, ip in CAMS.items():
+        stats = cmd(ip, "cam stats", timeout=30)
+        if "running=1" in stats.replace(" ", " "):
+            running.add(node_id)
+    if running:
+        print(f"  already capturing: {sorted(running)}")
+    for node_id, ip in CAMS.items():
+        if node_id in running:
+            continue
         cmd(ip, "collector 192.168.137.1")
+    for node_id, ip in CAMS.items():
+        if node_id in running:
+            continue
         cmd(ip, f"mode udp 30 {resolution} sync --nomesh")
 
 
@@ -63,14 +99,26 @@ def snapshot():
     req = urllib.request.Request(f"{BASE}/api/camera/snapshot", headers=HDRS)
     try:
         blob = urllib.request.urlopen(req, timeout=8).read()
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        # Swallowing this silently turns every failure into "0 frames", which
+        # hides route errors, auth failures and timeouts alike. Report once per
+        # distinct message so a broken run says why.
+        message = f"{type(exc).__name__}: {exc}"
+        if message not in _SNAPSHOT_ERRORS:
+            _SNAPSHOT_ERRORS.add(message)
+            print(f"  snapshot failed: {message}", flush=True)
         return []
     out, off = [], 0
     while off + REC_HDR <= len(blob):
         node = blob[off]
         width, height = struct.unpack_from("<II", blob, off + 1)
         tick_us, capture_us = struct.unpack_from("<QQ", blob, off + 9)
-        length = struct.unpack_from("<I", blob, off + 21)[0]
+        # The length field sits at offset 25, not 21: node_id(1) + width(4) +
+        # height(4) + tick_us(8) + capture_us(8) = 25. Reading it at 21 lands
+        # in the high half of capture_us, which is zero for these timestamps,
+        # so every record parsed as a zero-length JPEG and the whole capture
+        # silently produced no frames.
+        length = struct.unpack_from("<I", blob, off + 25)[0]
         off += REC_HDR
         if off + length > len(blob):
             break
@@ -90,13 +138,24 @@ def main():
         except OSError:
             pass
 
-    print(f"starting synchronized {resolution} on all nodes")
+    print("starting synchronized {} on all nodes".format(resolution))
     start_fleet(resolution)
-    print("  settling")
-    time.sleep(9)
-    # The first snapshot only registers the streams; frames land after it.
-    snapshot()
-    time.sleep(2)
+    # Wait for frames to actually arrive rather than sleeping a fixed guess.
+    # A cold start needs the sensor rebuild, FREX arming and the first UDP
+    # frames to land; a fixed 9 s settle raced that and every run reported
+    # "0 frames" with a 400 from the freshness filter.
+    print("  waiting for all nodes to stream", flush=True)
+    deadline = time.time() + 45
+    seen = set()
+    while time.time() < deadline:
+        seen = {rec[0] for rec in snapshot()}
+        if len(seen) >= len(CAMS):
+            break
+        time.sleep(1.5)
+    if not seen:
+        print("  no node is streaming; aborting")
+        return
+    print(f"  streaming: {sorted(seen)}")
 
     print(f"capturing {seconds} s - keep the stopwatch in view of every camera")
     seen = set()
@@ -114,8 +173,10 @@ def main():
                           "tick_us": tick, "capture_us": cap, "jpeg": jpeg})
         time.sleep(0.025)
 
-    for ip in CAMS.values():
-        cmd(ip, "mode off")
+    # Leave the fleet capturing. Stopping here made every follow-up run start
+    # from a cold fleet, and the restart is the fragile step - `mode off` then
+    # `mode udp` is exactly the sequence that comes back with frex=0. Run
+    # `mode off` by hand when the rig is genuinely finished.
 
     index = []
     counters = defaultdict(int)

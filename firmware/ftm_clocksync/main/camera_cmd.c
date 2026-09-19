@@ -175,7 +175,69 @@ static int cmd_cam(int argc, char **argv)
         printf("sensor test pattern %s: %s\n", value, ok ? "OK" : "FAILED");
         return ok ? 0 : 1;
     }
-    if (strcmp(sub, "perf") == 0 || strcmp(sub, "tx") == 0 || strcmp(sub, "txpacer") == 0 || strcmp(sub, "txretry") == 0 || strcmp(sub, "diag") == 0 || strcmp(sub, "txbackoff") == 0 || strcmp(sub, "algo") == 0 || strcmp(sub, "jpegclock") == 0 || strcmp(sub, "rawclock") == 0 || strcmp(sub, "rawbuffers") == 0 || strcmp(sub, "qdiv") == 0 || strcmp(sub, "jpegbuffers") == 0 || strcmp(sub, "jpeghts") == 0 || strcmp(sub, "rawdma") == 0 || strcmp(sub, "hirate") == 0 || strcmp(sub, "rawhts") == 0 || strcmp(sub, "minarea") == 0 || strcmp(sub, "border") == 0 || strcmp(sub, "rawring") == 0 || strcmp(sub, "rawexp") == 0 || strcmp(sub, "syncbufs") == 0 || strcmp(sub, "rawchunk") == 0 || strcmp(sub, "radiopower") == 0) {
+    if (strcmp(sub, "rawexp") == 0) {
+        /* Real AEC row count (set_aec_value), not the AE bias level that
+         * `cam tune set exposure` goes through - that path calls
+         * set_ae_level (a -5..+5 bias), so a row count sent there is
+         * clamped and silently ignored.
+         *
+         * Handled BEFORE the perf gate: this is a live register write,
+         * serialised by camera_sensor_mutation_begin(), and it must work
+         * while capture runs. Reading a phone screen needs the exposure
+         * retuned in flight, and nodes cannot be stopped to do it without
+         * losing the synchronized session.
+         *
+         * Measured 2026-09-17: this sets exposure_rows (885 -> 400 confirmed)
+         * but does NOT shorten the frame period. VTS is a fixed 984 from the
+         * driver's VGA table, not derived from exposure, and live_track
+         * re-applies auto exposure when its loop starts. */
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        unsigned rows = 0; char extra;
+        bool ok = sscanf(value, "%u%c", &rows, &extra) == 1 && rows <= 4095 &&
+                  camera_set_tracking_exposure((uint16_t)rows);
+        printf("cam rawexp %s: %s\n", value, ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "rawgain") == 0) {
+        /* Live AGC gain, the companion to rawexp. Exposing for a bright
+         * subject needs both: with gain pinned high for IR markers the
+         * sensor saturates whatever the exposure. Ungated for the same
+         * reason - it is a register write, not a pipeline change. */
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        unsigned gain = 0; char extra;
+        bool ok = sscanf(value, "%u%c", &gain, &extra) == 1 && gain <= 64 &&
+                  camera_set_tracking_gain((uint8_t)gain);
+        printf("cam rawgain %s: %s\n", value, ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "rawquality") == 0) {
+        /* Live JPEG quality (0-63, higher = more compression on OV5640).
+         *
+         * Needed because one node's sensor is measurably noisier than its
+         * peers: on the sensor's OWN test pattern - an identical synthetic
+         * image - node1 emits ~100 kB where every other node emits ~27 kB.
+         * Noise is incompressible, so that node saturates the 1 MB/s budget
+         * and its send pool evicts the backlog (replaced=517 vs 0), leaving
+         * it at 17-25 delivered frames against ~59 for the others.
+         *
+         * Exposure cannot fix this and neither can the transport; the only
+         * lever that shrinks an incompressible frame is compression itself.
+         * Ungated like the other live sensor writes. */
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        unsigned quality = 0; char extra;
+        bool ok = sscanf(value, "%u%c", &quality, &extra) == 1 &&
+                  quality <= 63 && camera_set_jpeg_quality((uint8_t)quality);
+        printf("cam rawquality %s: %s\n", value, ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
+    }
+    /* Settings that reconfigure buffers, clocks or DMA cannot change under a
+     * running pipeline, so they stay gated on STROBE_OFF. `rawexp` is NOT one
+     * of them: it is a live sensor register write already serialised by
+     * camera_sensor_mutation_begin(), which exists precisely so exposure can
+     * be retuned in flight. Gating it here made every in-capture exposure
+     * change a silent no-op - a sweep from 400 down to 25 moved measured
+     * brightness by under one count because nothing was ever applied. */
+    if (strcmp(sub, "perf") == 0 || strcmp(sub, "tx") == 0 || strcmp(sub, "txpacer") == 0 || strcmp(sub, "txretry") == 0 || strcmp(sub, "diag") == 0 || strcmp(sub, "txbackoff") == 0 || strcmp(sub, "algo") == 0 || strcmp(sub, "jpegclock") == 0 || strcmp(sub, "rawclock") == 0 || strcmp(sub, "rawbuffers") == 0 || strcmp(sub, "qdiv") == 0 || strcmp(sub, "jpegbuffers") == 0 || strcmp(sub, "jpeghts") == 0 || strcmp(sub, "rawdma") == 0 || strcmp(sub, "hirate") == 0 || strcmp(sub, "rawhts") == 0 || strcmp(sub, "minarea") == 0 || strcmp(sub, "border") == 0 || strcmp(sub, "rawring") == 0 || strcmp(sub, "syncbufs") == 0 || strcmp(sub, "rawchunk") == 0 || strcmp(sub, "radiopower") == 0) {
         if (strobe_gpio_get_mode() != STROBE_OFF) { printf("Error: stop capture before tuning performance\n"); return 1; }
         const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
         bool ok = false;
@@ -207,21 +269,6 @@ static int cmd_cam(int argc, char **argv)
         } else if (strcmp(sub, "syncbufs") == 0) {
             unsigned n=0; char extra;
             ok = sscanf(value, "%u%c", &n, &extra) == 1 && camera_set_raw_sync_buffers(n);
-        } else if (strcmp(sub, "rawexp") == 0) {
-            /* Real AEC row count (set_aec_value), not the AE bias level that
-             * `cam tune set exposure` goes through - that path calls
-             * set_ae_level (a -5..+5 bias), so a row count sent there is
-             * clamped and silently ignored.
-             *
-             * Measured 2026-09-17: this does set exposure_rows (885 -> 400
-             * confirmed) but does NOT shorten the frame period. VTS is a fixed
-             * 984 from the driver's VGA table, not derived from exposure, and
-             * live_track re-applies auto exposure when the loop starts, so the
-             * value only survives while tracking is stopped. Kept because it
-             * is the only way to pin real exposure rows for a measurement. */
-            unsigned rows=0; char extra;
-            ok = sscanf(value, "%u%c", &rows, &extra) == 1 && rows <= 4095 &&
-                 camera_set_tracking_exposure((uint16_t)rows);
         } else if (strcmp(sub, "qdiv") == 0) {
             unsigned divisor=0; char extra;
             ok = sscanf(value, "%u%c", &divisor, &extra) == 1 && camera_set_qvga_pclk_div(divisor);
