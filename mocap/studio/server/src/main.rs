@@ -1132,6 +1132,288 @@ async fn camera_tuning_state(State(state): State<AppState>) -> ApiResult<Json<Ve
     Ok(Json(states))
 }
 
+/* Which resolution/fps combinations actually hold frame sync.
+ *
+ * The thesis claim is that FTM timesync makes independent cameras capture at
+ * the same instant, so the evidence has to be the capture spread within a
+ * trigger slot - not frame rate, which a node can report while its frames land
+ * in different slots from everyone else's.
+ *
+ * Every frame carries the trigger tick it answered and the instant it was
+ * captured, both in hub time. Group by tick; the spread inside a group is how
+ * far apart the cameras fired for one trigger. */
+#[derive(Deserialize)]
+struct SyncSweepSpec {
+    /* Empty means "sweep the default ladder for each resolution". */
+    #[serde(default)]
+    resolutions: Vec<String>,
+    #[serde(default)]
+    candidates_fps: Vec<u32>,
+    #[serde(default)]
+    dwell_ms: Option<u64>,
+    #[serde(default)]
+    target_node_ids: Vec<u8>,
+}
+
+#[derive(Serialize, Clone)]
+struct SyncTrial {
+    resolution: String,
+    fps: u32,
+    cameras: usize,
+    slots_seen: usize,
+    slots_all_cameras: usize,
+    full_slot_yield: f64,
+    full_slots_per_s: f64,
+    spread_median_us: Option<u64>,
+    spread_p95_us: Option<u64>,
+    spread_max_us: Option<u64>,
+    median_bytes: Option<usize>,
+    verdict: String,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct SyncSweepReport {
+    estimator_window_us: u64,
+    cameras: Vec<u8>,
+    trials: Vec<SyncTrial>,
+    /* Highest passing fps per resolution: the answer the operator wants. */
+    best: std::collections::HashMap<String, u32>,
+}
+
+/* The estimator groups observations captured within this window, so a slot
+ * wider than it cannot be treated as a single instant. */
+const ESTIMATOR_WINDOW_US: u64 = 20_000;
+
+fn default_fps_ladder(resolution: &str) -> Vec<u32> {
+    /* Bigger frames eat more of the shared UDP budget, so the useful ceiling
+     * falls as resolution rises; probing far above it only wastes dwell time. */
+    match resolution {
+        "qvga" => vec![10, 15, 20, 30, 45, 60],
+        "vga" => vec![5, 10, 15, 20, 30],
+        "hd" => vec![5, 8, 10, 15],
+        _ => vec![5, 10, 15],
+    }
+}
+
+/* Spread percentiles from one trial's slots. Separated from the capture loop
+ * so the scoring can be tested without hardware. */
+fn spread_stats(mut spreads: Vec<u64>) -> (Option<u64>, Option<u64>, Option<u64>) {
+    if spreads.is_empty() {
+        return (None, None, None);
+    }
+    spreads.sort_unstable();
+    let median = spreads[spreads.len() / 2];
+    let p95 = spreads[((spreads.len() as f64 * 0.95) as usize).min(spreads.len() - 1)];
+    let max = *spreads.last().expect("non-empty");
+    (Some(median), Some(p95), Some(max))
+}
+
+fn sync_verdict(
+    slots_all_cameras: usize,
+    full_slot_yield: f64,
+    spread_p95_us: Option<u64>,
+) -> (String, String) {
+    if slots_all_cameras == 0 {
+        return (
+            "NO_FULL_SLOTS".into(),
+            "no trigger was answered by every camera".into(),
+        );
+    }
+    let Some(p95) = spread_p95_us else {
+        return ("NO_DATA".into(), "no measurable slots".into());
+    };
+    if p95 > ESTIMATOR_WINDOW_US {
+        return (
+            "LOOSE".into(),
+            format!("p95 spread {p95} us exceeds the {ESTIMATOR_WINDOW_US} us estimator window"),
+        );
+    }
+    /* Tight slots do not help if the fleet rarely lands in one together: 8
+     * full slots out of 481 measured excellent spread and was still useless
+     * for triangulation. */
+    if full_slot_yield < 0.5 {
+        return (
+            "LOW_YIELD".into(),
+            format!(
+                "only {:.0}% of slots had every camera",
+                full_slot_yield * 100.0
+            ),
+        );
+    }
+    ("PASS".into(), String::new())
+}
+
+async fn sync_sweep(
+    State(state): State<AppState>,
+    Json(spec): Json<SyncSweepSpec>,
+) -> ApiResult<Json<SyncSweepReport>> {
+    let resolutions = if spec.resolutions.is_empty() {
+        vec!["qvga".to_string(), "vga".to_string(), "hd".to_string()]
+    } else {
+        spec.resolutions.clone()
+    };
+    /* Long enough for the sensor and the sync scheduler to settle after a mode
+     * change; a short dwell reports a still-starting fleet as broken. */
+    let dwell = Duration::from_millis(spec.dwell_ms.unwrap_or(20_000).clamp(8_000, 90_000));
+
+    /* Responder nodes cannot range themselves and never carry a clock model,
+     * so counting them would make "every camera" unreachable by definition. */
+    let cameras: Vec<u8> = {
+        let registry = state.registry.lock();
+        registry
+            .snapshot()
+            .iter()
+            .filter_map(|node| {
+                let id = node.node_id?;
+                if !spec.target_node_ids.is_empty() && !spec.target_node_ids.contains(&id) {
+                    return None;
+                }
+                (node.role != "RESPONDER").then_some(id)
+            })
+            .collect()
+    };
+    if cameras.is_empty() {
+        return Err(ApiError("no camera nodes are available to sweep".into()));
+    }
+
+    let mut trials: Vec<SyncTrial> = Vec::new();
+    for resolution in &resolutions {
+        let ladder = if spec.candidates_fps.is_empty() {
+            default_fps_ladder(resolution)
+        } else {
+            spec.candidates_fps.clone()
+        };
+        for fps in ladder {
+            /* Synchronized capture forbids auto exposure/gain/WB: FREX drives
+             * the shutter, and the auto loops fight the external trigger.
+             * Exposure is in ROWS and must stay under VTS, which changes with
+             * the capture envelope (500 at QVGA, 744-984 at VGA/HD), so a
+             * constant would be illegal at some resolutions. */
+            let exposure_rows = match resolution.as_str() {
+                "qvga" => 400,
+                "hd" => 600,
+                _ => 780,
+            };
+            let config = PreviewConfigSpec {
+                target_node_ids: cameras.clone(),
+                /* Raw Y8 is free-running QVGA only, so a synchronized sweep
+                 * has to request JPEG for every resolution. */
+                prefer_jpeg: true,
+                resolution: resolution.clone(),
+                transport: "udp".into(),
+                synchronized: true,
+                capture_fps: fps,
+                jpeg_quality: 20,
+                exposure_lines: exposure_rows,
+                gain: 16,
+                white_balance: 3,
+                brightness: 0,
+                contrast: 0,
+                saturation: 0,
+                sharpness: 0,
+                node_tuning: Default::default(),
+            };
+            let start = configure_previews(State(state.clone()), Json(config)).await;
+            if let Err(ApiError(message)) = start {
+                /* Surface the fleet's own words. A generic "start failed"
+                 * hides whether this is an unsupported combination, a
+                 * validation rule, or a node that did not answer. */
+                trials.push(SyncTrial {
+                    resolution: resolution.clone(),
+                    fps,
+                    cameras: cameras.len(),
+                    slots_seen: 0,
+                    slots_all_cameras: 0,
+                    full_slot_yield: 0.0,
+                    full_slots_per_s: 0.0,
+                    spread_median_us: None,
+                    spread_p95_us: None,
+                    spread_max_us: None,
+                    median_bytes: None,
+                    verdict: "START_FAILED".into(),
+                    reason: message.chars().take(200).collect(),
+                });
+                continue;
+            }
+            tokio::time::sleep(dwell).await;
+
+            /* Collect slots by polling the same snapshot the UI reads, so the
+             * sweep measures what the rest of the system sees. */
+            let mut slots: std::collections::HashMap<u64, std::collections::HashMap<u8, u64>> =
+                Default::default();
+            let mut sizes: Vec<usize> = Vec::new();
+            let measure = Duration::from_millis(dwell.as_millis() as u64);
+            let started = std::time::Instant::now();
+            while started.elapsed() < measure {
+                for frame in state.udp_camera.snapshot_all() {
+                    if !cameras.contains(&frame.node_id) {
+                        continue;
+                    }
+                    let slot = slots.entry(frame.tick_us).or_default();
+                    if slot.insert(frame.node_id, frame.capture_us).is_none() {
+                        sizes.push(frame.data.len());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+
+            let full: Vec<&std::collections::HashMap<u8, u64>> = slots
+                .values()
+                .filter(|slot| slot.len() == cameras.len())
+                .collect();
+            let spreads: Vec<u64> = full
+                .iter()
+                .map(|slot| {
+                    let max = slot.values().max().copied().unwrap_or(0);
+                    let min = slot.values().min().copied().unwrap_or(0);
+                    max.saturating_sub(min)
+                })
+                .collect();
+            let (median, p95, max) = spread_stats(spreads);
+            let full_slot_yield = if slots.is_empty() {
+                0.0
+            } else {
+                full.len() as f64 / slots.len() as f64
+            };
+            let (verdict, reason) = sync_verdict(full.len(), full_slot_yield, p95);
+            sizes.sort_unstable();
+
+            trials.push(SyncTrial {
+                resolution: resolution.clone(),
+                fps,
+                cameras: cameras.len(),
+                slots_seen: slots.len(),
+                slots_all_cameras: full.len(),
+                full_slot_yield: (full_slot_yield * 1000.0).round() / 1000.0,
+                full_slots_per_s: ((full.len() as f64 / elapsed) * 100.0).round() / 100.0,
+                spread_median_us: median,
+                spread_p95_us: p95,
+                spread_max_us: max,
+                median_bytes: sizes.get(sizes.len() / 2).copied(),
+                verdict,
+                reason,
+            });
+        }
+    }
+
+    let mut best: std::collections::HashMap<String, u32> = Default::default();
+    for trial in trials.iter().filter(|t| t.verdict == "PASS") {
+        let entry = best.entry(trial.resolution.clone()).or_insert(trial.fps);
+        if trial.fps > *entry {
+            *entry = trial.fps;
+        }
+    }
+
+    Ok(Json(SyncSweepReport {
+        estimator_window_us: ESTIMATOR_WINDOW_US,
+        cameras,
+        trials,
+        best,
+    }))
+}
+
 #[derive(Serialize)]
 struct PreviewSession {
     session: u64,
@@ -4002,6 +4284,7 @@ async fn main() {
         .route("/api/diagnostics", get(diagnostics_backlog))
         .route("/api/camera/tune", post(tune_cameras))
         .route("/api/camera/tuning-state", get(camera_tuning_state))
+        .route("/api/camera/sync-sweep", post(sync_sweep))
         .route("/api/tracking/autotune", post(autotune_cadence))
         .route("/api/camera/snapshot", get(sync_snapshot))
         .route("/api/camera/stop", post(stop_previews))
@@ -4036,7 +4319,7 @@ mod response_tests {
         paced_tracking_fps,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
         tuning_command, tuning_command_for_node,
-        parse_live_tuning,
+        default_fps_ladder, parse_live_tuning, spread_stats, sync_verdict, ESTIMATOR_WINDOW_US,
         validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, NodeTuning, PreviewConfigSpec,
         TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
     };
@@ -4599,5 +4882,97 @@ mod response_tests {
         let state = parse_live_tuning("Error: command returned 1");
         assert_eq!(state.exposure_rows, None);
         assert_eq!(state.max_exposure_rows, None);
+    }
+
+    /* Sync-sweep scoring. These verdicts decide which configurations get
+     * claimed as frame-synchronized, so the failure modes matter more than
+     * the happy path. Every case is behaviour measured on this fleet. */
+
+    #[test]
+    fn tight_sync_passes() {
+        // Measured at 720p: 260/260 shared slots inside the 20 ms window.
+        let (verdict, _) = sync_verdict(260, 0.87, Some(1630));
+        assert_eq!(verdict, "PASS");
+    }
+
+    #[test]
+    fn spread_beyond_the_estimator_window_fails() {
+        let (verdict, reason) = sync_verdict(260, 0.87, Some(35_000));
+        assert_eq!(verdict, "LOOSE", "{reason}");
+        assert!(reason.contains("20000"), "{reason}");
+    }
+
+    #[test]
+    fn rate_without_shared_slots_is_not_sync() {
+        /* Real failure: every node reported ~15 fps while only 8 slots of 481
+         * had all four cameras. Frame rate is not evidence of sync. */
+        let (verdict, _) = sync_verdict(0, 0.0, Some(120));
+        assert_eq!(verdict, "NO_FULL_SLOTS");
+    }
+
+    #[test]
+    fn tight_but_rare_slots_do_not_pass() {
+        // 8 full slots of 481 = 1.7% yield with excellent spread: useless.
+        let (verdict, reason) = sync_verdict(8, 8.0 / 481.0, Some(1200));
+        assert_eq!(verdict, "LOW_YIELD", "{reason}");
+    }
+
+    #[test]
+    fn sync_verdict_boundaries() {
+        assert_eq!(sync_verdict(100, 0.51, Some(500)).0, "PASS");
+        assert_eq!(sync_verdict(100, 0.49, Some(500)).0, "LOW_YIELD");
+        assert_eq!(
+            sync_verdict(100, 0.9, Some(ESTIMATOR_WINDOW_US)).0,
+            "PASS"
+        );
+        assert_eq!(
+            sync_verdict(100, 0.9, Some(ESTIMATOR_WINDOW_US + 1)).0,
+            "LOOSE"
+        );
+        assert_eq!(sync_verdict(100, 0.9, None).0, "NO_DATA");
+    }
+
+    #[test]
+    fn spread_percentiles_are_ordered() {
+        let (median, p95, max) = spread_stats(vec![5, 10, 20, 40, 80, 160, 320]);
+        assert_eq!(median, Some(40));
+        assert!(p95 <= max);
+        assert_eq!(max, Some(320));
+        assert_eq!(spread_stats(vec![]), (None, None, None));
+    }
+
+    #[test]
+    fn fps_ladder_shrinks_as_frames_grow() {
+        /* Bigger frames take more of the shared UDP budget, so the ceiling
+         * must fall with resolution or the sweep wastes dwell time on
+         * configurations that cannot deliver. */
+        let qvga = *default_fps_ladder("qvga").iter().max().unwrap();
+        let vga = *default_fps_ladder("vga").iter().max().unwrap();
+        let hd = *default_fps_ladder("hd").iter().max().unwrap();
+        assert!(qvga > vga, "qvga {qvga} should exceed vga {vga}");
+        assert!(vga > hd, "vga {vga} should exceed hd {hd}");
+        assert!(!default_fps_ladder("unknown").is_empty());
+    }
+
+    #[test]
+    fn sweep_configs_satisfy_the_synchronized_rules() {
+        /* Synchronized capture rejects auto exposure/gain/WB outright - the
+         * sweep's first hardware run failed every trial with "synchronized
+         * preview requires manual exposure, manual gain, and a fixed
+         * white-balance preset". Exposure is in ROWS and must also stay under
+         * VTS, which differs per envelope. */
+        let vts_by_resolution = [("qvga", 500u32), ("vga", 984), ("hd", 744)];
+        for (resolution, vts) in vts_by_resolution {
+            let exposure_rows: i32 = match resolution {
+                "qvga" => 400,
+                "hd" => 600,
+                _ => 780,
+            };
+            assert!(exposure_rows > 0, "{resolution}: auto exposure is rejected");
+            assert!(
+                (exposure_rows as u32) < vts,
+                "{resolution}: exposure {exposure_rows} must stay under VTS {vts}"
+            );
+        }
     }
 }

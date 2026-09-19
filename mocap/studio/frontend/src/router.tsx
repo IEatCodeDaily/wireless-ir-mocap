@@ -9,6 +9,7 @@ const PatternPage = lazy(() => import("@/app/pattern/page"));
 const IntrinsicPage = lazy(() => import("@/app/intrinsic/page"));
 const ExtrinsicPage = lazy(() => import("@/app/extrinsic/page"));
 const TrackingPage = lazy(() => import("@/app/tracking/page"));
+const SyncSweepPage = lazy(() => import("@/app/sync-sweep/page"));
 
 const rootRoute = createRootRoute({
   component: () => (
@@ -27,6 +28,7 @@ const routes = [
   createRoute({ getParentRoute: () => rootRoute, path: "/pattern", component: PatternPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/intrinsic", component: IntrinsicPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/extrinsic", component: ExtrinsicPage }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/sync-sweep", component: SyncSweepPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/tracking", component: TrackingPage }),
 ];
 
