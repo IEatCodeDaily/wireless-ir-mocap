@@ -234,6 +234,12 @@ static void refit_locked(void)
      * clock_fail path already reports it. */
     if (!(rtt_med > 0.0) || !isfinite(rtt_med)) {
         s_model.valid = false;
+        /* This guard fires on EVERY refit while a node ranges badly, so
+         * returning without releasing the four working arrays leaks
+         * 4 * n * sizeof(double) each time. Node 3 fell from largest_dma=31744
+         * to 768 over 6.7 h that way, until the camera could no longer find
+         * its ~61 kB contiguous DMA buffer and reported "no sensor detected". */
+        free(rtts); free(lx); free(ly); free(rtts_sorted);
         return;
     }
 
