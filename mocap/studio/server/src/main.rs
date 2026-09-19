@@ -1315,10 +1315,79 @@ async fn sync_sweep(
                 node_tuning: Default::default(),
             };
             let start = configure_previews(State(state.clone()), Json(config)).await;
-            if let Err(ApiError(message)) = start {
-                /* Surface the fleet's own words. A generic "start failed"
-                 * hides whether this is an unsupported combination, a
-                 * validation rule, or a node that did not answer. */
+            let session = match start {
+                Ok(Json(PreviewSession { session })) => session,
+                Err(ApiError(message)) => {
+                    /* Surface the fleet's own words. A generic "start failed"
+                     * hides whether this is an unsupported combination, a
+                     * validation rule, or a node that did not answer. */
+                    trials.push(SyncTrial {
+                        resolution: resolution.clone(),
+                        fps,
+                        cameras: cameras.len(),
+                        slots_seen: 0,
+                        slots_all_cameras: 0,
+                        full_slot_yield: 0.0,
+                        full_slots_per_s: 0.0,
+                        spread_median_us: None,
+                        spread_p95_us: None,
+                        spread_max_us: None,
+                        median_bytes: None,
+                        verdict: "START_FAILED".into(),
+                        reason: message.chars().take(200).collect(),
+                    });
+                    continue;
+                }
+            };
+
+            /* Send `mode udp <fps> <res> sync` to each node directly.
+             *
+             * configure_previews only pushes TUNING, and the mode command that
+             * actually changes resolution lives in the frame-fetch path, which
+             * a passive snapshot reader never triggers. Without this the sweep
+             * measures whatever mode the fleet was already in: qvga, vga and
+             * hd all returned 320x240 with identical ~2.9 kB frames and three
+             * confident PASS verdicts. */
+            let channels: Vec<(Option<String>, Option<String>, u8)> = {
+                let registry = state.registry.lock();
+                registry
+                    .snapshot()
+                    .iter()
+                    .filter_map(|node| {
+                        let id = node.node_id?;
+                        cameras
+                            .contains(&id)
+                            .then(|| (node.usb_port.clone(), node.ip.clone(), id))
+                    })
+                    .collect()
+            };
+            let mode = format!("mode udp {fps} {resolution} sync --nomesh");
+            let mode_errors = tokio::task::spawn_blocking({
+                let gate = state.discovery.clone();
+                move || {
+                    let _control = gate.lock();
+                    let mut failures = Vec::new();
+                    for (usb, ip, id) in &channels {
+                        if let Some(address) = ip.as_ref() {
+                            let collector = collector_ip_for_node(address)
+                                .unwrap_or_else(|_| "192.168.137.1".to_string());
+                            let _ = send_idempotent_cmd_with_retry(
+                                usb,
+                                ip,
+                                &format!("collector {collector}"),
+                            );
+                        }
+                        if let Err(error) = send_idempotent_cmd_with_retry(usb, ip, &mode) {
+                            failures.push(format!("node {id}: {error}"));
+                        }
+                    }
+                    failures
+                }
+            })
+            .await
+            .unwrap_or_else(|error| vec![format!("mode worker failed: {error}")]);
+
+            if !mode_errors.is_empty() {
                 trials.push(SyncTrial {
                     resolution: resolution.clone(),
                     fps,
@@ -1332,7 +1401,7 @@ async fn sync_sweep(
                     spread_max_us: None,
                     median_bytes: None,
                     verdict: "START_FAILED".into(),
-                    reason: message.chars().take(200).collect(),
+                    reason: mode_errors.join("; ").chars().take(200).collect(),
                 });
                 continue;
             }
@@ -1343,6 +1412,7 @@ async fn sync_sweep(
             let mut slots: std::collections::HashMap<u64, std::collections::HashMap<u8, u64>> =
                 Default::default();
             let mut sizes: Vec<usize> = Vec::new();
+            let mut observed_size: Option<(usize, usize)> = None;
             let measure = Duration::from_millis(dwell.as_millis() as u64);
             let started = std::time::Instant::now();
             while started.elapsed() < measure {
@@ -1353,6 +1423,7 @@ async fn sync_sweep(
                     let slot = slots.entry(frame.tick_us).or_default();
                     if slot.insert(frame.node_id, frame.capture_us).is_none() {
                         sizes.push(frame.data.len());
+                        observed_size.get_or_insert((frame.width, frame.height));
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1377,7 +1448,30 @@ async fn sync_sweep(
             } else {
                 full.len() as f64 / slots.len() as f64
             };
-            let (verdict, reason) = sync_verdict(full.len(), full_slot_yield, p95);
+            let (mut verdict, mut reason) = sync_verdict(full.len(), full_slot_yield, p95);
+            /* Confirm the fleet actually moved to the requested resolution.
+             * Nothing else in the scoring can tell - a sweep that never
+             * changed mode produced three confident PASS rows on identical
+             * 320x240 frames. */
+            let expected = match resolution.as_str() {
+                "qvga" => (320usize, 240usize),
+                "vga" => (640, 480),
+                "hd" => (1280, 720),
+                "sxga" => (1280, 1024),
+                "fhd" => (1920, 1080),
+                _ => (0, 0),
+            };
+            if expected.0 != 0 {
+                if let Some((width, height)) = observed_size {
+                    if (width, height) != expected {
+                        verdict = "WRONG_RESOLUTION".into();
+                        reason = format!(
+                            "fleet delivered {width}x{height}, not {}x{}",
+                            expected.0, expected.1
+                        );
+                    }
+                }
+            }
             sizes.sort_unstable();
 
             trials.push(SyncTrial {
