@@ -74,3 +74,6 @@ mocap/studio/frontend/dist/
 
 # --- Windows native libs kept local, fetched per machine ---
 mocap/studio/src-tauri/libs/*.dll
+
+# Blender calibration simulation output (regenerate with tools/blender_sim.py)
+test-output/blender-sim/

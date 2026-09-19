@@ -73,6 +73,11 @@ impl ExtrinsicRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExtrinsicEntry {
     pub camera_id: u8,
+    // The solver emits "R" (rotation matrix, conventional capital) while Rust
+    // fields are snake_case. Without this rename the endpoint fails to decode
+    // its own solver's output with `missing field 'r'` - which is why the HTTP
+    // path never worked even though the CLI solver was correct.
+    #[serde(rename = "R")]
     pub r: Vec<Vec<f64>>,
     pub t: Vec<f64>,
     pub reproj_error: f64,
@@ -109,6 +114,17 @@ pub fn load_saved_intrinsics_at_resolution(studio: &Path, resolution: &str) -> R
 fn load_intrinsics(studio: &Path, resolution: Option<&str>) -> Result<serde_json::Value, String> {
     let directory = studio.join("calibrations");
     let mut per_node: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    // A missing directory means "no intrinsics calibrated yet", not a failure
+    // to read the disk. Treating it as an IO error surfaced as an opaque
+    // "cannot find the path specified" on a clean install; let the empty-result
+    // check below produce the message that actually tells the user what to do.
+    if !directory.exists() {
+        return Err(
+            "no intrinsic calibrations found; calibrate camera intrinsics before solving \
+             extrinsics"
+                .to_string(),
+        );
+    }
     let entries = fs::read_dir(&directory)
         .map_err(|error| format!("read host calibrations directory: {error}"))?;
     for entry in entries.flatten() {
@@ -192,7 +208,13 @@ pub fn solve(request: &ExtrinsicRequest) -> Result<ExtrinsicSolution, String> {
         return Err(format!("extrinsic solver is missing: {}", script.display()));
     }
 
-    let python = std::env::var("MOCAP_PYTHON").unwrap_or_else(|_| "python".into());
+    // Default interpreter: on Windows a bare `python` usually resolves to the
+    // Microsoft Store alias, which prints an install advert instead of running
+    // the script - the failure surfaces as an opaque 400 from this endpoint.
+    // The `py` launcher is the reliable entry point there; keep `python3`
+    // elsewhere. MOCAP_PYTHON overrides both.
+    let default_python = if cfg!(windows) { "py" } else { "python3" };
+    let python = std::env::var("MOCAP_PYTHON").unwrap_or_else(|_| default_python.into());
     let mut command = Command::new(&python);
     command.arg(&script).arg("--manifest").arg(&manifest_path);
     #[cfg(windows)]

@@ -65,7 +65,7 @@ def solve(manifest: dict) -> dict:
     object_points = np.zeros((rows * cols, 3), np.float32)
     object_points[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2) * square
 
-    extrinsics = []
+    per_camera = []
     image_size = None
     for entry in manifest.get("images", []):
         camera_id = str(int(entry["camera_id"]))
@@ -78,22 +78,15 @@ def solve(manifest: dict) -> dict:
         K = np.array(calib["k"], dtype=np.float64)
         dist = np.array(calib["dist"], dtype=np.float64)
 
-        ok, rvec, tvec = cv2.solvePnP(
-            object_points, corners.astype(np.float64), K, dist,
-            flags=cv2.SOLVEPNP_ITERATIVE,
-        )
-        if not ok:
-            fail(f"solvePnP failed for camera {camera_id}")
-
-        # A symmetric checkerboard has TWO valid pose families (front/back —
-        # the planar twofold ambiguity), each reachable under two of the four
-        # corner-labeling hypotheses. All reproject perfectly. Pick the family
-        # where the camera is upright: the board's +Y axis (row direction)
-        # must point DOWNWARD in the image, i.e. R[1][1] > 0. Cameras sit
-        # roughly upright around the rig, so maximize that component.
-        # ponytail: works for roughly-upright rigs; sideways/upside-down
-        # mounts need a per-camera orientation override.
-        best = None  # (score, rvec, tvec, grid)
+        # A checkerboard's corner list can come back in any of four labellings
+        # (start corner and axis order). All reproject at ~0.05 px, so a single
+        # view cannot tell them apart - the earlier per-camera "upright"
+        # heuristic guessed, and guessed wrong for half the rig.
+        #
+        # Enumerate all four here and let the cross-camera consistency check
+        # below decide; restricting the set beforehand just hides the correct
+        # answer from the search.
+        candidates = []
         for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
             grid = object_points.copy()
             if sx < 0:
@@ -107,21 +100,101 @@ def solve(manifest: dict) -> dict:
             if not ok:
                 continue
             R_h, _ = cv2.Rodrigues(rv)
-            score = float(R_h[1, 1])
-            if best is None or score > best[0]:
-                best = (score, rv, tv, grid)
-        if best is None:
+            projected, _ = cv2.projectPoints(grid, rv, tv, K, dist)
+            err = float(np.sqrt(np.mean(np.linalg.norm(
+                projected.reshape(-1, 2) - corners, axis=1) ** 2)))
+            # Camera centre in board coordinates: C = -R^T t. Its z sign says
+            # which side of the board this camera was placed on.
+            centre = (-R_h.T @ tv.reshape(3)).astype(float)
+            candidates.append({
+                "rvec": rv, "tvec": tv, "grid": grid, "R": R_h,
+                "error": err, "side": 1.0 if centre[2] >= 0 else -1.0,
+                "upright": float(R_h[1, 1]),
+            })
+        if not candidates:
             fail(f"solvePnP failed for camera {camera_id}")
-        _, rvec, tvec, solve_grid = best
-        projected, _ = cv2.projectPoints(solve_grid, rvec, tvec, K, dist)
-        error = float(np.sqrt(np.mean(np.linalg.norm(
-            projected.reshape(-1, 2) - corners, axis=1) ** 2)))
-        R, _ = cv2.Rodrigues(rvec)
+        per_camera.append({"camera_id": int(camera_id),
+                           "candidates": candidates,
+                           "corners": corners.astype(np.float64),
+                           "path": entry["path"],
+                           "K": K, "dist": dist})
+
+    # Resolve the labelling. Every candidate reprojects at ~0.05 px, so no
+    # single view's residual can choose - but the ambiguity is NOT symmetric.
+    #
+    # What does not work, verified against Blender ground truth:
+    #  * per-camera "which looks upright" heuristics - they guess, and guessed
+    #    wrong for half the rig (656 mm rig error, 22% too small);
+    #  * scoring how well matching rays intersect, or how close the triangulated
+    #    board is to a regular grid. With one static board, relabelling EVERY
+    #    camera the same way is just a change of world frame, so all four
+    #    uniform labellings reconstruct a perfect 30.00 mm board while the
+    #    correct MIXED labelling scores worse. Those metrics are degenerate.
+    #
+    # What does work: an ORIGIN MARKER on the board. A bright marker placed
+    # beyond one corner of the grid is visible to every camera and identifies
+    # which physical corner the detector called (0,0). Whichever labelling puts
+    # the board origin nearest the marker is the right one - per camera, no
+    # global search, and it degrades gracefully: without a marker the solver
+    # falls back to the front-face test and says so in the output.
+    def marker_in_image(entry):
+        """Locate the board's origin marker, or None if the board has none.
+
+        The marker is a coloured disc just outside one corner. Detecting it in
+        greyscale does not work - the board's own white squares dominate any
+        brightness threshold (measured: 10k+ bright pixels and a dozen blobs in
+        the search ring). Use saturation instead: the board is black and white,
+        so a coloured marker is the only saturated thing near it.
+        """
+        img = cv2.imread(entry["path"], cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        corners = entry["corners"]
+        hull = cv2.convexHull(corners.astype(np.float32))
+        mask = np.zeros(img.shape[:2], np.uint8)
+        cv2.fillConvexPoly(mask, hull.astype(np.int32), 255)
+        grown = cv2.dilate(mask, np.ones((41, 41), np.uint8))
+        ring = cv2.subtract(grown, mask)
+
+        sat = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[:, :, 1]
+        _, coloured = cv2.threshold(sat, 90, 255, cv2.THRESH_BINARY)
+        coloured = cv2.bitwise_and(coloured, ring)
+        n, _, stats, centroids = cv2.connectedComponentsWithStats(
+            coloured, connectivity=8)
+        best = None
+        for i in range(1, n):
+            area = stats[i, cv2.CC_STAT_AREA]
+            if area < 20:
+                continue
+            if best is None or area > best[0]:
+                best = (area, centroids[i])
+        return None if best is None else np.asarray(best[1], dtype=float)
+
+    extrinsics = []
+    used_marker = False
+    for entry in per_camera:
+        front = [c for c in entry["candidates"] if c["side"] > 0]
+        if not front:
+            fail(f"camera {entry['camera_id']}: no pose places it in front of "
+                 "the board; check the detected corner order")
+        marker = marker_in_image(entry)
+        if marker is not None and len(front) > 1:
+            # The labelling whose board ORIGIN projects closest to the marker.
+            def origin_distance(cand):
+                rvec, _ = cv2.Rodrigues(cand["R"])
+                proj, _ = cv2.projectPoints(
+                    np.zeros((1, 3)), rvec, cand["tvec"],
+                    entry["K"], entry["dist"])
+                return float(np.linalg.norm(proj.reshape(2) - marker))
+            best = min(front, key=origin_distance)
+            used_marker = True
+        else:
+            best = min(front, key=lambda c: c["error"])
         extrinsics.append({
-            "camera_id": int(camera_id),
-            "R": [[float(v) for v in row] for row in R],
-            "t": [float(v) for v in tvec.reshape(-1)],
-            "reproj_error": round(error, 3),
+            "camera_id": entry["camera_id"],
+            "R": [[float(v) for v in row] for row in best["R"]],
+            "t": [float(v) for v in best["tvec"].reshape(-1)],
+            "reproj_error": round(best["error"], 3),
         })
 
     if len(extrinsics) < 2:

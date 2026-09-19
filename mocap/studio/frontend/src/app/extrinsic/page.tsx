@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Boxes, Camera, LoaderCircle, Usb, Wifi } from "lucide-react";
+import { Boxes, Camera, FlaskConical, LoaderCircle, Usb, Wifi } from "lucide-react";
 
 interface ExtrinsicEntry {
   camera_id: number;
@@ -67,6 +67,7 @@ export default function ExtrinsicPage() {
   const [rows, setRows] = useState(7);
   const [squareMm, setSquareMm] = useState(30);
   const [solveError, setSolveError] = useState("");
+  const [simulated, setSimulated] = useState(false);
   const [frames, setFrames] = useState<Record<string, string>>({}); // port -> object URL
   const [frameErrors, setFrameErrors] = useState<Record<string, string>>({});
   const [cmdStatus, setCmdStatus] = useState<Record<string, string>>({}); // port -> last `mode frame` result
@@ -155,6 +156,60 @@ export default function ExtrinsicPage() {
     setFrames(nextFrames);
     setFrameErrors(nextErrors);
     setCapturing(false);
+  }
+
+  async function loadSimulation() {
+    // Load the Blender-rendered calibration scene so the solver and this view
+    // can be exercised without the physical rig. The renders live in
+    // test-output/blender-sim and are served from /sim by the dev server;
+    // they feed the exact same solve path as real captures.
+    setCapturing(true);
+    setError("");
+    setSolveError("");
+    Object.values(framesRef.current).forEach((u) => URL.revokeObjectURL(u));
+    setFrames({});
+    setFrameErrors({});
+    jpegRef.current = {};
+
+    try {
+      const nextFrames: Record<string, string> = {};
+      let loaded = 0;
+      for (let id = 0; id < 4; id += 1) {
+        const response = await fetch(`/sim/cam${id}.jpg`);
+        if (!response.ok) {
+          throw new Error(
+            `cam${id}.jpg not found. Render the scene first: ` +
+              `blender -b -P tools/blender_sim.py -- --out test-output/blender-sim`,
+          );
+        }
+        const blob = await response.blob();
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        jpegRef.current[id] = bytes;
+        nextFrames[String(id)] = URL.createObjectURL(blob);
+        loaded += 1;
+      }
+      framesRef.current = nextFrames;
+      setFrames(nextFrames);
+      setSimulated(true);
+      // The simulated board is 8x6 inner corners at 30 mm; without this the
+      // solve fails against the 9x7 default with a misleading "no checkerboard
+      // found" error.
+      setCols(8);
+      setRows(6);
+      setSquareMm(30);
+      setCmdStatus(
+        Object.fromEntries(
+          Array.from({ length: loaded }, (_, i) => [
+            String(i),
+            "simulated view",
+          ]),
+        ),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCapturing(false);
+    }
   }
 
   async function solveExtrinsics() {
@@ -314,6 +369,21 @@ export default function ExtrinsicPage() {
                 )}
                 Capture Synchronized Frames
               </Button>
+              <Button
+                className="mt-2 w-full"
+                variant="outline"
+                onClick={loadSimulation}
+                disabled={capturing}
+              >
+                <FlaskConical className="mr-2 h-4 w-4" />
+                Load Simulated Scene
+              </Button>
+              <p className="text-muted-foreground mt-2 text-xs">
+                The simulated scene is four Blender-rendered views of a
+                checkerboard with known camera poses. It runs the same solver as
+                a real capture, so the calibration can be exercised and verified
+                without the rig.
+              </p>
             </CardContent>
           </Card>
 

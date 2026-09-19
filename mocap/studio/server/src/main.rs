@@ -3352,6 +3352,30 @@ async fn solve_extrinsics(
         .await
         .map_err(|error| ApiError(format!("extrinsic solver worker failed: {error}")))?
         .map_err(ApiError)?;
+    // Persist the solve where load_estimator reads it. Without this the result
+    // was returned to the caller and dropped, so the 3D estimator could never
+    // find a calibrated rig and quorum_yield stayed pinned at 0 no matter how
+    // many successful calibrations ran.
+    let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| ApiError("Studio directory is unavailable".to_string()))?
+        .to_path_buf();
+    let frames_dir = studio.join("extrinsic-frames");
+    if let Err(error) = std::fs::create_dir_all(&frames_dir) {
+        return Err(ApiError(format!(
+            "create {}: {error}",
+            frames_dir.display()
+        )));
+    }
+    let solution_path = frames_dir.join("last-solution.json");
+    let encoded = serde_json::to_vec_pretty(&solution)
+        .map_err(|error| ApiError(format!("encode extrinsic solution: {error}")))?;
+    if let Err(error) = std::fs::write(&solution_path, encoded) {
+        return Err(ApiError(format!(
+            "write {}: {error}",
+            solution_path.display()
+        )));
+    }
     // New calibration -> drop the cached 3D estimator so it reloads.
     *state.estimator.lock() = None;
     publish(
