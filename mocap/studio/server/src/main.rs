@@ -951,6 +951,10 @@ struct PreviewConfigSpec {
     saturation: i8,
     #[serde(default)]
     sharpness: i8,
+    /* Per-camera sensor tuning, keyed by node id as a string. Absent nodes
+     * and absent fields fall back to the fleet-wide values above. */
+    #[serde(default)]
+    node_tuning: std::collections::HashMap<String, NodeTuning>,
 }
 
 fn preview_stop_needs_firmware_off(config: &PreviewConfigSpec) -> bool {
@@ -965,17 +969,167 @@ fn default_auto_control() -> i32 {
 }
 
 fn tuning_command(config: &PreviewConfigSpec) -> String {
+    tuning_command_for(config, config.exposure_lines, config.gain)
+}
+
+/* The same command with exposure/gain substituted for one node.
+ *
+ * A single fleet-wide exposure cannot serve this rig. Measured at VGA in one
+ * room: node 0 needs gain 16 / 550 rows, while nodes 2 and 3 are already
+ * blown out there (mean 251) and need 300 rows - about 5x less light for the
+ * same scene. Applying one value leaves some nodes clipped white and others
+ * clipped black, and a clipped frame carries no information at either end. */
+fn tuning_command_for(config: &PreviewConfigSpec, exposure_lines: i32, gain: i32) -> String {
     format!(
         "cam tune set {},{},{},{},{},{},{},{}",
         config.jpeg_quality,
-        config.exposure_lines,
-        config.gain,
+        exposure_lines,
+        gain,
         config.white_balance,
         config.brightness,
         config.contrast,
         config.saturation,
         config.sharpness
     )
+}
+
+/* Per-camera sensor tuning.
+ *
+ * Sensor state belongs to the camera, not the fleet: the nodes face different
+ * parts of the room and their sensors differ, so one exposure leaves some
+ * clipped white and others clipped black. Measured at VGA in one room, node 0
+ * and node 2 saturate (mean 251) at settings where node 1 sits mid-range.
+ *
+ * Stream settings (resolution, fps, JPEG quality, transport) stay fleet-wide:
+ * synchronized capture requires every camera on the same cadence and the UDP
+ * budget is shared.
+ *
+ * Every field is optional; `None` means "use the fleet value", which is what
+ * keeps an uncalibrated node behaving exactly as before. -1 in the wire
+ * protocol still means auto. */
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+struct NodeTuning {
+    #[serde(default)]
+    exposure_lines: Option<i32>,
+    #[serde(default)]
+    gain: Option<i32>,
+    #[serde(default)]
+    white_balance: Option<u8>,
+    #[serde(default)]
+    brightness: Option<i8>,
+    #[serde(default)]
+    contrast: Option<i8>,
+    #[serde(default)]
+    saturation: Option<i8>,
+    #[serde(default)]
+    sharpness: Option<i8>,
+}
+
+/* The tuning command a specific node should receive. */
+fn tuning_command_for_node(config: &PreviewConfigSpec, node_id: u8) -> String {
+    let over = config.node_tuning.get(&node_id.to_string()).copied().unwrap_or_default();
+    format!(
+        "cam tune set {},{},{},{},{},{},{},{}",
+        config.jpeg_quality,
+        over.exposure_lines.unwrap_or(config.exposure_lines),
+        over.gain.unwrap_or(config.gain),
+        over.white_balance.unwrap_or(config.white_balance),
+        over.brightness.unwrap_or(config.brightness),
+        over.contrast.unwrap_or(config.contrast),
+        over.saturation.unwrap_or(config.saturation),
+        over.sharpness.unwrap_or(config.sharpness)
+    )
+}
+
+/* What each camera's sensor actually holds right now.
+ *
+ * The UI needs this because tuning is per camera: a slider set fleet-wide no
+ * longer describes any single node, and a command that was rejected still
+ * returns a body, so the only truth is the sensor's own registers. Parses the
+ * node's `cam tune` reply, which reports both the requested tune store and the
+ * live values (`live: exposure_rows=.. gain=.. hts=.. vts=..`). */
+#[derive(Serialize, Default)]
+struct NodeTuningState {
+    node_id: u8,
+    online: bool,
+    exposure_rows: Option<i32>,
+    gain: Option<f32>,
+    hts: Option<u32>,
+    vts: Option<u32>,
+    /* Exposure is only legal below VTS, and VTS changes with the capture
+     * envelope, so the UI cannot derive the slider's maximum on its own. */
+    max_exposure_rows: Option<u32>,
+    error: Option<String>,
+}
+
+fn parse_live_tuning(reply: &str) -> NodeTuningState {
+    let mut state = NodeTuningState::default();
+    for line in reply.lines() {
+        let line = line.trim();
+        if !line.starts_with("live:") {
+            continue;
+        }
+        for token in line.split_whitespace() {
+            let Some((key, value)) = token.split_once('=') else {
+                continue;
+            };
+            match key {
+                "exposure_rows" => state.exposure_rows = value.parse().ok(),
+                "gain" => state.gain = value.trim_end_matches('x').parse().ok(),
+                "hts" => state.hts = value.parse().ok(),
+                "vts" => state.vts = value.parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    state.max_exposure_rows = state.vts.map(|vts| vts.saturating_sub(1));
+    state
+}
+
+async fn camera_tuning_state(State(state): State<AppState>) -> ApiResult<Json<Vec<NodeTuningState>>> {
+    let channels: Vec<(Option<String>, Option<String>, u8)> = state
+        .registry
+        .lock()
+        .snapshot()
+        .iter()
+        .filter(|node| node.node_id.is_some())
+        .map(|node| (node.usb_port.clone(), node.ip.clone(), node.node_id.unwrap()))
+        .collect();
+
+    let control_gate = state.discovery.clone();
+    let mut states = tokio::task::spawn_blocking(move || {
+        let _control = control_gate.lock();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = channels
+                .iter()
+                .map(|(usb, ip, id)| {
+                    scope.spawn(move || match send_idempotent_cmd_with_retry(usb, ip, "cam tune") {
+                        Ok(reply) => {
+                            let mut parsed = parse_live_tuning(&reply);
+                            parsed.node_id = *id;
+                            parsed.online = true;
+                            parsed
+                        }
+                        Err(error) => NodeTuningState {
+                            node_id: *id,
+                            online: false,
+                            error: Some(error.to_string()),
+                            ..Default::default()
+                        },
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect::<Vec<_>>()
+        })
+    })
+    .await
+    .map_err(|error| ApiError(format!("camera tuning read-back failed: {error}")))?;
+
+    states.sort_by_key(|entry| entry.node_id);
+    Ok(Json(states))
 }
 
 #[derive(Serialize)]
@@ -1193,8 +1347,10 @@ async fn tune_cameras(
     State(state): State<AppState>,
     Json(config): Json<PreviewConfigSpec>,
 ) -> ApiResult<Json<PreviewSession>> {
-    let tuning = tuning_command(&config);
-    let channels: Vec<(Option<String>, Option<String>, u8)> = state
+    /* Resolve each node's tuning while `config` is still owned here: the
+     * command differs per node once per-node exposure is calibrated, and the
+     * closure below only needs the finished strings. */
+    let channels: Vec<(Option<String>, Option<String>, u8, String)> = state
         .registry
         .lock()
         .snapshot()
@@ -1204,7 +1360,15 @@ async fn tune_cameras(
             config.target_node_ids.is_empty()
                 || config.target_node_ids.contains(&node.node_id.unwrap())
         })
-        .map(|node| (node.usb_port.clone(), node.ip.clone(), node.node_id.unwrap()))
+        .map(|node| {
+            let id = node.node_id.unwrap();
+            (
+                node.usb_port.clone(),
+                node.ip.clone(),
+                id,
+                tuning_command_for_node(&config, id),
+            )
+        })
         .collect();
     if channels.is_empty() {
         return Err(ApiError("no camera nodes are currently available".into()));
@@ -1215,7 +1379,7 @@ async fn tune_cameras(
         std::thread::scope(|scope| {
             let handles: Vec<_> = channels
                 .iter()
-                .map(|(usb, ip, id)| {
+                .map(|(usb, ip, id, tuning)| {
                     let tuning = tuning.clone();
                     scope.spawn(move || {
                         send_idempotent_cmd_with_retry(usb, ip, &tuning)
@@ -1248,6 +1412,10 @@ async fn tune_cameras(
             stored.contrast = config.contrast;
             stored.saturation = config.saturation;
             stored.sharpness = config.sharpness;
+            /* Per-node overrides are part of the tuning state. Without this a
+             * later reconfigure rebuilds commands from the shared values and
+             * silently reverts every camera to one exposure. */
+            stored.node_tuning = config.node_tuning.clone();
         }
     }
     Ok(Json(PreviewSession { session }))
@@ -1271,7 +1439,6 @@ async fn configure_previews(
     /* Tuning is sensor state shared by UVC, UDP preview, and native-Y8
      * tracking. Apply and persist it before starting a new session; changing
      * only tuning keeps compatible host graphs alive. */
-    let tuning = tuning_command(&config);
     let channels: Vec<_> = state
         .registry
         .lock()
@@ -1283,10 +1450,12 @@ async fn configure_previews(
             })
         })
         .map(|node| {
+            let id = node.node_id.unwrap();
             (
                 node.usb_port.clone(),
                 node.ip.clone(),
-                node.node_id.unwrap(),
+                id,
+                tuning_command_for_node(&config, id),
             )
         })
         .collect();
@@ -1295,7 +1464,7 @@ async fn configure_previews(
             .target_node_ids
             .iter()
             .copied()
-            .filter(|wanted| !channels.iter().any(|(_, _, found)| wanted == found))
+            .filter(|wanted| !channels.iter().any(|(_, _, found, _)| wanted == found))
             .collect();
         if !missing.is_empty() {
             return Err(ApiError(format!(
@@ -1314,7 +1483,7 @@ async fn configure_previews(
         std::thread::scope(|scope| {
             let handles: Vec<_> = channels
                 .iter()
-                .map(|(usb, ip, id)| {
+                .map(|(usb, ip, id, tuning)| {
                     let tuning = tuning.clone();
                     scope.spawn(move || {
                         send_idempotent_cmd_with_retry(usb, ip, &tuning)
@@ -1450,6 +1619,9 @@ async fn start_intrinsic_calibration(
         contrast: 0,
         saturation: 0,
         sharpness: 0,
+        /* Calibration drives one node with explicit values; per-node overrides
+         * are a capture-time concern. */
+        node_tuning: Default::default(),
     };
     validate_preview_config(&config)?;
     let orientation = format!(
@@ -1457,7 +1629,7 @@ async fn start_intrinsic_calibration(
         u8::from(request.hmirror),
         u8::from(request.vflip)
     );
-    let tuning = tuning_command(&config);
+    let tuning = tuning_command_for_node(&config, node_id);
     let session = state.preview_epoch.fetch_add(1, Ordering::SeqCst) + 1;
     *state
         .preview_config
@@ -3829,6 +4001,7 @@ async fn main() {
         .route("/api/camera/configure", post(configure_previews))
         .route("/api/diagnostics", get(diagnostics_backlog))
         .route("/api/camera/tune", post(tune_cameras))
+        .route("/api/camera/tuning-state", get(camera_tuning_state))
         .route("/api/tracking/autotune", post(autotune_cadence))
         .route("/api/camera/snapshot", get(sync_snapshot))
         .route("/api/camera/stop", post(stop_previews))
@@ -3862,7 +4035,9 @@ mod response_tests {
         calibration_capture_fps, checked_reply, intrinsic_set_command, newer_sequence_delta,
         paced_tracking_fps,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
-        validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, PreviewConfigSpec,
+        tuning_command, tuning_command_for_node,
+        parse_live_tuning,
+        validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, NodeTuning, PreviewConfigSpec,
         TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
     };
     use crate::calibration::CalibrationQuality;
@@ -4040,6 +4215,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            node_tuning: Default::default(),
         };
 
         assert_eq!(config.capture_fps, 0);
@@ -4104,6 +4280,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            node_tuning: Default::default(),
         };
         assert!(validate_preview_config(&config).is_err());
         config.exposure_lines = 64;
@@ -4133,6 +4310,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            node_tuning: Default::default(),
         };
         let usb = PreviewConfigSpec {
             transport: "usb".into(),
@@ -4163,6 +4341,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            node_tuning: Default::default(),
         };
 
         assert_eq!(preview_usb_profile(&wifi).unwrap(), None);
@@ -4185,6 +4364,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            node_tuning: Default::default(),
         };
 
         assert_eq!(
@@ -4253,5 +4433,171 @@ mod response_tests {
         assert_eq!(stream.restarts, 1);
         assert_eq!(stream.stale_boot_packets, 1);
         assert_eq!(stream.last_sequence, Some(1));
+    }
+
+    /* Per-node exposure exists because one fleet-wide value cannot serve this
+     * rig: measured at VGA, node 0 needs gain 16 / 550 rows while nodes 2 and
+     * 3 are blown out there (mean 251) and need 300 - about 5x less light for
+     * the same scene. */
+    fn exposure_config() -> PreviewConfigSpec {
+        PreviewConfigSpec {
+            target_node_ids: vec![],
+            prefer_jpeg: false,
+            resolution: "vga".into(),
+            transport: "udp".into(),
+            synchronized: true,
+            capture_fps: 15,
+            jpeg_quality: 20,
+            exposure_lines: 550,
+            gain: 16,
+            white_balance: 3,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            sharpness: 0,
+            node_tuning: Default::default(),
+        }
+    }
+
+    #[test]
+    fn uncalibrated_nodes_get_the_shared_tuning() {
+        let config = exposure_config();
+        let shared = tuning_command(&config);
+        for node in 0u8..4 {
+            assert_eq!(tuning_command_for_node(&config, node), shared);
+        }
+        assert!(shared.contains("550"), "shared exposure must be present: {shared}");
+    }
+
+    #[test]
+    fn calibrated_nodes_get_their_own_tuning() {
+        let mut config = exposure_config();
+        config.node_tuning.insert(
+            "2".into(),
+            NodeTuning { exposure_lines: Some(300), gain: Some(16), ..Default::default() },
+        );
+        config.node_tuning.insert(
+            "1".into(),
+            NodeTuning { exposure_lines: Some(300), gain: Some(31), ..Default::default() },
+        );
+
+        // Overridden nodes receive their own values...
+        assert_eq!(
+            tuning_command_for_node(&config, 2),
+            "cam tune set 20,300,16,3,0,0,0,0"
+        );
+        assert_eq!(
+            tuning_command_for_node(&config, 1),
+            "cam tune set 20,300,31,3,0,0,0,0"
+        );
+        // ...and everyone else keeps the shared values.
+        assert_eq!(tuning_command_for_node(&config, 0), tuning_command(&config));
+        assert_eq!(tuning_command_for_node(&config, 3), tuning_command(&config));
+    }
+
+    #[test]
+    fn a_partial_override_only_replaces_the_fields_it_sets() {
+        /* Sensor tuning is per camera, but a camera that only needs a
+         * different exposure must not silently lose the fleet's white balance
+         * or brightness. */
+        let mut config = exposure_config();
+        config.node_tuning.insert(
+            "0".into(),
+            NodeTuning { exposure_lines: Some(120), ..Default::default() },
+        );
+        // exposure replaced, gain/WB inherited from the fleet (16 and 3).
+        assert_eq!(
+            tuning_command_for_node(&config, 0),
+            "cam tune set 20,120,16,3,0,0,0,0"
+        );
+    }
+
+    #[test]
+    fn per_camera_tuning_covers_every_sensor_field() {
+        let mut config = exposure_config();
+        config.node_tuning.insert(
+            "3".into(),
+            NodeTuning {
+                exposure_lines: Some(240),
+                gain: Some(4),
+                white_balance: Some(5),
+                brightness: Some(-1),
+                contrast: Some(2),
+                saturation: Some(-2),
+                sharpness: Some(1),
+            },
+        );
+        assert_eq!(
+            tuning_command_for_node(&config, 3),
+            "cam tune set 20,240,4,5,-1,2,-2,1"
+        );
+        /* JPEG quality is a STREAM setting and stays fleet-wide: it feeds the
+         * shared UDP budget, so a per-camera value would let one node blow the
+         * budget for everyone. */
+        assert!(tuning_command_for_node(&config, 3).starts_with("cam tune set 20,"));
+    }
+
+    #[test]
+    fn auto_is_expressible_per_camera() {
+        /* -1 means auto on the wire. A camera must be able to run auto while
+         * its peers hold fixed values. */
+        let mut config = exposure_config();
+        config.node_tuning.insert(
+            "1".into(),
+            NodeTuning { exposure_lines: Some(-1), gain: Some(-1), ..Default::default() },
+        );
+        assert_eq!(
+            tuning_command_for_node(&config, 1),
+            "cam tune set 20,-1,-1,3,0,0,0,0"
+        );
+        assert!(tuning_command_for_node(&config, 0).contains("550"));
+    }
+
+    #[test]
+    fn per_node_tuning_survives_a_json_round_trip() {
+        /* The map is keyed by string because JSON object keys are strings; a
+         * silent key-type mismatch would drop every override. */
+        let json = r#"{"resolution":"vga","synchronized":true,
+            "exposure_lines":550,"gain":16,
+            "node_tuning":{"2":{"exposure_lines":300,"gain":16}}}"#;
+        let config: PreviewConfigSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            config.node_tuning.get("2").copied(),
+            Some(NodeTuning {
+                exposure_lines: Some(300),
+                gain: Some(16),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            tuning_command_for_node(&config, 2),
+            "cam tune set 20,300,16,0,0,0,0,0"
+        );
+        // A node with no entry must not inherit another node's override.
+        assert!(tuning_command_for_node(&config, 0).contains("550"));
+    }
+
+    #[test]
+    fn live_tuning_readback_is_parsed() {
+        /* Real `cam tune` output. The UI shows these per camera, so a parse
+         * failure would silently display "unknown" for a healthy node. */
+        let reply = "via Wi-Fi 192.168.137.3\n\
+            tune: quality=20 exposure=495 gain=31 wb=1 brightness=0\n\
+            live: exposure_rows=495 gain_x16=495 gain=30.94x hts=1600 vts=500";
+        let state = parse_live_tuning(reply);
+        assert_eq!(state.exposure_rows, Some(495));
+        assert_eq!(state.gain, Some(30.94));
+        assert_eq!(state.hts, Some(1600));
+        assert_eq!(state.vts, Some(500));
+        /* Exposure must stay below VTS and VTS changes with resolution, so
+         * the UI takes its slider maximum from here rather than guessing. */
+        assert_eq!(state.max_exposure_rows, Some(499));
+    }
+
+    #[test]
+    fn live_tuning_readback_survives_a_junk_reply() {
+        let state = parse_live_tuning("Error: command returned 1");
+        assert_eq!(state.exposure_rows, None);
+        assert_eq!(state.max_exposure_rows, None);
     }
 }
