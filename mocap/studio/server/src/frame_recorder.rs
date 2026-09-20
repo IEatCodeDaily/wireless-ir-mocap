@@ -63,6 +63,24 @@ pub fn centroid_slot_us(tick_us: u64, capture_us: u64) -> u64 {
     if tick_us > 0 { tick_us } else { capture_us }
 }
 
+/// Rerun application id for a recording named `<source>[-<label>]`.
+///
+/// The viewer pairs a blueprint to a recording by application id, so this is
+/// what decides whether a capture opens with its saved layout. Callers pass a
+/// labelled name ("preview-stopwatch") to keep the file self-describing, so
+/// the label must be stripped before matching - matching the whole string sent
+/// every labelled recording to the generic fallback and silently lost its
+/// layout while still producing a valid file.
+pub fn application_id_for(source: &str) -> &'static str {
+    match source.split('-').next().unwrap_or(source) {
+        "preview" => "mocap_preview",
+        "intrinsic" => "mocap_intrinsic",
+        "extrinsic" => "mocap_extrinsic",
+        "tracking" => "mocap_tracking",
+        _ => "mocap",
+    }
+}
+
 /// Seconds on the `tick` timeline for a sample captured at `capture_us`.
 ///
 /// The base is the FIRST sample's commanded tick, but the value is this
@@ -274,14 +292,14 @@ impl FrameRecorder {
 
         /* rerun 0.38's ApplicationId only converts From<&'static str>, so a
          * runtime-built String cannot be used. The source set is fixed and
-         * small, so map it to a static rather than leaking a String. */
-        let app_id: &'static str = match source {
-            "preview" => "mocap_preview",
-            "intrinsic" => "mocap_intrinsic",
-            "extrinsic" => "mocap_extrinsic",
-            "tracking" => "mocap_tracking",
-            _ => "mocap",
-        };
+         * small, so map it to a static rather than leaking a String.
+         *
+         * Match on the source STEM, not the whole name: callers pass
+         * "<source>-<label>" so the file is self-describing, and matching the
+         * full string sent every labelled recording to the "mocap" fallback.
+         * The viewer pairs a blueprint to a recording by application id, so
+         * that silently cost every labelled capture its saved layout. */
+        let app_id = application_id_for(source);
         let stream = rerun::RecordingStreamBuilder::new(app_id)
             .save(&path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
@@ -1048,5 +1066,22 @@ mod tests {
             tick_offset_secs(base - 2_000, base) < 0.0,
             "capture before the base tick must stay negative"
         );
+    }
+
+    #[test]
+    fn labelled_recordings_keep_their_source_application_id() {
+        // The viewer pairs blueprint to recording by application id, so a
+        // labelled capture must land on the SAME id as its bare source -
+        // otherwise every labelled recording opens on the auto-layout while
+        // still looking like a healthy file.
+        assert_eq!(application_id_for("preview"), "mocap_preview");
+        assert_eq!(
+            application_id_for("preview-stopwatch-4node"),
+            application_id_for("preview"),
+            "a label must not change the application id"
+        );
+        assert_eq!(application_id_for("tracking-run7"), "mocap_tracking");
+        // An unknown source still needs a usable id rather than a panic.
+        assert_eq!(application_id_for("calibration"), "mocap");
     }
 }

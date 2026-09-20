@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { WebViewer } from "@rerun-io/web-viewer";
 
+import { blueprintFor } from "./blueprint-select";
+
 /* Recordings live under MOCAP_RECORDING_DIR/rerun and the studio serves them at
  * /recordings/rerun/<name>.
  *
@@ -19,6 +21,8 @@ type Recording = {
   source: string;
 };
 
+/* Only these blueprints exist; `source` is parsed from a filename and can be
+ * any label, so selection lives in its own module with a check beside it. */
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -56,22 +60,36 @@ export default function RecordingsPage() {
   }, [refresh]);
 
   /* One viewer instance for the page; switching recordings swaps the loaded
-   * file rather than tearing down the canvas and its WebGPU context. */
+   * file rather than tearing down the canvas and its WebGPU context.
+   *
+   * The blueprint is loaded ALONGSIDE the recording. Without one Rerun
+   * auto-creates a view per entity leaf, so camera/skew_us/node0..node3
+   * become four separate tiles and the spread between nodes - the sync
+   * quality the whole metric-first layout exists to show - has to be
+   * compared by eye across panels. The blueprint states one chart per
+   * metric instead. It is matched to the recording by application id, so a
+   * mismatched or missing file is ignored by the viewer rather than
+   * breaking playback - hence loading it is best-effort. */
   useEffect(() => {
     if (!selected || !host.current) return;
     const url = new URL(selected.url, window.location.origin).href;
+    const blueprint = new URL(
+      `/blueprints/${blueprintFor(selected.source ?? "preview")}.rbl`,
+      window.location.origin,
+    ).href;
+    const sources = [blueprint, url];
     let cancelled = false;
 
     if (!viewer.current) {
       const instance = new WebViewer();
       viewer.current = instance;
       instance
-        .start(url, host.current, { hide_welcome_screen: true })
+        .start(sources, host.current, { hide_welcome_screen: true })
         .catch((error: unknown) => {
           if (!cancelled) setErr(error instanceof Error ? error.message : String(error));
         });
     } else {
-      viewer.current.open(url);
+      viewer.current.open(sources);
     }
 
     return () => {
