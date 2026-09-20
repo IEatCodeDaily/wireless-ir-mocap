@@ -706,6 +706,8 @@ export default function CameraPage() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [applied, setApplied] = useState<AppliedPreviewConfig | null>(null);
   const [applying, setApplying] = useState(false);
+  const [settlingSession, setSettlingSession] = useState<number | null>(null);
+
   const [applyError, setApplyError] = useState("");
   const operationRef = useRef(0);
 
@@ -809,6 +811,21 @@ export default function CameraPage() {
       });
       if (operation !== operationRef.current) return;
       setApplied({ ...next, session });
+      /* configure returns once the nodes accept the profile - 117-725 ms
+       * measured - but the sensor reinitialises behind that and the first
+       * frame does not land for another 3-4 s, occasionally much longer. The
+       * page used to look idle and correct during that window, which reads as
+       * stale or broken. Mark the session as settling; the tiles clear it by
+       * reporting their first frame. */
+      setSettlingSession(session);
+      /* ponytail: cleared on a timer rather than by the tiles reporting their
+       * first frame. Threading a callback into a memo()'d tile would churn its
+       * props on every render and cost more than the banner is worth; the
+       * tiles already show their own per-node state underneath. 6 s covers the
+       * 3-4 s reinit measured, with headroom. */
+      window.setTimeout(() => {
+        setSettlingSession((current) => (current === session ? null : current));
+      }, 6000);
     } catch (error: unknown) {
       if (operation === operationRef.current) setApplyError(errorMessage(error));
     } finally {
@@ -1111,6 +1128,11 @@ export default function CameraPage() {
           </Badge>
           {dirty && <Badge variant="outline">Pending changes</Badge>}
           {applyError && <span className="text-red-400">Could not apply: {applyError}</span>}
+          {settlingSession !== null && !applyError && (
+            <span className="text-amber-400">
+              Sensors reinitialising — first frames take a few seconds
+            </span>
+          )}
           <span>{routeDescription}</span>
           {draft.timing === "synchronized" && draft.resolution === "qvga" && (draft.fpsCap === 0 || draft.fpsCap > 50) && (
             <span className="text-amber-300">
