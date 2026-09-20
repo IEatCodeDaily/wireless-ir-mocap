@@ -13,6 +13,7 @@
     "@base-ui/react": "^1.7.0",
     "@react-three/drei": "^10.7.8",
     "@react-three/fiber": "^9.7.0",
+    "@rerun-io/web-viewer": "file:rerun-io-web-viewer-0.38.1.tgz",
     "@tanstack/react-router": "^1.131.35",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -26,13 +27,13 @@
     "zustand": "^5.0.14"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^5.0.4",
     "@tailwindcss/node": "^4",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@types/three": "^0.185",
+    "@vitejs/plugin-react": "^5.0.4",
     "tailwindcss": "^4",
     "typescript": "^5",
     "vite": "^7.1.3"

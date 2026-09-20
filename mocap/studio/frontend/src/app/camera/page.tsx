@@ -30,7 +30,6 @@ import {
 } from "@/components/ui/select";
 import { Usb, Wifi, Lightbulb, Play, Square, Info } from "lucide-react";
 import { RecordToggle } from "@/components/record-toggle";
-import { RecordingViewer } from "@/components/recording-viewer";
 import { shouldReportOutage } from "./preview-outage";
 import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning";
 
@@ -924,17 +923,7 @@ export default function CameraPage() {
         <div className="mt-3">
           <RecordToggle source="preview" />
         </div>
-        <details className="mt-4 rounded-lg border border-border/70 bg-muted/20 p-3">
-          <summary className="cursor-pointer select-none text-sm font-medium">
-            Recordings
-            <span className="ml-2 text-xs font-normal text-muted-foreground">
-              play back any .rrd captured by the record toggle
-            </span>
-          </summary>
-          <div className="mt-3">
-            <RecordingViewer />
-          </div>
-        </details>
+
         <details className="mt-4 rounded-lg border border-border/70 bg-muted/20 p-3" open>
           <summary className="cursor-pointer select-none text-sm font-medium">
             Sensor tuning

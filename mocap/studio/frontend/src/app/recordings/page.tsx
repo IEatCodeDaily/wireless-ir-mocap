@@ -1,0 +1,161 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { WebViewer } from "@rerun-io/web-viewer";
+
+/* Recordings live under MOCAP_RECORDING_DIR/rerun and the studio serves them at
+ * /recordings/rerun/<name>.
+ *
+ * The viewer is Rerun's own web build, bundled into this frontend rather than
+ * loaded from app.rerun.io. The hosted viewer cannot work here: it is served
+ * over HTTPS while the studio is plain HTTP on 127.0.0.1, and browsers refuse
+ * HTTPS->HTTP subresource fetches outright. No server header can override
+ * that, so a same-origin bundle is the only correct option - and it keeps the
+ * rig working without internet access. */
+
+type Recording = {
+  name: string;
+  bytes: number;
+  modified: number;
+  url: string;
+  source: string;
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatWhen(seconds: number): string {
+  if (!seconds) return "";
+  return new Date(seconds * 1000).toLocaleString();
+}
+
+export default function RecordingsPage() {
+  const [items, setItems] = useState<Recording[]>([]);
+  const [selected, setSelected] = useState<Recording | null>(null);
+  const [filter, setFilter] = useState<string>("all");
+  const [err, setErr] = useState("");
+  const host = useRef<HTMLDivElement | null>(null);
+  const viewer = useRef<WebViewer | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const response = await fetch("/api/recording/list");
+      if (!response.ok) throw new Error(`list failed: ${response.status}`);
+      const body = (await response.json()) as { recordings?: Recording[] };
+      setItems(body.recordings ?? []);
+      setErr("");
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  /* One viewer instance for the page; switching recordings swaps the loaded
+   * file rather than tearing down the canvas and its WebGPU context. */
+  useEffect(() => {
+    if (!selected || !host.current) return;
+    const url = new URL(selected.url, window.location.origin).href;
+    let cancelled = false;
+
+    if (!viewer.current) {
+      const instance = new WebViewer();
+      viewer.current = instance;
+      instance
+        .start(url, host.current, { hide_welcome_screen: true })
+        .catch((error: unknown) => {
+          if (!cancelled) setErr(error instanceof Error ? error.message : String(error));
+        });
+    } else {
+      viewer.current.open(url);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selected]);
+
+  useEffect(() => {
+    return () => {
+      viewer.current?.stop();
+      viewer.current = null;
+    };
+  }, []);
+
+  const sources = ["all", ...Array.from(new Set(items.map((i) => i.source))).sort()];
+  const shown = filter === "all" ? items : items.filter((i) => i.source === filter);
+
+  return (
+    <main className="flex h-full flex-col gap-4 p-4">
+      <header className="flex flex-wrap items-center gap-3">
+        <h1 className="text-xl font-semibold">Recordings</h1>
+        <select
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+          aria-label="Filter by source"
+          className="rounded border border-border/70 bg-background px-2 py-1 text-sm"
+        >
+          {sources.map((source) => (
+            <option key={source} value={source}>
+              {source}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          onClick={() => void refresh()}
+          className="rounded border border-border/70 px-2 py-1 text-sm"
+        >
+          Refresh
+        </button>
+        <span className="text-sm text-muted-foreground">
+          {shown.length} recording{shown.length === 1 ? "" : "s"}
+        </span>
+        {err && <span className="text-sm text-red-500">{err}</span>}
+      </header>
+
+      <div className="flex min-h-0 flex-1 gap-4">
+        <ul className="w-72 shrink-0 overflow-y-auto rounded-lg border border-border/70 p-2">
+          {shown.length === 0 ? (
+            <li className="p-2 text-sm text-muted-foreground">
+              No recordings yet. Use the record toggle on the camera page.
+            </li>
+          ) : (
+            shown.map((item) => (
+              <li key={item.name}>
+                <button
+                  type="button"
+                  onClick={() => setSelected(item)}
+                  aria-current={selected?.name === item.name ? "true" : undefined}
+                  className={`w-full rounded px-2 py-1 text-left text-sm ${
+                    selected?.name === item.name ? "bg-muted font-medium" : "hover:bg-muted/50"
+                  }`}
+                >
+                  <span className="block truncate">{item.name}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {formatBytes(item.bytes)} · {formatWhen(item.modified)}
+                  </span>
+                </button>
+              </li>
+            ))
+          )}
+        </ul>
+
+        <div
+          ref={host}
+          className="min-h-0 flex-1 rounded-lg border border-border/70"
+          data-testid="rerun-viewer-host"
+        >
+          {!selected && (
+            <p className="p-4 text-sm text-muted-foreground">
+              Select a recording to play it back.
+            </p>
+          )}
+        </div>
+      </div>
+    </main>
+  );
+}

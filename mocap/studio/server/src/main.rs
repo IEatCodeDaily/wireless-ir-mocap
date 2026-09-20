@@ -1132,6 +1132,16 @@ async fn recording_start(
     })))
 }
 
+/// Source a recording belongs to, taken from its file name.
+///
+/// `recording_start` names files "<source>-<label>-<epoch>.rrd", or plain
+/// "<source>.rrd" when no label was given, so the leading segment is the
+/// source the recordings page filters on.
+fn recording_source(name: &str) -> String {
+    let stem = name.strip_suffix(".rrd").unwrap_or(name);
+    stem.split('-').next().unwrap_or("unknown").to_string()
+}
+
 /// Recordings available to the embedded viewer, newest first.
 async fn recording_list() -> ApiResult<Json<serde_json::Value>> {
     let dir = recordings_root().join("rerun");
@@ -1155,10 +1165,12 @@ async fn recording_list() -> ApiResult<Json<serde_json::Value>> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let source = recording_source(&name);
             items.push(serde_json::json!({
                 "name": name,
                 "bytes": bytes,
                 "modified": modified,
+                "source": source,
                 "url": format!("/recordings/rerun/{name}"),
             }));
         }
@@ -5841,4 +5853,16 @@ mod response_tests {
             "two different frame sizes in one trial must be reported"
         );
     }
+
+    #[test]
+    fn recording_source_reads_the_leading_segment() {
+        use crate::recording_source;
+        // labelled, as recording_start writes them
+        assert_eq!(recording_source("preview-test-1789888677.rrd"), "preview");
+        // unlabelled: the source is the whole stem, not the name with .rrd
+        assert_eq!(recording_source("tracking.rrd"), "tracking");
+        // a label containing hyphens must not widen the source
+        assert_eq!(recording_source("extrinsic-vga-e300-g8.rrd"), "extrinsic");
+    }
+
 }

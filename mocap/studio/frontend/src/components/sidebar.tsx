@@ -1,7 +1,7 @@
 "use client";
 
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Camera, Cpu, Boxes, Activity, Grid3x3, HardDriveUpload, Radar, Timer, Video } from "lucide-react";
+import { Camera, Cpu, Boxes, Activity, Grid3x3, HardDriveUpload, PlayCircle, Radar, Timer, Video } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const NAV = [
@@ -13,6 +13,7 @@ const NAV = [
   { href: "/extrinsic", label: "Extrinsic", icon: Boxes },
   { href: "/tracking", label: "Tracking", icon: Radar },
   { href: "/sync-sweep", label: "Sync sweep", icon: Timer },
+  { href: "/recordings", label: "Recordings", icon: PlayCircle },
 ];
 
 export function Sidebar() {
