@@ -1,0 +1,149 @@
+{
+  "cols": 8,
+  "images": [
+    {
+      "camera_id": 0,
+      "path": "E:\\Projects\\wireless-ir-mocap\\mocap\\studio\\server\\extrinsic-frames\\cam0.jpg"
+    },
+    {
+      "camera_id": 1,
+      "path": "E:\\Projects\\wireless-ir-mocap\\mocap\\studio\\server\\extrinsic-frames\\cam1.jpg"
+    },
+    {
+      "camera_id": 2,
+      "path": "E:\\Projects\\wireless-ir-mocap\\mocap\\studio\\server\\extrinsic-frames\\cam2.jpg"
+    },
+    {
+      "camera_id": 3,
+      "path": "E:\\Projects\\wireless-ir-mocap\\mocap\\studio\\server\\extrinsic-frames\\cam3.jpg"
+    }
+  ],
+  "intrinsics": {
+    "0": {
+      "dist": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "image_size": [
+        640,
+        480
+      ],
+      "k": [
+        [
+          1066.6666949236842,
+          0.0,
+          320.0
+        ],
+        [
+          0.0,
+          1066.6666949236842,
+          240.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "rms": 0.0
+    },
+    "1": {
+      "dist": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "image_size": [
+        640,
+        480
+      ],
+      "k": [
+        [
+          1066.6666949236842,
+          0.0,
+          320.0
+        ],
+        [
+          0.0,
+          1066.6666949236842,
+          240.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "rms": 0.0
+    },
+    "2": {
+      "dist": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "image_size": [
+        640,
+        480
+      ],
+      "k": [
+        [
+          1066.6666949236842,
+          0.0,
+          320.0
+        ],
+        [
+          0.0,
+          1066.6666949236842,
+          240.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "rms": 0.0
+    },
+    "3": {
+      "dist": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "image_size": [
+        640,
+        480
+      ],
+      "k": [
+        [
+          1066.6666949236842,
+          0.0,
+          320.0
+        ],
+        [
+          0.0,
+          1066.6666949236842,
+          240.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "rms": 0.0
+    }
+  },
+  "rows": 6,
+  "square_size_mm": 30.0
+}
