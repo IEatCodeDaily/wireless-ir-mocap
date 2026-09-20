@@ -15,6 +15,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "uvc.h"
+#include "usb_cdc_console.h"
 
 static const char *TAG = "camtest";
 
@@ -50,12 +51,23 @@ void app_main(void)
     /* A failed sensor must not take the console down with it: an operator
      * with a miswired board needs `cam pins` to see what was probed, and that
      * is only reachable if the REPL still starts. */
+    bool usb_up = false;
     if (cam_detect_and_start(BOOT_WIDTH, BOOT_HEIGHT, BOOT_QUALITY) != ESP_OK) {
         ESP_LOGE(TAG, "no camera detected - check wiring, `cam pins` lists "
                       "the pinouts that were probed");
     } else if (uvc_start() != ESP_OK) {
         ESP_LOGE(TAG, "UVC did not start; console still available");
+    } else {
+        usb_up = true;
     }
 
+    /* Registers the `cam` command, so it must run before any console task. */
     console_start();
+
+    /* CDC console on the same OTG cable as the video. Only after uvc_start(),
+     * which brings TinyUSB up - the CDC API is unusable before that. Without
+     * this the knobs are unreachable whenever the UART cable is detached. */
+    if (usb_up && !usb_cdc_console_start()) {
+        ESP_LOGW(TAG, "USB CDC console did not start; UART console still works");
+    }
 }

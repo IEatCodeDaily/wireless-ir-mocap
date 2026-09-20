@@ -15,6 +15,10 @@
 #include "cam.h"
 #include "esp_console.h"
 #include "esp_err.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "soc/rtc_cntl_reg.h"
 #include "uvc.h"
 
 static void print_settings(void)
@@ -166,6 +170,28 @@ static int cmd_cam(int argc, char **argv)
     return 1;
 }
 
+/* Reboot into ROM download mode so the board can be reflashed over the same
+ * OTG cable. Without this, flashing needs physical BOOT-button access:
+ * TinyUSB's CDC ignores the 1200-baud touch, and esptool's DTR/RTS sequence
+ * does nothing on a USB-CDC port that the app itself implements.
+ *
+ * RTC_CNTL_FORCE_DOWNLOAD_BOOT survives the reset and makes the ROM enter the
+ * serial downloader instead of the app. Same register IDF's own usb_console
+ * writes for its "reboot to bootloader" path. */
+static int cmd_reboot(int argc, char **argv)
+{
+    bool download = argc > 1 && strcmp(argv[1], "download") == 0;
+    printf("rebooting%s...\n", download ? " into download mode" : "");
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    if (download) {
+        REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+    }
+    esp_restart();
+    return 0;
+}
+
 void cam_console_register(void)
 {
     const esp_console_cmd_t cmd = {
@@ -175,4 +201,12 @@ void cam_console_register(void)
         .func = &cmd_cam,
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
+
+    const esp_console_cmd_t reboot = {
+        .command = "reboot",
+        .help = "Restart; `reboot download` enters ROM download mode for flashing",
+        .hint = "[download]",
+        .func = &cmd_reboot,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&reboot));
 }
