@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/select";
 import { Usb, Wifi, Lightbulb, Play, Square, Info } from "lucide-react";
 import { RecordToggle } from "@/components/record-toggle";
+import { shouldReportOutage } from "./preview-outage";
 import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning";
 
 
@@ -407,6 +408,10 @@ const CameraTile = memo(function CameraTile({
           bitmap.close();
           return;
         }
+        /* Assigning width/height CLEARS the canvas to transparent, which with
+         * alpha:false paints black. Guarding the assignment keeps a steady
+         * stream from blanking between frames; the drawImage below repaints
+         * immediately on a genuine resolution change. */
         if (canvas.width !== frame.width || canvas.height !== frame.height) {
           canvas.width = frame.width;
           canvas.height = frame.height;
@@ -485,8 +490,13 @@ const CameraTile = memo(function CameraTile({
           }
         } catch (error: unknown) {
           if (!mounted) return;
-          setErr(errorMessage(error));
-          if (lastSuccessAt && performance.now() - lastSuccessAt > 1500) {
+          /* A single missed fetch is normal: delivery gaps of 68-178 ms were
+           * measured against a 100 ms cadence, so surfacing every miss made
+           * the "reconnecting" banner flash on and off continuously over a
+           * canvas that still held a good frame. That flashing was the
+           * reported preview flicker. Only report a SUSTAINED outage. */
+          if (shouldReportOutage(lastSuccessAt, performance.now())) {
+            setErr(errorMessage(error));
             setFps(0);
             setSourceFps(0);
           }
