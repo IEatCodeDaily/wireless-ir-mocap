@@ -1018,7 +1018,21 @@ static bool camera_config_buffering_ordinary_owned(bool synchronized)
     cfg.fb_count = synchronized
         ? (grayscale ? s_raw_sync_buffers : 2)
         : (grayscale ? s_raw_buffer_count : s_jpeg_buffer_count ? s_jpeg_buffer_count : res == CAM_RES_QVGA ? 4 : 2);
-    cfg.grab_mode = synchronized && grayscale
+    /* GRAB_WHEN_EMPTY is what binds a FREX trigger to one exposure: the driver
+     * only starts a new frame into a FREE buffer, so no trigger is ever
+     * serviced by a stale image. That reasoning is not grayscale-specific, but
+     * the mode was only applied to grayscale, leaving synchronized JPEG on
+     * GRAB_LATEST.
+     *
+     * Measured at VGA with fb_count=2 and GRAB_LATEST: consecutive frames at
+     * identical settings alternated between two DISCRETE states - 14766 bytes
+     * reading a uniform luma 253 (distinct=1) and 15216 bytes reading luma
+     * 190.4 (distinct=21). The byte sizes were exactly repeatable, which is a
+     * buffer alternation, not sensor noise or corruption; every JPEG decoded
+     * cleanly with a valid EOI. 720p and QVGA were stable in the same test.
+     *
+     * Bind the trigger for every synchronized pixel format. */
+    cfg.grab_mode = synchronized
         ? CAMERA_GRAB_WHEN_EMPTY : CAMERA_GRAB_LATEST;
     cfg.pixel_format = grayscale ? PIXFORMAT_GRAYSCALE : PIXFORMAT_JPEG;
     if (!grayscale) cfg.jpeg_quality = 15;
