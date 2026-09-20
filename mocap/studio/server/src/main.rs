@@ -3263,9 +3263,19 @@ fn frame_blocking(
                 cameras
                     .lock()
                     .stop_node(id);
-                let _control = gate.lock();
-                current()?;
-                udp_camera.reset_stream(id, source)?;
+                /* The gate exists to serialise reset_stream(), which mutates
+                 * shared UDP demux state. It used to be held across the two
+                 * `collector` / `mode udp` round trips below as well, which
+                 * are per-node and independent - so every node queued behind
+                 * every earlier node's firmware conversation. Cold start
+                 * measured 2.8 / 5.5 / 8.4 / 11.1 s across four nodes, an
+                 * almost exactly 2.8 s ladder: serialisation, not slow
+                 * sensors. Drop the lock before talking to the node. */
+                {
+                    let _control = gate.lock();
+                    current()?;
+                    udp_camera.reset_stream(id, source)?;
+                }
                 let collector = collector_ip_for_node(&ip)?;
                 send_idempotent_cmd_with_retry(
                     &None,
