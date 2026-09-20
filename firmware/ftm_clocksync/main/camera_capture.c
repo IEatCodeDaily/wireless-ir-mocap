@@ -397,8 +397,23 @@ static void load_tuning(void)
  * the sensor itself so JPEG and raw frames have the same orientation over
  * every transport (UVC and TCP) without host-side pixel transforms. */
 static bool s_effective_orientation_valid = false;
-static bool s_effective_hmirror = true;
-static bool s_effective_vflip = true;
+/* Orientation defaults.
+ *
+ * These were both true, intended as a 180-degree rotation (which preserves
+ * chirality and is therefore safe for triangulation). Measured on the decoded
+ * pixels, the output was a PURE HORIZONTAL MIRROR instead: handwritten text
+ * read backwards while remaining upright, and the scene stayed right-side up.
+ * A mirror flips handedness, so a calibration solved from mirrored images
+ * silently produces a reflected 3D solution.
+ *
+ * The vflip half was not reaching the output despite 0x3820 bit1 reading back
+ * set, so the pair did not cancel. Ship the orientation that is provably
+ * chirality-correct - no transform at all - rather than a rotation that only
+ * half applies. ponytail: revisit if a module genuinely needs 180 degrees;
+ * verify by reading text in a decoded frame, never by reading the registers
+ * back. */
+static bool s_effective_hmirror = false;
+static bool s_effective_vflip = false;
 
 static bool apply_mount_orientation_ordinary_owned(cam_res_t res)
 {
@@ -409,8 +424,10 @@ static bool apply_mount_orientation_ordinary_owned(cam_res_t res)
         return false;
     }
 
-    bool hmirror = true;
-    bool vflip = true;
+    /* No transform by default: see s_effective_hmirror. A calibrated
+     * intrinsic may still override both below. */
+    bool hmirror = false;
+    bool vflip = false;
     if (s_orientation_override_valid) {
         hmirror = s_orientation_override_hmirror;
         vflip = s_orientation_override_vflip;

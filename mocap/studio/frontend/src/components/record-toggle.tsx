@@ -1,0 +1,122 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+
+type Status = {
+  recording: boolean;
+  source: string | null;
+  path: string | null;
+  recorded: number;
+  dropped: number;
+};
+
+/**
+ * Record-to-Rerun toggle.
+ *
+ * Recording taps the hub at RECEIVE time, so it captures every node that is
+ * sending - including nodes no preview is subscribed to. That is why the frame
+ * count here can exceed what the preview tiles show, and why it is reported
+ * separately rather than inferred from the visible stream.
+ *
+ * `dropped` is always visible while recording: a recorder that hides dropped
+ * frames is worse than no recorder, because the gap only surfaces later when
+ * the data is being analysed.
+ */
+export function RecordToggle({ source }: { source: "preview" | "intrinsic" | "extrinsic" | "tracking" }) {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [label, setLabel] = useState("");
+  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await api.recordingStatus());
+    } catch {
+      /* Polling failure must not clear a live recording indicator. */
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    timer.current = setInterval(() => void refresh(), 1000);
+    return () => {
+      if (timer.current) clearInterval(timer.current);
+    };
+  }, [refresh]);
+
+  const toggle = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (status?.recording) {
+        const done = await api.stopRecording();
+        setStatus({ ...(status as Status), recording: false, path: done.path });
+      } else {
+        await api.startRecording(source, label.trim() || undefined);
+      }
+      await refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const active = status?.recording ?? false;
+  /* Another surface may hold the recorder: only one recording runs at a time,
+   * so show that rather than offering a button that will fail. */
+  const heldByOther = active && status?.source != null && !status.source.startsWith(source);
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-md border border-border/60 p-2">
+      <div className="flex items-center gap-2">
+        <Button
+          size="sm"
+          variant={active ? "destructive" : "secondary"}
+          onClick={() => void toggle()}
+          disabled={busy || heldByOther}
+          aria-label={active ? "Stop Rerun recording" : "Start Rerun recording"}
+        >
+          <span
+            aria-hidden
+            className={`mr-2 inline-block h-2 w-2 rounded-full ${
+              active ? "bg-red-500 animate-pulse" : "bg-muted-foreground/50"
+            }`}
+          />
+          {active ? "Stop recording" : "Record to Rerun"}
+        </Button>
+        {!active && (
+          <input
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder="label (optional)"
+            aria-label="Recording label"
+            className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+          />
+        )}
+        {active && (
+          <span className="text-xs tabular-nums text-muted-foreground">
+            {status?.recorded ?? 0} frames
+            {(status?.dropped ?? 0) > 0 && (
+              <span className="ml-1 text-amber-500">· {status?.dropped} dropped</span>
+            )}
+          </span>
+        )}
+      </div>
+      {heldByOther && (
+        <p className="text-xs text-amber-500">
+          recording held by “{status?.source}” — stop it there first
+        </p>
+      )}
+      {status?.path && !active && (
+        <p className="truncate text-xs text-muted-foreground" title={status.path}>
+          saved: {status.path}
+        </p>
+      )}
+      {error && <p className="text-xs text-red-400">{error}</p>}
+    </div>
+  );
+}

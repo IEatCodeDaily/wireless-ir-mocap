@@ -160,6 +160,20 @@ static bool configure_udp_sensor(cam_res_t res, uint32_t cadence_fps)
         uint32_t sensor_rate = (cadence_fps * 5U) / 2U;
         if (sensor_rate < 60) sensor_rate = 60;
         if (sensor_rate > 120) sensor_rate = 120;
+        /* Above 50 fps the QVGA profile switches to a centred 640x480 raw ROI
+         * (see camera_enable_high_rate_stream): 1/16th of the sensor area, so
+         * the picture is genuinely zoomed in, not merely scaled. The 60 fps
+         * floor above is trigger headroom, NOT a field-of-view decision, yet
+         * it silently pushed every slow cadence over that line - a 10 fps
+         * preview was cropped to (992,736)-(1631,1215) while VGA and 720p read
+         * the full 0..2623 width.
+         *
+         * Keep the full field whenever the cadence itself does not need turbo.
+         * 2.5x headroom over a <=20 fps trigger is still >=50, which is ample;
+         * only genuinely fast cadences pay the FOV price they asked for. */
+        if (cadence_fps * 5U / 2U <= 50U && sensor_rate > 50) {
+            sensor_rate = 50;
+        }
         /* Re-check after clamping: the floor and ceiling can themselves land
          * on an integer ratio (60/15 = 4, 120/120 = 1). Nudge DOWNWARD off the
          * integer, but never below the cadence itself - subtracting half the

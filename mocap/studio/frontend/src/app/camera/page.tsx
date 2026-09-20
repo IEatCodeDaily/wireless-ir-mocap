@@ -29,6 +29,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Usb, Wifi, Lightbulb, Play, Square, Info } from "lucide-react";
+import { RecordToggle } from "@/components/record-toggle";
+import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning";
 
 
 interface AppliedPreviewConfig extends PreviewConfig {
@@ -616,6 +618,10 @@ function TuningRange({
 
 export default function CameraPage() {
   const nodes = useStore((s) => s.nodes);
+  /* Per-camera overrides, keyed by node id as a string to match the server's
+   * node_tuning map. Absent nodes and absent fields fall back to the shared
+   * values above, so this only carries genuine per-camera intent. */
+  const [nodeTuning, setNodeTuning] = useState<Record<string, NodeTuning>>({});
   const cams = useMemo(
     () =>
       nodes
@@ -907,6 +913,9 @@ export default function CameraPage() {
             Stop
           </Button>
         </div>
+        <div className="mt-3">
+          <RecordToggle source="preview" />
+        </div>
         <details className="mt-4 rounded-lg border border-border/70 bg-muted/20 p-3" open>
           <summary className="cursor-pointer select-none text-sm font-medium">
             Sensor tuning
@@ -1012,6 +1021,16 @@ export default function CameraPage() {
             produce larger, higher-quality frames. Larger frames can reduce delivered
             FPS when network bandwidth is limited.
           </p>
+          <div className="mt-4 border-t border-border/60 pt-3">
+            <PerCameraTuning
+              nodeIds={nodes
+                .map((n) => n.node_id)
+                .filter((id): id is number => id != null)
+                .sort((a, b) => a - b)}
+              value={nodeTuning}
+              onChange={setNodeTuning}
+            />
+          </div>
         </details>
         <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <Badge variant={running ? "default" : "secondary"}>

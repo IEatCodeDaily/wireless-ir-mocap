@@ -430,6 +430,45 @@ export const api = {
     return response.json() as Promise<{ session: number }>;
   },
   stopCameraPreviews: () => postText("/api/camera/stop"),
+  cameraTuningState: () =>
+    getJson<
+      {
+        node_id: number;
+        online: boolean;
+        exposure_rows: number | null;
+        gain: number | null;
+        hts: number | null;
+        vts: number | null;
+        max_exposure_rows: number | null;
+        error: string | null;
+      }[]
+    >("/api/camera/tuning-state"),
+  /* Per-node sensor tuning. Sent through the same /api/camera/tune endpoint as
+   * the fleet-wide controls; absent nodes and absent fields fall back to the
+   * global values, so this only overrides what the user actually set. */
+  tuneCamerasPerNode: (nodeTuning: Record<string, unknown>) =>
+    postText("/api/camera/tune", { node_tuning: nodeTuning }),
+  /* Rerun recording. Records what the hub RECEIVES, independent of which
+   * preview happens to be on screen. `dropped` is surfaced deliberately:
+   * silently losing frames is the failure mode worth showing. */
+  startRecording: (source: string, label?: string) =>
+    postJson<{ recording: boolean; source: string; path: string }>(
+      "/api/recording/start",
+      { source, label },
+    ),
+  stopRecording: () =>
+    postJson<{ recording: boolean; path: string | null; recorded: number; dropped: number }>(
+      "/api/recording/stop",
+      {},
+    ),
+  recordingStatus: () =>
+    getJson<{
+      recording: boolean;
+      source: string | null;
+      path: string | null;
+      recorded: number;
+      dropped: number;
+    }>("/api/recording/status"),
   /* Sensor-only update: applies exposure/gain/white balance to the running
    * stream without restarting the preview session. */
   tuneCameras: async (config: {
