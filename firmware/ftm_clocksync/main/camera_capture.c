@@ -1142,13 +1142,40 @@ bool camera_set_exposure(int level)
     return true;
 }
 
+/* The driver's set_aec_value() writes its argument straight into
+ * 0x3500[3:0]:0x3501[7:0]:0x3502[7:4], which the OV5640 reads as exposure in
+ * SIXTEENTHS of a row - the low four bits are fractional. Passing a row count
+ * therefore exposes 16x too briefly: asking for 100 rows read back as 6.
+ *
+ * It also clamps against 0x380e (VTS) in those same sixteenth units, so any
+ * request above VTS/16 rows was silently truncated - at VTS 744 that capped
+ * every mode at 46 rows however much was asked for. That is why luma sat flat
+ * at 5.0 across a 9x exposure sweep in synchronized mode.
+ *
+ * Convert rows to sixteenths here, and clamp in rows against VTS so the limit
+ * means what it says. */
+static int camera_set_exposure_rows(sensor_t *s, int rows)
+{
+    if (!s || !s->set_aec_value) return -1;
+    int vts = 0;
+    if (s->get_reg) {
+        int hi = s->get_reg(s, 0x380e, 0xff);
+        int lo = s->get_reg(s, 0x380f, 0xff);
+        if (hi >= 0 && lo >= 0) vts = (hi << 8) | lo;
+    }
+    /* Leave a two-row margin: exposure must end before the frame does. */
+    if (vts > 2 && rows > vts - 2) rows = vts - 2;
+    if (rows < 1) rows = 1;
+    return s->set_aec_value(s, rows * 16);
+}
+
 static bool camera_set_tracking_exposure_ordinary_owned(uint16_t lines)
 {
     if (!s_inited) return false;
     sensor_t *s = esp_camera_sensor_get();
     if (!s || !s->set_exposure_ctrl || !s->set_aec_value) return false;
     int ctrl = s->set_exposure_ctrl(s, 0);
-    int value = s->set_aec_value(s, lines);
+    int value = camera_set_exposure_rows(s, lines);
     /* Record it in the tuning state as well as the live registers. Every
      * sensor rebuild runs camera_apply_tuning(), which re-enables AUTO
      * exposure when exposure_lines < 0 - so a live-only write survived until
@@ -1251,7 +1278,7 @@ static bool camera_apply_tuning_ordinary_owned(void)
             }
         }
         ret |= s->set_exposure_ctrl(s, 0);
-        ret |= s->set_aec_value(s, exposure);
+        ret |= camera_set_exposure_rows(s, exposure);
     }
     if (s_tuning.gain < 0) {
         if (s->set_gain_ctrl) ret |= s->set_gain_ctrl(s, 1);

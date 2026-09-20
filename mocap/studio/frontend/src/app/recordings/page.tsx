@@ -79,6 +79,45 @@ export default function RecordingsPage() {
     };
   }, [selected]);
 
+  /* The viewer sizes its canvas once, on start, and never follows the
+   * container: measured 640x360 fixed inside a 718x505 host, with both the
+   * width/height attributes and the inline CSS pinned. Drive it from a
+   * ResizeObserver so the drawing buffer tracks the element it lives in.
+   *
+   * ponytail: reaches into the viewer's own canvas because the published API
+   * exposes no resize call. If a later release adds one, use that instead. */
+  useEffect(() => {
+    const element = host.current;
+    if (!element) return;
+    const fit = () => {
+      const canvas = element.querySelector("canvas");
+      if (!canvas) return;
+      const width = element.clientWidth;
+      const height = element.clientHeight;
+      if (width < 1 || height < 1) return;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.style.width = "100%";
+      canvas.style.height = "100%";
+      const bufferW = Math.round(width * dpr);
+      const bufferH = Math.round(height * dpr);
+      if (canvas.width !== bufferW || canvas.height !== bufferH) {
+        canvas.width = bufferW;
+        canvas.height = bufferH;
+        window.dispatchEvent(new Event("resize"));
+      }
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(element);
+    /* The canvas appears asynchronously once wasm boots, so watch for it. */
+    const mutations = new MutationObserver(fit);
+    mutations.observe(element, { childList: true, subtree: true });
+    fit();
+    return () => {
+      observer.disconnect();
+      mutations.disconnect();
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       viewer.current?.stop();
