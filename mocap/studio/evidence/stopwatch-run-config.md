@@ -12,12 +12,22 @@ so it is driver buffer exhaustion, not the frame queue and not the byte pacer
 
 Frames lost in transmit, three nodes streaming together, 10 s windows:
 
-| config | lost |
-|---|---|
-| 720p @ 30 | 33.6% |
-| 720p @ 15 | 25.4% |
-| 720p @ 10 | 8.3% |
-| **480p @ 30** | **0.0%** |
+| config | lost (32 TX buffers) | lost (64 TX buffers) |
+|---|---|---|
+| 720p @ 30 | 33.6% | **3.8%** |
+| 720p @ 15 | 25.4% | 8.3% |
+| 720p @ 10 | 8.3% | - |
+| **480p @ 30** | **0.0%** | **0.0%** |
+
+The fix was CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM 32 -> 64 (plus TX_BA_WIN
+6 -> 16). A 720p frame fragments into 29 UDP datagrams, so at 32 buffers a
+single frame occupied 91% of the pool and the next was refused mid-drain;
+480p needs 11 and never hit the wall. After the change send_errors went 325
+-> 0 and send_retries 3594 -> 0 on node 0.
+
+Raising the byte pacer from 1 MB/s to 3 MB/s beforehand changed nothing,
+which correctly ruled it out: at a measured 20.1 kB/frame, 720p@30 is
+0.62 MB/s per node, comfortably inside the 1 MB/s budget.
 
 Each node drops DIFFERENT frames, so the preview jumps between temporally
 distant images with independent brightness - measured as uncorrelated luma
@@ -25,8 +35,9 @@ swings across tiles (pairwise correlation -0.03, 0.08, -0.11) with zero black
 frames. That is the reported flicker. It is not exposure: AEC was already off
 with exposure=300 gain=16 confirmed live on all three nodes.
 
-480p at 30 fps is the stopwatch configuration. 720p is usable only for a single
-node, or below ~10 fps across the fleet.
+480p at 30 fps remains the stopwatch configuration - it is the only setting
+measured at exactly 0% loss. 720p at 30 is now usable at 3.8% loss if the extra
+detail is worth it.
 
 | resolution | distinct luma levels, synchronized | verdict |
 |---|---|---|

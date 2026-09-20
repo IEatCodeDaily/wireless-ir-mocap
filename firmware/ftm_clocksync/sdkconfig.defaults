@@ -149,3 +149,24 @@ CONFIG_ESP_COREDUMP_LOGS=n
 # Match the tested 13 dBm limit before association; retain brownout detection.
 CONFIG_FTMCS_WIFI_BOOT_TX_POWER=52
 CONFIG_ESP_PHY_REDUCE_TX_POWER=y
+
+# Wi-Fi TX capacity for multi-node 720p JPEG streaming.
+#
+# A 720p q10 frame is ~41 kB, which fragments into 29 UDP datagrams. With the
+# default CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32 a SINGLE frame occupies 91%
+# of the TX pool, so the next frame is refused while the radio is still
+# draining the first. The node reported that refusal as tx_drop exactly equal
+# to send_errors with errno 12 (ENOMEM) and queue_failed=0 - the frame queue
+# was fine, the Wi-Fi driver was out of buffers. Measured loss with all three
+# nodes streaming: 720p@30 33.6%, 720p@15 25.4%, 720p@10 8.3%, 480p@30 0.0%
+# (480p needs only 11 buffers, 34% of the pool).
+#
+# 64 buffers lets two 720p frames be in flight at once. Each is a ~1.6 kB
+# dynamic allocation made only on demand, so the cost is bounded by traffic;
+# nodes report ~150 kB free internal heap, against a worst case of ~104 kB.
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=64
+
+# Aggregate more frames per block-ack burst. 29 fragments against a 6-frame
+# window means five separate bursts per video frame, each paying its own
+# contention and ack round trip.
+CONFIG_ESP_WIFI_TX_BA_WIN=16
