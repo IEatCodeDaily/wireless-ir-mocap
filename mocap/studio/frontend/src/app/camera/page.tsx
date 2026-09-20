@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/select";
 import { Usb, Wifi, Lightbulb, Play, Square, Info } from "lucide-react";
 import { RecordToggle } from "@/components/record-toggle";
+import { RecordingViewer } from "@/components/recording-viewer";
 import { shouldReportOutage } from "./preview-outage";
 import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning";
 
@@ -463,7 +464,6 @@ const CameraTile = memo(function CameraTile({
       }
       while (mounted) {
         try {
-          const frameStarted = performance.now();
           const frame = await api.frame(
             nodeKey,
             ip ?? "",
@@ -480,14 +480,12 @@ const CameraTile = memo(function CameraTile({
           after = frame;
           await drawFrame(frame);
           if (!mounted) return;
-          if (fpsCap > 0) {
-            const remaining = 1000 / fpsCap - (performance.now() - frameStarted);
-            if (remaining > 0) {
-              await new Promise<void>((resolve) => {
-                retryTimer = setTimeout(resolve, remaining);
-              });
-            }
-          }
+          /* No client-side pacing. `api.frame` already blocks server-side
+           * until a frame newer than `after` arrives, so the node's cadence
+           * sets the rhythm. Sleeping the remainder of 1000/fpsCap on top of
+           * that added a second delay per iteration: any hiccup pushed the
+           * cursor further behind live and the view never caught up, which is
+           * the preview lag seen while the source itself was healthy. */
         } catch (error: unknown) {
           if (!mounted) return;
           /* A single missed fetch is normal: delivery gaps of 68-178 ms were
@@ -926,6 +924,17 @@ export default function CameraPage() {
         <div className="mt-3">
           <RecordToggle source="preview" />
         </div>
+        <details className="mt-4 rounded-lg border border-border/70 bg-muted/20 p-3">
+          <summary className="cursor-pointer select-none text-sm font-medium">
+            Recordings
+            <span className="ml-2 text-xs font-normal text-muted-foreground">
+              play back any .rrd captured by the record toggle
+            </span>
+          </summary>
+          <div className="mt-3">
+            <RecordingViewer />
+          </div>
+        </details>
         <details className="mt-4 rounded-lg border border-border/70 bg-muted/20 p-3" open>
           <summary className="cursor-pointer select-none text-sm font-medium">
             Sensor tuning

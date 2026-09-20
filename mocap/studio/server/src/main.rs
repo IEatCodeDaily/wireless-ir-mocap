@@ -1132,6 +1132,43 @@ async fn recording_start(
     })))
 }
 
+/// Recordings available to the embedded viewer, newest first.
+async fn recording_list() -> ApiResult<Json<serde_json::Value>> {
+    let dir = recordings_root().join("rerun");
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rrd") {
+                continue;
+            }
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(name) => name.to_string(),
+                None => continue,
+            };
+            let meta = entry.metadata().ok();
+            let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            /* Seconds since the epoch: the viewer only sorts by this, and
+             * chrono is not already a dependency of this crate. */
+            let modified = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            items.push(serde_json::json!({
+                "name": name,
+                "bytes": bytes,
+                "modified": modified,
+                "url": format!("/recordings/rerun/{name}"),
+            }));
+        }
+    }
+    items.sort_by(|a, b| {
+        b["modified"].as_u64().unwrap_or(0).cmp(&a["modified"].as_u64().unwrap_or(0))
+    });
+    Ok(Json(serde_json::json!({ "recordings": items })))
+}
+
 async fn recording_stop(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let recorded = state.recorder.recorded();
     let dropped = state.recorder.dropped();
@@ -4746,6 +4783,10 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/recording/start", post(recording_start))
         .route("/api/recording/stop", post(recording_stop))
         .route("/api/recording/status", get(recording_status))
+        .route("/api/recording/list", get(recording_list))
+        /* The .rrd files themselves, so the embedded Rerun viewer can fetch
+         * one by URL instead of the operator hunting for it on disk. */
+        .nest_service("/recordings/rerun", ServeDir::new(recordings_root().join("rerun")))
         .route("/api/camera/sync-sweep", post(sync_sweep))
         .route("/api/tracking/autotune", post(autotune_cadence))
         .route("/api/camera/snapshot", get(sync_snapshot))

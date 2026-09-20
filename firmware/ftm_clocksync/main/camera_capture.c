@@ -412,8 +412,8 @@ static bool s_effective_orientation_valid = false;
  * half applies. ponytail: revisit if a module genuinely needs 180 degrees;
  * verify by reading text in a decoded frame, never by reading the registers
  * back. */
-static bool s_effective_hmirror = true;
-static bool s_effective_vflip = false;
+static bool s_effective_hmirror = false;
+static bool s_effective_vflip = true;
 
 static bool apply_mount_orientation_ordinary_owned(cam_res_t res)
 {
@@ -424,17 +424,32 @@ static bool apply_mount_orientation_ordinary_owned(cam_res_t res)
         return false;
     }
 
-    /* The module is mounted so the sensor's native readout is laterally
-     * reversed: text in a delivered frame reads backwards. Proven by pixels,
-     * not registers - capturing the same scene at hmirror=0 and hmirror=1 and
-     * differencing them gives mean |diff| 23.87 as-is but 4.07 once one is
-     * flipped, so the two really do differ by a horizontal flip and the
-     * control works. hmirror=1 is the orientation that reads correctly.
+    /* Mount orientation: hmirror=0, vflip=1.
      *
-     * vflip stays 0: the scene is already right-side up, and enabling both
-     * would be a 180-degree rotation, not a correction. */
-    bool hmirror = true;
-    bool vflip = false;
+     * Established by capturing all four combinations and testing each against
+     * the (0,0) reference for identity / H flip / V flip / 180 rotation, then
+     * judging uprightness on gravity cues rather than on reading text - the
+     * room is dim and letterforms proved unreliable. Objects rest on a glossy
+     * shelf with their reflections BELOW them only in the vflip=1 column; at
+     * vflip=0 the shelf sits at the top of the frame with items hanging from
+     * it and reflections above, which gravity forbids.
+     *
+     * Measured transform of each setting relative to (0,0):
+     *   h=0 v=0  identity      h=0 v=1  V flip
+     *   h=1 v=0  180 rotation  h=1 v=1  180 rotation
+     *
+     * This is why the previous hmirror=1 was wrong: it applies a 180 rotation,
+     * not the intended horizontal flip, so it traded a mirrored picture for an
+     * upside-down one. vflip=1 alone is the pure vertical correction this
+     * mount needs.
+     *
+     * A runtime `cam orient` does not survive a preview reconfigure - the
+     * driver reapplies this default on every camera_start - so the default is
+     * what matters. Verify by looking at decoded pixels, never by reading the
+     * orientation registers back: 0x3820 bit 1 has read back set while the
+     * output was unchanged. */
+    bool hmirror = false;
+    bool vflip = true;
     if (s_orientation_override_valid) {
         hmirror = s_orientation_override_hmirror;
         vflip = s_orientation_override_vflip;
