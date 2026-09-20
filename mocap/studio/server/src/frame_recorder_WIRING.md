@@ -117,6 +117,33 @@ state.recorder.record_calibration(RecordedCalibration {
 A calibration solve is not on a hot path, so no guard is needed beyond the
 `is_active()` check inside `record_calibration`.
 
+**Triangulation geometry** — this one is NOT in `main.rs`. It belongs in
+`mocap-io/src/tracking.rs` `flush()` (~line 428), which is the only place the
+rays, the gate decision and the Kalman reset all exist together. `flush()` is
+in the `mocap-io` crate, so pass a callback rather than making the crate depend
+on the server:
+
+```rust
+// in flush(), after rays are collected and the gate is applied
+if let Some(sink) = &self.debug_sink {
+    let reason = if rays.len() < self.min_cameras { "quorum" }
+        else if point.is_none() { "no_intersection" }
+        else if residual > self.gate_mm { "gate" }
+        else { "" };
+    sink(RayDebug {
+        rays: rays.iter().zip(&camera_ids).map(|(r, id)| (*id, r.origin, r.dir)).collect(),
+        point, max_residual_mm: residual, gate_mm: self.gate_mm,
+        min_cameras: self.min_cameras, rejected: reason,
+    });
+}
+```
+
+The server's handler then forwards it to `record_rays()` / `record_track()`.
+
+**Note:** `flush()` currently drops `camera_id` when building `rays` (line
+~439 pushes only `backproject(...)`). Recording which camera produced which ray
+needs that id kept alongside — a one-line change to collect `(*id, ray)`.
+
 ## 3b. Node state sampler (periodic, not a tap)
 
 Sensor settings and clock health come from the node console, not from a hot
