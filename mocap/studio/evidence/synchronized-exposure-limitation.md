@@ -1,4 +1,22 @@
-# Synchronized-mode exposure is not controllable
+# Synchronized mode works; its exposure knob does not
+
+**Synchronized capture itself is functional and is the mode to record in.**
+Measured cross-camera exposure alignment on a shared trigger tick:
+
+| resolution | median spread | p90 | max | n |
+|---|---|---|---|---|
+| 720p | **0.071 ms** | 0.304 ms | 2.922 ms | 22 |
+| VGA | **0.013 ms** | 0.205 ms | 0.307 ms | 19 |
+
+Free-running is not merely looser - it produces **no shared ticks at all**
+(1 tick with >=2 nodes, against 96-98 in synchronized mode), so the cameras
+never expose together. Synchronised triggering is doing exactly its job.
+
+The limitation below is narrower than the title of this file first suggested:
+it is the exposure *knob* that is inert in synchronized mode, not the
+synchronisation.
+
+## The narrow problem: exposure is not controllable
 
 Measured 2026-09-20 on firmware `d416c5786056f7ee`, node 0, four-node fleet.
 
@@ -84,22 +102,24 @@ behaviour, which persists with the driver bypassed entirely.
 
 ## Consequences
 
+**Record in synchronized mode.** It delivers 13-71 us cross-camera alignment
+where free-running delivers no common exposure instant at all.
+
 **Do not report synchronized-mode exposure as a controlled variable.** It is a
-fixed unknown at present.
+fixed unknown - report it as "fixed, sensor-determined" and characterise the
+resulting image statistics instead.
 
-Options, cheapest first:
+To get light into the frame, cheapest first:
 
-1. **Record in free-running mode** and rely on the existing timestamp
-   machinery for alignment. Exposure is controllable and the image is 2.3x
-   brighter. Costs the sub-millisecond trigger phase alignment that
-   synchronized mode buys.
-2. **Add IR illumination.** The rig is intended to see retroreflective markers
-   against a dark field, so a fixed short exposure is not inherently wrong -
-   it only looks broken because the scene has no IR source. This makes the
-   fixed FREX window a feature rather than a defect.
+1. **Add IR illumination.** The rig exists to see retroreflective markers
+   against a dark field, so a fixed short exposure is not a defect - it is the
+   correct operating point, and it only looks broken because the scene has no
+   IR source. Needs no code and keeps the synchronisation.
+2. **Raise gain.** Still works in synchronized mode (4.08 -> 5.08 over gain
+   1 -> 31), though it buys little on its own at this light level.
 3. **Drive FREX properly**, which per the datasheet means leaving rolling
-   shutter mode. That is a much larger firmware change and is not obviously
-   supported by the esp32-camera driver's JPEG path.
+   shutter mode. A large firmware change, not obviously supported by the
+   esp32-camera JPEG path, and unnecessary if option 1 is available.
 
-Option 2 is almost certainly the right answer for a marker rig, and it is also
-the one that needs no code.
+Free-running is NOT a recommended fallback: it trades the entire purpose of
+the rig for an exposure knob.
