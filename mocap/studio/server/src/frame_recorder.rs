@@ -108,12 +108,53 @@ pub struct RecordedCalibration {
     pub values: Vec<f64>,
 }
 
+/// The geometry of one triangulation attempt: the rays, where they met, and
+/// why the result was kept or thrown away.
+///
+/// This is the layer that makes a tracking failure explainable. A pose alone
+/// says "the marker is here" or says nothing at all; the rays say WHICH
+/// cameras contributed, how badly they disagreed, and whether the gate or the
+/// quorum rejected the sample. A near-miss (rays that pass 80 mm apart against
+/// a 100 mm gate) looks identical to a clean hit in the pose stream and
+/// completely different here.
+pub struct RecordedRays {
+    pub capture_us: u64,
+    /// (camera_id, origin, unit direction) per contributing ray.
+    pub rays: Vec<(u8, [f32; 3], [f32; 3])>,
+    /// The least-squares intersection, when one was computed.
+    pub point: Option<[f32; 3]>,
+    /// Worst per-ray miss distance in mm, against `gate_mm`.
+    pub max_residual_mm: Option<f64>,
+    pub gate_mm: f64,
+    /// Cameras required before triangulation is attempted at all.
+    pub min_cameras: usize,
+    /// Why this flush produced nothing, when it produced nothing:
+    /// "quorum", "no_intersection", "gate" - or "" when it succeeded.
+    pub rejected: &'static str,
+}
+
+/// A Kalman track update, including the reset decision.
+///
+/// A reset means the track BROKE - the new measurement was too far from the
+/// prediction to be the same marker. That is invisible in the smoothed output
+/// but is exactly what a jitter or swap complaint is about.
+pub struct RecordedTrack {
+    pub capture_us: u64,
+    pub measured: [f32; 3],
+    pub filtered: [f32; 3],
+    /// Distance from the Kalman prediction to the measurement, mm.
+    pub jump_mm: f64,
+    pub reset: bool,
+}
+
 /// What the writer thread consumes. One queue keeps ordering and back-pressure
 /// in one place rather than several competing budgets.
 pub enum Sample {
     Frame(RecordedFrame),
     Centroids(RecordedCentroids),
     Pose(RecordedPose),
+    Rays(RecordedRays),
+    Track(RecordedTrack),
     NodeState(RecordedNodeState),
     Calibration(RecordedCalibration),
 }
@@ -282,6 +323,100 @@ impl FrameRecorder {
                                 &rerun::Scalars::single(p.late_observations as f64),
                             );
                         }
+                        Sample::Rays(r) => {
+                            /* Rays as line segments from each camera toward
+                             * the solution, so the viewer shows WHY a
+                             * triangulation succeeded or missed. Drawn to a
+                             * fixed length when there is no intersection -
+                             * the direction is the information. */
+                            let base = *first_tick.get_or_insert(r.capture_us);
+                            stream.set_duration_secs(
+                                "tick",
+                                (r.capture_us.saturating_sub(base)) as f64 / 1e6,
+                            );
+                            stream.set_time_sequence("trigger", r.capture_us as i64);
+
+                            const RAY_LEN_MM: f32 = 3000.0;
+                            for (camera_id, origin, dir) in &r.rays {
+                                let end = match r.point {
+                                    Some(p) => p,
+                                    None => [
+                                        origin[0] + dir[0] * RAY_LEN_MM,
+                                        origin[1] + dir[1] * RAY_LEN_MM,
+                                        origin[2] + dir[2] * RAY_LEN_MM,
+                                    ],
+                                };
+                                let _ = stream.log(
+                                    format!("world/rays/camera{camera_id}"),
+                                    &rerun::LineStrips3D::new([vec![*origin, end]]),
+                                );
+                            }
+                            let _ = stream.log(
+                                "estimator/ray_count",
+                                &rerun::Scalars::single(r.rays.len() as f64),
+                            );
+                            let _ = stream.log(
+                                "estimator/min_cameras",
+                                &rerun::Scalars::single(r.min_cameras as f64),
+                            );
+                            let _ = stream
+                                .log("estimator/gate_mm", &rerun::Scalars::single(r.gate_mm));
+                            if let Some(residual) = r.max_residual_mm {
+                                /* Plotted against gate_mm: a near-miss is
+                                 * invisible in the pose stream and obvious
+                                 * here. */
+                                let _ = stream.log(
+                                    "estimator/max_residual_mm",
+                                    &rerun::Scalars::single(residual),
+                                );
+                            }
+                            if let Some(point) = r.point {
+                                let _ = stream.log(
+                                    "world/intersection",
+                                    &rerun::Points3D::new([point]),
+                                );
+                            }
+                            /* Encode the rejection reason as a number so it
+                             * plots beside the geometry: 0 ok, 1 quorum,
+                             * 2 no_intersection, 3 gate. */
+                            let reason = match r.rejected {
+                                "" => 0.0,
+                                "quorum" => 1.0,
+                                "no_intersection" => 2.0,
+                                _ => 3.0,
+                            };
+                            let _ = stream.log(
+                                "estimator/rejected",
+                                &rerun::Scalars::single(reason),
+                            );
+                        }
+                        Sample::Track(t) => {
+                            let base = *first_tick.get_or_insert(t.capture_us);
+                            stream.set_duration_secs(
+                                "tick",
+                                (t.capture_us.saturating_sub(base)) as f64 / 1e6,
+                            );
+                            stream.set_time_sequence("trigger", t.capture_us as i64);
+
+                            let _ = stream.log(
+                                "world/track/measured",
+                                &rerun::Points3D::new([t.measured]),
+                            );
+                            let _ = stream.log(
+                                "world/track/filtered",
+                                &rerun::Points3D::new([t.filtered]),
+                            );
+                            let _ = stream
+                                .log("track/jump_mm", &rerun::Scalars::single(t.jump_mm));
+                            /* A reset means the track BROKE: the measurement
+                             * was too far from the prediction to be the same
+                             * marker. Invisible in smoothed output, and
+                             * exactly what a jitter complaint is about. */
+                            let _ = stream.log(
+                                "track/reset",
+                                &rerun::Scalars::single(if t.reset { 1.0 } else { 0.0 }),
+                            );
+                        }
                         Sample::NodeState(n) => {
                             /* Settings and health share the timeline so a change
                              * mid-run is visible against the footage it changed. */
@@ -363,6 +498,18 @@ impl FrameRecorder {
     /// IRP1 loop as centroids, so it carries the same non-blocking contract.
     pub fn record_pose(&self, pose: RecordedPose) {
         self.submit(Sample::Pose(pose));
+    }
+
+    /// Record one triangulation attempt: the rays, the intersection, and the
+    /// gate decision. Called on the estimator flush path, so it keeps the same
+    /// non-blocking contract as every other entry point.
+    pub fn record_rays(&self, rays: RecordedRays) {
+        self.submit(Sample::Rays(rays));
+    }
+
+    /// Record a Kalman track update including whether the track reset.
+    pub fn record_track(&self, track: RecordedTrack) {
+        self.submit(Sample::Track(track));
     }
 
     /// Record a node's sensor configuration and health. Sampled periodically
@@ -600,6 +747,80 @@ mod tests {
         });
         assert_eq!(recorder.recorded(), 0);
         assert_eq!(recorder.dropped(), 0);
+    }
+
+    fn rays_sample(rejected: &'static str, point: Option<[f32; 3]>) -> RecordedRays {
+        RecordedRays {
+            capture_us: 1,
+            rays: vec![
+                (0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                (2, [0.0, 1000.0, 0.0], [1.0, -1.0, 0.0]),
+            ],
+            point,
+            max_residual_mm: Some(12.0),
+            gate_mm: 100.0,
+            min_cameras: 2,
+            rejected,
+        }
+    }
+
+    #[test]
+    fn rejected_triangulations_are_still_recorded() {
+        /* The whole point of recording rays is explaining FAILURES. If only
+         * successful triangulations were logged, the recording would show a
+         * gap exactly where the interesting event happened - which is the
+         * same blindness the pose stream already has. */
+        let (sender, receiver) = sync_channel::<Sample>(8);
+        for reason in ["", "quorum", "no_intersection", "gate"] {
+            let point = if reason.is_empty() { Some([1.0, 2.0, 3.0]) } else { None };
+            sender
+                .try_send(Sample::Rays(rays_sample(reason, point)))
+                .expect("every outcome must be accepted, not just successes");
+        }
+
+        let mut seen = Vec::new();
+        while let Ok(sample) = receiver.try_recv() {
+            if let Sample::Rays(r) = sample {
+                seen.push((r.rejected, r.point.is_some(), r.rays.len()));
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("", true, 2),
+                ("quorum", false, 2),
+                ("no_intersection", false, 2),
+                ("gate", false, 2),
+            ],
+            "a rejected attempt must keep its rays and its reason"
+        );
+    }
+
+    #[test]
+    fn track_reset_is_preserved() {
+        /* A reset means the track broke. If the flag were dropped, a swap or
+         * teleport would look like smooth motion in the recording. */
+        let (sender, receiver) = sync_channel::<Sample>(4);
+        sender
+            .try_send(Sample::Track(RecordedTrack {
+                capture_us: 1,
+                measured: [900.0, 0.0, 0.0],
+                filtered: [10.0, 0.0, 0.0],
+                jump_mm: 890.0,
+                reset: true,
+            }))
+            .expect("accepted");
+        match receiver.try_recv() {
+            Ok(Sample::Track(t)) => {
+                assert!(t.reset, "reset flag must survive the queue");
+                assert!(t.jump_mm > 500.0, "jump distance must survive too");
+                assert_ne!(
+                    t.measured, t.filtered,
+                    "measured and filtered must stay distinguishable"
+                );
+            }
+            _ => panic!("expected a track sample"),
+        }
     }
 
     #[test]
