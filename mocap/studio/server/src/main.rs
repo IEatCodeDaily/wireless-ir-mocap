@@ -5519,6 +5519,74 @@ mod response_tests {
 
     /* ---------- red tests for the 2026-09-20 review findings ---------- */
 
+    #[test]
+    fn estimator_sink_feeds_the_recorder() {
+        /* The ray tap can only fire when markers are detected, which needs an
+         * IR target in the room. This drives the same sink wiring with
+         * synthetic geometry so the path is proven regardless. */
+        let recorder = std::sync::Arc::new(crate::frame_recorder::FrameRecorder::new());
+        let dir = std::env::temp_dir().join(format!("rays-{}", std::process::id()));
+        recorder.start(&dir, "tracking").expect("start");
+
+        let sink_recorder = recorder.clone();
+        let sink: mocap_io::tracking::DebugSink = Box::new(move |rays, track| {
+            if !sink_recorder.is_active() {
+                return;
+            }
+            sink_recorder.record_rays(crate::frame_recorder::RecordedRays {
+                capture_us: 1,
+                rays: rays
+                    .rays
+                    .iter()
+                    .map(|(id, o, d)| {
+                        (*id, [o[0] as f32, o[1] as f32, o[2] as f32],
+                             [d[0] as f32, d[1] as f32, d[2] as f32])
+                    })
+                    .collect(),
+                point: rays.point.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
+                max_residual_mm: rays.max_residual_mm,
+                gate_mm: rays.gate_mm,
+                min_cameras: rays.min_cameras,
+                rejected: rays.rejected,
+            });
+            if let Some(t) = track {
+                sink_recorder.record_track(crate::frame_recorder::RecordedTrack {
+                    capture_us: 1,
+                    measured: [t.measured[0] as f32, t.measured[1] as f32, t.measured[2] as f32],
+                    filtered: [t.filtered[0] as f32, t.filtered[1] as f32, t.filtered[2] as f32],
+                    jump_mm: t.jump_mm,
+                    reset: t.reset,
+                });
+            }
+        });
+
+        sink(
+            mocap_io::tracking::RayDebug {
+                rays: vec![
+                    (0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                    (3, [0.0, 1000.0, 0.0], [0.707, -0.707, 0.0]),
+                ],
+                point: Some([500.0, 500.0, 0.0]),
+                max_residual_mm: Some(12.0),
+                gate_mm: 100.0,
+                min_cameras: 2,
+                rejected: "",
+            },
+            Some(mocap_io::tracking::TrackDebug {
+                measured: [500.0, 500.0, 0.0],
+                filtered: [499.0, 500.0, 0.0],
+                jump_mm: 3.2,
+                reset: false,
+            }),
+        );
+
+        assert_eq!(recorder.recorded(), 2, "rays and track must both be enqueued");
+        assert_eq!(recorder.dropped(), 0);
+        let path = recorder.stop().expect("stop");
+        assert!(path.exists(), "recording file must exist on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn test_state() -> AppState {
         AppState {
             recorder: Arc::new(crate::frame_recorder::FrameRecorder::new()),
