@@ -1,0 +1,7 @@
+dependencies:
+  espressif/esp32-camera: "^2.1.7"
+  # usb_device_uvc is vendored under ../ftm_clocksync/components and pulled in
+  # via EXTRA_COMPONENT_DIRS; it needs tinyusb, declared here explicitly so the
+  # version matches the tracker image and the same patches apply.
+  espressif/tinyusb: "^0.19.0~3"
+  idf: ">=5.0"

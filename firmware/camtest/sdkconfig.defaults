@@ -1,0 +1,62 @@
+# camtest: a dumb UVC webcam for validating cameras. No Wi-Fi, no FTM, no OTA.
+
+CONFIG_IDF_TARGET="esp32s3"
+
+# --- No radio. This image is a camera and a serial console, nothing else. ---
+CONFIG_ESP_WIFI_ENABLED=n
+CONFIG_BT_ENABLED=n
+
+# --- PSRAM: the frame buffers do not fit in internal RAM. ---
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n
+
+# --- Console on UART0, so the knobs stay reachable while USB does video. ---
+# The single internal USB PHY is shared between USB-serial-jtag and USB-OTG;
+# leaving the serial-jtag driver enabled stops usb_new_phy(OTG) claiming it and
+# the webcam never enumerates. UART0 is the console precisely so that
+# disabling it here costs nothing.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_USJ_ENABLE_USB_SERIAL_JTAG=n
+
+# --- TinyUSB as a device; the UVC component drives it. ---
+CONFIG_TINYUSB_RHPORT_HS=n
+CONFIG_TINYUSB_RHPORT_FS=y
+
+# --- UVC frame descriptors. The vendored component static-asserts this exact
+# ladder (VGA, QVGA, HD, FHD), so these are not free parameters. Bulk mode
+# because isochronous drops frames under a busy host. ---
+CONFIG_FORMAT_MJPEG_CAM1=y
+CONFIG_UVC_MODE_BULK_CAM1=y
+CONFIG_UVC_CAM1_FRAMERATE=90
+CONFIG_UVC_CAM1_FRAMESIZE_WIDTH=640
+CONFIG_UVC_CAM1_FRAMESIZE_HEIGT=480
+CONFIG_UVC_CAM1_MULTI_FRAMESIZE=y
+CONFIG_UVC_MULTI_FRAME_WIDTH_1=320
+CONFIG_UVC_MULTI_FRAME_HEIGHT_1=240
+CONFIG_UVC_MULTI_FRAME_FPS_1=120
+CONFIG_UVC_MULTI_FRAME_WIDTH_2=1280
+CONFIG_UVC_MULTI_FRAME_HEIGHT_2=720
+CONFIG_UVC_MULTI_FRAME_FPS_2=60
+CONFIG_UVC_MULTI_FRAME_WIDTH_3=1920
+CONFIG_UVC_MULTI_FRAME_HEIGHT_3=1080
+CONFIG_UVC_MULTI_FRAME_FPS_3=30
+CONFIG_UVC_TINYUSB_TASK_PRIORITY=5
+CONFIG_UVC_TINYUSB_TASK_CORE=0
+CONFIG_UVC_CAM1_TASK_PRIORITY=4
+CONFIG_UVC_CAM1_TASK_CORE=1
+
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# --- Camera driver: JPEG frames straight from the OV2640's own encoder. ---
+CONFIG_OV2640_SUPPORT=y
+CONFIG_OV5640_SUPPORT=y
+CONFIG_CAMERA_CORE1=y
+
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
