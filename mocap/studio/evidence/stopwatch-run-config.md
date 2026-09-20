@@ -2,15 +2,36 @@
 
 Firmware **0f2855c73047e8c1** on nodes 0, 2, 3.
 
-## Resolution
+## Resolution: use 480p, not 720p
 
-All three work. 720p is the choice for a stopwatch because it resolves the most
-digit detail; 480p is a valid fallback if bandwidth is tight.
+720p does not fit the radio when all three nodes stream at once. Frames are
+captured fine and then discarded at the Wi-Fi driver - the node reports
+tx_drop exactly equal to send_errors with errno 12 (ENOMEM) and queue_failed=0,
+so it is driver buffer exhaustion, not the frame queue and not the byte pacer
+(raising the pacing budget from 1 MB/s to 3 MB/s changed nothing).
+
+Frames lost in transmit, three nodes streaming together, 10 s windows:
+
+| config | lost |
+|---|---|
+| 720p @ 30 | 33.6% |
+| 720p @ 15 | 25.4% |
+| 720p @ 10 | 8.3% |
+| **480p @ 30** | **0.0%** |
+
+Each node drops DIFFERENT frames, so the preview jumps between temporally
+distant images with independent brightness - measured as uncorrelated luma
+swings across tiles (pairwise correlation -0.03, 0.08, -0.11) with zero black
+frames. That is the reported flicker. It is not exposure: AEC was already off
+with exposure=300 gain=16 confirmed live on all three nodes.
+
+480p at 30 fps is the stopwatch configuration. 720p is usable only for a single
+node, or below ~10 fps across the fleet.
 
 | resolution | distinct luma levels, synchronized | verdict |
 |---|---|---|
-| hd (1280x720) | 229-249 | **use this** |
-| vga (640x480) | 254-256 | fine |
+| vga (640x480) | 254-256 | **use this** |
+| hd (1280x720) | 229-249 | image quality fine, does not fit the radio |
 | qvga (320x240) | 202-217 | too few pixels for a stopwatch |
 
 Full matrix passes 18/18 (3 nodes x 3 resolutions x free/synchronized).
@@ -22,7 +43,7 @@ sensor free-run.
 
 ```json
 {
-  "resolution": "hd", "transport": "udp", "synchronized": true,
+  "resolution": "vga", "transport": "udp", "synchronized": true,
   "capture_fps": 30, "prefer_jpeg": true,
   "exposure_lines": 300, "gain": 16,
   "white_balance": 1, "jpeg_quality": 10

@@ -36,6 +36,7 @@ export default function RecordingsPage() {
   const [filter, setFilter] = useState<string>("all");
   const [err, setErr] = useState("");
   const host = useRef<HTMLDivElement | null>(null);
+  const pane = useRef<HTMLDivElement | null>(null);
   const viewer = useRef<WebViewer | null>(null);
 
   const refresh = useCallback(async () => {
@@ -88,8 +89,12 @@ export default function RecordingsPage() {
   const sources = ["all", ...Array.from(new Set(items.map((i) => i.source))).sort()];
   const shown = filter === "all" ? items : items.filter((i) => i.source === filter);
 
+  /* h-[calc(100vh-3rem)]: the shared layout gives <main> p-6 (1.5rem top and
+   * bottom) and no height at all, so h-full here resolves against nothing and
+   * the viewer collapses to its content. Take the viewport minus that padding
+   * instead of changing the layout, which every other page depends on. */
   return (
-    <main className="flex h-full flex-col gap-4 p-4">
+    <main className="flex h-[calc(100vh-3rem)] flex-col gap-4">
       <header className="flex flex-wrap items-center gap-3">
         <h1 className="text-xl font-semibold">Recordings</h1>
         <select
@@ -110,6 +115,16 @@ export default function RecordingsPage() {
           className="rounded border border-border/70 px-2 py-1 text-sm"
         >
           Refresh
+        </button>
+        {/* Native Fullscreen API - no library, and it escapes the sidebar
+          * entirely, which a CSS-only "fullscreen" cannot do. */}
+        <button
+          type="button"
+          onClick={() => void pane.current?.requestFullscreen?.()}
+          disabled={!selected}
+          className="rounded border border-border/70 px-2 py-1 text-sm disabled:opacity-40"
+        >
+          Fullscreen
         </button>
         <span className="text-sm text-muted-foreground">
           {shown.length} recording{shown.length === 1 ? "" : "s"}
@@ -145,8 +160,12 @@ export default function RecordingsPage() {
         </ul>
 
         <div
+          ref={pane}
+          className="flex min-h-0 flex-1 flex-col rounded-lg border border-border/70 bg-background"
+        >
+        <div
           ref={host}
-          className="min-h-0 flex-1 rounded-lg border border-border/70"
+          className="min-h-0 flex-1"
           data-testid="rerun-viewer-host"
         >
           {!selected && (
@@ -154,6 +173,7 @@ export default function RecordingsPage() {
               Select a recording to play it back.
             </p>
           )}
+        </div>
         </div>
       </div>
     </main>

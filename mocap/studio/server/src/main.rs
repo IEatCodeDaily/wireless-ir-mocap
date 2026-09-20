@@ -1142,6 +1142,69 @@ fn recording_source(name: &str) -> String {
     stem.split('-').next().unwrap_or("unknown").to_string()
 }
 
+/// Record a solve that produces a pose rather than an intrinsic model.
+///
+/// The extrinsic solver emits per-camera rotation, translation and reprojection
+/// error, with no K matrix, distortion model or per-image error list, so those
+/// stay empty rather than being padded with meaningless zeros.
+fn record_calibration_solution_values(
+    state: &AppState,
+    kind: &'static str,
+    node_id: Option<u8>,
+    reproj_px: Option<f64>,
+    values: Vec<f64>,
+    n_images: u32,
+) {
+    state
+        .recorder
+        .record_calibration(frame_recorder::RecordedCalibration {
+            kind,
+            node_id,
+            reproj_px,
+            values,
+            per_image_errors: Vec::new(),
+            accepted_indices: Vec::new(),
+            rejected_indices: Vec::new(),
+            fov_x_deg: None,
+            fov_y_deg: None,
+            dist: Vec::new(),
+            image_width: None,
+            image_height: None,
+            n_images: Some(n_images),
+        });
+}
+
+/// Record a completed calibration solve, with the intermediates that explain
+/// it rather than just the final matrix.
+///
+/// `kind` separates intrinsic from extrinsic in the entity path. Cheap when no
+/// recording is running: `record_calibration` drops the sample on an inactive
+/// recorder.
+fn record_calibration_solution(
+    state: &AppState,
+    kind: &'static str,
+    node_id: Option<u8>,
+    solution: &CalibrationSolution,
+) {
+    state
+        .recorder
+        .record_calibration(frame_recorder::RecordedCalibration {
+            kind,
+            node_id,
+            reproj_px: Some(solution.rms),
+            values: solution.k.iter().flatten().copied().collect(),
+            per_image_errors: solution.per_image_errors.clone(),
+            accepted_indices: solution.accepted_indices.iter().map(|i| *i as u32).collect(),
+            rejected_indices: solution.rejected_indices.iter().map(|i| *i as u32).collect(),
+            fov_x_deg: Some(solution.fov_x_deg),
+            fov_y_deg: Some(solution.fov_y_deg),
+            dist: solution.dist.clone(),
+            image_width: solution.image_size.first().map(|v| *v as u32),
+            image_height: solution.image_size.get(1).map(|v| *v as u32),
+            n_images: Some(solution.n_images as u32),
+        });
+}
+
 /// Recordings available to the embedded viewer, newest first.
 async fn recording_list() -> ApiResult<Json<serde_json::Value>> {
     let dir = recordings_root().join("rerun");
@@ -2524,6 +2587,13 @@ async fn solve_intrinsic_calibration(
             "per_image_errors": solution.per_image_errors,
         }),
     );
+    let node_id = state
+        .calibrations
+        .lock()
+        .session(calibration_id, &key)
+        .ok()
+        .map(|session| session.node_id);
+    record_calibration_solution(&state, "intrinsic", node_id, &solution);
     Ok(Json(solution))
 }
 
@@ -4263,6 +4333,22 @@ async fn solve_extrinsics(
             "message": "extrinsic solve complete",
         }),
     );
+    /* One sample per camera: a pose is only meaningful with the camera it
+     * belongs to, and reproj_error is per camera too. `values` carries the
+     * 3x3 rotation followed by the translation, so a reader gets the full
+     * pose without needing a second entity. */
+    for entry in &solution.extrinsics {
+        let mut values: Vec<f64> = entry.r.iter().flatten().copied().collect();
+        values.extend_from_slice(&entry.t);
+        record_calibration_solution_values(
+            &state,
+            "extrinsic",
+            Some(entry.camera_id),
+            Some(entry.reproj_error),
+            values,
+            solution.n_images as u32,
+        );
+    }
     Ok(Json(solution))
 }
 

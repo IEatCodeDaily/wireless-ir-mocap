@@ -106,6 +106,24 @@ pub struct RecordedCalibration {
     pub reproj_px: Option<f64>,
     /// Flattened matrix or pose, whatever the solve produced.
     pub values: Vec<f64>,
+    /// Reprojection error per input image. The RMS alone hides a solve carried
+    /// by good views while one is badly off, which is what usually explains a
+    /// calibration that verifies well and then tracks poorly.
+    pub per_image_errors: Vec<f64>,
+    /// Which captured views the solver kept, and which it discarded. Recorded
+    /// as indices so a recording can be matched back to the frames.
+    pub accepted_indices: Vec<u32>,
+    pub rejected_indices: Vec<u32>,
+    /// Field of view the intrinsics imply, in degrees. A solve can look
+    /// numerically fine and still produce a physically wrong FOV.
+    pub fov_x_deg: Option<f64>,
+    pub fov_y_deg: Option<f64>,
+    /// Distortion coefficients, kept separate from `values` because they are a
+    /// different model with a different length depending on the solver.
+    pub dist: Vec<f64>,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
+    pub n_images: Option<u32>,
 }
 
 /// The geometry of one triangulation attempt: the rays, where they met, and
@@ -467,6 +485,52 @@ impl FrameRecorder {
                                     &rerun::Scalars::single(reproj),
                                 );
                             }
+                            if let Some(v) = c.fov_x_deg {
+                                let _ = stream
+                                    .log(format!("{entity}/fov_x_deg"), &rerun::Scalars::single(v));
+                            }
+                            if let Some(v) = c.fov_y_deg {
+                                let _ = stream
+                                    .log(format!("{entity}/fov_y_deg"), &rerun::Scalars::single(v));
+                            }
+                            if let Some(v) = c.n_images {
+                                let _ = stream.log(
+                                    format!("{entity}/n_images"),
+                                    &rerun::Scalars::single(v as f64),
+                                );
+                            }
+                            if let (Some(w), Some(h)) = (c.image_width, c.image_height) {
+                                let _ = stream.log(
+                                    format!("{entity}/image_size"),
+                                    &rerun::Scalars::new(vec![w as f64, h as f64]),
+                                );
+                            }
+                            if !c.per_image_errors.is_empty() {
+                                let _ = stream.log(
+                                    format!("{entity}/per_image_errors"),
+                                    &rerun::Scalars::new(c.per_image_errors),
+                                );
+                            }
+                            if !c.accepted_indices.is_empty() {
+                                let _ = stream.log(
+                                    format!("{entity}/accepted_indices"),
+                                    &rerun::Scalars::new(
+                                        c.accepted_indices.iter().map(|i| *i as f64).collect::<Vec<_>>(),
+                                    ),
+                                );
+                            }
+                            if !c.rejected_indices.is_empty() {
+                                let _ = stream.log(
+                                    format!("{entity}/rejected_indices"),
+                                    &rerun::Scalars::new(
+                                        c.rejected_indices.iter().map(|i| *i as f64).collect::<Vec<_>>(),
+                                    ),
+                                );
+                            }
+                            if !c.dist.is_empty() {
+                                let _ = stream
+                                    .log(format!("{entity}/dist"), &rerun::Scalars::new(c.dist));
+                            }
                             let _ = stream.log(
                                 format!("{entity}/values"),
                                 &rerun::Scalars::new(c.values),
@@ -713,6 +777,15 @@ mod tests {
                 node_id: Some(0),
                 reproj_px: Some(0.48),
                 values: vec![1.0, 2.0, 3.0],
+                per_image_errors: Vec::new(),
+                accepted_indices: Vec::new(),
+                rejected_indices: Vec::new(),
+                fov_x_deg: None,
+                fov_y_deg: None,
+                dist: Vec::new(),
+                image_width: None,
+                image_height: None,
+                n_images: None,
             }),
         ];
         let mut accepted = 0;
@@ -762,6 +835,15 @@ mod tests {
             node_id: None,
             reproj_px: None,
             values: vec![],
+                per_image_errors: Vec::new(),
+                accepted_indices: Vec::new(),
+                rejected_indices: Vec::new(),
+                fov_x_deg: None,
+                fov_y_deg: None,
+                dist: Vec::new(),
+                image_width: None,
+                image_height: None,
+                n_images: None,
         });
         assert_eq!(recorder.recorded(), 0);
         assert_eq!(recorder.dropped(), 0);

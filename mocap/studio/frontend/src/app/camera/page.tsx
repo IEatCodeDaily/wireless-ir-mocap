@@ -349,6 +349,30 @@ const CameraTile = memo(function CameraTile({
   const [sourceReplaced, setSourceReplaced] = useState(0);
   const [dimensions, setDimensions] = useState("");
   const [captureOffset, setCaptureOffset] = useState<number | null>(null);
+  /* Written on every frame, flushed to state on a timer - see the draw path. */
+  const pending = useRef<{
+    format: "jpeg" | "gray" | null;
+    transport: "usb" | "tcp" | "udp" | null;
+    dimensions: string;
+    captureOffset: number | null;
+  } | null>(null);
+  const pendingReplaced = useRef(0);
+  const hadErrorRef = useRef(false);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const next = pending.current;
+      if (next) {
+        setFormat(next.format);
+        setTransport(next.transport);
+        setDimensions(next.dimensions);
+        setCaptureOffset(next.captureOffset);
+      }
+      setSourceReplaced(pendingReplaced.current);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, []);
+
   const [err, setErr] = useState("");
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const jpegCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -424,10 +448,18 @@ const CameraTile = memo(function CameraTile({
         context.drawImage(bitmap, 0, 0, frame.width, frame.height);
         bitmap.close();
       }
-      setFormat(frame.format);
-      setTransport(frame.transport);
-      setDimensions(`${frame.width}×${frame.height}`);
-      setCaptureOffset(frame.tickUs > 0 ? frame.captureUs - frame.tickUs : null);
+      /* Telemetry is accumulated into a ref and flushed on a timer instead of
+       * calling setState per frame. Six state updates per frame per tile meant
+       * ~18 React renders a second with three cameras, all competing with
+       * createImageBitmap and the canvas draw - that showed up as a laggy,
+       * flickering preview while the source itself was healthy. The numbers
+       * are read by a human, so 4 Hz is plenty. */
+      pending.current = {
+        format: frame.format,
+        transport: frame.transport,
+        dimensions: `${frame.width}×${frame.height}`,
+        captureOffset: frame.tickUs > 0 ? frame.captureUs - frame.tickUs : null,
+      };
       if (!sourceStartedArrivalUs || frame.sourceGeneration !== sourceGeneration || frame.sourceSequence <= sourceStartedSequence) {
         sourceGeneration = frame.sourceGeneration;
         sourceStartedSequence = frame.sourceSequence;
@@ -445,9 +477,14 @@ const CameraTile = memo(function CameraTile({
       if (sourceStartedReplaced === null || frame.sourceReplaced < sourceStartedReplaced) {
         sourceStartedReplaced = frame.sourceReplaced;
       }
-      setSourceReplaced(frame.sourceReplaced - sourceStartedReplaced);
+      pendingReplaced.current = frame.sourceReplaced - sourceStartedReplaced;
       lastSuccessAt = performance.now();
-      setErr("");
+      /* setErr("") every frame re-rendered the tile even though the value was
+       * already "". Only clear a real error. */
+      if (hadErrorRef.current) {
+        hadErrorRef.current = false;
+        setErr("");
+      }
       recordFrame();
     }
 
@@ -493,6 +530,7 @@ const CameraTile = memo(function CameraTile({
            * canvas that still held a good frame. That flashing was the
            * reported preview flicker. Only report a SUSTAINED outage. */
           if (shouldReportOutage(lastSuccessAt, performance.now())) {
+            hadErrorRef.current = true;
             setErr(errorMessage(error));
             setFps(0);
             setSourceFps(0);
