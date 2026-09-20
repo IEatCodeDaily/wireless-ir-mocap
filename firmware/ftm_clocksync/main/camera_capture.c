@@ -1969,6 +1969,26 @@ static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps
     sensor_t *s = esp_camera_sensor_get();
     if (!s || s->id.PID != 0x5640 || !s->set_reg) return false;
 
+    /* VGA keeps the driver's own PLL. The profile below raises the pixel clock
+     * to ~1.71x the driver default (0x3036 0x38 -> 0x60), which 720p tolerates
+     * because it is a near-1:1 readout of the binned array. VGA is not: it also
+     * runs the ISP downscaler from 2623x1951 to 640x480, and at 1.71x the pixel
+     * rate the scaler cannot retire a line in time. The DVP then repeats lines,
+     * which is visible as vertical striping - constant rows, varying columns.
+     *
+     * Measured per frame as the standard deviation of row means vs column
+     * means, synchronized mode, same scene:
+     *   VGA with this profile   row 1.06  col 21.74   (striped, 17 luma levels)
+     *   720p with this profile  row 22.25 col 14.33   (clean, 253 luma levels)
+     *   QVGA (separate branch)  row 26.68 col  9.66   (clean)
+     *
+     * VGA at the driver's PCLK still meets the 10-30 fps this rig records at,
+     * so the throughput this profile buys is not worth an unreadable image. */
+    if (s_w <= 640 && s_h <= 480) {
+        ESP_LOGI(TAG, "OV5640 %ux%u keeps driver PLL (scaler-limited)", s_w, s_h);
+        return true;
+    }
+
     /* esp32-camera deliberately configures OV5640 JPEG modes near a 10 MHz
      * PCLK. The S3 has already sustained this 57.6 MHz profile at QVGA. Keep
      * the driver's resolution-specific crop/scaling registers and change only
