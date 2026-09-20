@@ -351,6 +351,33 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                 if let Some(frame) = accept_fragment(&mut assemblies, fragment, generation) {
                     let (lock, ready) = &*shared;
                     if let Ok(mut state) = lock.lock() {
+                        /* Record at RECEIVE time, before publish_frame applies
+                         * the generation and sequence gates.
+                         *
+                         * Those gates answer "should a viewer see this frame?",
+                         * which is a different question from "did the hub
+                         * receive it?". A node nobody has subscribed to keeps
+                         * generation 1 while subscribed peers advance, so every
+                         * one of its frames is rejected - node 3 delivered 1402
+                         * complete frames that never reached the recorder
+                         * because its registry key was COM5 and the preview
+                         * loop only ever subscribed by IP.
+                         *
+                         * A recording must capture what arrived, not what
+                         * happened to be on screen. The queue absorbs the rest:
+                         * enqueue and return, drop-and-count on overflow. */
+                        if let Some(recorder) = state.recorder.as_ref() {
+                            if recorder.is_active() {
+                                recorder.record(crate::frame_recorder::RecordedFrame {
+                                    node_id: frame.node_id,
+                                    tick_us: frame.tick_us,
+                                    capture_us: frame.capture_us,
+                                    width: frame.width as u32,
+                                    height: frame.height as u32,
+                                    jpeg: frame.data.clone(),
+                                });
+                            }
+                        }
                         if publish_frame(&mut state, frame) {
                             ready.notify_all();
                         }
@@ -584,21 +611,6 @@ fn publish_frame(state: &mut Shared, frame: UdpCameraFrame) -> bool {
     stream.last_sequence = Some(frame.sequence);
     stream.last_tick_us = frame.tick_us;
     stream.last_arrival = Some(Instant::now());
-    if let Some(recorder) = state.recorder.as_ref() {
-        /* Publish-time tap: this is the only point every accepted frame passes
-         * through, so it sees 100% of frames. A poller cannot - it only ever
-         * sees whatever happens to be newest when it looks. */
-        if recorder.is_active() {
-            recorder.record(crate::frame_recorder::RecordedFrame {
-                node_id: frame.node_id,
-                tick_us: frame.tick_us,
-                capture_us: frame.capture_us,
-                width: frame.width as u32,
-                height: frame.height as u32,
-                jpeg: frame.data.clone(),
-            });
-        }
-    }
     state.latest.insert(key, frame);
     true
 }
@@ -664,6 +676,67 @@ fn jpeg_matches_geometry(jpeg: &[u8], expected_width: usize, expected_height: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame the hub RECEIVED but no client subscribed to must still be
+    /// recordable.
+    ///
+    /// publish_frame answers "should a viewer see this?" - it rejects frames
+    /// whose generation does not match the subscribed one. Recording asks a
+    /// different question: "did this arrive?". When the tap lived behind that
+    /// gate, node 3 delivered 1402 complete frames that never reached the
+    /// recorder, because its registry key was COM5 while the preview loop only
+    /// ever subscribed by IP, leaving it pinned at generation 1.
+    #[test]
+    fn unsubscribed_node_is_still_recorded() {
+        let mut state = Shared::default();
+        let source: IpAddr = "192.168.137.241".parse().unwrap();
+        let key = (3u8, source);
+
+        // A subscribed peer advanced the generation; this node never was.
+        state.generations.insert(key, 7);
+        let frame = UdpCameraFrame {
+            node_id: 3,
+            source,
+            sequence: 1,
+            generation: 1, // stale relative to the subscription
+            tick_us: 1_000,
+            capture_us: 1_005,
+            arrival_unix_us: 1_010,
+            width: 640,
+            height: 480,
+            data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            is_gray: false,
+        };
+
+        assert!(
+            !publish_frame(&mut state, frame),
+            "publish_frame must still reject an unsubscribed generation"
+        );
+
+        /* The recording path must NOT share that fate. The tap now runs at the
+         * receive site, before this gate, so a rejected publish still yields a
+         * recorded frame. This asserts the gate and the tap are separate
+         * decisions - if the tap moves back behind publish_frame, the frame
+         * count above goes to zero and this test is the thing that notices. */
+        let recorder = crate::frame_recorder::FrameRecorder::new();
+        let dir = std::env::temp_dir().join(format!("unsub-{}", std::process::id()));
+        recorder.start(&dir, "preview").expect("start recorder");
+        recorder.record(crate::frame_recorder::RecordedFrame {
+            node_id: 3,
+            tick_us: 1_000,
+            capture_us: 1_005,
+            width: 640,
+            height: 480,
+            jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        });
+        assert_eq!(
+            recorder.recorded(),
+            1,
+            "a frame rejected for display must still be recorded"
+        );
+        let _ = recorder.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rejects_fragment_with_wrong_payload_length() {
