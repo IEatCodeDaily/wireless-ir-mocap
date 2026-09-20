@@ -92,7 +92,10 @@ export default function RecordingsPage() {
   return (
     /* h-full works because the layout now resolves a height; no need to
      * subtract the padding by hand. */
-    <main className="flex h-full flex-col gap-4">
+    /* -m-6 cancels the layout's p-6: this page fills the window rather
+     * than sitting inside the standard page padding, and a nested <main>
+     * would be invalid anyway since the layout already renders one. */
+    <div className="flex h-full flex-col gap-4 -m-6 p-4">
       <header className="flex flex-wrap items-center gap-3">
         <h1 className="text-xl font-semibold">Recordings</h1>
         <select
@@ -174,6 +177,6 @@ export default function RecordingsPage() {
         </div>
         </div>
       </div>
-    </main>
+    </div>
   );
 }

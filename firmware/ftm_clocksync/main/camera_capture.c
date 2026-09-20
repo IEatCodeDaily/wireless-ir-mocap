@@ -1611,7 +1611,18 @@ static bool camera_enable_fast_tracking_ordinary_owned(void)
     ret |= s->set_reg(s, 0x3824, 0xff, 0x02);
     if (!s_is_gray) {
         ret |= s->set_reg(s, 0x4001, 0xff, 0x02);
-        ret |= s->set_reg(s, 0x4004, 0xff, 0x02);
+        /* 0x4004 is the BLC line count: how many black rows are averaged to
+         * derive the per-column black-level offset. 0x02 is the minimum, so
+         * the estimate is dominated by noise in those two rows and every
+         * column keeps a slightly wrong offset - column fixed-pattern noise,
+         * seen as vertical bars that are worst in dark areas.
+         *
+         * Measured on delivered frames as mean |adjacent column mean
+         * difference| against the same for rows: a real scene varies about
+         * equally both ways, but these read 2.3-3.3x higher horizontally.
+         * 32 lines of averaging costs nothing at runtime - it is vertical
+         * blanking the sensor spends anyway. */
+        ret |= s->set_reg(s, 0x4004, 0xff, 0x20);
         ret |= s->set_reg(s, 0x4713, 0xff, 0x03);
         ret |= s->set_reg(s, 0x4407, 0xff, 0x04);
         ret |= s->set_reg(s, 0x460b, 0xff, 0x35);
@@ -1963,7 +1974,18 @@ static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps
         ret |= s->set_reg(s, 0x3824, 0xff,
                           requested_fps >= 120 ? 0x03 : 0x02);
         ret |= s->set_reg(s, 0x4001, 0xff, 0x02);
-        ret |= s->set_reg(s, 0x4004, 0xff, 0x02);
+        /* 0x4004 is the BLC line count: how many black rows are averaged to
+         * derive the per-column black-level offset. 0x02 is the minimum, so
+         * the estimate is dominated by noise in those two rows and every
+         * column keeps a slightly wrong offset - column fixed-pattern noise,
+         * seen as vertical bars that are worst in dark areas.
+         *
+         * Measured on delivered frames as mean |adjacent column mean
+         * difference| against the same for rows: a real scene varies about
+         * equally both ways, but these read 2.3-3.3x higher horizontally.
+         * 32 lines of averaging costs nothing at runtime - it is vertical
+         * blanking the sensor spends anyway. */
+        ret |= s->set_reg(s, 0x4004, 0xff, 0x20);
         ret |= s->set_reg(s, 0x4713, 0xff, 0x03);
         ret |= s->set_reg(s, 0x4407, 0xff, 0x04);
         ret |= s->set_reg(s, 0x460b, 0xff, 0x35);

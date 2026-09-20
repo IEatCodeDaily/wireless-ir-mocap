@@ -98,21 +98,44 @@ function TrackingLimitTooltip() {
 function validCameraSettings(value: unknown): PreviewConfig | null {
   if (!value || typeof value !== "object") return null;
   const candidate = { ...DEFAULT_CAMERA_SETTINGS, ...(value as Partial<PreviewConfig>) };
-  if (!(["auto", "usb", "wifi", "udp"] as unknown[]).includes(candidate.transport)) return null;
-  if (!(["unsynchronized", "synchronized"] as unknown[]).includes(candidate.timing)) {
-    candidate.timing = "unsynchronized";
+
+  /* Each field falls back to its default INDEPENDENTLY. This used to return
+   * null the moment any single field failed validation, and the caller then
+   * skipped loading entirely - while the save effect immediately wrote the
+   * defaults back over the stored value. So one stale field (a resolution or
+   * FPS that is no longer offered, say) silently wiped every other setting,
+   * which is why settings appeared to reset at random. */
+  const d = DEFAULT_CAMERA_SETTINGS;
+  if (!(["auto", "usb", "wifi", "udp"] as unknown[]).includes(candidate.transport)) {
+    candidate.transport = d.transport;
   }
-  if (!(["gray", "color"] as unknown[]).includes(candidate.color)) return null;
-  if (!(["qvga", "vga", "hd", "sxga", "fhd"] as unknown[]).includes(candidate.resolution)) return null;
-  if (![0, 5, 6, 10, 15, 20, 25, 30, 50, 60, 90, 100, 120].includes(candidate.fpsCap ?? -1)) return null;
-  if (!Number.isInteger(candidate.jpegQuality) || candidate.jpegQuality < 0 || candidate.jpegQuality > 63) return null;
-  if (!Number.isInteger(candidate.exposureLines) || (candidate.exposureLines !== -1 && (candidate.exposureLines < 1 || candidate.exposureLines > 1200))) return null;
-  if (!Number.isInteger(candidate.gain) || (candidate.gain !== -1 && (candidate.gain < 0 || candidate.gain > 64))) return null;
-  if (!( ["auto", "sunny", "cloudy", "office", "home", "off"] as unknown[]).includes(candidate.whiteBalance)) return null;
-  if (candidate.brightness < -3 || candidate.brightness > 3 ||
-      candidate.contrast < -3 || candidate.contrast > 3 ||
-      candidate.saturation < -4 || candidate.saturation > 4 ||
-      candidate.sharpness < -3 || candidate.sharpness > 3) return null;
+  if (!(["unsynchronized", "synchronized"] as unknown[]).includes(candidate.timing)) {
+    candidate.timing = d.timing;
+  }
+  if (!(["gray", "color"] as unknown[]).includes(candidate.color)) candidate.color = d.color;
+  if (!(["qvga", "vga", "hd", "sxga", "fhd"] as unknown[]).includes(candidate.resolution)) {
+    candidate.resolution = d.resolution;
+  }
+  if (![0, 5, 6, 10, 15, 20, 25, 30, 50, 60, 90, 100, 120].includes(candidate.fpsCap ?? -1)) {
+    candidate.fpsCap = d.fpsCap;
+  }
+  if (!Number.isInteger(candidate.jpegQuality) || candidate.jpegQuality < 0 || candidate.jpegQuality > 63) {
+    candidate.jpegQuality = d.jpegQuality;
+  }
+  if (!Number.isInteger(candidate.exposureLines) ||
+      (candidate.exposureLines !== -1 && (candidate.exposureLines < 1 || candidate.exposureLines > 1200))) {
+    candidate.exposureLines = d.exposureLines;
+  }
+  if (!Number.isInteger(candidate.gain) || (candidate.gain !== -1 && (candidate.gain < 0 || candidate.gain > 64))) {
+    candidate.gain = d.gain;
+  }
+  if (!(["auto", "sunny", "cloudy", "office", "home", "off"] as unknown[]).includes(candidate.whiteBalance)) {
+    candidate.whiteBalance = d.whiteBalance;
+  }
+  if (candidate.brightness < -3 || candidate.brightness > 3) candidate.brightness = d.brightness;
+  if (candidate.contrast < -3 || candidate.contrast > 3) candidate.contrast = d.contrast;
+  if (candidate.saturation < -4 || candidate.saturation > 4) candidate.saturation = d.saturation;
+  if (candidate.sharpness < -3 || candidate.sharpness > 3) candidate.sharpness = d.sharpness;
   return normalizePreviewConfig(candidate as PreviewConfig);
 }
 
@@ -490,9 +513,13 @@ const CameraTile = memo(function CameraTile({
 
     async function loop() {
       /* Windows Frame Server can deadlock when several DirectShow graphs are
-       * constructed in the same scheduler tick. Stagger only the cold opens;
-       * once acquired, all camera pipes continue producing concurrently. */
-      if (startupOrder > 0) {
+       * constructed in the same scheduler tick, so USB cold opens are
+       * staggered. UDP nodes share nothing on the host - the server serves
+       * them fully in parallel, measured at 2 ms per frame with four tiles
+       * pulling at once - so staggering them only delayed the last tile by
+       * 750 ms per position, up to 2.25 s with four nodes, which read as the
+       * preview being slow to come up and never catching up. */
+      if (startupOrder > 0 && transportPreference !== "udp") {
         await new Promise<void>((resolve) => {
           retryTimer = setTimeout(resolve, startupOrder * 750);
         });

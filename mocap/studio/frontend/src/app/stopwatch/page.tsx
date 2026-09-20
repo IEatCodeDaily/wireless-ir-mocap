@@ -181,7 +181,7 @@ export default function StopwatchPage() {
   }, [tickHz]);
 
   return (
-    <main className="flex h-full flex-col gap-3">
+    <div className="flex h-full flex-col gap-3 -m-6 p-4">
       <header className="flex flex-wrap items-center gap-3">
         <h1 className="text-xl font-semibold">Framesync target</h1>
         <button
@@ -215,6 +215,6 @@ export default function StopwatchPage() {
       <div ref={shell} className="min-h-0 flex-1 rounded-lg bg-black">
         <canvas ref={canvas} className="h-full w-full" data-testid="stopwatch-canvas" />
       </div>
-    </main>
+    </div>
   );
 }

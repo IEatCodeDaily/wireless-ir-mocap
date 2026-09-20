@@ -4549,6 +4549,12 @@ fn start_background(state: AppState) {
                         state.recorder.record_centroids(frame_recorder::RecordedCentroids {
                             node_id: pkt.camera_id,
                             capture_us: pkt.capture_us,
+                            /* IRP1 carries no trigger instant, only the node's
+                             * own capture time, so the recorder falls back to
+                             * capture_us for the timeline. Centroids therefore
+                             * align to frames only as well as the clock sync
+                             * allows - which is the honest representation. */
+                            tick_us: 0,
                             width: frame_width,
                             height: frame_height,
                             points: pkt.markers.iter().map(|m| (m.x(), m.y())).collect(),

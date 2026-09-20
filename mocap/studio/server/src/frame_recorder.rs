@@ -44,9 +44,23 @@ pub struct RecordedFrame {
     pub node_id: u8,
     pub tick_us: u64,
     pub capture_us: u64,
+    /// Per-node frame sequence from the hub. With tick_us this identifies the
+    /// frame exactly: tick_us names the slot every node was commanded to
+    /// expose, sequence names which frame this node delivered for it.
+    pub sequence: u32,
     pub width: u32,
     pub height: u32,
     pub jpeg: Vec<u8>,
+}
+
+/// Timeline instant a centroid sample belongs to.
+///
+/// Frames index the timeline by `tick_us`, the instant every node was
+/// COMMANDED to expose, so centroids must use the same value to land on the
+/// image that produced them. IRP1 carries no trigger instant, so `tick_us` is
+/// 0 on that path and the node's own capture time is the best available.
+pub fn centroid_slot_us(tick_us: u64, capture_us: u64) -> u64 {
+    if tick_us > 0 { tick_us } else { capture_us }
 }
 
 /// Detected markers for one camera at one capture instant.
@@ -57,6 +71,10 @@ pub struct RecordedFrame {
 pub struct RecordedCentroids {
     pub node_id: u8,
     pub capture_us: u64,
+    /// Commanded trigger instant for this slot, 0 when free-running. Frames
+    /// index the timeline by this, so centroids must carry it to land on the
+    /// same point as the image they came from.
+    pub tick_us: u64,
     pub width: u16,
     pub height: u16,
     /// (x, y) in pixels, already row-corrected by the caller if applicable.
@@ -296,6 +314,22 @@ impl FrameRecorder {
                              * between them - the actual sync quality - visible
                              * at a glance. The image keeps its per-node path
                              * because images do not share an axis. */
+                            /* Frame identity, logged as scalars so any reader
+                             * can match a frame to its slot without parsing
+                             * entity paths. tick_us is the SHARED slot id -
+                             * every node commanded to expose at that instant
+                             * carries the same value - so grouping rows by it
+                             * yields the per-slot set of frames, which is what
+                             * a framesync evaluation needs. */
+                            let _ = stream.log(
+                                format!("camera/tick_us/node{}", frame.node_id),
+                                &rerun::Scalars::single(frame.tick_us as f64),
+                            );
+                            let _ = stream.log(
+                                format!("camera/sequence/node{}", frame.node_id),
+                                &rerun::Scalars::single(frame.sequence as f64),
+                            );
+
                             let bytes = rerun::Scalars::single(frame.jpeg.len() as f64);
                             let _ = stream
                                 .log(format!("camera/bytes/node{}", frame.node_id), &bytes);
@@ -319,16 +353,23 @@ impl FrameRecorder {
                             );
                         }
                         Sample::Centroids(c) => {
-                            /* Centroids share the capture clock with frames, so
-                             * logging them on the same timeline lets the viewer
-                             * overlay detections on the image that produced
-                             * them. */
-                            let base = *first_tick.get_or_insert(c.capture_us);
+                            /* Centroids must land on the SAME timeline point as
+                             * the frame that produced them. Frames index the
+                             * `trigger` timeline by tick_us - the commanded
+                             * slot - while this used capture_us, each node's
+                             * own sensor instant. Those differ by the per-node
+                             * skew, so detections sat beside their image
+                             * instead of on it and could not be matched to a
+                             * slot. Use tick_us when the sample carries one and
+                             * fall back to capture_us only for the free-running
+                             * path, which has no commanded slot. */
+                            let slot_us = centroid_slot_us(c.tick_us, c.capture_us);
+                            let base = *first_tick.get_or_insert(slot_us);
                             stream.set_duration_secs(
                                 "tick",
-                                (c.capture_us.saturating_sub(base)) as f64 / 1e6,
+                                (slot_us.saturating_sub(base)) as f64 / 1e6,
                             );
-                            stream.set_time_sequence("trigger", c.capture_us as i64);
+                            stream.set_time_sequence("trigger", slot_us as i64);
 
                             let points: Vec<[f32; 2]> =
                                 c.points.iter().map(|&(x, y)| [x, y]).collect();
@@ -653,6 +694,7 @@ mod tests {
         RecordedCentroids {
             node_id: node,
             capture_us: capture,
+                tick_us: 0,
             width: 320,
             height: 240,
             points: vec![(10.0, 20.0), (30.0, 40.0)],
@@ -664,6 +706,7 @@ mod tests {
             node_id: node,
             tick_us: tick,
             capture_us: tick,
+                sequence: 1,
             width: 320,
             height: 240,
             jpeg: vec![0xFF, 0xD8, 0x00, 0x01],
@@ -950,5 +993,17 @@ mod tests {
             );
             let _ = recorder.stop();
         }
+    }
+
+    #[test]
+    fn centroids_share_the_frame_timeline_instant() {
+        // A synchronized sample must use the COMMANDED slot, not the node's
+        // own sensor time - otherwise detections land beside their frame by
+        // exactly the per-node skew and cannot be matched to a slot.
+        assert_eq!(centroid_slot_us(1_000, 1_005), 1_000);
+        // Two nodes with different capture times in the SAME slot must agree.
+        assert_eq!(centroid_slot_us(1_000, 1_005), centroid_slot_us(1_000, 1_042));
+        // Free-running has no commanded slot, so capture time is all there is.
+        assert_eq!(centroid_slot_us(0, 1_005), 1_005);
     }
 }
