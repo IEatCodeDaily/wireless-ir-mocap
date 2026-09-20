@@ -9,6 +9,9 @@ edition = "2021"
 tower = "0.5"
 
 [dependencies]
+# Recording sink. default-features=false drops the viewer/analytics stack we do
+# not need in a headless server (and its rustc floor).
+rerun = { version = "0.38", default-features = false, features = ["sdk"] }
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 futures-util = "0.3"

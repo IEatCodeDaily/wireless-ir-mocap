@@ -69,7 +69,7 @@ pub struct RecordedCentroids {
 /// produced it is what makes a session diagnosable after the fact: a bad pose
 /// can be traced back to the observations and the frames behind it.
 pub struct RecordedPose {
-    pub marker_id: u32,
+    pub marker_id: u64,
     pub position: [f32; 3],
     pub hits: u32,
     pub capture_us: u64,
@@ -421,7 +421,7 @@ impl FrameRecorder {
                             /* Settings and health share the timeline so a change
                              * mid-run is visible against the footage it changed. */
                             let node = n.node_id;
-                            let mut scalar = |name: &str, value: f64| {
+                            let scalar = |name: &str, value: f64| {
                                 let _ = stream.log(
                                     format!("node{node}/{name}"),
                                     &rerun::Scalars::single(value),

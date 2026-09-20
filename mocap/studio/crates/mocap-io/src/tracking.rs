@@ -85,6 +85,37 @@ pub struct Ray {
     pub dir: Vector3<f64>,
 }
 
+/// Why a flush produced no measurement, or "" when it produced one.
+pub type RejectReason = &'static str;
+
+/// The geometry of one triangulation attempt, for recording and diagnosis.
+///
+/// Emitted for REJECTED attempts too: logging only successes leaves a gap
+/// exactly where the interesting event happened.
+#[derive(Debug, Clone)]
+pub struct RayDebug {
+    /// (camera_id, origin, unit direction) per contributing ray.
+    pub rays: Vec<(u8, [f64; 3], [f64; 3])>,
+    pub point: Option<[f64; 3]>,
+    pub max_residual_mm: Option<f64>,
+    pub gate_mm: f64,
+    pub min_cameras: usize,
+    pub rejected: RejectReason,
+}
+
+/// A Kalman track update, including whether the track reset.
+#[derive(Debug, Clone)]
+pub struct TrackDebug {
+    pub measured: [f64; 3],
+    pub filtered: [f64; 3],
+    pub jump_mm: f64,
+    pub reset: bool,
+}
+
+/// What the estimator reports about its own internals. A callback keeps
+/// mocap-io independent of whatever consumes it (the server's recorder today).
+pub type DebugSink = Box<dyn Fn(RayDebug, Option<TrackDebug>) + Send + Sync>;
+
 /// Least-squares closest point to a set of rays (triangulation). Minimizes
 /// sum_i |((p - o_i) - ((p - o_i) . d_i) d_i)|^2, giving
 /// sum (I - d_i d_i^T) p = sum (I - d_i d_i^T) o_i.
@@ -328,13 +359,23 @@ pub struct Estimator {
     flushes: u64,
     flushes_with_quorum: u64,
     late_observations: u64,
+    /// Optional observer of triangulation internals. None by default, so the
+    /// estimator costs nothing when nobody is recording.
+    debug_sink: Option<DebugSink>,
 }
 
 impl Estimator {
+    /// Attach an observer of triangulation internals (rays, gate decision,
+    /// track resets). Off by default.
+    pub fn set_debug_sink(&mut self, sink: DebugSink) {
+        self.debug_sink = Some(sink);
+    }
+
     pub fn new(rig: Rig) -> Self {
         Self {
             rig,
             tracks: Vec::new(),
+            debug_sink: None,
             next_id: 1,
             sync_window_s: 0.02,
             gate_mm: 100.0,  // worst per-ray miss distance to accept a triangulation
@@ -429,6 +470,9 @@ impl Estimator {
         self.last_flush = Some(now_s);
         // Newest observation per camera, windowed.
         let mut rays = Vec::new();
+        /* Kept alongside the rays so a recording can say WHICH camera produced
+         * which ray; the ray itself carries no identity. */
+        let mut ray_cameras: Vec<u8> = Vec::new();
         for (id, intr, pose) in &self.rig.cameras {
             if let Some((_t, o)) = self
                 .pending
@@ -437,6 +481,7 @@ impl Estimator {
                 .find(|(_t, o)| o.camera_id == *id && now_s >= *_t && now_s - _t <= self.sync_window_s)
             {
                 rays.push(backproject(intr, pose, o.pixel));
+                ray_cameras.push(*id);
             }
         }
         self.pending.clear();
@@ -452,24 +497,46 @@ impl Estimator {
         }
 
         let mut out = Vec::new();
-        if rays.len() >= self.min_cameras {
-            if let Some(point) = intersect_rays(&rays) {
-                if self.max_ray_residual(&point, &rays) <= self.gate_mm {
-                    out.push(point);
-                }
+        let mut debug_point: Option<[f64; 3]> = None;
+        let mut debug_residual: Option<f64> = None;
+        let mut rejected: RejectReason = "";
+        if rays.len() < self.min_cameras {
+            rejected = "quorum";
+        } else if let Some(point) = intersect_rays(&rays) {
+            let residual = self.max_ray_residual(&point, &rays);
+            debug_point = Some([point[0], point[1], point[2]]);
+            debug_residual = Some(residual);
+            if residual <= self.gate_mm {
+                out.push(point);
+            } else {
+                rejected = "gate";
             }
+        } else {
+            rejected = "no_intersection";
         }
 
         // Single-marker: at most one measurement per flush. Track follows it.
+        /* Captured for the debug sink: a reset means the track BROKE, which is
+         * invisible in the smoothed output but is exactly what a jitter or
+         * swap complaint is about. */
+        let mut track_debug: Option<TrackDebug> = None;
         if let Some(point) = out.first() {
             if let Some(track) = self.tracks.last_mut() {
                 track.kalman.predict(now_s - track.last_seen);
                 let jump = (point - track.kalman.position()).norm();
-                if jump.is_finite() && jump < 500.0 {
+                let reset = !(jump.is_finite() && jump < 500.0);
+                if !reset {
                     track.kalman.update(point);
                 } else {
                     track.kalman = KalmanMarker3D::new(*point, 50.0, 3.0);
                 }
+                let filtered = track.kalman.position();
+                track_debug = Some(TrackDebug {
+                    measured: [point[0], point[1], point[2]],
+                    filtered: [filtered[0], filtered[1], filtered[2]],
+                    jump_mm: jump,
+                    reset,
+                });
                 track.last_seen = now_s;
                 track.hits += 1;
                 track.misses = 0;
@@ -489,6 +556,29 @@ impl Estimator {
                 track.last_seen = now_s;
                 track.misses += 1;
             }
+        }
+        if let Some(sink) = &self.debug_sink {
+            sink(
+                RayDebug {
+                    rays: rays
+                        .iter()
+                        .zip(&ray_cameras)
+                        .map(|(r, id)| {
+                            (
+                                *id,
+                                [r.origin[0], r.origin[1], r.origin[2]],
+                                [r.dir[0], r.dir[1], r.dir[2]],
+                            )
+                        })
+                        .collect(),
+                    point: debug_point,
+                    max_residual_mm: debug_residual,
+                    gate_mm: self.gate_mm,
+                    min_cameras: self.min_cameras,
+                    rejected,
+                },
+                track_debug,
+            );
         }
         self.tracks.retain(|t| t.misses < self.max_misses);
         self.snapshot()
@@ -518,6 +608,37 @@ impl Estimator {
 
 #[cfg(test)]
 mod estimator_tests {
+    use std::sync::{Arc, Mutex};
+
+    /// The debug sink must report WHY a flush produced nothing, not just that
+    /// it did. A wrong reason is worse than no reason: it sends you debugging
+    /// calibration when the real problem is that a camera stopped sending.
+    #[test]
+    fn debug_sink_reports_quorum_rejection() {
+        let rig = test_rig();
+        let mut est = Estimator::new(rig);
+        let seen: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_seen = seen.clone();
+        est.set_debug_sink(Box::new(move |rays, _track| {
+            sink_seen
+                .lock()
+                .unwrap()
+                .push((rays.rejected.to_string(), rays.rays.len()));
+        }));
+
+        // Only ONE camera observes: below min_cameras, so quorum must reject.
+        est.ingest(0.0, &[Observation { camera_id: 1, pixel: (160.0, 120.0) }]);
+        est.ingest(0.2, &[]);
+
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "sink must fire even when nothing triangulates");
+        assert_eq!(
+            seen[0],
+            ("quorum".to_string(), 1),
+            "one ray below quorum must be reported as `quorum`, with its ray kept"
+        );
+    }
+
     use super::*;
 
     /// Canonical two-camera rig: cameras at x = +/-500 mm, 1000 mm from the

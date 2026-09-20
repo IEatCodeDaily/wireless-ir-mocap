@@ -21,6 +21,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+mod frame_recorder;
 mod calibration;
 mod command_target;
 mod extrinsic;
@@ -58,6 +59,7 @@ fn collector_ip_for_node(node_ip: &str) -> Result<String, String> {
 
 #[derive(Clone)]
 struct AppState {
+    recorder: Arc<frame_recorder::FrameRecorder>,
     registry: Arc<Mutex<NodeRegistry>>,
     discovery: Arc<Mutex<()>>,
     usb_cameras: Arc<Mutex<UsbCameraManager>>,
@@ -1094,6 +1096,72 @@ fn parse_live_tuning(reply: &str) -> NodeTuningState {
     }
     state.max_exposure_rows = state.vts.map(|vts| vts.saturating_sub(1));
     state
+}
+
+#[derive(Deserialize)]
+struct RecordStartSpec {
+    /// preview | intrinsic | extrinsic | tracking
+    source: String,
+    label: Option<String>,
+}
+
+async fn recording_start(
+    State(state): State<AppState>,
+    Json(spec): Json<RecordStartSpec>,
+) -> ApiResult<Json<serde_json::Value>> {
+    const SOURCES: [&str; 4] = ["preview", "intrinsic", "extrinsic", "tracking"];
+    if !SOURCES.contains(&spec.source.as_str()) {
+        return Err(ApiError(format!(
+            "unknown source `{}`, expected one of {SOURCES:?}",
+            spec.source
+        )));
+    }
+    let dir = recordings_root().join("rerun");
+    let name = match spec.label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{}-{}", spec.source, sanitize_label(label)),
+        None => spec.source.clone(),
+    };
+    let path = state
+        .recorder
+        .start(&dir, &name)
+        .map_err(ApiError)?;
+    Ok(Json(serde_json::json!({
+        "recording": true,
+        "source": spec.source,
+        "path": path.to_string_lossy(),
+    })))
+}
+
+async fn recording_stop(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let recorded = state.recorder.recorded();
+    let dropped = state.recorder.dropped();
+    let path = state.recorder.stop().map_err(ApiError)?;
+    Ok(Json(serde_json::json!({
+        "recording": false,
+        "path": path.to_string_lossy().into_owned(),
+        "recorded": recorded,
+        "dropped": dropped,
+    })))
+}
+
+async fn recording_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    /* `dropped` is surfaced deliberately: silently losing frames is the failure
+     * mode worth showing, and a recorder that hides it is worse than none. */
+    Json(serde_json::json!({
+        "recording": state.recorder.is_active(),
+        "source": state.recorder.current_source(),
+        "path": state.recorder.current_path().map(|p| p.to_string_lossy().into_owned()),
+        "recorded": state.recorder.recorded(),
+        "dropped": state.recorder.dropped(),
+    }))
+}
+
+/// Keep a user label to characters that are safe in a filename.
+fn sanitize_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect()
 }
 
 async fn camera_tuning_state(State(state): State<AppState>) -> ApiResult<Json<Vec<NodeTuningState>>> {
@@ -3724,10 +3792,28 @@ fn next_tcp_frame(
     result
 }
 
-fn next_recording_path() -> String {
-    let root = std::env::var_os("MOCAP_RECORDING_DIR")
+/// Root for all recordings. Rerun `.rrd` files land beside the MCAP ones
+/// rather than in a scratch directory, so a session is one place on disk.
+/// Host timestamp for estimator-internal samples, in microseconds.
+///
+/// The debug sink fires inside flush(), which has no packet in scope. Frames
+/// and centroids carry node capture time; these are host-stamped, which is why
+/// they are logged on the same timeline but must not be read as node clock.
+fn rays_capture_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+fn recordings_root() -> std::path::PathBuf {
+    std::env::var_os("MOCAP_RECORDING_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("recordings"));
+        .unwrap_or_else(|| std::path::PathBuf::from("recordings"))
+}
+
+fn next_recording_path() -> String {
+    let root = recordings_root();
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -3820,7 +3906,57 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         // centroid receive loop (including the missing-calibration case).
         *state.estimator.lock() = if enabled {
             match load_estimator(&resolution) {
-                Ok(estimator) => Some(estimator),
+                Ok(mut estimator) => {
+                    /* Attach the recorder to the estimator's internals at
+                     * session setup, never in the receive loop. The sink only
+                     * enqueues, and is a no-op while not recording. */
+                    let recorder = state.recorder.clone();
+                    estimator.set_debug_sink(Box::new(move |rays, track| {
+                        if !recorder.is_active() {
+                            return;
+                        }
+                        let capture_us = rays_capture_us();
+                        recorder.record_rays(frame_recorder::RecordedRays {
+                            capture_us,
+                            rays: rays
+                                .rays
+                                .iter()
+                                .map(|(id, o, d)| {
+                                    (
+                                        *id,
+                                        [o[0] as f32, o[1] as f32, o[2] as f32],
+                                        [d[0] as f32, d[1] as f32, d[2] as f32],
+                                    )
+                                })
+                                .collect(),
+                            point: rays
+                                .point
+                                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
+                            max_residual_mm: rays.max_residual_mm,
+                            gate_mm: rays.gate_mm,
+                            min_cameras: rays.min_cameras,
+                            rejected: rays.rejected,
+                        });
+                        if let Some(t) = track {
+                            recorder.record_track(frame_recorder::RecordedTrack {
+                                capture_us,
+                                measured: [
+                                    t.measured[0] as f32,
+                                    t.measured[1] as f32,
+                                    t.measured[2] as f32,
+                                ],
+                                filtered: [
+                                    t.filtered[0] as f32,
+                                    t.filtered[1] as f32,
+                                    t.filtered[2] as f32,
+                                ],
+                                jump_mm: t.jump_mm,
+                                reset: t.reset,
+                            });
+                        }
+                    }));
+                    Some(estimator)
+                }
                 Err(error) => { tracing::info!("3D estimator unavailable: {error}"); None }
             }
         } else { None };
@@ -4269,6 +4405,20 @@ fn start_background(state: AppState) {
                         let (_, w, h) = geometry(&status.resolution).expect("validated tracking resolution");
                         (w as u16, h as u16)
                     };
+                    if state.recorder.is_active() {
+                        /* Same instant as the MCAP record below, but on the
+                         * Rerun timeline so markers overlay the frame that
+                         * produced them. Clone-and-enqueue only: this is the
+                         * IRP1 receive loop and a stall here delays every
+                         * subsequent datagram. */
+                        state.recorder.record_centroids(frame_recorder::RecordedCentroids {
+                            node_id: pkt.camera_id,
+                            capture_us: pkt.capture_us,
+                            width: frame_width,
+                            height: frame_height,
+                            points: pkt.markers.iter().map(|m| (m.x(), m.y())).collect(),
+                        });
+                    }
                     if mocap_io::recording::is_recording() {
                         mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
                             host_time_ns: mocap_io::recording::CentroidRecord::now_ns(),
@@ -4397,6 +4547,31 @@ fn start_background(state: AppState) {
                         }
                     };
                     if let Some(tm) = pose3d {
+                        if state.recorder.is_active() {
+                            /* The pipeline's OUTPUT, on the same timeline as
+                             * the centroids and frames behind it, so a bad pose
+                             * can be scrubbed back to its inputs. quorum_yield
+                             * and late_observations are already computed above
+                             * for metrics - this just routes them. */
+                            state.recorder.record_pose(frame_recorder::RecordedPose {
+                                marker_id: tm.id,
+                                position: [
+                                    tm.position[0] as f32,
+                                    tm.position[1] as f32,
+                                    tm.position[2] as f32,
+                                ],
+                                hits: tm.hits as u32,
+                                capture_us: pkt.capture_us,
+                                quorum_yield: Some(
+                                    state.metrics.quorum_yield_ppm.load(Ordering::Relaxed) as f64
+                                        / 1e6,
+                                ),
+                                late_observations: state
+                                    .metrics
+                                    .centroid_late
+                                    .load(Ordering::Relaxed),
+                            });
+                        }
                         publish(
                             &state,
                             "pose3d",
@@ -4476,7 +4651,10 @@ async fn main() {
      * replies stream to the UI from send_cmd_lockfree. */
     let _ = DIAGNOSTICS.set(events.clone());
     let udp_camera = Arc::new(UdpCameraHub::bind().expect("bind synchronized camera UDP receiver"));
+    let recorder = Arc::new(frame_recorder::FrameRecorder::new());
+    udp_camera.set_recorder(recorder.clone());
     let state = AppState {
+        recorder,
         registry: Arc::new(Mutex::new(NodeRegistry::new())),
         discovery: Arc::new(Mutex::new(())),
         usb_cameras: Arc::new(Mutex::new(UsbCameraManager::new())),
@@ -4565,6 +4743,9 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/diagnostics", get(diagnostics_backlog))
         .route("/api/camera/tune", post(tune_cameras))
         .route("/api/camera/tuning-state", get(camera_tuning_state))
+        .route("/api/recording/start", post(recording_start))
+        .route("/api/recording/stop", post(recording_stop))
+        .route("/api/recording/status", get(recording_status))
         .route("/api/camera/sync-sweep", post(sync_sweep))
         .route("/api/tracking/autotune", post(autotune_cadence))
         .route("/api/camera/snapshot", get(sync_snapshot))
@@ -5340,6 +5521,7 @@ mod response_tests {
 
     fn test_state() -> AppState {
         AppState {
+            recorder: Arc::new(crate::frame_recorder::FrameRecorder::new()),
             registry: Arc::new(parking_lot::Mutex::new(mocap_io::NodeRegistry::new())),
             discovery: Arc::new(parking_lot::Mutex::new(())),
             usb_cameras: Arc::new(parking_lot::Mutex::new(crate::usb_camera::UsbCameraManager::new())),

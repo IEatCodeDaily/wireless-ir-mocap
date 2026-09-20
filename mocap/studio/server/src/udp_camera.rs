@@ -63,6 +63,9 @@ type AssemblyKey = (u8, IpAddr, u64, u32);
 
 #[derive(Default)]
 pub(crate) struct Shared {
+    /* Set once at startup. Lives on Shared because publish_frame already holds
+     * this lock, so the tap costs no extra synchronisation. */
+    recorder: Option<Arc<crate::frame_recorder::FrameRecorder>>,
     latest: HashMap<StreamKey, UdpCameraFrame>,
     streams: HashMap<StreamKey, StreamStats>,
     generations: HashMap<StreamKey, u64>,
@@ -107,6 +110,13 @@ struct Fragment<'a> {
 }
 
 impl UdpCameraHub {
+    /// Attach the recorder. Called once at startup, before any frames arrive.
+    pub fn set_recorder(&self, recorder: Arc<crate::frame_recorder::FrameRecorder>) {
+        if let Ok(mut shared) = self.shared.0.lock() {
+            shared.recorder = Some(recorder);
+        }
+    }
+
     /// Receiver counters, independent of how often a browser requests frames.
     pub fn metrics(&self) -> serde_json::Value {
         let state = self.shared.0.lock().unwrap();
@@ -574,6 +584,21 @@ fn publish_frame(state: &mut Shared, frame: UdpCameraFrame) -> bool {
     stream.last_sequence = Some(frame.sequence);
     stream.last_tick_us = frame.tick_us;
     stream.last_arrival = Some(Instant::now());
+    if let Some(recorder) = state.recorder.as_ref() {
+        /* Publish-time tap: this is the only point every accepted frame passes
+         * through, so it sees 100% of frames. A poller cannot - it only ever
+         * sees whatever happens to be newest when it looks. */
+        if recorder.is_active() {
+            recorder.record(crate::frame_recorder::RecordedFrame {
+                node_id: frame.node_id,
+                tick_us: frame.tick_us,
+                capture_us: frame.capture_us,
+                width: frame.width as u32,
+                height: frame.height as u32,
+                jpeg: frame.data.clone(),
+            });
+        }
+    }
     state.latest.insert(key, frame);
     true
 }
