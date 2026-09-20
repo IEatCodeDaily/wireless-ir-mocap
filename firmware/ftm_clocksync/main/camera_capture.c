@@ -2021,8 +2021,35 @@ static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps
      *
      * VGA at the driver's PCLK still meets the 10-30 fps this rig records at,
      * so the throughput this profile buys is not worth an unreadable image. */
-    if (s_w <= 640 && s_h <= 480) {
-        ESP_LOGI(TAG, "OV5640 %ux%u keeps driver PLL (scaler-limited)", s_w, s_h);
+    /* Extended from VGA-only to every JPEG preview mode. Measured across all
+     * four nodes, same scene and tuning, as mean |adjacent column mean diff|
+     * over the same for rows (a real scene is ~1, a per-column offset error
+     * inflates the horizontal term):
+     *
+     *   QVGA  6.3-7.3   striped   high-rate path, custom PLL + turbo profile
+     *   VGA   0.79-0.93 CLEAN     this early return, driver PLL untouched
+     *   720p  2.9-5.6   striped   custom PLL profile below
+     *
+     * VGA was the only mode keeping the driver's registers end to end, and it
+     * is the only clean one. The stripes track the custom profile, not the
+     * sensor array: two attempts at black-level calibration (0x4004 from 2 to
+     * 32 lines) changed nothing, and the effect is quality-independent, so it
+     * is neither the analog black level nor the JPEG encoder. */
+    if (s_w <= 1280 && s_h <= 720) {
+        /* BLC still applies here. The line count below is the only place the
+         * VGA/720p synchronized path can set it: the profile further down
+         * writes it too, but this early return skips that entirely, so the
+         * sensor kept the 2-line default at exactly the resolutions the rig
+         * records at. 2 lines is the minimum, so the per-column black-level
+         * estimate is dominated by noise in those two rows and every column
+         * retains a small constant offset - visible as vertical bars, worst
+         * in dark areas. 32 lines costs nothing: it is vertical blanking the
+         * sensor spends regardless. */
+        if (s->set_reg) {
+            (void)s->set_reg(s, 0x4004, 0xff, 0x20);
+        }
+        ESP_LOGI(TAG, "OV5640 %ux%u keeps driver PLL (scaler-limited), BLC=32 lines",
+                 s_w, s_h);
         return true;
     }
 

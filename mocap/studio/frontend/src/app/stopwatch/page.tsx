@@ -14,13 +14,18 @@ import { useEffect, useRef, useState } from "react";
  * being measured.
  */
 
-type Sample = { fps: number };
+type Sample = { fps: number; drawMs: number };
 
 export default function StopwatchPage() {
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const shell = useRef<HTMLDivElement | null>(null);
-  const [sample, setSample] = useState<Sample>({ fps: 0 });
+  const [sample, setSample] = useState<Sample>({ fps: 0, drawMs: 0 });
   const [tickHz, setTickHz] = useState(480);
+  /* The draw loop reads the rate through a ref, so neither the 4 Hz status
+   * flush nor a rate change tears down and restarts requestAnimationFrame.
+   * Restarting the loop drops whichever vsync it lands on. */
+  const tickHzRef = useRef(tickHz);
+  tickHzRef.current = tickHz;
 
   useEffect(() => {
     const element = canvas.current;
@@ -38,14 +43,25 @@ export default function StopwatchPage() {
      *
      * Not clamped to any measured refresh rate - the panel reports what it
      * achieves and the clock runs at whatever is asked. */
-    const TICK_HZ = tickHz;
+
     /* Ring of recent frame times: FPS over a window is steady enough to read
      * off a photo, where an instantaneous 1/dt jitters too much to be useful. */
     const recent: number[] = [];
     let lastReport = start;
+    /* Font shorthand is re-parsed on every assignment, and these only change
+     * when the canvas resizes. Cache them so a frame costs four cheap string
+     * assignments instead of four layout-engine parses. */
+    let cachedW = -1;
+    let cachedH = -1;
+    let fontClock = "";
+    let fontFrame = "";
+    let fontRate = "";
+    let fontLabel = "";
 
+    let drawMs = 0;
     const draw = () => {
-      const now = performance.now();
+      const drawStart = performance.now();
+      const now = drawStart;
       recent.push(now);
       if (recent.length > 60) recent.shift();
       if (recent.length > 1) {
@@ -56,17 +72,21 @@ export default function StopwatchPage() {
       const dpr = window.devicePixelRatio || 1;
       const width = element.clientWidth;
       const height = element.clientHeight;
+      /* Writing canvas.width/height reallocates the backing store and resets
+       * the context, so only touch it on a real size change. setTransform is
+       * cheap but pointless every frame for the same reason. */
       if (element.width !== width * dpr || element.height !== height * dpr) {
         element.width = width * dpr;
         element.height = height * dpr;
+        context.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
-      context.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       context.fillStyle = "#000";
       context.fillRect(0, 0, width, height);
 
       const elapsed = now - start;
       /* Logical tick index, not repaint count. */
+      const TICK_HZ = tickHzRef.current;
       frame = Math.floor((elapsed * TICK_HZ) / 1000);
       const minutes = Math.floor(elapsed / 60000);
       const seconds = Math.floor((elapsed % 60000) / 1000);
@@ -93,18 +113,27 @@ export default function StopwatchPage() {
       const clockSize = Math.min(width / 7.5, textArea / 2.6);
       const frameSize = clockSize * 0.9;
       const labelSize = Math.max(11, clockSize * 0.15);
+      if (width !== cachedW || height !== cachedH) {
+        cachedW = width;
+        cachedH = height;
+        const mono = 'ui-monospace, "Cascadia Mono", Consolas, monospace';
+        fontClock = `700 ${clockSize}px ${mono}`;
+        fontFrame = `700 ${frameSize}px ${mono}`;
+        fontRate = `700 ${labelSize * 1.5}px ${mono}`;
+        fontLabel = `500 ${labelSize}px system-ui, sans-serif`;
+      }
 
       let y = pad + clockSize / 2;
       context.fillStyle = "#fff";
-      context.font = `700 ${clockSize}px ui-monospace, "Cascadia Mono", Consolas, monospace`;
+      context.font = fontClock;
       context.fillText(clock, width / 2, y);
 
       y += clockSize / 2 + pad * 0.6 + frameSize / 2;
-      context.font = `700 ${frameSize}px ui-monospace, "Cascadia Mono", Consolas, monospace`;
+      context.font = fontFrame;
       context.fillText(String(frame).padStart(6, "0"), width / 2, y);
 
       y += frameSize / 2 + pad * 0.8 + labelSize / 2;
-      context.font = `700 ${labelSize * 1.5}px ui-monospace, Consolas, monospace`;
+      context.font = fontRate;
       context.fillStyle = "#fff";
       context.fillText(
         `${fps.toFixed(1)} Hz panel · ${TICK_HZ} Hz clock`,
@@ -113,7 +142,7 @@ export default function StopwatchPage() {
       );
 
       y += labelSize * 1.5 + pad * 0.5;
-      context.font = `500 ${labelSize}px system-ui, sans-serif`;
+      context.font = fontLabel;
       context.fillStyle = "#9ca3af";
       context.fillText(
         "all cameras must read the same counter",
@@ -169,16 +198,17 @@ export default function StopwatchPage() {
       context.fillRect(0, 0, block, block);
       context.fillRect(width - block, 0, block, block);
 
+      drawMs = drawMs * 0.9 + (performance.now() - drawStart) * 0.1;
       if (now - lastReport > 250) {
         lastReport = now;
-        setSample({ fps });
+        setSample({ fps, drawMs });
       }
       raf = requestAnimationFrame(draw);
     };
 
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [tickHz]);
+  }, []);
 
   return (
     <div className="flex h-full flex-col gap-3 -m-6 p-4">
@@ -209,7 +239,10 @@ export default function StopwatchPage() {
           </select>
         </label>
         <span className="text-sm text-muted-foreground">
-          panel {sample.fps.toFixed(1)} Hz
+          panel {sample.fps.toFixed(1)} Hz · draw {sample.drawMs.toFixed(2)} ms
+          {sample.fps > 0 && sample.drawMs > 1000 / sample.fps / 2
+            ? " — draw is the limit"
+            : ""}
         </span>
       </header>
       <div ref={shell} className="min-h-0 flex-1 rounded-lg bg-black">
