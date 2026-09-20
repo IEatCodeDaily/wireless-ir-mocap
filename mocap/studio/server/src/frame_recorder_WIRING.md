@@ -48,7 +48,7 @@ recorder: SharedRecorder,           // Arc::new(FrameRecorder::new())
 **Also add the field to the test `AppState` constructor** used by the extracted
 `studio_router()` — flagged by 0521d18e.
 
-## 3. Two taps
+## 3. Four taps
 
 **Camera frames** — `udp_camera.rs publish_frame()`, after the frame is
 accepted as current (past the generation and sequence checks, beside the
@@ -82,8 +82,71 @@ if state.recorder.is_active() {
 }
 ```
 
+**Triangulated poses** — same loop, where `pose3d` is published (~line 4399).
+This is the pipeline's output; recording it beside its inputs is what makes a
+bad pose traceable:
+
+```rust
+if let Some(tm) = pose3d {
+    if state.recorder.is_active() {
+        state.recorder.record_pose(RecordedPose {
+            marker_id: tm.id,
+            position: tm.position,
+            hits: tm.hits,
+            capture_us: pkt.capture_us,
+            quorum_yield: est_quorum_yield,      // already computed above
+            late_observations: est_late,
+        });
+    }
+    // ...existing publish
+}
+```
+
+**Calibration solves** — in the intrinsic and extrinsic handlers, after a solve
+succeeds:
+
+```rust
+state.recorder.record_calibration(RecordedCalibration {
+    kind: "extrinsic",              // or "intrinsic"
+    node_id: Some(id),
+    reproj_px: Some(reproj),
+    values: flattened_pose_or_matrix,
+});
+```
+
+A calibration solve is not on a hot path, so no guard is needed beyond the
+`is_active()` check inside `record_calibration`.
+
+## 3b. Node state sampler (periodic, not a tap)
+
+Sensor settings and clock health come from the node console, not from a hot
+path, so they belong in a slow background task rather than a tap. One sample
+every few seconds is plenty — these change rarely and the value is in seeing
+WHEN they changed relative to the footage.
+
+```rust
+// spawn once at startup; skips work entirely while not recording
+loop {
+    if state.recorder.is_active() {
+        for node in state.registry.lock().snapshot() {
+            // `cam tune` -> exposure/gain/quality; `status` -> clock model;
+            // GET :8082/health -> largest_dma/free_internal
+            state.recorder.record_node_state(RecordedNodeState { .. });
+        }
+    }
+    sleep(Duration::from_secs(5)).await;
+}
+```
+
+**Why this matters more than it looks.** Both hardware faults found this week
+were visible in these series before the node reported anything wrong:
+`largest_dma` falling toward zero preceded "no sensor detected", and a node
+emitting 3.4x its peers' bytes per frame on identical settings was the JPEG
+encoder failing. Without node state in the recording, neither is diagnosable
+after the fact.
+
 The `is_active()` guard is a relaxed atomic load, so an idle recorder costs
-essentially nothing. Both taps clone, enqueue, and return — no encoding, no
+essentially nothing. Every tap clones, enqueues, and returns — no encoding, no
 disk, no lock held across I/O.
 
 ## 4. Routes for the toggle
