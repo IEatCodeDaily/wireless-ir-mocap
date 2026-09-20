@@ -63,6 +63,16 @@ pub fn centroid_slot_us(tick_us: u64, capture_us: u64) -> u64 {
     if tick_us > 0 { tick_us } else { capture_us }
 }
 
+/// Seconds on the `tick` timeline for a sample captured at `capture_us`.
+///
+/// The base is the FIRST sample's commanded tick, but the value is this
+/// node's ACTUAL capture instant, so footage aligns on when each sensor
+/// really exposed. A sensor that lags its trigger yields a positive offset;
+/// signed arithmetic keeps that visible instead of saturating it to zero.
+pub fn tick_offset_secs(capture_us: u64, base_us: u64) -> f64 {
+    (capture_us as i64 - base_us as i64) as f64 / 1e6
+}
+
 /// Detected markers for one camera at one capture instant.
 ///
 /// Tracking does not produce images - it produces centroids on the IRP1 UDP
@@ -289,16 +299,25 @@ impl FrameRecorder {
                     match sample {
                         Sample::Frame(frame) => {
                             let base = *first_tick.get_or_insert(frame.tick_us);
-                            /* Log against the TRIGGER tick, not arrival: that
-                             * is what makes a dropped frame a visible gap when
-                             * scrubbing instead of an invisible one. */
+                            /* Two timelines, deliberately:
+                             *   `tick`    - seconds at the node's ACTUAL
+                             *               capture instant, so footage lines
+                             *               up on when the sensor really
+                             *               exposed rather than on when the
+                             *               Studio asked it to.
+                             *   `trigger` - the commanded slot id, identical
+                             *               across nodes, so a dropped frame
+                             *               is still a visible gap and slots
+                             *               remain groupable for evaluation.
+                             * Keying only on the tick hid all per-node lag;
+                             * keying only on capture loses slot identity. */
                             stream.set_duration_secs(
                                 "tick",
-                                (frame.tick_us.saturating_sub(base)) as f64 / 1e6,
+                                tick_offset_secs(frame.capture_us, base),
                             );
                             stream.set_time_sequence("trigger", frame.tick_us as i64);
 
-                            let entity = format!("camera/node{}/image", frame.node_id);
+                            let entity = format!("camera/image/node{}", frame.node_id);
                             let image =
                                 rerun::EncodedImage::from_file_contents(frame.jpeg.clone());
                             let _ = stream.log(entity, &image);
@@ -365,9 +384,11 @@ impl FrameRecorder {
                              * path, which has no commanded slot. */
                             let slot_us = centroid_slot_us(c.tick_us, c.capture_us);
                             let base = *first_tick.get_or_insert(slot_us);
+                            /* Same split as frames: `tick` follows the real
+                             * capture instant, `trigger` keeps the slot id. */
                             stream.set_duration_secs(
                                 "tick",
-                                (slot_us.saturating_sub(base)) as f64 / 1e6,
+                                tick_offset_secs(c.capture_us, base),
                             );
                             stream.set_time_sequence("trigger", slot_us as i64);
 
@@ -375,7 +396,7 @@ impl FrameRecorder {
                                 c.points.iter().map(|&(x, y)| [x, y]).collect();
                             let count = points.len() as f64;
                             let _ = stream.log(
-                                format!("camera/node{}/centroids", c.node_id),
+                                format!("camera/centroids/node{}", c.node_id),
                                 &rerun::Points2D::new(points),
                             );
                             let _ = stream.log(
@@ -1005,5 +1026,27 @@ mod tests {
         assert_eq!(centroid_slot_us(1_000, 1_005), centroid_slot_us(1_000, 1_042));
         // Free-running has no commanded slot, so capture time is all there is.
         assert_eq!(centroid_slot_us(0, 1_005), 1_005);
+    }
+
+    #[test]
+    fn tick_timeline_follows_actual_capture_not_the_trigger() {
+        // Two nodes answering the SAME trigger with different sensor lag must
+        // land on different points of the `tick` timeline - that difference is
+        // the framesync evidence. Keying the timeline on tick_us collapsed
+        // both onto one instant and made every rig look perfectly synced.
+        let base = 1_000_000u64; // first frame's commanded tick
+        let early = tick_offset_secs(1_000_100, base); // node lagged 100 us
+        let late = tick_offset_secs(1_005_100, base); // node lagged 5100 us
+        assert!(
+            (late - early - 0.005).abs() < 1e-9,
+            "5 ms of sensor lag must survive onto the timeline, got {early} vs {late}"
+        );
+
+        // A sensor that fires BEFORE the first frame's tick must go negative,
+        // not saturate to zero - saturation silently hides early capture.
+        assert!(
+            tick_offset_secs(base - 2_000, base) < 0.0,
+            "capture before the base tick must stay negative"
+        );
     }
 }
