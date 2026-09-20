@@ -412,7 +412,7 @@ static bool s_effective_orientation_valid = false;
  * half applies. ponytail: revisit if a module genuinely needs 180 degrees;
  * verify by reading text in a decoded frame, never by reading the registers
  * back. */
-static bool s_effective_hmirror = false;
+static bool s_effective_hmirror = true;
 static bool s_effective_vflip = false;
 
 static bool apply_mount_orientation_ordinary_owned(cam_res_t res)
@@ -424,9 +424,16 @@ static bool apply_mount_orientation_ordinary_owned(cam_res_t res)
         return false;
     }
 
-    /* No transform by default: see s_effective_hmirror. A calibrated
-     * intrinsic may still override both below. */
-    bool hmirror = false;
+    /* The module is mounted so the sensor's native readout is laterally
+     * reversed: text in a delivered frame reads backwards. Proven by pixels,
+     * not registers - capturing the same scene at hmirror=0 and hmirror=1 and
+     * differencing them gives mean |diff| 23.87 as-is but 4.07 once one is
+     * flipped, so the two really do differ by a horizontal flip and the
+     * control works. hmirror=1 is the orientation that reads correctly.
+     *
+     * vflip stays 0: the scene is already right-side up, and enabling both
+     * would be a 180-degree rotation, not a correction. */
+    bool hmirror = true;
     bool vflip = false;
     if (s_orientation_override_valid) {
         hmirror = s_orientation_override_hmirror;
