@@ -8,6 +8,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "argtable3/argtable3.h"
 #include "esp_console.h"
@@ -140,6 +141,23 @@ static int cmd_wifi(int argc, char **argv)
         return 0;
     }
     const char *ssid = wifi_args.ssid->sval[0];
+    /* Every first argument used to be taken as an SSID, so the natural
+     * read-only guesses - `wifi status`, `wifi show`, `wifi rssi` - silently
+     * OVERWROTE the stored credentials with the subcommand name and bricked
+     * the node at its next restart. This has cost two live incidents.
+     * Reserve the words people actually try, and make them print instead. */
+    static const char *const read_only_words[] = {
+        "status", "show", "rssi", "info", "state", "get", "list", "print",
+    };
+    for (size_t i = 0; i < sizeof(read_only_words) / sizeof(read_only_words[0]); i++) {
+        if (strcasecmp(ssid, read_only_words[i]) == 0) {
+            printf("'wifi %s' is not a subcommand; `wifi` alone prints the "
+                   "current config. Refusing to set the SSID to \"%s\".\n",
+                   ssid, ssid);
+            wifi_config_print();
+            return 0;
+        }
+    }
     const char *pass = wifi_args.pass->count ? wifi_args.pass->sval[0] : "";
     uint8_t ch = 0;
     if (wifi_args.channel->count) {
