@@ -48,7 +48,8 @@ interface SyncSweepReport {
   estimator_window_us: number;
   cameras: number[];
   trials: SyncTrial[];
-  best: Record<string, number>;
+  /* Single recommendation source: `best` (pure max fps) was removed because
+   * it could contradict the yield-aware profiles below. */
   profiles: SyncProfile[];
 }
 
@@ -56,6 +57,7 @@ const VERDICT_STYLE: Record<string, string> = {
   PASS: "bg-emerald-500/15 text-emerald-400",
   LOOSE: "bg-amber-500/15 text-amber-400",
   LOW_YIELD: "bg-amber-500/15 text-amber-400",
+  INSUFFICIENT_SLOTS: "bg-amber-500/15 text-amber-400",
   NO_FULL_SLOTS: "bg-red-500/15 text-red-400",
   START_FAILED: "bg-red-500/15 text-red-400",
   NO_DATA: "bg-muted text-muted-foreground",
@@ -212,29 +214,30 @@ export default function SyncSweepPage() {
           <Card className="p-5">
             <div className="text-sm font-medium">Recommended settings</div>
             <div className="mt-3 flex flex-wrap gap-6">
-              {RESOLUTIONS.filter((res) => selected.includes(res)).map((res) => (
-                <div key={res}>
-                  <div className="text-xs text-muted-foreground">
-                    {RESOLUTION_LABEL[res]}
-                  </div>
-                  <div className="text-lg font-semibold tabular-nums">
-                    {report.best[res] ? `${report.best[res]} fps` : "none passed"}
-                  </div>
-                  {/* The spread is the evidence behind the number: an fps
-                      recommendation with no measured spread is just a guess. */}
-                  {report.profiles
-                    ?.filter((p) => p.resolution === res)
-                    .map((p) => (
-                      <div key={p.resolution} className="text-xs text-muted-foreground">
-                        {p.spread_median_us === null
+              {RESOLUTIONS.filter((res) => selected.includes(res)).map((res) => {
+                const profile = report.profiles.find((p) => p.resolution === res);
+                return (
+                  <div key={res}>
+                    <div className="text-xs text-muted-foreground">
+                      {RESOLUTION_LABEL[res]}
+                    </div>
+                    <div className="text-lg font-semibold tabular-nums">
+                      {profile ? `${profile.fps} fps` : "none passed"}
+                    </div>
+                    {/* The spread is the evidence behind the number: an fps
+                        recommendation with no measured spread is just a guess. */}
+                    {profile && (
+                      <div className="text-xs text-muted-foreground">
+                        {profile.spread_median_us === null
                           ? "no spread measured"
-                          : `${microseconds(p.spread_median_us)} spread`}
+                          : `${microseconds(profile.spread_median_us)} spread`}
                         {" · "}
-                        {Math.round(p.full_slot_yield * 100)}% complete
+                        {Math.round(profile.full_slot_yield * 100)}% complete
                       </div>
-                    ))}
-                </div>
-              ))}
+                    )}
+                  </div>
+                );
+              })}
             </div>
             <p className="mt-3 text-xs text-muted-foreground">
               {report.cameras.length} cameras ({report.cameras.join(", ")}).

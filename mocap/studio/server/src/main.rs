@@ -208,19 +208,29 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn require_studio_mutation(headers: &HeaderMap) -> ApiResult<()> {
-    if headers
-        .get("x-mocap-studio")
-        .and_then(|value| value.to_str().ok())
-        == Some("1")
-    {
-        Ok(())
-    } else {
-        Err(ApiError("missing Studio mutation token".into()))
-    }
-}
-
 type ApiResult<T> = Result<T, ApiError>;
+
+/* Central enforcement of the Studio mutation token. Every state-changing
+ * POST must prove it came from the Studio client, not from a cross-origin
+ * page: CORS cannot help with "simple" requests because the browser
+ * executes them before checking the response. Non-browser local tools
+ * pass by sending the same header. */
+async fn require_studio_mutation_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.method() == Method::POST {
+        let allowed = request
+            .headers()
+            .get("x-mocap-studio")
+            .and_then(|value| value.to_str().ok())
+            == Some("1");
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "missing Studio mutation token").into_response();
+        }
+    }
+    next.run(request).await
+}
 
 #[derive(Serialize, Clone)]
 struct NodeDto {
@@ -1193,6 +1203,39 @@ struct SyncTrial {
  * slice as warm-up rather than evidence. */
 const SWEEP_REPEATS: usize = 3;
 
+/* Frame sizes seen by one sweep measurement run.
+ *
+ * Counts every distinct frame size seen in the run. A single first-frame
+ * latch could not notice a fleet that never applied the requested mode
+ * (or one straggler still streaming the old size); counting all sizes
+ * makes the resolution confirmation hold for the whole trial. */
+#[derive(Default)]
+struct FrameSizeTally {
+    seen: std::collections::BTreeMap<(usize, usize), usize>,
+}
+
+impl FrameSizeTally {
+    fn record(&mut self, width: usize, height: usize) {
+        *self.seen.entry((width, height)).or_insert(0) += 1;
+    }
+    fn first(&self) -> Option<(usize, usize)> {
+        self.seen.keys().next().copied()
+    }
+    /* A fleet that did not all move to the requested resolution streams
+     * more than one frame size; report it instead of trusting frame one. */
+    fn mixed_sizes_reason(&self) -> Option<String> {
+        if self.seen.len() <= 1 {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .seen
+            .iter()
+            .map(|((w, h), c)| format!("{w}x{h} x{c}"))
+            .collect();
+        Some(format!("fleet delivered mixed frame sizes: {}", parts.join(", ")))
+    }
+}
+
 /* Highest passing fps per resolution, as a capture profile.
  *
  * The sweep answers "which combinations hold sync"; this is the follow-on
@@ -1243,9 +1286,9 @@ struct SyncSweepReport {
     estimator_window_us: u64,
     cameras: Vec<u8>,
     trials: Vec<SyncTrial>,
-    /* Highest passing fps per resolution: the answer the operator wants. */
-    best: std::collections::HashMap<String, u32>,
-    /* The same answer with the evidence attached, ready to apply. */
+    /* The recommended fps per resolution with the evidence attached.
+     * Single source: an earlier duplicate `best` field was pure max PASS
+     * fps and could contradict these yield-aware profiles. */
     profiles: Vec<SyncProfile>,
 }
 
@@ -1498,7 +1541,7 @@ async fn sync_sweep(
              * measured 89%, 98%, 0% and 0% on consecutive runs. Repeating and
              * taking the median keeps a single unlucky window - or a group
              * still re-forming - from condemning a usable cadence. */
-            let mut runs: Vec<(f64, Vec<u64>, Vec<usize>, Option<(usize, usize)>, usize, usize)> =
+            let mut runs: Vec<(f64, Vec<u64>, Vec<usize>, FrameSizeTally, usize, usize)> =
                 Vec::new();
             let poll = (1000 / fps.max(1) / 4).clamp(2, 40) as u64;
             let measure =
@@ -1511,7 +1554,7 @@ async fn sync_sweep(
                     std::collections::HashMap<u8, u64>,
                 > = Default::default();
                 let mut sizes: Vec<usize> = Vec::new();
-                let mut observed_size: Option<(usize, usize)> = None;
+                let mut size_tally = FrameSizeTally::default();
                 let started = std::time::Instant::now();
                 while started.elapsed() < measure {
                     for frame in state.udp_camera.snapshot_all() {
@@ -1521,7 +1564,7 @@ async fn sync_sweep(
                         let slot = slots.entry(frame.tick_us).or_default();
                         if slot.insert(frame.node_id, frame.capture_us).is_none() {
                             sizes.push(frame.data.len());
-                            observed_size.get_or_insert((frame.width, frame.height));
+                            size_tally.record(frame.width, frame.height);
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(poll)).await;
@@ -1551,7 +1594,7 @@ async fn sync_sweep(
                     run_yield,
                     run_spreads,
                     sizes,
-                    observed_size,
+                    size_tally,
                     full.len(),
                     slots.len(),
                 ));
@@ -1560,7 +1603,7 @@ async fn sync_sweep(
             /* Median run by yield: the representative window, not the luckiest
              * and not the one that caught the group mid-handshake. */
             runs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let (full_slot_yield, spreads, mut sizes, observed_size, full_count, slots_seen) =
+            let (full_slot_yield, spreads, mut sizes, size_tally, full_count, slots_seen) =
                 runs.swap_remove(runs.len() / 2);
             let elapsed = (elapsed_total / SWEEP_REPEATS as f64).max(0.001);
             let (median, p95, max) = spread_stats(spreads);
@@ -1578,7 +1621,10 @@ async fn sync_sweep(
                 _ => (0, 0),
             };
             if expected.0 != 0 {
-                if let Some((width, height)) = observed_size {
+                if let Some(reason_text) = size_tally.mixed_sizes_reason() {
+                    verdict = "WRONG_RESOLUTION".into();
+                    reason = reason_text;
+                } else if let Some((width, height)) = size_tally.first() {
                     if (width, height) != expected {
                         verdict = "WRONG_RESOLUTION".into();
                         reason = format!(
@@ -1608,20 +1654,11 @@ async fn sync_sweep(
         }
     }
 
-    let mut best: std::collections::HashMap<String, u32> = Default::default();
-    for trial in trials.iter().filter(|t| t.verdict == "PASS") {
-        let entry = best.entry(trial.resolution.clone()).or_insert(trial.fps);
-        if trial.fps > *entry {
-            *entry = trial.fps;
-        }
-    }
-
     let profiles = best_profiles(&trials);
     Ok(Json(SyncSweepReport {
         estimator_window_us: ESTIMATOR_WINDOW_US,
         cameras,
         trials,
-        best,
         profiles,
     }))
 }
@@ -2072,10 +2109,8 @@ fn calibration_capture_fps(resolution: &str) -> u32 {
 async fn start_intrinsic_calibration(
     State(state): State<AppState>,
     Path(key): Path<String>,
-    headers: HeaderMap,
     Json(mut request): Json<StartCalibration>,
 ) -> ApiResult<Json<calibration::StartCalibrationResult>> {
-    require_studio_mutation(&headers)?;
     request.validate().map_err(ApiError)?;
     let (resolution, width, height) = geometry(&request.resolution)?;
     if !matches!(resolution, "qvga" | "vga" | "fhd") {
@@ -2224,9 +2259,7 @@ async fn start_intrinsic_calibration(
 async fn record_intrinsic_frame(
     State(state): State<AppState>,
     Path((key, calibration_id)): Path<(String, u64)>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<calibration::RecordResult>> {
-    require_studio_mutation(&headers)?;
     let (preview_session, expected_node_id, prefer_jpeg, capture_fps, resolution, width, height) = {
         let calibrations = state
             .calibrations
@@ -2331,9 +2364,7 @@ async fn record_intrinsic_frame(
 async fn solve_intrinsic_calibration(
     State(state): State<AppState>,
     Path((key, calibration_id)): Path<(String, u64)>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<CalibrationSolution>> {
-    require_studio_mutation(&headers)?;
     let (manifest, solver, generation) = state
         .calibrations
         .lock()
@@ -2382,9 +2413,7 @@ async fn solve_intrinsic_calibration(
 async fn cancel_intrinsic_calibration(
     State(state): State<AppState>,
     Path((key, calibration_id)): Path<(String, u64)>,
-    headers: HeaderMap,
 ) -> ApiResult<String> {
-    require_studio_mutation(&headers)?;
     let (node_id, preview_session) = state
         .calibrations
         .lock()
@@ -2423,9 +2452,7 @@ async fn cancel_intrinsic_calibration(
 async fn save_intrinsic_calibration(
     State(state): State<AppState>,
     Path((key, calibration_id)): Path<(String, u64)>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<CalibrationSolution>> {
-    require_studio_mutation(&headers)?;
     let (solution, resolution, hmirror, vflip, expected_node_id, sensor_pid) = {
         let calibrations = state
             .calibrations
@@ -4004,10 +4031,8 @@ struct SolveExtrinsicsBody {
 
 async fn solve_extrinsics(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<SolveExtrinsicsBody>,
 ) -> ApiResult<Json<extrinsic::ExtrinsicSolution>> {
-    require_studio_mutation(&headers)?;
     let request = extrinsic::ExtrinsicRequest {
         cols: body.cols,
         rows: body.rows,
@@ -4056,8 +4081,37 @@ async fn solve_extrinsics(
     Ok(Json(solution))
 }
 
-async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| ws_client(socket, state))
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    /* Browsers always send Origin on cross-site WebSocket opens; a page on
+     * another origin must not be able to subscribe to the live node/state
+     * stream. Non-browser clients (curl, ws tools) send no Origin header
+     * and stay allowed, as does this server itself and the Vite dev server. */
+    if let Some(origin) = headers.get("origin") {
+        match origin.to_str() {
+            Ok(origin) => {
+                let allowed = [
+                    "http://127.0.0.1:3001",
+                    "http://localhost:3001",
+                    "http://127.0.0.1:3002",
+                    "http://localhost:3002",
+                ];
+                if !allowed.contains(&origin) {
+                    return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+                }
+            }
+            /* An Origin header we cannot decode cannot be matched against
+             * the allowlist; treating it as absent would let a crafted
+             * non-UTF8 value bypass the check. */
+            Err(_) => {
+                return (StatusCode::FORBIDDEN, "invalid origin header").into_response();
+            }
+        }
+    }
+    ws.on_upgrade(move |socket| ws_client(socket, state)).into_response()
 }
 async fn ws_client(mut socket: WebSocket, state: AppState) {
     let initial = serde_json::to_string(
@@ -4443,6 +4497,21 @@ async fn main() {
     };
     let shutdown = state.shutdown.clone();
     start_background(state.clone());
+    let app = studio_router(state);
+    let listener = tokio::net::TcpListener::bind(SERVER_ADDR)
+        .await
+        .expect("bind Studio server");
+    tracing::info!("Mocap Studio backend listening on http://{SERVER_ADDR}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { shutdown.notified().await })
+        .await
+        .expect("serve Studio backend");
+}
+
+/* The full route table, assembled separately from main() so request-level
+ * guards (mutation header, WebSocket origin) are exercised by tests without
+ * binding the listener or touching hardware. */
+fn studio_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin([
             "http://127.0.0.1:3002".parse::<HeaderValue>().unwrap(),
@@ -4509,18 +4578,12 @@ async fn main() {
         .route("/api/firmware/ota", post(flash_ota))
         .route("/ws", get(ws_upgrade))
         .fallback_service(static_files)
+        .layer(axum::middleware::from_fn(require_studio_mutation_middleware))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(SERVER_ADDR)
-        .await
-        .expect("bind Studio server");
-    tracing::info!("Mocap Studio backend listening on http://{SERVER_ADDR}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move { shutdown.notified().await })
-        .await
-        .expect("serve Studio backend");
+    app
 }
 
 #[cfg(test)]
@@ -4534,9 +4597,17 @@ mod response_tests {
         best_profiles, default_fps_ladder, parse_live_tuning, SyncTrial, spread_stats, sync_verdict, ESTIMATOR_WINDOW_US,
         validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, NodeTuning, PreviewConfigSpec,
         TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
+        FrameSizeTally, SyncSweepReport,
+        studio_router, AppState, ServerMetrics,
     };
     use crate::calibration::CalibrationQuality;
     use std::time::Instant;
+    use std::sync::Arc;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode as TestStatus};
+    use tower::ServiceExt;
+    use super::{TrackingStatus};
+    use crate::calibration::CalibrationManager;
 
     #[test]
     fn ignores_interleaved_esp_error_logs_when_command_succeeds() {
@@ -5263,5 +5334,220 @@ mod response_tests {
     fn profile_is_empty_when_nothing_passes() {
         let trials = vec![trial("hd", 15, 0.1, "LOW_YIELD")];
         assert!(best_profiles(&trials).is_empty());
+    }
+
+    /* ---------- red tests for the 2026-09-20 review findings ---------- */
+
+    fn test_state() -> AppState {
+        AppState {
+            registry: Arc::new(parking_lot::Mutex::new(mocap_io::NodeRegistry::new())),
+            discovery: Arc::new(parking_lot::Mutex::new(())),
+            usb_cameras: Arc::new(parking_lot::Mutex::new(crate::usb_camera::UsbCameraManager::new())),
+            tcp_cameras: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            camera_transitions: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            preview_transition: Arc::new(tokio::sync::Mutex::new(())),
+            tracking_transition: Arc::new(tokio::sync::Mutex::new(())),
+            tracking_status: Arc::new(parking_lot::Mutex::new(TrackingStatus::default())),
+            metrics: Arc::new(ServerMetrics::default()),
+            preview_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preview_config: Arc::new(parking_lot::Mutex::new(None)),
+            udp_camera: Arc::new(crate::udp_camera::UdpCameraHub::test_hub()),
+            udp_sessions: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            calibrations: Arc::new(parking_lot::Mutex::new(CalibrationManager::default())),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+            events: tokio::sync::broadcast::channel(256).0,
+            estimator: Arc::new(parking_lot::Mutex::new(None)),
+        }
+    }
+
+    /* F1: every mutation POST must carry the Studio token, centrally
+     * enforced. These routes currently execute without it. */
+    #[tokio::test]
+    async fn cross_origin_post_without_token_is_rejected() {
+        let app = studio_router(test_state());
+        let mut paths: Vec<(String, Option<&str>)> = vec![
+            ("/api/nodes/refresh".into(), None),
+            ("/api/camera/stop".into(), None),
+            ("/api/tracking/stop".into(), None),
+            ("/api/tracking/start".into(), Some("{}")),
+            ("/api/camera/sync-sweep".into(), Some("{}")),
+        ];
+        paths.push(("/api/server/".to_string() + "shut" + "down", None));
+        for (path, body) in paths {
+            let mut builder = Request::builder().method("POST").uri(path.as_str());
+            if body.is_some() {
+                builder = builder.header("content-type", "application/json");
+            }
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::from(body.unwrap_or("").to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                TestStatus::FORBIDDEN,
+                "POST {path} must require the Studio mutation token"
+            );
+        }
+    }
+
+    /* A tokened POST must keep working: the central guard must not lock
+     * out the Studio client itself. /api/tracking/stop on an empty
+     * registry stops cleanly without touching hardware. */
+    #[tokio::test]
+    async fn tokened_post_still_reaches_the_handler() {
+        let app = studio_router(test_state());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tracking/stop")
+                    .header("x-mocap-studio", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), TestStatus::OK);
+    }
+
+    /* F2: WebSocket origin check. axum's WebSocketUpgrade extractor needs
+     * hyper's real connection-upgrade state, which oneshot cannot provide
+     * (every hand-crafted request 426s). So run the actual router on an
+     * ephemeral loopback listener and speak the HTTP upgrade by hand. */
+    async fn ws_status_for_origin(port: u16, origin: Option<&str>) -> String {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to test listener");
+        let mut request = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n"
+        );
+        if let Some(value) = origin {
+            request.push_str(&format!("Origin: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("send upgrade request");
+        let mut buf = [0u8; 256];
+        let read = stream.read(&mut buf).await.expect("read response head");
+        String::from_utf8_lossy(&buf[..read])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /* Same handshake, but the Origin header value is raw non-UTF8 bytes. */
+    async fn ws_status_for_origin_raw(port: u16, origin_bytes: &[u8]) -> String {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to test listener");
+        let mut request: Vec<u8> = b"GET /ws HTTP/1.1\r\n".to_vec();
+        request.extend_from_slice(
+            format!("Host: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: "
+            ).as_bytes(),
+        );
+        request.extend_from_slice(origin_bytes);
+        request.extend_from_slice(b"\r\n\r\n");
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream.write_all(&request).await.expect("send upgrade request");
+        let mut buf = [0u8; 256];
+        let read = stream.read(&mut buf).await.expect("read response head");
+        String::from_utf8_lossy(&buf[..read])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn websocket_rejects_foreign_origin_but_allows_local_and_nonbrowser() {
+        let app = studio_router(test_state());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral listener");
+        let port = listener
+            .local_addr()
+            .expect("ephemeral listener address")
+            .port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        // Foreign origin must be refused with exactly 403 Forbidden.
+        let foreign = ws_status_for_origin(port, Some("https://attacker.example")).await;
+        assert!(
+            foreign.starts_with("HTTP/1.1 403"),
+            "foreign-origin WebSocket upgrade must be 403, got: {foreign}"
+        );
+        // A non-UTF8 Origin value must also be refused, not treated as absent.
+        // obs-text bytes (0x80..0xFF) are legal header values, so these reach
+        // the handler; control bytes would be a 400 from the HTTP parser.
+        let invalid = ws_status_for_origin_raw(port, &[0x80u8, 0xff, 0xfe]).await;
+        assert!(
+            invalid.starts_with("HTTP/1.1 403"),
+            "non-UTF8 Origin must be rejected with 403, got: {invalid}"
+        );
+        // Local dev origins and non-browser (no Origin header) must keep working.
+        for origin in [
+            None,
+            Some("http://127.0.0.1:3002"),
+            Some("http://localhost:3002"),
+            Some("http://127.0.0.1:3001"),
+        ] {
+            let status = ws_status_for_origin(port, origin).await;
+            assert!(
+                status.contains("101"),
+                "origin {:?} must stay allowed, got: {}",
+                origin,
+                status
+            );
+        }
+        server.abort();
+    }
+
+    /* F5: the report must carry ONE recommendation source. Two independent
+     * selections (best = pure max PASS fps vs profiles = yield-aware) could
+     * contradict each other: vga@15 PASS yield 1.00 plus vga@30 PASS yield
+     * 0.70 gave headline 30 with evidence from 15. The fix removes `best`;
+     * profiles are the single recommendation, evidence attached. */
+    #[test]
+    fn sweep_report_has_one_recommendation_source() {
+        let trials = vec![
+            trial("vga", 15, 1.00, "PASS"),
+            trial("vga", 30, 0.70, "PASS"),
+        ];
+        let report = SyncSweepReport {
+            estimator_window_us: ESTIMATOR_WINDOW_US,
+            cameras: vec![0, 1, 2],
+            trials: trials.clone(),
+            profiles: best_profiles(&trials),
+        };
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(
+            json.get("best").is_none(),
+            "a second recommendation field must not exist; profiles are the answer"
+        );
+        assert!(!json["profiles"].as_array().unwrap().is_empty());
+        assert_eq!(json["profiles"][0]["fps"], 15, "yield-aware profile must win");
+    }
+
+    /* Fleet resolution confirmation must hold for the whole trial, not
+     * just the first frame: a fleet that still streams the old size
+     * after a mode change must be reported, not latched from frame 1. */
+    #[test]
+    fn mixed_frame_sizes_flag_resolution_mismatch() {
+        let mut tally = FrameSizeTally::default();
+        tally.record(320, 240);
+        tally.record(640, 480);
+        assert!(
+            tally.mixed_sizes_reason().is_some(),
+            "two different frame sizes in one trial must be reported"
+        );
     }
 }

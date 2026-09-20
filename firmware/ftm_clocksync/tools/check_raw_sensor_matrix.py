@@ -31,7 +31,7 @@ def main():
     if args.raw_chunk and (args.resolutions!=['qvga'] or args.raw_dma!='off'):
         parser.error('Nonzero raw chunk requires QVGA only and copy DMA')
     def api(route,body=None):
-        request=Request('http://127.0.0.1:3001/api/'+route,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+        request=Request('http://127.0.0.1:3001/api/'+route,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json','x-mocap-studio':'1'})
         try:response=urlopen(request,timeout=45)
         except HTTPError as error:
             body=error.read().decode()

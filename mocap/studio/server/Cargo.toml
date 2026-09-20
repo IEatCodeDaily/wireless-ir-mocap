@@ -3,6 +3,11 @@ name = "studio-server"
 version = "0.1.0"
 edition = "2021"
 
+[dev-dependencies]
+# tower is already in the workspace lockfile via axum; exposed here so request
+# guards can be exercised with ServiceExt::oneshot in tests.
+tower = "0.5"
+
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"

@@ -57,7 +57,7 @@ try {
     if ($listener) {
         $owner = Get-Process -Id $listener.OwningProcess
         if ($owner.ProcessName -ne 'studio-server') { throw 'Port 3001 belongs to another application.' }
-        Invoke-RestMethod http://127.0.0.1:3001/api/server/shutdown -Method Post -TimeoutSec 5 | Out-Null
+        Invoke-RestMethod http://127.0.0.1:3001/api/server/shutdown -Method Post -Headers @{ 'X-Mocap-Studio' = '1' } -TimeoutSec 5 | Out-Null
         for ($i=0; $i -lt 30 -and -not $owner.HasExited; $i++) { Start-Sleep -Milliseconds 100; $owner.Refresh() }
         if (-not $owner.HasExited) { throw 'Previous Studio did not stop. See setup log.' }
     }

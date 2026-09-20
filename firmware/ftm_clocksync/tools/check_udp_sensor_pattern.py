@@ -24,7 +24,7 @@ def open_checked(request,timeout):
   body=error.read().decode(errors='replace')
   raise RuntimeError(f'HTTP {error.code}: {body}') from error
 def api(route,body=None):
- req=Request('http://127.0.0.1:3001/api/'+route,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+ req=Request('http://127.0.0.1:3001/api/'+route,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json','x-mocap-studio':'1'})
  with open_checked(req,timeout=35) as r:
   raw=r.read()
   try:return json.loads(raw)

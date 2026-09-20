@@ -385,9 +385,12 @@ impl Estimator {
         }
         // Expire a group before adding fresh data, so one missing camera cannot
         // hold every other camera indefinitely. Storage is bounded by rig size.
+        // Pending is in ARRIVAL order, which capture-time grouping makes
+        // unrelated to capture order, so `first()` is not the oldest sample.
+        // Expire against the oldest capture time actually held.
         let mut expired = Vec::new();
-        if self.pending.first().is_some_and(|(t, _)| t_s - t > self.sync_window_s) {
-            let group_time = self.pending.iter().map(|(t, _)| *t).fold(f64::NEG_INFINITY, f64::max);
+        if self.oldest_pending().is_some_and(|t| t_s - t > self.sync_window_s) {
+            let group_time = self.newest_pending().unwrap_or(t_s);
             expired = self.flush(group_time);
         }
         if observations.is_empty() {
@@ -407,7 +410,19 @@ impl Estimator {
         }
         let covered = self.rig.cameras.iter()
             .all(|(id, _, _)| self.pending.iter().any(|(_, o)| o.camera_id == *id));
-        if covered { self.flush(t_s) } else { expired }
+        // Flush at the NEWEST capture time in the group, not the last packet's.
+        // Arrival order is not capture order, so using `t_s` dropped any
+        // already-pending sample captured later than the last arrival - the
+        // complete group was then thrown away by the `clear()` in flush.
+        if covered { self.flush(self.newest_pending().unwrap_or(t_s)) } else { expired }
+    }
+
+    fn oldest_pending(&self) -> Option<f64> {
+        self.pending.iter().map(|(t, _)| *t).reduce(f64::min)
+    }
+
+    fn newest_pending(&self) -> Option<f64> {
+        self.pending.iter().map(|(t, _)| *t).reduce(f64::max)
     }
 
     fn flush(&mut self, now_s: f64) -> Vec<TrackedMarker> {
@@ -698,6 +713,47 @@ let mut est = Estimator::new(rig.clone());
         let _ = est.ingest(5.0, &[]);
         assert!(est.tracks.is_empty(), "track must retire after 5 misses");
     }
+    #[test]
+    fn reordered_arrival_still_triangulates_the_group() {
+        // Capture-time grouping makes out-of-order arrival normal: packets are
+        // ordered by Wi-Fi queuing, not by exposure. The same two in-window
+        // observations must produce the same result in either arrival order.
+        let rig = test_rig();
+        let world = Vector3::new(30.0, -20.0, 50.0);
+        let obs: Vec<Observation> = rig.cameras.iter().map(|(id, intr, pose)| Observation {
+            camera_id: *id, pixel: project(intr, pose, &world).unwrap(),
+        }).collect();
+
+        // Camera 2's packet arrives second but was captured 5 ms EARLIER.
+        let mut reordered = Estimator::new(rig.clone());
+        reordered.ingest(1.010, &obs[0..1]);
+        let out = reordered.ingest(1.005, &obs[1..2]);
+        assert_eq!(out.len(), 1, "reordered arrival must still triangulate");
+        assert_eq!(reordered.quorum_yield(), Some(1.0), "group had both cameras");
+
+        let mut chronological = Estimator::new(rig);
+        chronological.ingest(1.005, &obs[1..2]);
+        let ordered_out = chronological.ingest(1.010, &obs[0..1]);
+        assert_eq!(ordered_out.len(), out.len(), "arrival order must not matter");
+    }
+
+    #[test]
+    fn expiry_uses_the_oldest_pending_capture_time() {
+        // `pending` is in arrival order, so the first entry is not the oldest
+        // capture. Expiring on it kept a truly stale sample alive.
+        let rig = test_rig();
+        let mut est = Estimator::new(rig);
+        let obs = Observation { camera_id: 1, pixel: (160.0, 120.0) };
+        est.ingest(1.000, &[obs]);
+        assert_eq!(est.oldest_pending(), Some(1.000));
+        // 30 ms later: past the 20 ms window, so the group must expire.
+        est.ingest(1.030, &[Observation { camera_id: 2, pixel: (160.0, 120.0) }]);
+        assert!(
+            est.oldest_pending().is_none_or(|t| t >= 1.030),
+            "stale 1.000 s sample must not survive: {:?}", est.oldest_pending()
+        );
+    }
+
     fn observations(rig: &Rig) -> Vec<Observation> {
         rig.cameras.iter().map(|(id, intr, pose)| Observation {
             camera_id: *id, pixel: project(intr, pose, &Vector3::zeros()).unwrap(),

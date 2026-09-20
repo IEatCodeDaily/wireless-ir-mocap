@@ -19,7 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-#include "esp_heap_caps.h"
+#include "esp_private/wifi.h"
 #include "sdkconfig.h"
 #include <string.h>
 
@@ -28,6 +28,7 @@
 #include "centroid_packet.h"
 #include "intrinsic_store.h"
 #include "clock_model.h"
+#include "strobe_clock.h"
 #include "node_config.h"
 #include "task_cores.h"
 #include "wifi_setup.h"
@@ -40,20 +41,6 @@ static uint32_t       s_fps = 0;
 static cam_res_t      s_res = CAM_RES_QVGA;
 static centroid_cfg_t s_cfg;
 static intrinsic_runtime_t s_intrinsic;
-/* Pipelined capture: a core-0 grab task drains esp_camera_fb_get() at sensor
- * rate into a 2-slot PSRAM ring; the core-1 tracking task scans the newest
- * complete slot. esp_camera_fb_get() waits one exposure per call, so the
- * serial loop was pinned at ~32 fps; the drain task hides that wait. */
-#define PIPE_SLOTS 2
-static TaskHandle_t   s_grab_task = NULL;
-static uint8_t       *s_ring[PIPE_SLOTS];
-static uint32_t       s_ring_len[PIPE_SLOTS];
-static int64_t        s_ring_cap_us[PIPE_SLOTS];
-static volatile int   s_ring_write = 0;   /* next slot the grab task fills */
-static volatile int   s_ring_read = -1;   /* newest complete slot, -1 none */
-static volatile bool  s_grab_quit = false;
-static SemaphoreHandle_t s_ring_lock;
-static uint16_t       s_pipe_w = 0, s_pipe_h = 0;
 /* Core 1 owns the hot-path copy and publishes coherent snapshots for the
  * core-0 command server. A short critical section around one struct copy is
  * cheaper and more truthful than exposing torn 64-bit fields as volatile. */
@@ -86,13 +73,35 @@ static volatile uint32_t s_run_generation;
  * affine model in the same units. */
 static inline uint64_t us_to_ps(uint64_t us) { return us * 1000000ULL; }
 static inline uint64_t ps_to_us(uint64_t ps) { return ps / 1000000ULL; }
-static inline uint64_t model_to_hub(const clock_model_t *model, uint64_t local_ps)
+typedef struct { int64_t mac_us; int64_t timer_us; } tracking_clock_pair_t;
+
+/* Bridge the FTM/MAC model to esp_timer using the strobe path's pairing,
+ * rollover extension, and freshness rule. */
+static bool sample_tracking_clock(const clock_model_t *model, bool reference,
+                                  tracking_clock_pair_t *pair)
 {
-    return (uint64_t)(model->slope * (double)local_ps + model->offset_ps);
-}
-static inline uint64_t model_to_node(const clock_model_t *model, uint64_t hub_ps)
-{
-    return (uint64_t)(((double)hub_ps - model->offset_ps) / model->slope);
+    int64_t best_span = INT64_MAX, best_timer = 0;
+    uint32_t best_mac = 0;
+    for (int i = 0; i < 8; ++i) {
+        int64_t before = esp_timer_get_time();
+        uint32_t raw = esp_wifi_internal_get_mac_clock_time();
+        int64_t after = esp_timer_get_time();
+        if (after - before < best_span) {
+            best_span = after - before;
+            best_timer = before + best_span / 2;
+            best_mac = raw;
+        }
+    }
+    uint64_t anchor = reference ? (uint64_t)best_timer
+                                : model->ref_local_ps / 1000000ULL;
+    int64_t extended = strobe_mac_extend(best_mac, anchor);
+    if (extended < 0 || best_span > 10) return false;
+    if (!reference &&
+        (extended < (int64_t)anchor || extended - (int64_t)anchor > 30000000))
+        return false;
+    pair->mac_us = extended;
+    pair->timer_us = best_timer;
+    return true;
 }
 /* The FTM reference node has no model of its own and never will: a node cannot
  * range itself, so `clock_model_get().valid` stays false on the responder
@@ -137,19 +146,19 @@ static bool wait_next_slot(uint64_t period_ps, uint64_t *last_slot_index,
                            uint32_t generation, live_track_stats_t *stats)
 {
     while (session_is_current(generation)) {
-        uint64_t now_local_us = (uint64_t)esp_timer_get_time();
-        uint64_t now_hub_ps;
-        clock_model_t model = {0};
-        model = tracking_clock_model();
-        if (!model.valid) {
+        clock_model_t model = tracking_clock_model();
+        tracking_clock_pair_t pair;
+        if (!model.valid || !sample_tracking_clock(&model, wifi_is_master(), &pair)) {
             vTaskDelay(pdMS_TO_TICKS(25));
             continue;
         }
-        now_hub_ps = model_to_hub(&model, us_to_ps(now_local_us));
-
+        uint64_t now_hub_ps = strobe_model_to_hub_ps(
+            us_to_ps((uint64_t)pair.mac_us), model.slope, model.offset_ps);
         uint64_t slot_index = now_hub_ps / period_ps + 1ULL;
         uint64_t slot_hub_ps = slot_index * period_ps;
-        uint64_t slot_local_us = ps_to_us(model_to_node(&model, slot_hub_ps));
+        uint64_t slot_local_us = (uint64_t)strobe_hub_to_timer_us(
+            slot_hub_ps, pair.mac_us, pair.timer_us,
+            model.slope, model.offset_ps);
         int64_t wait_us = (int64_t)slot_local_us - esp_timer_get_time();
         uint64_t period_us = ps_to_us(period_ps);
         if (wait_us <= 0 || wait_us > (int64_t)(period_us * 2ULL + 1000000ULL)) {
@@ -198,14 +207,6 @@ static void loop_task(void *arg)
             if (!wait_next_slot(period_ps, &last_slot_index, &slot_local_us,
                                 generation, &stats)) break;
             if (!session_is_current(generation)) break;
-        } else {
-            /* Pipelined maximum mode: the core-0 grab task keeps the ring
-             * fed; wait here for a fresh complete slot. */
-            int read = s_ring_read;
-            if (read < 0 || s_ring_read != read) {
-                vTaskDelay(pdMS_TO_TICKS(1));
-                continue;
-            }
         }
 
         /* A paced request is a synchronized-exposure contract, not merely a
@@ -370,12 +371,18 @@ static void loop_task(void *arg)
          * Falls back to the raw value when no model is valid, so a node that
          * has not yet ranged still reports something monotonic rather than 0;
          * IRP1_FLAG_CLOCK_VALID already tells the consumer which it is. */
-        uint64_t capture_hub_us = clock_valid
-            ? ps_to_us(model_to_hub(&model, us_to_ps((uint64_t)capture_us)))
-            : (uint64_t)capture_us;
+        tracking_clock_pair_t capture_pair;
+        bool clock_bridge_valid = clock_valid && sample_tracking_clock(
+            &model, wifi_is_master(), &capture_pair);
+        uint64_t capture_hub_us = (uint64_t)capture_us;
+        if (clock_bridge_valid) {
+            capture_hub_us = strobe_capture_timer_to_hub_us(
+                capture_us, capture_pair.mac_us, capture_pair.timer_us,
+                model.slope, model.offset_ps);
+        }
         uint64_t send_start_us = (uint64_t)esp_timer_get_time();
         bool sent = centroid_packet_send(
-            centroids, count, clock_valid ? IRP1_FLAG_CLOCK_VALID : 0,
+            centroids, count, clock_bridge_valid ? IRP1_FLAG_CLOCK_VALID : 0,
             capture_hub_us,
             /* These stay in local time on purpose: they are durations measured
              * on this node, and mapping both endpoints would only add the
@@ -440,55 +447,12 @@ static void loop_task(void *arg)
         if (!period_ps) taskYIELD();
     }
 
-    /* Stop the pipelined grab task before tearing down tracking state. */
-    if (s_grab_task) {
-        s_grab_quit = true;
-        for (int i = 0; i < 60 && s_grab_task; i++) vTaskDelay(pdMS_TO_TICKS(50));
-        if (s_grab_task) {
-            ESP_LOGE(TAG, "grab task join timeout; leaking its stack");
-            s_grab_task = NULL;
-        }
-    }
-
     if (generation == s_run_generation) {
         s_running = false;
         stats.running = false;
         stats_publish(&stats);
     }
     if (s_task == self) s_task = NULL;
-    vTaskDelete(NULL);
-}
-
-/* Core-0 drain task: dequeue frames at sensor rate into the ring so the
- * tracking task never waits an exposure inside esp_camera_fb_get(). */
-static void grab_task(void *arg)
-{
-    const uint32_t generation = (uint32_t)(uintptr_t)arg;
-    const size_t frame_bytes = (size_t)s_pipe_w * s_pipe_h;
-    while (s_running && session_is_current(generation) && !s_grab_quit) {
-        int64_t capture_us = 0;
-        int y_stride = 0;
-        size_t gray_len = 0;
-        const uint8_t *gray = camera_grab_gray(&gray_len, &y_stride, &capture_us);
-        if (!gray || gray_len != frame_bytes || y_stride != 1) {
-            if (gray) camera_release(gray);
-            vTaskDelay(pdMS_TO_TICKS(2));
-            continue;
-        }
-        int slot = s_ring_write;
-        uint8_t *dst = s_ring[slot];
-        /* Under the lock: copy + publish; the reader may steal any complete
-         * slot except the one being written. */
-        portENTER_CRITICAL(&s_stats_lock);
-        memcpy(dst, gray, frame_bytes);
-        s_ring_len[slot] = (uint32_t)gray_len;
-        s_ring_cap_us[slot] = capture_us;
-        s_ring_write = (slot + 1) % PIPE_SLOTS;
-        s_ring_read = (s_ring_write - 1 + PIPE_SLOTS) % PIPE_SLOTS;
-        portEXIT_CRITICAL(&s_stats_lock);
-        camera_release(gray);
-    }
-    s_grab_task = NULL;
     vTaskDelete(NULL);
 }
 
@@ -579,7 +543,7 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
             /* Give the sensor time to fully power down before re-init; a
              * back-to-back restart tends to land in the same bad phase. */
             vTaskDelay(pdMS_TO_TICKS(120));
-            if (!camera_start_grayscale(s_res) || !camera_enable_fast_tracking()
+            if (!camera_start_grayscale(res) || !camera_enable_fast_tracking()
                 || !camera_apply_tuning()) {
                 ESP_LOGE(TAG, "tracking sensor rebuild failed");
                 camera_stop();
@@ -605,35 +569,6 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
         frex_sync_disable();
         camera_stop();
         return false;
-    }
-
-    /* Pipelined maximum mode: allocate the ring + grab task. Paced (FREX)
-     * tracking keeps the single-task lease model. */
-    s_pipe_w = 0; s_pipe_h = 0;
-    for (int i = 0; i < PIPE_SLOTS; i++) s_ring[i] = NULL;
-    if (!target_fps) {
-        uint16_t pw = 0, ph = 0;
-        camera_get_framesize(&pw, &ph);
-        s_ring_lock = xSemaphoreCreateMutex();
-        if (!s_ring_lock) {
-            ESP_LOGE(TAG, "ring mutex alloc failed");
-            centroid_detector_release();
-            camera_stop();
-            return false;
-        }
-        for (int i = 0; i < PIPE_SLOTS; i++) {
-            s_ring[i] = heap_caps_malloc(pw * ph, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
-            if (!s_ring[i]) {
-                ESP_LOGE(TAG, "ring slot %d alloc failed", i);
-                centroid_detector_release();
-                camera_stop();
-                return false;
-            }
-        }
-        s_pipe_w = pw; s_pipe_h = ph;
-        s_ring_write = 0;
-        s_ring_read = -1;
-        s_grab_quit = false;
     }
 
     s_fps = target_fps;
@@ -662,15 +597,6 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
     BaseType_t ok = xTaskCreatePinnedToCore(
         loop_task, "live_track", 8192, (void *)(uintptr_t)generation, 6,
         &s_task, FTMCS_CAMERA_CORE);
-    if (ok == pdPASS && !target_fps && s_pipe_w) {
-        BaseType_t gok = xTaskCreatePinnedToCore(
-            grab_task, "lt_grab", 4096, (void *)(uintptr_t)generation, 5,
-            &s_grab_task, FTMCS_CONTROL_CORE);
-        if (gok != pdPASS) {
-            ESP_LOGE(TAG, "grab task create failed; falling back to serial");
-            s_grab_task = NULL;
-        }
-    }
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "failed to create native Y8 tracking task");
         s_running = false;
@@ -699,13 +625,6 @@ bool live_track_stop(void)
     }
     if (!centroid_detector_release()) return false;
     frex_sync_disable();
-    /* Free the pipelined ring (only allocated for unpaced runs). */
-    for (int i = 0; i < PIPE_SLOTS; i++) {
-        if (s_ring[i]) { heap_caps_free(s_ring[i]); s_ring[i] = NULL; }
-    }
-    if (s_ring_lock) { vSemaphoreDelete(s_ring_lock); s_ring_lock = NULL; }
-    s_pipe_w = s_pipe_h = 0;
-    s_ring_read = -1;
     live_track_stats_t stats = stats_snapshot();
     stats.running = false;
     stats_publish(&stats);

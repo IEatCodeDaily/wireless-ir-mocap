@@ -59,11 +59,11 @@ $previous = @(Get-Process -Name "studio-server" -ErrorAction SilentlyContinue |
 if ($previous.Count -gt 0) {
     try {
         Invoke-WebRequest "http://127.0.0.1:3001/api/server/shutdown" `
-            -Method Post -UseBasicParsing -TimeoutSec 3 | Out-Null
+            -Method Post -Headers @{ "X-Mocap-Studio" = "1" } -UseBasicParsing -TimeoutSec 3 | Out-Null
     } catch {
         try {
             Invoke-WebRequest "http://127.0.0.1:3001/api/camera/stop" `
-                -Method Post -UseBasicParsing -TimeoutSec 3 | Out-Null
+                -Method Post -Headers @{ "X-Mocap-Studio" = "1" } -UseBasicParsing -TimeoutSec 3 | Out-Null
         } catch {}
     }
     for ($attempt = 0; $attempt -lt 30 -and ($previous | Where-Object { -not $_.HasExited }); $attempt++) {

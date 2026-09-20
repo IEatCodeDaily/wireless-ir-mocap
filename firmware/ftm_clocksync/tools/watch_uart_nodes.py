@@ -35,7 +35,7 @@ def say(message):
 
 
 def api(path, data=None):
-    req = urllib.request.Request('http://127.0.0.1:3001' + path, data=data)
+    req = urllib.request.Request('http://127.0.0.1:3001' + path, data=data, headers={'x-mocap-studio': '1'})
     with urllib.request.urlopen(req, timeout=8) as response:
         body = response.read().decode()
         try:

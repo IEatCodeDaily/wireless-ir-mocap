@@ -76,7 +76,12 @@ export default function ExtrinsicPage() {
   // Raw JPEG bytes of the latest captured frame per node id, for the solver.
   const jpegRef = useRef<Record<number, Uint8Array>>({});
 
-  const initiators = nodes.filter((n) => n.online && n.role === "INITIATOR");
+  // Current firmware emits role NODE fleet-wide (every node is a plain STA +
+  // FTM initiator since e46027f); INITIATOR is the legacy string older
+  // images reported. Accept both so the page works across fleet builds.
+  const initiators = nodes.filter(
+    (n) => n.online && (n.role === "NODE" || n.role === "INITIATOR"),
+  );
   const netCount = initiators.filter((n) => n.ip_address).length;
 
   // Keep a ref of current frame URLs so we can revoke them on unmount / re-capture.
@@ -101,61 +106,65 @@ export default function ExtrinsicPage() {
     }
     setCapturing(true);
     setError("");
+    try {
+      // Revoke any previous frame URLs before refreshing.
+      Object.values(framesRef.current).forEach((u) => URL.revokeObjectURL(u));
+      setFrames({});
+      setFrameErrors({});
+      setCmdStatus({});
 
-    // Revoke any previous frame URLs before refreshing.
-    Object.values(framesRef.current).forEach((u) => URL.revokeObjectURL(u));
-    setFrames({});
-    setFrameErrors({});
-    setCmdStatus({});
+      // 1. Put every initiator into frame_sync mode (`mode frame 100`) so each
+      //    captures ~100 synchronized frames and serves them on TCP:8080.
+      const cmdResults = await Promise.allSettled(
+        initiators.map((n) => api.rawCommand(n.port, "mode frame 100"))
+      );
+      const nextStatus: Record<string, string> = {};
+      cmdResults.forEach((r, i) => {
+        const n = initiators[i];
+        nextStatus[n.port] =
+          r.status === "fulfilled"
+            ? `frame_sync ok${r.value ? `: ${String(r.value).trim().slice(0, 40)}` : ""}`
+            : `cmd failed: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`;
+      });
+      setCmdStatus(nextStatus);
 
-    // 1. Put every initiator into frame_sync mode (`mode frame 100`) so each
-    //    captures ~100 synchronized frames and serves them on TCP:8080.
-    const cmdResults = await Promise.allSettled(
-      initiators.map((n) => api.rawCommand(n.port, "mode frame 100"))
-    );
-    const nextStatus: Record<string, string> = {};
-    cmdResults.forEach((r, i) => {
-      const n = initiators[i];
-      nextStatus[n.port] =
-        r.status === "fulfilled"
-          ? `frame_sync ok${r.value ? `: ${String(r.value).trim().slice(0, 40)}` : ""}`
-          : `cmd failed: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`;
-    });
-    setCmdStatus(nextStatus);
+      // 2. Give the firmware a beat to capture + start serving, then pull one
+      //    JPEG per initiator that has a Wi-Fi IP (via the Tauri `frame` command).
+      await new Promise((r) => setTimeout(r, 500));
 
-    // 2. Give the firmware a beat to capture + start serving, then pull one
-    //    JPEG per initiator that has a Wi-Fi IP (via the Tauri `frame` command).
-    await new Promise((r) => setTimeout(r, 500));
-
-    const netNodes = initiators.filter((n) => n.ip_address);
-    const { session } = await api.startCameraSession();
-    const frameResults = await Promise.allSettled(
-      netNodes.map((n) => api.frame(n.port, n.ip_address!, session, true))
-    );
-    const nextFrames: Record<string, string> = {};
-    const nextErrors: Record<string, string> = {};
-    const nextJpeg: Record<number, Uint8Array> = {};
-    frameResults.forEach((r, i) => {
-      const n = netNodes[i];
-      if (r.status === "fulfilled") {
-        const f = r.value;
-        if (f.format === "jpeg") {
-          nextJpeg[n.node_id ?? 0] = f.data;
-          nextFrames[n.port] = URL.createObjectURL(
-            new Blob([f.data.slice().buffer as ArrayBuffer], { type: "image/jpeg" })
-          );
+      const netNodes = initiators.filter((n) => n.ip_address);
+      const { session } = await api.startCameraSession();
+      const frameResults = await Promise.allSettled(
+        netNodes.map((n) => api.frame(n.port, n.ip_address!, session, true))
+      );
+      const nextFrames: Record<string, string> = {};
+      const nextErrors: Record<string, string> = {};
+      const nextJpeg: Record<number, Uint8Array> = {};
+      frameResults.forEach((r, i) => {
+        const n = netNodes[i];
+        if (r.status === "fulfilled") {
+          const f = r.value;
+          if (f.format === "jpeg") {
+            nextJpeg[n.node_id ?? 0] = f.data;
+            nextFrames[n.port] = URL.createObjectURL(
+              new Blob([f.data.slice().buffer as ArrayBuffer], { type: "image/jpeg" })
+            );
+          } else {
+            nextErrors[n.port] = "frame is grayscale; solve needs JPEG (prefer_jpeg)";
+          }
         } else {
-          nextErrors[n.port] = "frame is grayscale; solve needs JPEG (prefer_jpeg)";
+          nextErrors[n.port] =
+            r.reason instanceof Error ? r.reason.message : String(r.reason);
         }
-      } else {
-        nextErrors[n.port] =
-          r.reason instanceof Error ? r.reason.message : String(r.reason);
-      }
-    });
-    jpegRef.current = nextJpeg;
-    setFrames(nextFrames);
-    setFrameErrors(nextErrors);
-    setCapturing(false);
+      });
+      jpegRef.current = nextJpeg;
+      setFrames(nextFrames);
+      setFrameErrors(nextErrors);
+    } finally {
+      // A rejected session (e.g. server 400 on invalid settings) used to
+      // leave capturing=true forever, disabling the button until reload.
+      setCapturing(false);
+    }
   }
 
   async function loadSimulation() {

@@ -275,7 +275,11 @@ def _triangulation_worker(
             extrinsics = {}
             camera_timestamps = {}
             for camera_id, input_data in frames.items():
-                ts, cam_id, intrinsic, extrinsic, points, confidences, _, frame_number = input_data
+                # The camera's own frame counter is unrelated to the group
+                # sequence: unpacking it into `frame_number` overwrote the
+                # chronological gate with a per-camera counter, so ordinary
+                # groups were then discarded until they passed it.
+                ts, cam_id, intrinsic, extrinsic, points, confidences, _, _camera_frame_number = input_data
                 camera_points[cam_id] = points
                 intrinsics[cam_id] = intrinsic
                 extrinsics[cam_id] = extrinsic

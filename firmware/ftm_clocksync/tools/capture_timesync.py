@@ -32,7 +32,8 @@ with automation.Manager.connect(address='127.0.0.1', port=10430, connect_timeout
             node = next(n for n in nodes if n['node_id'] == args.identify)
             time.sleep(.3)
             request = Request('http://127.0.0.1:3001/api/nodes/' + quote(node['port'], safe='') + '/command',
-                              data=b'{"cmd":"identify"}', headers={'Content-Type': 'application/json'})
+                              data=b'{"cmd":"identify"}', headers={'Content-Type': 'application/json',
+                                                                        'x-mocap-studio': '1'})
             with urlopen(request, timeout=10) as response:
                 (folder / 'command.txt').write_bytes(response.read())
         capture.wait()

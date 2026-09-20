@@ -20,7 +20,7 @@ BUILD=ROOT/'firmware/ftm_clocksync/build-perf'
 
 def get(url, body=None):
     request=Request(url, data=None if body is None else json.dumps(body).encode(),
-                    headers={'Content-Type':'application/json'})
+                    headers={'Content-Type':'application/json','x-mocap-studio':'1'})
     # Only readback/discovery and idempotent mode-OFF use this helper. The
     # firmware upload below is never retried automatically.
     for attempt in range(3):

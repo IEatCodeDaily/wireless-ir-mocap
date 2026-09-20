@@ -62,7 +62,7 @@ type StreamKey = (u8, IpAddr);
 type AssemblyKey = (u8, IpAddr, u64, u32);
 
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     latest: HashMap<StreamKey, UdpCameraFrame>,
     streams: HashMap<StreamKey, StreamStats>,
     generations: HashMap<StreamKey, u64>,
@@ -118,6 +118,17 @@ impl UdpCameraHub {
         }).collect();
         serde_json::json!({"streams": streams, "complete": state.stats.complete,
             "expired": state.stats.expired, "invalid": state.stats.invalid})
+    }
+
+    /// Hub for tests: same state shape, no socket, no receiver thread.
+    #[cfg(test)]
+    pub(crate) fn test_hub() -> Self {
+        Self {
+            shared: Arc::new((
+                std::sync::Mutex::new(Shared::default()),
+                std::sync::Condvar::new(),
+            )),
+        }
     }
 
     pub fn bind() -> Result<Self, String> {

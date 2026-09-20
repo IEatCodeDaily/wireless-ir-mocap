@@ -11,7 +11,8 @@ import urllib.request
 def api(base, route, body=None):
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(base.rstrip('/') + '/api/' + route,
-                                     data=data, headers={'Content-Type': 'application/json'})
+                                     data=data, headers={'Content-Type': 'application/json',
+                                                        'x-mocap-studio': '1'})
     with urllib.request.urlopen(request, timeout=60) as response:
         raw = response.read().decode()
         try:

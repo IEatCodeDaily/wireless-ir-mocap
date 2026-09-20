@@ -39,7 +39,7 @@ export interface NodeState {
   vid: number;
   pid: number;
   description: string;
-  role: string; // MASTER | INITIATOR
+  role: string; // NODE (current) | INITIATOR (legacy)
   node_id: number | null;
   leader_id: number | null;
   firmware_protocol: number | null;
@@ -215,7 +215,10 @@ export const api = {
       { direction: "sent" | "reply" | "error"; target: string; text: string; at_ms: number }[]
     >("/api/diagnostics").catch(() => []),
   refreshNodes: async () => {
-    const response = await fetch("/api/nodes/refresh", { method: "POST" });
+    const response = await fetch("/api/nodes/refresh", {
+      method: "POST",
+      headers: { "X-Mocap-Studio": "1" },
+    });
     if (!response.ok) throw new Error(await response.text());
     return response.json() as Promise<NodeState[]>;
   },
@@ -251,6 +254,7 @@ export const api = {
         headers: {
           "Content-Type": "application/octet-stream",
           "X-OTA-Token": token,
+          "X-Mocap-Studio": "1",
         },
         body: firmware,
       });
@@ -360,7 +364,7 @@ export const api = {
     }
     return responseText(await fetch(`/api/firmware/uart?port=${encodeURIComponent(port)}`, {
       method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
+      headers: { "Content-Type": "application/octet-stream", "X-Mocap-Studio": "1" },
       body: firmware,
     }));
   },
@@ -419,7 +423,7 @@ export const api = {
   }) => {
     const response = await fetch("/api/camera/configure", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
       body: JSON.stringify(config),
     });
     if (!response.ok) throw new Error(await response.text());
@@ -440,7 +444,7 @@ export const api = {
   }) => {
     const response = await fetch("/api/camera/tune", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
       body: JSON.stringify(config),
     });
     if (!response.ok) throw new Error(await response.text());

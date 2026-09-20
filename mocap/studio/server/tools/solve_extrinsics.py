@@ -24,12 +24,13 @@ import json
 import math
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 import cv2
 import numpy as np
 
 
-def fail(message: str) -> "None":
+def fail(message: str) -> NoReturn:
     raise RuntimeError(message)
 
 
@@ -135,8 +136,16 @@ def solve(manifest: dict) -> dict:
     # beyond one corner of the grid is visible to every camera and identifies
     # which physical corner the detector called (0,0). Whichever labelling puts
     # the board origin nearest the marker is the right one - per camera, no
-    # global search, and it degrades gracefully: without a marker the solver
-    # falls back to the front-face test and says so in the output.
+    # global search.
+    #
+    # Without a marker there is NO disambiguator. Picking the smallest
+    # per-camera reprojection residual is not one: every candidate reprojects
+    # at ~0.05 px by construction, so the choice is numerical noise and two
+    # cameras can land on different labellings of the same physical board -
+    # silently producing a rig with the wrong baseline (measured: 36.25 mm
+    # true vs 551.11 mm reconstructed, both at 0.000 px reproj). Fail closed
+    # instead: a refused solve costs one recapture, a wrong one corrupts every
+    # measurement taken afterwards.
     def marker_in_image(entry):
         """Locate the board's origin marker, or None if the board has none.
 
@@ -171,7 +180,6 @@ def solve(manifest: dict) -> dict:
         return None if best is None else np.asarray(best[1], dtype=float)
 
     extrinsics = []
-    used_marker = False
     for entry in per_camera:
         front = [c for c in entry["candidates"] if c["side"] > 0]
         if not front:
@@ -188,13 +196,25 @@ def solve(manifest: dict) -> dict:
                 return float(np.linalg.norm(proj.reshape(2) - marker))
             best = min(front, key=origin_distance)
             used_marker = True
+        elif len(front) == 1:
+            # The front-face test left exactly one labelling: not a guess.
+            best = front[0]
+            used_marker = False
         else:
-            best = min(front, key=lambda c: c["error"])
+            fail(f"camera {entry['camera_id']}: {len(front)} checkerboard "
+                 "labellings are equally valid and no origin marker was found. "
+                 "Reprojection error cannot choose between them, and a wrong "
+                 "choice silently corrupts the rig. Place a coloured origin "
+                 "marker just outside one board corner, visible to every "
+                 "camera, and capture again.")
         extrinsics.append({
             "camera_id": entry["camera_id"],
             "R": [[float(v) for v in row] for row in best["R"]],
             "t": [float(v) for v in best["tvec"].reshape(-1)],
             "reproj_error": round(best["error"], 3),
+            # How the labelling was resolved, so a solve can be audited after
+            # the fact rather than trusted on its residual alone.
+            "used_marker": used_marker,
         })
 
     if len(extrinsics) < 2:

@@ -21,3 +21,52 @@ static inline int64_t strobe_mac_extend(uint32_t raw, uint64_t anchor_us)
                                              : (int64_t)delta - 0x100000000LL;
     return (int64_t)anchor_us + signed_delta;
 }
+
+/* Translate timestamps between a contemporaneously paired Wi-Fi MAC clock and
+ * esp_timer. The offset is local to the pair; durations and rollover survive. */
+static inline int64_t strobe_timer_to_mac(int64_t timer_value_us,
+                                          int64_t paired_mac_us,
+                                          int64_t paired_timer_us)
+{
+    return paired_mac_us + (timer_value_us - paired_timer_us);
+}
+
+static inline int64_t strobe_mac_to_timer(int64_t mac_value_us,
+                                          int64_t paired_mac_us,
+                                          int64_t paired_timer_us)
+{
+    return paired_timer_us + (mac_value_us - paired_mac_us);
+}
+
+static inline uint64_t strobe_model_to_hub_ps(uint64_t local_ps,
+                                               double slope, double offset_ps)
+{
+    return (uint64_t)(slope * (double)local_ps + offset_ps);
+}
+
+static inline uint64_t strobe_model_to_local_ps(uint64_t hub_ps,
+                                                 double slope, double offset_ps)
+{
+    return (uint64_t)(((double)hub_ps - offset_ps) / slope);
+}
+
+/* Production tracking conversions: camera stamps/deadlines are esp_timer,
+ * while the affine model's local coordinate is the paired Wi-Fi MAC clock. */
+static inline uint64_t strobe_capture_timer_to_hub_us(
+    int64_t capture_timer_us, int64_t paired_mac_us, int64_t paired_timer_us,
+    double slope, double offset_ps)
+{
+    int64_t capture_mac_us = strobe_timer_to_mac(
+        capture_timer_us, paired_mac_us, paired_timer_us);
+    return strobe_model_to_hub_ps((uint64_t)capture_mac_us * 1000000ULL,
+                                  slope, offset_ps) / 1000000ULL;
+}
+
+static inline int64_t strobe_hub_to_timer_us(
+    uint64_t hub_ps, int64_t paired_mac_us, int64_t paired_timer_us,
+    double slope, double offset_ps)
+{
+    int64_t mac_us = (int64_t)(strobe_model_to_local_ps(
+        hub_ps, slope, offset_ps) / 1000000ULL);
+    return strobe_mac_to_timer(mac_us, paired_mac_us, paired_timer_us);
+}

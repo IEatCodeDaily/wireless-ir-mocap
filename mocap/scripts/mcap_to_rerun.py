@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -29,6 +30,13 @@ from mcap.reader import make_reader
 RERUN_VERSION = "0.37.0"
 MARKER_COLOR = [255, 245, 200, 255]
 POINT3D_COLOR = [80, 220, 255, 255]
+# Same synchronization window the live estimator uses (Estimator::sync_window_s
+# in mocap-io/src/tracking.rs). Replay must not pair observations the live
+# path would have refused to pair.
+SYNC_WINDOW_S = 0.02
+# Two samples per camera is enough to pick the nearest-in-time partner; more
+# only lets a dead camera's history linger.
+BUFFER_DEPTH = 2
 
 
 def _load_rerun(sdk_path: Path | None):
@@ -63,6 +71,51 @@ def _load_calibration(config_dir: Path):
 
     manager = CameraParamsManager(config_dir=config_dir)
     return manager.intrinsic, manager.extrinsic
+
+
+def _capture_time_s(record: dict, log_time_ns: int, hub_offset: list) -> float:
+    """Capture instant of this frame, in one comparable timebase.
+
+    `capture_us` stamps row 0 in the shared hub clock and each marker is
+    exposed `y * row_period_ns` later (rolling shutter: 12.4 ms top-to-bottom
+    at VGA, more than half the 20 ms sync window). Mirrors the live server's
+    `Irp1Packet::marker_capture_us` + hub rebase so replay groups frames the
+    same way the live estimator did.
+
+    Falls back to the recorder's host log time when the node's clock model was
+    not valid (IRP1_FLAG_CLOCK_VALID clear): its capture_us is a raw
+    boot-relative stamp that no other node's can be compared against.
+    """
+    host_s = log_time_ns / 1.0e9
+    markers = record.get("markers") or []
+    if not (int(record.get("flags", 0)) & 0x01) or not markers:
+        return host_s
+    row_us = float(record.get("row_period_ns", 0) or 0) / 1000.0
+    capture = (float(record["capture_us"]) + float(markers[0]["y"]) * row_us) / 1.0e6
+    # One offset for ALL nodes: a per-node offset would cancel exactly the
+    # inter-camera differences grouping exists to measure. Re-derived when the
+    # bases disagree by more than a second (reference node rebooted).
+    if not hub_offset or abs(capture + hub_offset[0] - host_s) > 1.0:
+        hub_offset[:] = [host_s - capture]
+    return capture + hub_offset[0]
+
+
+def _next_group(camera_buffers: dict) -> dict | None:
+    """Bounded capture-time group, or None when the cameras do not agree.
+
+    Reuses the project's own grouping policy
+    (`irtracking.world._select_timestamp_group`): it picks the
+    nearest-in-time sample per camera, consumes what it uses, and drops the
+    globally oldest sample when the skew exceeds the window - so a camera
+    that stops delivering drains out instead of pairing forever with fresh
+    frames from its peers.
+    """
+    from irtracking.world import _select_timestamp_group
+
+    live = {cam: buf for cam, buf in camera_buffers.items() if buf}
+    if len(live) < 2:
+        return None
+    return _select_timestamp_group(live, SYNC_WINDOW_S)
 
 
 def _triangulate_frame(
@@ -145,8 +198,14 @@ def main() -> int:
 
     n_msgs = 0
     n_3d = 0
+    n_groups = 0
     t0 = None
-    latest_by_cam: dict[int, list[dict]] = {}
+    hub_offset: list = []
+    # Bounded per-camera capture-time buffers, not an unbounded latest-value
+    # cache: a camera that drops out must stop contributing instead of pairing
+    # its last position with every future frame from its peers, which renders
+    # a confident but false depth change rather than a no-quorum gap.
+    camera_buffers: dict[int, deque] = {}
     for log_time, rec in _iter_centroid_messages(args.mcap):
         if t0 is None:
             t0 = log_time
@@ -174,25 +233,41 @@ def main() -> int:
                 f"timings/cam{cam}/preprocess_us",
                 rr.Scalars(float(rec.get("preprocess_us", 0))),
             )
-        latest_by_cam[cam] = markers
+        camera_buffers.setdefault(cam, deque(maxlen=BUFFER_DEPTH)).append(
+            (_capture_time_s(rec, log_time, hub_offset), markers)
+        )
         n_msgs += 1
 
         if intrinsic is not None and extrinsic:
+            group = _next_group(camera_buffers)
+            if group is None:
+                rr.log("world/3d", rr.Clear(recursive=True))
+                continue
+            n_groups += 1
             points = _triangulate_frame(
-                latest_by_cam, intrinsic, extrinsic, args.max_markers, args.reproj_thresh
+                {cam_id: value[1] for cam_id, value in group.items()},
+                intrinsic,
+                extrinsic,
+                args.max_markers,
+                args.reproj_thresh,
             )
-            if points:
-                rr.log(
-                    "world/3d",
-                    rr.Points3D(
-                        [[p.x, p.y, p.z] for p in points],
-                        colors=POINT3D_COLOR,
-                        radii=0.004,
-                    ),
-                )
-                n_3d += len(points)
+            # Log every group, empty included: clearing the entity is what
+            # makes a no-quorum gap visible instead of leaving the last good
+            # point on screen as if it were still being observed.
+            rr.log(
+                "world/3d",
+                rr.Points3D(
+                    [[p.x, p.y, p.z] for p in points],
+                    colors=POINT3D_COLOR,
+                    radii=0.004,
+                ),
+            )
+            n_3d += len(points)
 
-    print(f"converted {n_msgs} centroid frames -> {args.out} ({n_3d} 3D points)")
+    print(
+        f"converted {n_msgs} centroid frames -> {args.out} "
+        f"({n_groups} synchronized groups, {n_3d} 3D points)"
+    )
     return 0
 
 

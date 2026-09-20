@@ -75,7 +75,7 @@ if a.expected_build_map is not None:
         p.error('Expected build IDs must be16 lowercase hexadecimal characters')
 root=(Path('test-output/pipeline')/(datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+a.mode)).resolve();root.mkdir(parents=True)
 def api(route,body=None):
-    req=Request('http://127.0.0.1:3001/'+route,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+    req=Request('http://127.0.0.1:3001/'+route,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json','x-mocap-studio':'1'})
     try: response=urlopen(req,timeout=150)
     except HTTPError as e: raise RuntimeError(f'{route}: HTTP {e.code}: {e.read().decode()}') from e
     with response as r:
