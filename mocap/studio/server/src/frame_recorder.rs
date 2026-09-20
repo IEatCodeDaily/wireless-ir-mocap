@@ -285,9 +285,20 @@ impl FrameRecorder {
                                 rerun::EncodedImage::from_file_contents(frame.jpeg.clone());
                             let _ = stream.log(entity, &image);
 
+                            /* Scalars are grouped by METRIC with the node as the
+                             * leaf, not by node with the metric as the leaf.
+                             * Rerun draws one chart per entity path, so
+                             * camera/node0/skew_us and camera/node2/skew_us
+                             * produced a separate chart each and the operator
+                             * had to compare them by eye across panels. Under
+                             * skew_us/node0 and skew_us/node2 every node lands
+                             * in ONE chart, which is what makes the spread
+                             * between them - the actual sync quality - visible
+                             * at a glance. The image keeps its per-node path
+                             * because images do not share an axis. */
                             let bytes = rerun::Scalars::single(frame.jpeg.len() as f64);
                             let _ = stream
-                                .log(format!("camera/node{}/bytes", frame.node_id), &bytes);
+                                .log(format!("camera/bytes/node{}", frame.node_id), &bytes);
 
                             /* Framesync evidence. The trigger tick is the
                              * COMMANDED instant, capture_us is when this node's
@@ -298,12 +309,12 @@ impl FrameRecorder {
                              * node would sit on the same timeline point no
                              * matter how badly its sensor lagged. */
                             let _ = stream.log(
-                                format!("camera/node{}/capture_us", frame.node_id),
+                                format!("camera/capture_us/node{}", frame.node_id),
                                 &rerun::Scalars::single(frame.capture_us as f64),
                             );
                             let skew_us = frame.capture_us as i64 - frame.tick_us as i64;
                             let _ = stream.log(
-                                format!("camera/node{}/skew_us", frame.node_id),
+                                format!("camera/skew_us/node{}", frame.node_id),
                                 &rerun::Scalars::single(skew_us as f64),
                             );
                         }
@@ -327,7 +338,7 @@ impl FrameRecorder {
                                 &rerun::Points2D::new(points),
                             );
                             let _ = stream.log(
-                                format!("camera/node{}/marker_count", c.node_id),
+                                format!("camera/marker_count/node{}", c.node_id),
                                 &rerun::Scalars::single(count),
                             );
                         }
@@ -457,9 +468,13 @@ impl FrameRecorder {
                             /* Settings and health share the timeline so a change
                              * mid-run is visible against the footage it changed. */
                             let node = n.node_id;
+                            /* Metric first, node as the leaf - same grouping as
+                             * the camera scalars, so all nodes' exposure_rows
+                             * or drift_ppm share one chart instead of one chart
+                             * per node. */
                             let scalar = |name: &str, value: f64| {
                                 let _ = stream.log(
-                                    format!("node{node}/{name}"),
+                                    format!("node/{name}/node{node}"),
                                     &rerun::Scalars::single(value),
                                 );
                             };

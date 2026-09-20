@@ -89,12 +89,10 @@ export default function RecordingsPage() {
   const sources = ["all", ...Array.from(new Set(items.map((i) => i.source))).sort()];
   const shown = filter === "all" ? items : items.filter((i) => i.source === filter);
 
-  /* h-[calc(100vh-3rem)]: the shared layout gives <main> p-6 (1.5rem top and
-   * bottom) and no height at all, so h-full here resolves against nothing and
-   * the viewer collapses to its content. Take the viewport minus that padding
-   * instead of changing the layout, which every other page depends on. */
   return (
-    <main className="flex h-[calc(100vh-3rem)] flex-col gap-4">
+    /* h-full works because the layout now resolves a height; no need to
+     * subtract the padding by hand. */
+    <main className="flex h-full flex-col gap-4">
       <header className="flex flex-wrap items-center gap-3">
         <h1 className="text-xl font-semibold">Recordings</h1>
         <select

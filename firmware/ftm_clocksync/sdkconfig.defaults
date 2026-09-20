@@ -161,10 +161,13 @@ CONFIG_ESP_PHY_REDUCE_TX_POWER=y
 # nodes streaming: 720p@30 33.6%, 720p@15 25.4%, 720p@10 8.3%, 480p@30 0.0%
 # (480p needs only 11 buffers, 34% of the pool).
 #
-# 64 buffers lets two 720p frames be in flight at once. Each is a ~1.6 kB
-# dynamic allocation made only on demand, so the cost is bounded by traffic;
-# nodes report ~150 kB free internal heap, against a worst case of ~104 kB.
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=64
+# 128 buffers lets four 720p frames be in flight at once (29 fragments each).
+# 64 already cut 720p@30 loss from 33.6% to 3.8%; the residual is the pool
+# refilling during a burst, so more depth is the same lever. Buffers are
+# ~1.6 kB dynamic allocations made only on demand, so the cost tracks real
+# traffic rather than the cap. Watch free_internal after flashing: nodes
+# reported ~150 kB free, and min_internal must stay clear of exhaustion.
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=128
 
 # Aggregate more frames per block-ack burst. 29 fragments against a 6-frame
 # window means five separate bursts per video frame, each paying its own

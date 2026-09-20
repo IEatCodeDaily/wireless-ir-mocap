@@ -31,6 +31,15 @@ export default function StopwatchPage() {
     let frame = 0;
     let fps = 0;
     const start = performance.now();
+    /* The animation runs on a 240 Hz LOGICAL clock, derived from elapsed time
+     * rather than from repaints. requestAnimationFrame is capped at the panel
+     * (measured 59.9 fps here), so a repaint-driven counter could never pass
+     * 60 - but the value it DISPLAYS is free to advance at any rate. At 240 Hz
+     * each displayed tick is 4.17 ms, so a camera exposing 9.9 ms sees the
+     * ticks that fall inside its shutter and the sub-frame bars resolve which.
+     *
+     * TICK_HZ is the one number to change if the rig ever wants finer. */
+    const TICK_HZ = 240;
     /* Ring of recent frame times: FPS over a window is steady enough to read
      * off a photo, where an instantaneous 1/dt jitters too much to be useful. */
     const recent: number[] = [];
@@ -58,6 +67,8 @@ export default function StopwatchPage() {
       context.fillRect(0, 0, width, height);
 
       const elapsed = now - start;
+      /* Logical tick index, not repaint count. */
+      frame = Math.floor((elapsed * TICK_HZ) / 1000);
       const minutes = Math.floor(elapsed / 60000);
       const seconds = Math.floor((elapsed % 60000) / 1000);
       const millis = Math.floor(elapsed % 1000);
@@ -88,7 +99,11 @@ export default function StopwatchPage() {
        * not just from the operator's seat. */
       context.fillStyle = "#fff";
       context.font = `700 ${labelSize * 1.8}px ui-monospace, Consolas, monospace`;
-      context.fillText(`${fps.toFixed(1)} fps`, width / 2, height * 0.79);
+      context.fillText(
+        `${TICK_HZ} Hz clock · ${fps.toFixed(1)} Hz panel${fps < TICK_HZ * 0.9 ? " — panel-limited" : ""}`,
+        width / 2,
+        height * 0.79,
+      );
 
       /* Sweep bar: advances one cell per rendered frame and wraps every 60, so
        * a photo resolves timing finer than the millisecond digits when the
@@ -108,6 +123,39 @@ export default function StopwatchPage() {
       context.fillStyle = "#22d3ee";
       context.fillRect((frame % cells) * cellWidth, barTop, cellWidth, barHeight);
 
+      /* Sub-tick phase ramp - the part that beats the panel's refresh rate.
+       *
+       * A panel caps how many DISTINCT images exist per second (this machine's
+       * internal display advertises only 60 Hz; the LG reaches 120 at
+       * 1440x900), so past that no extra repaint can be captured no matter how
+       * fast the clock ticks. The ramp sidesteps the cap: it is a continuous
+       * position, so a camera reads WHERE the marker sits instead of counting
+       * discrete steps, and the resolution is set by pixels rather than by
+       * refresh. At ~1000 px wide it splits each repaint interval about 1000
+       * ways - finer than a 240 Hz panel would give. */
+      const rampTop = barTop - barHeight * 2.8;
+      const phase = ((elapsed * TICK_HZ) / 1000) % 1;
+      context.fillStyle = "#111";
+      context.fillRect(0, rampTop, width, barHeight);
+      context.fillStyle = "#f59e0b";
+      context.fillRect(0, rampTop, width * phase, barHeight);
+      context.fillStyle = "#fff";
+      for (let i = 0; i <= 4; i += 1) {
+        context.fillRect((width * i) / 4 - 1, rampTop, 2, barHeight);
+      }
+
+      /* Binary tick counter, 10 cells, LSB on the left. Recovers the exact
+       * tick index modulo 1024 from one photo even when the decimal digits
+       * blurred, so two cameras compare integers instead of guessing which
+       * digit smeared. */
+      const bits = 10;
+      const bitW = width / bits;
+      const bitTop = barTop - barHeight * 1.4;
+      for (let i = 0; i < bits; i += 1) {
+        context.fillStyle = (frame >> i) & 1 ? "#fff" : "#111";
+        context.fillRect(i * bitW + 2, bitTop, bitW - 4, barHeight);
+      }
+
       /* High-contrast corner blocks alternating every frame: survives heavy
        * motion blur and JPEG compression when nothing else is legible. */
       const block = Math.max(16, Math.min(width, height) * 0.05);
@@ -115,7 +163,6 @@ export default function StopwatchPage() {
       context.fillRect(0, 0, block, block);
       context.fillRect(width - block, 0, block, block);
 
-      frame += 1;
       if (now - lastReport > 250) {
         lastReport = now;
         setSample({ fps });
@@ -128,7 +175,7 @@ export default function StopwatchPage() {
   }, []);
 
   return (
-    <main className="flex h-[calc(100vh-3rem)] flex-col gap-3">
+    <main className="flex h-full flex-col gap-3">
       <header className="flex flex-wrap items-center gap-3">
         <h1 className="text-xl font-semibold">Framesync target</h1>
         <button
@@ -142,7 +189,9 @@ export default function StopwatchPage() {
           rendering {sample.fps.toFixed(1)} fps · counter on screen is authoritative
         </span>
         <span className="text-sm text-muted-foreground">
-          capture above this rate to resolve every frame
+          {sample.fps >= 100
+            ? "panel is running fast enough for per-repaint capture"
+            : `panel at ${sample.fps.toFixed(0)} Hz — raise the refresh rate in Windows display settings for more distinct frames`}
         </span>
       </header>
       <div ref={shell} className="min-h-0 flex-1 rounded-lg bg-black">
