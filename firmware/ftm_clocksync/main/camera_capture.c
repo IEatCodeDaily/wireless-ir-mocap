@@ -1166,7 +1166,18 @@ static int camera_set_exposure_rows(sensor_t *s, int rows)
     /* Leave a two-row margin: exposure must end before the frame does. */
     if (vts > 2 && rows > vts - 2) rows = vts - 2;
     if (rows < 1) rows = 1;
-    return s->set_aec_value(s, rows * 16);
+    /* Write 0x3500-02 directly rather than via set_aec_value(). That helper
+     * clamps with `max_val = read_reg16(0x380e)` - VTS, a ROW count - against
+     * a value expressed in SIXTEENTHS of a row, a limit 16x tighter than
+     * intended. At VTS 744 it truncated every request above 46.5 rows, which
+     * the hardware confirmed by reading back exactly 0x2e8 = 744 sixteenths.
+     * The clamp in rows above is the correct one. */
+    if (!s->set_reg) return s->set_aec_value(s, rows * 16);
+    int units = rows * 16;
+    int rc = s->set_reg(s, 0x3500, 0xff, (units >> 12) & 0x0f);
+    rc |= s->set_reg(s, 0x3501, 0xff, (units >> 4) & 0xff);
+    rc |= s->set_reg(s, 0x3502, 0xff, (units << 4) & 0xf0);
+    return rc;
 }
 
 static bool camera_set_tracking_exposure_ordinary_owned(uint16_t lines)

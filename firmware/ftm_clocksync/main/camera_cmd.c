@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_camera.h"
 #include "argtable3/argtable3.h"
 #include "esp_console.h"
 #include "esp_heap_caps.h"
@@ -132,6 +133,27 @@ static int cmd_cam(int argc, char **argv)
         else if (!strcmp(argv[2], "edgereturn")) action = CAMERA_CIP_EDGE_RETURN;
         else return 1;
         return mode_ctrl_cip_command(action) ? 0 : 1;
+    }
+    /* Live register read/write. Bisecting a sensor fault by rebuilding and
+     * flashing costs ~5 minutes per hypothesis; this makes it seconds, and
+     * unlike `cam sensorregs` it reads the hardware rather than a cached
+     * snapshot. Write is deliberately unrestricted: the sensor is reset by
+     * the next reconfigure, so a bad poke costs one reconfigure. */
+    if (strcmp(sub, "reg") == 0) {
+        if (argc < 3) { printf("usage: cam reg <addr_hex> [value_hex]\\n"); return 1; }
+        sensor_t *s = esp_camera_sensor_get();
+        if (!s || !s->get_reg || !s->set_reg) { printf("cam reg: no sensor\\n"); return 1; }
+        unsigned addr = (unsigned)strtoul(cam_args.opts->sval[0], NULL, 16);
+        if (argc >= 4) {
+            unsigned val = (unsigned)strtoul(cam_args.opts->sval[1], NULL, 16);
+            int rc = s->set_reg(s, (int)addr, 0xff, (int)val);
+            printf("cam reg 0x%04x <- 0x%02x: %s\\n", addr, val, rc == 0 ? "OK" : "FAILED");
+            return rc == 0 ? 0 : 1;
+        }
+        int got = s->get_reg(s, (int)addr, 0xff);
+        if (got < 0) { printf("cam reg 0x%04x: read failed\\n", addr); return 1; }
+        printf("cam reg 0x%04x = 0x%02x\\n", addr, got);
+        return 0;
     }
     if (strcmp(sub, "sensorregs") == 0) {
         if (argc != 2) { printf("usage: cam sensorregs (initialized camera only)\n"); return 1; }
