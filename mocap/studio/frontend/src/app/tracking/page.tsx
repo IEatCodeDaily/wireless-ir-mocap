@@ -1,5 +1,6 @@
 "use client";
 
+import { RecordToggle } from "@/components/record-toggle";
 import { useEffect, useRef, useState } from "react";
 import { STUDIO_EVENT, useStore, type StudioEvent } from "@/lib/store";
 import { api } from "@/lib/api";
@@ -323,6 +324,10 @@ export default function TrackingPage() {
             <Square className="mr-2 h-4 w-4" /> {phase === "stopping" ? "Stopping…" : "Stop"}
           </Button>
         </div>
+      </div>
+
+      <div>
+        <RecordToggle source="tracking" />
       </div>
 
       {streamWarning && (

@@ -556,7 +556,20 @@ static void scheduler_task(void *arg)
                 consecutive_bad++;
                 continue;
             }
-            if (frex_ok && (latency_us < 0 || latency_us > 20000)) {
+            /* Trigger-to-delivery latency is exposure + readout + JPEG encode,
+             * so it scales with the mode. A fixed 20 ms ceiling was tuned for
+             * small grayscale frames and rejects healthy 720p JPEG frames,
+             * which measure ~44.5 ms at exposure 300 (9.9 ms integration plus
+             * readout and encode). Every third rejection rebuilds the sensor,
+             * a ~2.7 s blackout - the node reported recover=22 against
+             * frames=310, roughly 7% of the session spent rebuilding, which
+             * surfaced as preview stalls while the source looked healthy.
+             *
+             * Allow one full frame period plus the 20 ms floor. A frame later
+             * than that really has missed its slot, so the sync contract still
+             * holds; a frame merely slower than 20 ms has not. */
+            int32_t latency_ceiling_us = (int32_t)s_period_us + 20000;
+            if (frex_ok && (latency_us < 0 || latency_us > latency_ceiling_us)) {
                 camera_release(frame);
                 frame = NULL;
                 frame_len = 0;

@@ -1,5 +1,6 @@
 "use client";
 
+import { RecordToggle } from "@/components/record-toggle";
 import { useState, useEffect, useRef, Suspense } from "react";
 import { Canvas } from "@react-three/fiber";
 import { OrbitControls, Html, Line } from "@react-three/drei";
@@ -273,6 +274,8 @@ export default function ExtrinsicPage() {
           node{initiators.length === 1 ? "" : "s"} online ({netCount} on Wi-Fi).
         </p>
       </div>
+
+      <RecordToggle source="extrinsic" />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         {/* 3D scene — placeholder until the solver is ported. */}

@@ -1,5 +1,6 @@
 "use client";
 
+import { RecordToggle } from "@/components/record-toggle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
 import { api } from "@/lib/api";
@@ -228,6 +229,8 @@ export default function IntrinsicPage() {
           <p className="text-sm text-muted-foreground">Record diverse checkerboard views, solve the lens model, then persist and verify it in node NVS.</p>
         </div>
       </div>
+
+      <RecordToggle source="intrinsic" />
 
       <Card>
         <CardHeader className="pb-3">
