@@ -63,11 +63,59 @@ pub struct RecordedCentroids {
     pub points: Vec<(f32, f32)>,
 }
 
+/// A triangulated 3D marker plus the estimator health at that instant.
+///
+/// This is the pipeline's OUTPUT. Recording it beside the centroids that
+/// produced it is what makes a session diagnosable after the fact: a bad pose
+/// can be traced back to the observations and the frames behind it.
+pub struct RecordedPose {
+    pub marker_id: u32,
+    pub position: [f32; 3],
+    pub hits: u32,
+    pub capture_us: u64,
+    /// Fraction of capture instants seen by enough cameras to triangulate.
+    pub quorum_yield: Option<f64>,
+    pub late_observations: u64,
+}
+
+/// Per-node sensor configuration and health, sampled periodically.
+///
+/// Footage without the settings that produced it is not reproducible - a run
+/// cannot be compared against another if the exposure, gain and clock state
+/// are unknown. Cheap to log and worth far more than its size.
+pub struct RecordedNodeState {
+    pub node_id: u8,
+    pub exposure_rows: Option<u32>,
+    pub gain: Option<f32>,
+    pub vts: Option<u32>,
+    pub jpeg_quality: Option<u32>,
+    /// FTM clock model quality: valid, revision, drift and fit.
+    pub clock_valid: bool,
+    pub clock_rev: Option<u64>,
+    pub drift_ppm: Option<f64>,
+    pub resid_ns_std: Option<f64>,
+    /// Heap, which is how a node fails before it reports a fault.
+    pub largest_dma: Option<u32>,
+    pub free_internal: Option<u32>,
+}
+
+/// A calibration solve result: intrinsic or extrinsic.
+pub struct RecordedCalibration {
+    pub kind: &'static str,
+    pub node_id: Option<u8>,
+    pub reproj_px: Option<f64>,
+    /// Flattened matrix or pose, whatever the solve produced.
+    pub values: Vec<f64>,
+}
+
 /// What the writer thread consumes. One queue keeps ordering and back-pressure
-/// in one place rather than two competing budgets.
+/// in one place rather than several competing budgets.
 pub enum Sample {
     Frame(RecordedFrame),
     Centroids(RecordedCentroids),
+    Pose(RecordedPose),
+    NodeState(RecordedNodeState),
+    Calibration(RecordedCalibration),
 }
 
 struct Inner {
@@ -206,6 +254,71 @@ impl FrameRecorder {
                                 &rerun::Scalars::single(count),
                             );
                         }
+                        Sample::Pose(p) => {
+                            /* The pipeline's output on the same timeline as its
+                             * inputs, so a bad pose can be scrubbed back to the
+                             * centroids and frames that produced it. */
+                            let base = *first_tick.get_or_insert(p.capture_us);
+                            stream.set_duration_secs(
+                                "tick",
+                                (p.capture_us.saturating_sub(base)) as f64 / 1e6,
+                            );
+                            stream.set_time_sequence("trigger", p.capture_us as i64);
+
+                            let _ = stream.log(
+                                format!("world/marker{}", p.marker_id),
+                                &rerun::Points3D::new([p.position]),
+                            );
+                            let _ = stream.log(
+                                format!("world/marker{}/hits", p.marker_id),
+                                &rerun::Scalars::single(p.hits as f64),
+                            );
+                            if let Some(q) = p.quorum_yield {
+                                let _ = stream
+                                    .log("estimator/quorum_yield", &rerun::Scalars::single(q));
+                            }
+                            let _ = stream.log(
+                                "estimator/late_observations",
+                                &rerun::Scalars::single(p.late_observations as f64),
+                            );
+                        }
+                        Sample::NodeState(n) => {
+                            /* Settings and health share the timeline so a change
+                             * mid-run is visible against the footage it changed. */
+                            let node = n.node_id;
+                            let mut scalar = |name: &str, value: f64| {
+                                let _ = stream.log(
+                                    format!("node{node}/{name}"),
+                                    &rerun::Scalars::single(value),
+                                );
+                            };
+                            if let Some(v) = n.exposure_rows { scalar("exposure_rows", v as f64); }
+                            if let Some(v) = n.gain { scalar("gain", v as f64); }
+                            if let Some(v) = n.vts { scalar("vts", v as f64); }
+                            if let Some(v) = n.jpeg_quality { scalar("jpeg_quality", v as f64); }
+                            scalar("clock_valid", if n.clock_valid { 1.0 } else { 0.0 });
+                            if let Some(v) = n.clock_rev { scalar("clock_rev", v as f64); }
+                            if let Some(v) = n.drift_ppm { scalar("drift_ppm", v); }
+                            if let Some(v) = n.resid_ns_std { scalar("resid_ns_std", v); }
+                            if let Some(v) = n.largest_dma { scalar("largest_dma", v as f64); }
+                            if let Some(v) = n.free_internal { scalar("free_internal", v as f64); }
+                        }
+                        Sample::Calibration(c) => {
+                            let entity = match c.node_id {
+                                Some(node) => format!("calibration/{}/node{node}", c.kind),
+                                None => format!("calibration/{}", c.kind),
+                            };
+                            if let Some(reproj) = c.reproj_px {
+                                let _ = stream.log(
+                                    format!("{entity}/reproj_px"),
+                                    &rerun::Scalars::single(reproj),
+                                );
+                            }
+                            let _ = stream.log(
+                                format!("{entity}/values"),
+                                &rerun::Scalars::new(c.values),
+                            );
+                        }
                     }
                 }
                 stream.flush_blocking();
@@ -244,6 +357,24 @@ impl FrameRecorder {
     /// path - a stall here delays every subsequent datagram.
     pub fn record_centroids(&self, centroids: RecordedCentroids) {
         self.submit(Sample::Centroids(centroids));
+    }
+
+    /// Record a triangulated pose plus estimator health. Called from the same
+    /// IRP1 loop as centroids, so it carries the same non-blocking contract.
+    pub fn record_pose(&self, pose: RecordedPose) {
+        self.submit(Sample::Pose(pose));
+    }
+
+    /// Record a node's sensor configuration and health. Sampled periodically
+    /// off the hot path, but routed through the same queue so one budget
+    /// governs everything.
+    pub fn record_node_state(&self, state: RecordedNodeState) {
+        self.submit(Sample::NodeState(state));
+    }
+
+    /// Record a calibration solve result.
+    pub fn record_calibration(&self, calibration: RecordedCalibration) {
+        self.submit(Sample::Calibration(calibration));
     }
 
     fn submit(&self, sample: Sample) {
@@ -378,6 +509,95 @@ mod tests {
     fn idle_recorder_ignores_centroids_too() {
         let recorder = FrameRecorder::new();
         recorder.record_centroids(centroids(0, 1));
+        assert_eq!(recorder.recorded(), 0);
+        assert_eq!(recorder.dropped(), 0);
+    }
+
+    #[test]
+    fn every_sample_type_shares_one_budget() {
+        /* All five sources go through one bounded queue on purpose: separate
+         * budgets let a chatty source starve a quiet one, and make total
+         * memory the SUM of the bounds rather than one known number. */
+        let (sender, receiver) = sync_channel::<Sample>(3);
+        let samples = vec![
+            Sample::Frame(frame(0, 1)),
+            Sample::Centroids(centroids(0, 1)),
+            Sample::Pose(RecordedPose {
+                marker_id: 1,
+                position: [0.0, 1.0, 2.0],
+                hits: 3,
+                capture_us: 1,
+                quorum_yield: Some(0.9),
+                late_observations: 0,
+            }),
+            Sample::NodeState(RecordedNodeState {
+                node_id: 0,
+                exposure_rows: Some(400),
+                gain: Some(16.0),
+                vts: Some(500),
+                jpeg_quality: Some(20),
+                clock_valid: true,
+                clock_rev: Some(42),
+                drift_ppm: Some(1.8),
+                resid_ns_std: Some(3.2),
+                largest_dma: Some(31744),
+                free_internal: Some(101195),
+            }),
+            Sample::Calibration(RecordedCalibration {
+                kind: "intrinsic",
+                node_id: Some(0),
+                reproj_px: Some(0.48),
+                values: vec![1.0, 2.0, 3.0],
+            }),
+        ];
+        let mut accepted = 0;
+        let mut shed = 0;
+        for sample in samples {
+            match sender.try_send(sample) {
+                Ok(()) => accepted += 1,
+                Err(TrySendError::Full(_)) => shed += 1,
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
+        assert_eq!(accepted, 3, "one shared bound must apply to every type");
+        assert_eq!(shed, 2, "overflow must shed regardless of sample type");
+        drop(receiver);
+    }
+
+    #[test]
+    fn idle_recorder_ignores_every_source() {
+        /* Each entry point is called unconditionally by its pipeline, so an
+         * idle recorder must be free on ALL of them, not just frames. */
+        let recorder = FrameRecorder::new();
+        recorder.record(frame(0, 1));
+        recorder.record_centroids(centroids(0, 1));
+        recorder.record_pose(RecordedPose {
+            marker_id: 1,
+            position: [0.0; 3],
+            hits: 1,
+            capture_us: 1,
+            quorum_yield: None,
+            late_observations: 0,
+        });
+        recorder.record_node_state(RecordedNodeState {
+            node_id: 0,
+            exposure_rows: None,
+            gain: None,
+            vts: None,
+            jpeg_quality: None,
+            clock_valid: false,
+            clock_rev: None,
+            drift_ppm: None,
+            resid_ns_std: None,
+            largest_dma: None,
+            free_internal: None,
+        });
+        recorder.record_calibration(RecordedCalibration {
+            kind: "extrinsic",
+            node_id: None,
+            reproj_px: None,
+            values: vec![],
+        });
         assert_eq!(recorder.recorded(), 0);
         assert_eq!(recorder.dropped(), 0);
     }
