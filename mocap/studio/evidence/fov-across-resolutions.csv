@@ -1,0 +1,4 @@
+mode,width,height,peak,blob_px,norm_cx,norm_cy,valid,note
+qvga,320,240,204,34,0.493,0.408,yes,
+hd,1280,720,253,264,0.501,0.401,yes,
+vga,640,480,253,252864,0.499,0.499,no,blown out - 82% of frame above threshold
