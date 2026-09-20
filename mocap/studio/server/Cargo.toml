@@ -9,6 +9,10 @@ edition = "2021"
 tower = "0.5"
 
 [dependencies]
+# Reading recordings back for the framesync report; version-locked to rerun.
+re_log_encoding = { version = "0.38", features = ["decoder"] }
+re_log_types = "0.38"
+re_chunk = "0.38"
 # Recording sink. default-features=false drops the viewer/analytics stack we do
 # not need in a headless server (and its rustc floor).
 rerun = { version = "0.38", default-features = false, features = ["sdk"] }

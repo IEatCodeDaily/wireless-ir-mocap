@@ -270,6 +270,24 @@ impl FrameRecorder {
                             let bytes = rerun::Scalars::single(frame.jpeg.len() as f64);
                             let _ = stream
                                 .log(format!("camera/node{}/bytes", frame.node_id), &bytes);
+
+                            /* Framesync evidence. The trigger tick is the
+                             * COMMANDED instant, capture_us is when this node's
+                             * sensor actually exposed. Their difference is the
+                             * per-node skew, and the spread of that skew across
+                             * nodes in one slot IS the synchronisation quality.
+                             * Logging only the tick hides it completely: every
+                             * node would sit on the same timeline point no
+                             * matter how badly its sensor lagged. */
+                            let _ = stream.log(
+                                format!("camera/node{}/capture_us", frame.node_id),
+                                &rerun::Scalars::single(frame.capture_us as f64),
+                            );
+                            let skew_us = frame.capture_us as i64 - frame.tick_us as i64;
+                            let _ = stream.log(
+                                format!("camera/node{}/skew_us", frame.node_id),
+                                &rerun::Scalars::single(skew_us as f64),
+                            );
                         }
                         Sample::Centroids(c) => {
                             /* Centroids share the capture clock with frames, so
