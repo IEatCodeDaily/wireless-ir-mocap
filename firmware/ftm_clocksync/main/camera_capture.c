@@ -2021,47 +2021,29 @@ static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps
      *
      * VGA at the driver's PCLK still meets the 10-30 fps this rig records at,
      * so the throughput this profile buys is not worth an unreadable image. */
-    /* Extended from VGA-only to every JPEG preview mode. Measured across all
-     * four nodes, same scene and tuning, as mean |adjacent column mean diff|
-     * over the same for rows (a real scene is ~1, a per-column offset error
-     * inflates the horizontal term):
+    /* The custom profile is SPLIT rather than applied or skipped wholesale.
      *
-     *   QVGA  6.3-7.3   striped   high-rate path, custom PLL + turbo profile
-     *   VGA   0.79-0.93 CLEAN     this early return, driver PLL untouched
-     *   720p  2.9-5.6   striped   custom PLL profile below
+     * Skipping it entirely removed the vertical bars but cost far more than it
+     * bought: the driver's own JPEG modes run 0x3035 = 0x41, a system divider
+     * of 4, against 0x14 (divider 1) on the QVGA path. That is a 4x slower
+     * pixel clock, which capped VGA and 720p near 15 fps and left frames dark,
+     * while QVGA - still on its own branch - kept 60 fps. Measured on the
+     * nodes: hd/vga read 3035=0x41 3824=0x04, qvga reads 3035=0x14 3824=0x02.
      *
-     * VGA was the only mode keeping the driver's registers end to end, and it
-     * is the only clean one. The stripes track the custom profile, not the
-     * sensor array: two attempts at black-level calibration (0x4004 from 2 to
-     * 32 lines) changed nothing, and the effect is quality-independent, so it
-     * is neither the analog black level nor the JPEG encoder. */
-    if (s_w <= 1280 && s_h <= 720) {
-        /* BLC still applies here. The line count below is the only place the
-         * VGA/720p synchronized path can set it: the profile further down
-         * writes it too, but this early return skips that entirely, so the
-         * sensor kept the 2-line default at exactly the resolutions the rig
-         * records at. 2 lines is the minimum, so the per-column black-level
-         * estimate is dominated by noise in those two rows and every column
-         * retains a small constant offset - visible as vertical bars, worst
-         * in dark areas. 32 lines costs nothing: it is vertical blanking the
-         * sensor spends regardless. */
-        if (s->set_reg) {
-            (void)s->set_reg(s, 0x4004, 0xff, 0x20);
-        }
-        ESP_LOGI(TAG, "OV5640 %ux%u keeps driver PLL (scaler-limited), BLC=32 lines",
-                 s_w, s_h);
-        return true;
-    }
-
-    /* esp32-camera deliberately configures OV5640 JPEG modes near a 10 MHz
-     * PCLK. The S3 has already sustained this 57.6 MHz profile at QVGA. Keep
-     * the driver's resolution-specific crop/scaling registers and change only
-     * the PLL/output divider path for a controlled larger-mode experiment. */
+     * The striping is a per-COLUMN defect, so it follows the registers that
+     * govern how pixels are clocked OUT of the array (the DVP scaler divider
+     * and DVP output timing), not the ones that only set the rate. Keep the
+     * PLL so the frame rate and exposure budget come back; leave the DVP and
+     * scaler registers at the driver's values.
+     *
+     * ponytail: if bars return, bisect 0x3824 against 0x460b/0x460c rather
+     * than reverting the PLL - the rate is not the cause. */
     int ret = s->set_reg(s, 0x3035, 0xff, 0x14);
     ret |= s->set_reg(s, 0x3036, 0xff, 0x60);
-    ret |= s->set_reg(s, 0x3824, 0xff, 0x02);
-    ret |= s->set_reg(s, 0x460b, 0xff, 0x35);
-    ret |= s->set_reg(s, 0x460c, 0xff, 0x22);
+    /* BLC line count: 2 is the sensor minimum, so the per-column black level
+     * is estimated from two noisy rows. 32 costs only vertical blanking the
+     * sensor spends anyway. */
+    ret |= s->set_reg(s, 0x4004, 0xff, 0x20);
     if (ret != 0) {
         ESP_LOGW(TAG, "OV5640 high-rate %ux%u PLL profile failed: %d",
                  s_w, s_h, ret);

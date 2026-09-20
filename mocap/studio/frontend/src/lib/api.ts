@@ -14,10 +14,15 @@ async function getJson<T>(path: string): Promise<T> {
 }
 
 async function postText(path: string, body?: unknown): Promise<string> {
+  /* Send "{}" rather than no body at all. Declaring Content-Type:
+   * application/json with an EMPTY body makes Axum's Json extractor try to
+   * parse zero bytes, which fails with "EOF while parsing a value at line 1
+   * column 0" even where the handler takes Option<Json<T>> - the header says
+   * a body is coming, so the extractor commits to reading one. */
   return responseText(await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: JSON.stringify(body ?? {}),
   }));
 }
 
@@ -25,7 +30,7 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: JSON.stringify(body ?? {}),
   });
   if (!response.ok) throw new Error(await response.text() || `request failed (${response.status})`);
   return response.json() as Promise<T>;
