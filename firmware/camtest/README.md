@@ -4,13 +4,14 @@ A **standalone** ESP32-S3 firmware, deliberately unrelated to the
 `ftm_clocksync` tracker. No Wi-Fi, no FTM, no clock sync, no UDP, no OTA.
 It does two things:
 
-- **USB-OTG port** → enumerates as a plain **UVC webcam**. `cv2.VideoCapture()`,
-  OBS, and the Windows Camera app all read it with no custom protocol.
-- **UART port** → a `cam` console with the sensor knobs, and `cam grab` to pull
-  a frame **without a USB host attached**.
+- **USB-OTG port** → enumerates as a **composite device**: a plain UVC webcam
+  *and* a CDC serial console. `cv2.VideoCapture()`, OBS, and the Windows Camera
+  app read the video with no custom protocol, while the knobs stay reachable on
+  the same cable.
+- **UART port** → the same `cam` console, for when the OTG cable is elsewhere.
 
-Two ports means the control path cannot perturb the video path: changing a knob
-mid-stream costs the host nothing.
+Either cable alone is enough. `cam grab` pulls a frame over the console, so the
+sensor can be validated even with no USB host attached.
 
 ## Build and flash
 
@@ -39,6 +40,22 @@ I (1027) cam: DETECTED sensor=OV2640 pid=0x26 on preset 0 (S3-EYE/Freenove)
 `cam pins` lists the presets and marks the one that answered. To support a new
 board, add a row to `PRESETS[]` in `cam.c`.
 
+## Reflashing over OTG alone
+
+`idf.py flash` cannot drive the app's own CDC port: TinyUSB ignores the
+1200-baud touch and esptool's DTR/RTS sequence does nothing there, so it fails
+with `Write timeout`. Drop the board into ROM download mode first:
+
+```
+camtest> reboot download
+rebooting into download mode...
+rst:0xc (RTC_SW_CPU_RST),boot:0x22 (DOWNLOAD(USB/UART0))
+waiting for download
+```
+
+Then `idf.py -p <port> flash` works. Without this the only way back in is
+holding BOOT while tapping RESET.
+
 ## Console
 
 | Command | Effect |
@@ -46,12 +63,13 @@ board, add a row to `PRESETS[]` in `cam.c`.
 | `cam show` | live settings, **read back from sensor registers** |
 | `cam stats` | UVC and frame counters |
 | `cam pins` | pin presets; `*` marks the detected one |
-| `cam grab` | capture one frame, dump it as base64 over the UART |
+| `cam grab` | capture one frame, dump it as base64 over the console |
 | `cam res <qvga\|vga\|svga\|hd>` | reinitialise at a new resolution |
 | `cam quality <0-63>` | JPEG quality (**lower is better**) |
 | `cam exposure <auto\|rows>` | manual exposure, or `auto` for AEC |
 | `cam gain <auto\|0-30>` | manual gain, or `auto` for AGC |
 | `cam wb <auto\|0-4>` | white balance mode, or `auto` for AWB |
+| `reboot [download]` | restart, optionally into ROM download mode |
 
 Out-of-range values are **rejected**, never clamped — a silently clamped knob is
 indistinguishable from a dead sensor:
@@ -68,7 +86,7 @@ reports what the hardware actually did.
 
 ## Host tools
 
-Both work over the **UART alone** — no OTG cable needed.
+Both work over **either cable alone** — UART or the OTG CDC port.
 
 ```
 py -3.11 tools/grab_uart.py COM8 frame.jpg
