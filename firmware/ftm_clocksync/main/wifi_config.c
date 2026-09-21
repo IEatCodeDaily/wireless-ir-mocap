@@ -134,30 +134,40 @@ static struct {
 
 static int cmd_wifi(int argc, char **argv)
 {
-    int nerr = arg_parse(argc, argv, (void **)&wifi_args);
-    if (nerr != 0 || wifi_args.ssid->count == 0) {
-        /* no args: print current */
+    /* Writing credentials REQUIRES the explicit `set` verb.
+     *
+     * This command used to treat any first argument as an SSID, so the
+     * natural read-only guesses - `wifi status`, `wifi show`, `wifi rssi` -
+     * silently persisted the subcommand name as the network to join. The node
+     * kept running on its existing association, so nothing looked wrong until
+     * the next restart, at which point it could not rejoin and needed a UART
+     * rescue. That cost two live incidents.
+     *
+     * A reserved-word blocklist only covers the words someone thought of
+     * first; requiring the verb makes the destructive path unreachable by
+     * accident, whatever the user types. */
+    if (argc < 2) {
         wifi_config_print();
         return 0;
     }
-    const char *ssid = wifi_args.ssid->sval[0];
-    /* Every first argument used to be taken as an SSID, so the natural
-     * read-only guesses - `wifi status`, `wifi show`, `wifi rssi` - silently
-     * OVERWROTE the stored credentials with the subcommand name and bricked
-     * the node at its next restart. This has cost two live incidents.
-     * Reserve the words people actually try, and make them print instead. */
-    static const char *const read_only_words[] = {
-        "status", "show", "rssi", "info", "state", "get", "list", "print",
-    };
-    for (size_t i = 0; i < sizeof(read_only_words) / sizeof(read_only_words[0]); i++) {
-        if (strcasecmp(ssid, read_only_words[i]) == 0) {
-            printf("'wifi %s' is not a subcommand; `wifi` alone prints the "
-                   "current config. Refusing to set the SSID to \"%s\".\n",
-                   ssid, ssid);
-            wifi_config_print();
-            return 0;
+    if (strcasecmp(argv[1], "set") != 0) {
+        printf("usage: wifi                      show current credentials\n"
+               "       wifi set <ssid> [pass] [ch]  set them (needs 'restart')\n");
+        if (strcasecmp(argv[1], "help") != 0) {
+            printf("refusing '%s': writing credentials requires 'wifi set'.\n",
+                   argv[1]);
         }
+        wifi_config_print();
+        return 0;
     }
+    /* Re-parse from the argument after `set` so argtable sees the same shape
+     * it always did. */
+    int nerr = arg_parse(argc - 1, argv + 1, (void **)&wifi_args);
+    if (nerr != 0 || wifi_args.ssid->count == 0) {
+        printf("usage: wifi set <ssid> [pass] [ch]\n");
+        return 1;
+    }
+    const char *ssid = wifi_args.ssid->sval[0];
     const char *pass = wifi_args.pass->count ? wifi_args.pass->sval[0] : "";
     uint8_t ch = 0;
     if (wifi_args.channel->count) {
@@ -183,7 +193,7 @@ void wifi_config_register_command(void)
     wifi_args.end     = arg_end(4);
     const esp_console_cmd_t cmd = {
         .command = "wifi",
-        .help = "Show or set this node's PC-AP Wi-Fi credentials (persisted to NVS).",
+        .help = "wifi = show credentials; wifi set <ssid> [pass] [ch] = change them (persisted to NVS).",
         .func = &cmd_wifi,
         .argtable = &wifi_args,
     };
