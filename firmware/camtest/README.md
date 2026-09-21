@@ -64,7 +64,7 @@ holding BOOT while tapping RESET.
 | `cam stats` | UVC and frame counters |
 | `cam pins` | pin presets; `*` marks the detected one |
 | `cam grab` | capture one frame, dump it as base64 over the console |
-| `cam res <qvga\|vga\|svga\|hd>` | reinitialise at a new resolution |
+| `cam res <name>` | reinitialise at a new resolution |
 | `cam quality <0-63>` | JPEG quality (**lower is better**) |
 | `cam exposure <auto\|rows>` | manual exposure, or `auto` for AEC |
 | `cam gain <auto\|0-30>` | manual gain, or `auto` for AGC |

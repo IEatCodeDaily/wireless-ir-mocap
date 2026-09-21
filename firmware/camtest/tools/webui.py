@@ -58,11 +58,13 @@ wanted_size = None
 size_lock = threading.Lock()
 
 # Console name -> (width, height) for the resolutions the firmware accepts.
+# Must match the sizes the UVC descriptors advertise (see sdkconfig.defaults);
+# anything else silently falls back to the nearest advertised size.
 RESOLUTIONS = {
     "qvga": (320, 240),
     "vga": (640, 480),
-    "svga": (800, 600),
     "hd": (1280, 720),
+    "fhd": (1920, 1080),
 }
 
 
@@ -181,7 +183,9 @@ def open_capture(index):
 
     The frame size MUST be set before the first read: DirectShow negotiates it
     at open time and a UVC device's firmware follows the host, so asking later
-    has no effect on either side.
+    has no effect on either side. The firmware's start_cb then reconfigures the
+    sensor to match, which takes a moment - so discard frames until the decoded
+    geometry agrees with the request instead of handing back one stale frame.
     """
     cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
     if not cap.isOpened():
@@ -200,8 +204,18 @@ def open_capture(index):
         return None
     if size:
         h, w = frame.shape[:2]
+        deadline = time.time() + 6.0
+        while (w, h) != tuple(size) and time.time() < deadline:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                cap.release()
+                return None
+            h, w = frame.shape[:2]
         if (w, h) != tuple(size):
-            print(f"camera: asked for {size[0]}x{size[1]}, device gave {w}x{h}")
+            print(f"camera: asked for {size[0]}x{size[1]}, "
+                  f"device stayed at {w}x{h}")
+        else:
+            print(f"camera: streaming at {w}x{h}")
     return cap
 
 
@@ -441,7 +455,7 @@ PAGE = r"""<!doctype html>
       <select id="res" onchange="cmd('cam res '+this.value)">
         <option value="qvga">QVGA 320x240</option>
         <option value="vga" selected>VGA 640x480</option>
-        <option value="svga">SVGA 800x600</option>
+        <option value="fhd">FHD 1920x1080</option>
         <option value="hd">HD 1280x720</option>
       </select>
       <div id="actual" style="color:#8c8;margin-top:4px"></div>
@@ -528,7 +542,7 @@ function syncControls(t){
 
   const fr = m(/frame:\s+(\d+)x/);
   if (fr !== null) {
-    const map = {'320':'qvga','640':'vga','800':'svga','1280':'hd'};
+    const map = {'320':'qvga','640':'vga','1280':'hd','1920':'fhd'};
     if (map[fr]) res.value = map[fr];
   }
 }

@@ -24,7 +24,7 @@ WANT = [
     ("qvga", 320, 240),
     ("vga", 640, 480),
     ("hd", 1280, 720),
-    ("svga", 800, 600),
+    ("fhd", 1920, 1080),
     ("hd", 1280, 720),        # twice, to catch state left behind by the first
     ("vga", 640, 480),
 ]
