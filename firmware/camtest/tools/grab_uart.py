@@ -15,11 +15,16 @@ import serial
 
 def open_retry(port, baud=115200, attempts=10, delay=3.0):
     """Windows holds a CH343 handle briefly after the previous process exits,
-    so a fresh open hits PermissionError even when nothing owns the port."""
+    so a fresh open hits PermissionError even when nothing owns the port.
+
+    write_timeout matters on the OTG CDC port: if the firmware is not draining
+    the endpoint, an untimed write blocks forever and the caller hangs instead
+    of reporting a dead console.
+    """
     last = None
     for _ in range(attempts):
         try:
-            return serial.Serial(port, baud, timeout=1)
+            return serial.Serial(port, baud, timeout=1, write_timeout=3)
         except serial.SerialException as exc:
             last = exc
             time.sleep(delay)
@@ -27,23 +32,35 @@ def open_retry(port, baud=115200, attempts=10, delay=3.0):
 
 
 def wait_for_prompt(ser, timeout=12.0):
-    """Opening the port toggles DTR/RTS, which the CH343 auto-reset circuit
-    turns into a board reset. Anything sent during the ~1.6 s boot is consumed
-    by the bootloader, so wait for the console prompt before issuing commands.
+    """Wait for the console prompt before issuing commands.
+
+    On the UART, opening the port toggles DTR/RTS, which the CH343 auto-reset
+    circuit turns into a board reset; anything sent during the ~1.6 s boot is
+    eaten by the bootloader. On the OTG CDC port there is no reset and no boot
+    banner, so nothing arrives until we poke it - hence the newline per poll
+    rather than a passive read.
     """
-    text, deadline = "", time.time() + timeout
+    deadline = time.time() + timeout
+    text = ""
     while time.time() < deadline:
         text += ser.read(4096).decode("utf-8", "replace")
         if "camtest>" in text:
             time.sleep(0.3)
             ser.reset_input_buffer()
             return True
+        ser.write(b"\r\n")
+        time.sleep(0.4)
     return False
 
 
 def send(ser, cmd, settle=1.0):
     ser.reset_input_buffer()
-    ser.write((cmd + "\r\n").encode())
+    try:
+        ser.write((cmd + "\r\n").encode())
+    except serial.SerialTimeoutException:
+        # Nothing is draining the CDC endpoint - report it instead of raising
+        # into a caller that only wanted command output.
+        return "(console write timed out - firmware not reading the port)"
     time.sleep(settle)
     return ser.read(20000).decode("utf-8", "replace")
 
