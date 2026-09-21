@@ -10,6 +10,7 @@ rather than a video library because <img src> renders it natively.
 Then open http://127.0.0.1:8080
 """
 import json
+import re
 import sys
 import threading
 import time
@@ -42,6 +43,27 @@ status = "starting..."
 # background thread and HTTP handlers just copy the newest frame.
 frame_lock = threading.Lock()
 latest_jpeg = None
+
+# Set when a resolution change needs the host capture reopened at the new
+# geometry. DirectShow negotiates frame size when the device is OPENED, and on
+# a UVC device the HOST's choice wins: start_cb in the firmware re-applies
+# whatever the host asked for, so changing it over the console alone is
+# immediately overwritten. The size has to be requested here.
+reopen_requested = threading.Event()
+wanted_index = None
+
+# Geometry to request when (re)opening the capture. None = whatever the device
+# offers by default.
+wanted_size = None
+size_lock = threading.Lock()
+
+# Console name -> (width, height) for the resolutions the firmware accepts.
+RESOLUTIONS = {
+    "qvga": (320, 240),
+    "vga": (640, 480),
+    "svga": (800, 600),
+    "hd": (1280, 720),
+}
 
 
 def find_console_port():
@@ -154,6 +176,35 @@ def identify_camera(ser, max_index=4):
     return None
 
 
+def open_capture(index):
+    """Open the capture at the requested geometry, or None.
+
+    The frame size MUST be set before the first read: DirectShow negotiates it
+    at open time and a UVC device's firmware follows the host, so asking later
+    has no effect on either side.
+    """
+    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        cap.release()
+        return None
+
+    with size_lock:
+        size = wanted_size
+    if size:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, size[1])
+
+    ok, frame = cap.read()
+    if not ok or frame is None:
+        cap.release()
+        return None
+    if size:
+        h, w = frame.shape[:2]
+        if (w, h) != tuple(size):
+            print(f"camera: asked for {size[0]}x{size[1]}, device gave {w}x{h}")
+    return cap
+
+
 def open_console(port=None):
     """Open the camtest console, returning (serial, port) or (None, None)."""
     port = port or find_console_port()
@@ -188,7 +239,7 @@ def supervisor():
     failure, which is simpler than tracking which half died and cannot leave a
     half-open capture behind.
     """
-    global ser, latest_jpeg, status
+    global ser, latest_jpeg, status, wanted_index
     cap = None
     while True:
         try:
@@ -214,7 +265,7 @@ def supervisor():
                 print(f"console: {port}")
 
             if cap is None:
-                index = CAM_INDEX
+                index = wanted_index if wanted_index is not None else CAM_INDEX
                 if index is None:
                     status = "identifying camera..."
                     with console_lock:
@@ -226,13 +277,12 @@ def supervisor():
                     # so drop it and rebuild everything next pass.
                     close_console()
                     continue
-                cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-                if not cap.isOpened():
-                    cap.release()
-                    cap = None
+                cap = open_capture(index)
+                if cap is None:
                     time.sleep(RETRY_SECS)
                     continue
                 print(f"camera: index {index}")
+                wanted_index = index
                 status = f"connected (camera index {index})"
 
             # Steady state: pump frames until the device stops delivering.
@@ -243,26 +293,42 @@ def supervisor():
             # frame. So an empty-read counter never fires. Two things DO change:
             # the COM port disappears, and each read starts taking ~1 s instead
             # of ~40 ms. Watch both.
+            #
+            # Slow reads alone are NOT sufficient evidence: a freshly opened
+            # capture, and HD frames in particular, legitimately take a while.
+            # So a stall only counts when the port has also gone, or when reads
+            # stay slow for several seconds in a row.
             misses = 0
             last_port_check = 0.0
+            slow_since = None
             while True:
                 t_read = time.time()
                 ok, frame = cap.read()
                 slow = (time.time() - t_read) > 0.5
 
-                if ok and frame is not None and not slow:
+                if ok and frame is not None:
                     misses = 0
+                    if slow:
+                        if slow_since is None:
+                            slow_since = time.time()
+                    else:
+                        slow_since = None
                     ok_enc, buf = cv2.imencode(".jpg", frame)
                     if ok_enc:
                         with frame_lock:
                             latest_jpeg = buf.tobytes()
                 else:
                     misses += 1
-                    if not ok or frame is None:
-                        time.sleep(0.05)
-                    if misses >= 5:
-                        print("camera: stream stalled")
+                    time.sleep(0.05)
+                    if misses >= 40:
+                        print("camera: no frames")
                         break
+
+                # A device that has left the bus reads slowly forever; a busy
+                # one recovers. Ten seconds separates the two.
+                if slow_since is not None and time.time() - slow_since > 10.0:
+                    print("camera: stream stalled")
+                    break
 
                 # Cheap authoritative check: if the board's serial port is
                 # gone, the video device is gone too, whatever read() claims.
@@ -273,15 +339,27 @@ def supervisor():
                         print("camera: device left the bus")
                         break
 
-            status = "camera disconnected, rescanning..."
+                if reopen_requested.is_set():
+                    reopen_requested.clear()
+                    print("camera: reopening for a new resolution")
+                    break
+
+            gone = not device_present()
+            status = ("camera disconnected, rescanning..." if gone
+                      else "applying new resolution...")
             cap.release()
             cap = None
             with frame_lock:
                 latest_jpeg = None
-            close_console()
-            # Windows needs a moment to tear the old device down before the
-            # replugged one can be opened cleanly.
-            time.sleep(RETRY_SECS)
+            # Only drop the console on a real disconnect. A resolution change
+            # must keep it: reopening costs seconds and would strand the knobs
+            # for no reason.
+            if gone:
+                close_console()
+                wanted_index = None
+                # Windows needs a moment to tear the old device down before
+                # the replugged one can be opened cleanly.
+                time.sleep(RETRY_SECS)
 
         except OSError as exc:
             # Unplug surfaces as an OSError from either the capture or the
@@ -297,15 +375,20 @@ def supervisor():
             time.sleep(RETRY_SECS)
 
 
-def close_console():
+def _close_locked():
+    """Close the console. Caller must hold console_lock (it is reentrant)."""
     global ser
+    if ser is not None:
+        try:
+            ser.close()
+        except OSError:
+            pass
+        ser = None
+
+
+def close_console():
     with console_lock:
-        if ser is not None:
-            try:
-                ser.close()
-            except OSError:
-                pass
-            ser = None
+        _close_locked()
 
 
 def console(cmd, settle=1.0):
@@ -315,8 +398,11 @@ def console(cmd, settle=1.0):
         try:
             return send(ser, cmd, settle)
         except OSError as exc:
-            # Do not clear `ser` here: the supervisor owns the lifecycle and
-            # will notice on its next read, avoiding a double close.
+            # The handle is dead (device unplugged). Close it here so the very
+            # next command does not hit the same corpse: the supervisor will
+            # reopen, but it can be mid-probe for tens of seconds and every
+            # request until then would otherwise fail the same way.
+            _close_locked()
             return f"(console error: {exc})"
 
 
@@ -358,6 +444,7 @@ PAGE = r"""<!doctype html>
         <option value="svga">SVGA 800x600</option>
         <option value="hd">HD 1280x720</option>
       </select>
+      <div id="actual" style="color:#8c8;margin-top:4px"></div>
 
       <label>JPEG quality (lower = better)</label>
       <div class="row">
@@ -464,6 +551,18 @@ async function poll(){
       refresh();
     }
     wasLive = j.live;
+    // Report the geometry the host is ACTUALLY receiving, not what was asked
+    // for: a resolution can be accepted by the sensor and still not reach the
+    // host, which is exactly how the 720p failure presented.
+    if (j.live && feed.naturalWidth) {
+      const want = res.options[res.selectedIndex].text.match(/(\d+)x(\d+)/);
+      const got = feed.naturalWidth + 'x' + feed.naturalHeight;
+      const match = want && want[0] === got;
+      actual.textContent = 'stream: ' + got + (match ? '' : '  (requested ' + (want ? want[0] : '?') + ')');
+      actual.style.color = match ? '#8c8' : '#cc8';
+    } else {
+      actual.textContent = '';
+    }
   } catch (e) {
     conn.textContent = 'web server unreachable';
     conn.style.color = '#c88';
@@ -546,7 +645,27 @@ class Handler(BaseHTTPRequestHandler):
 
         elif url.path == "/cmd":
             c = parse_qs(url.query).get("c", [""])[0].strip()
-            output = console(c) if c else "(empty command)"
+
+            # Resolution is a HOST-side change on a UVC device: the firmware's
+            # start_cb adopts whatever the host negotiates, so sending
+            # `cam res` to the console would only be overwritten on the next
+            # open. Record the size and reopen instead.
+            m = re.fullmatch(r"cam res (\w+)", c)
+            if m:
+                name = m.group(1)
+                if name not in RESOLUTIONS:
+                    output = (f"unknown resolution '{name}'; "
+                              f"try {'|'.join(RESOLUTIONS)}")
+                else:
+                    global wanted_size
+                    with size_lock:
+                        wanted_size = RESOLUTIONS[name]
+                    reopen_requested.set()
+                    output = (f"requesting {RESOLUTIONS[name][0]}x"
+                              f"{RESOLUTIONS[name][1]} from the device...")
+            else:
+                output = console(c) if c else "(empty command)"
+
             body = json.dumps({"output": output}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

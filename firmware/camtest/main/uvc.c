@@ -46,8 +46,10 @@ static esp_err_t start_cb(uvc_format_t format, int width, int height, int rate,
 static uvc_fb_t *fb_get_cb(void *ctx)
 {
     (void)ctx;
-    s_current = esp_camera_fb_get();
-    if (!s_current) {
+    /* Goes through camtest_frame_get so a `cam res` cannot deinit the driver
+     * while this frame is in flight. The lock is released in fb_return_cb. */
+    if (camtest_frame_get(&s_current) != ESP_OK || !s_current) {
+        s_current = NULL;
         cam_count_grab_failure();
         return NULL;
     }
@@ -65,7 +67,7 @@ static void fb_return_cb(uvc_fb_t *fb, void *ctx)
 {
     (void)fb; (void)ctx;
     if (s_current) {
-        esp_camera_fb_return(s_current);
+        camtest_frame_return(s_current);
         s_current = NULL;
     }
 }

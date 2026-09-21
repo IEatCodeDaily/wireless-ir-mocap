@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "esp_camera.h"   /* camera_fb_t for the frame borrow API */
+
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -83,6 +85,15 @@ typedef struct {
  * over UART alone, without a host attached to the OTG port. */
 esp_err_t camtest_grab(void (*fn)(const uint8_t *jpeg, size_t len, void *ctx),
                        void *ctx);
+
+/* Borrow a frame buffer, holding the camera lock until it is returned.
+ *
+ * Every esp_camera_* caller must go through this pair. A reconfigure that runs
+ * while a frame is in flight frees the DMA buffers underneath it and drops the
+ * whole USB device off the bus.
+ */
+esp_err_t camtest_frame_get(camera_fb_t **out);
+void      camtest_frame_return(camera_fb_t *fb);
 
 void cam_counters(cam_counters_t *out);
 void cam_count_frame(size_t bytes);

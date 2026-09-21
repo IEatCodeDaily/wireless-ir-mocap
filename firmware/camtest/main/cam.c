@@ -7,9 +7,39 @@
 #include "esp_camera.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "cam";
+
+/* Serialises esp_camera_* access.
+ *
+ * fb_get_cb runs on the UVC task while `cam res` runs on the console task, so
+ * without this, esp_camera_deinit() frees the DMA buffers and driver state out
+ * from under an in-flight esp_camera_fb_get(). Observed effect: the whole USB
+ * device drops off the bus mid-command (the host sees ClearCommError), taking
+ * the console down with it - it looks like "720p is broken" but any
+ * resolution change while streaming does it.
+ *
+ * ponytail: one global mutex - the camera is a single device, so there is
+ * nothing finer to split it into. */
+static SemaphoreHandle_t s_lock;
+
+static void lock_init_once(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+}
+
+static bool cam_lock(uint32_t ms)
+{
+    lock_init_once();
+    return s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(ms)) == pdTRUE;
+}
+
+static void cam_unlock(void)
+{
+    if (s_lock) xSemaphoreGive(s_lock);
+}
 
 /* XCLK. 20 MHz is the OV2640's comfortable default; its own JPEG encoder keeps
  * up at VGA without overclocking the DVP. */
@@ -118,6 +148,13 @@ esp_err_t cam_restart(uint16_t width, uint16_t height, int jpeg_quality)
     (void)height;
     if (s_preset < 0) return cam_detect_and_start(width, height, jpeg_quality);
 
+    /* Generous timeout: a frame in flight has to finish first. Failing is
+     * better than tearing the driver down under the UVC task. */
+    if (!cam_lock(3000)) {
+        ESP_LOGE(TAG, "restart: camera busy");
+        return ESP_ERR_TIMEOUT;
+    }
+
     if (s_running) {
         esp_camera_deinit();
         s_running = false;
@@ -126,10 +163,39 @@ esp_err_t cam_restart(uint16_t width, uint16_t height, int jpeg_quality)
     esp_err_t err = esp_camera_init(&cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "restart failed: %s", esp_err_to_name(err));
+        cam_unlock();
         return err;
     }
     s_running = true;
+    cam_unlock();
     return ESP_OK;
+}
+
+esp_err_t camtest_frame_get(camera_fb_t **out)
+{
+    if (!out) return ESP_ERR_INVALID_ARG;
+    *out = NULL;
+    /* Short timeout: the streaming path must not stall behind a reconfigure,
+     * it should just drop this frame and try the next one. */
+    if (!cam_lock(200)) return ESP_ERR_TIMEOUT;
+    if (!s_running) {
+        cam_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    *out = esp_camera_fb_get();
+    if (!*out) {
+        cam_unlock();
+        return ESP_FAIL;
+    }
+    /* Lock stays held until camtest_frame_return: the buffer belongs to the
+     * driver, so a reconfigure in between would free it while in use. */
+    return ESP_OK;
+}
+
+void camtest_frame_return(camera_fb_t *fb)
+{
+    if (fb) esp_camera_fb_return(fb);
+    cam_unlock();
 }
 
 void camtest_stop(void)
@@ -233,17 +299,18 @@ esp_err_t camtest_grab(void (*fn)(const uint8_t *jpeg, size_t len, void *ctx),
     /* Drop one frame first: after a settings change the sensor still has a
      * frame in flight captured under the OLD settings, and handing that back
      * makes a working knob look broken. */
-    camera_fb_t *stale = esp_camera_fb_get();
-    if (stale) esp_camera_fb_return(stale);
+    camera_fb_t *stale = NULL;
+    if (camtest_frame_get(&stale) == ESP_OK) camtest_frame_return(stale);
 
-    camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) {
+    camera_fb_t *fb = NULL;
+    esp_err_t err = camtest_frame_get(&fb);
+    if (err != ESP_OK || !fb) {
         cam_count_grab_failure();
-        return ESP_FAIL;
+        return err == ESP_OK ? ESP_FAIL : err;
     }
     fn(fb->buf, fb->len, ctx);
     cam_count_frame(fb->len);
-    esp_camera_fb_return(fb);
+    camtest_frame_return(fb);
     return ESP_OK;
 }
 
