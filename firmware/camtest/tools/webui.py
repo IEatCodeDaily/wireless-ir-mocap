@@ -314,8 +314,13 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(jpeg)
                         self.wfile.write(b"\r\n")
                     time.sleep(1 / 30)
-            except (BrokenPipeError, ConnectionResetError):
-                pass                            # browser navigated away
+            except OSError:
+                # Browser navigated away, reloaded, or closed the tab. Windows
+                # raises ConnectionAbortedError (WinError 10053) where Linux
+                # raises BrokenPipeError, so catch the shared base rather than
+                # naming platform-specific subclasses - a missed one dumps a
+                # traceback on every single page reload.
+                pass
 
         elif url.path == "/cmd":
             c = parse_qs(url.query).get("c", [""])[0].strip()
