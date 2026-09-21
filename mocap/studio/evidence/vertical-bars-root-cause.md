@@ -38,6 +38,34 @@ free-running, since synchronized mode cannot expose past luma ~5 (see
 The tile that showed bars in the reported screenshot was node 1 at luma 34.5,
 free-running. Reproduced here at ratio 2.17.
 
+## The col/row ratio is a weak metric - use a high-passed column profile
+
+The simple ratio (mean |adjacent column step| over the same for rows) is
+confounded by SCENE content: a room with vertical objects - a door frame, a
+table leg, a container edge - inflates it regardless of gain. That is why a
+later gain sweep appeared to show the ratio NOT falling with gain, seemingly
+contradicting the table above.
+
+Separate the two by high-passing the column profile first: subtract a 9-wide
+moving average, so slowly-varying scene structure drops out and only the
+column-to-column jitter that FPN produces survives.
+
+Measured that way on the two nodes that actually have signal:
+
+| gain | node 1 colFPN | node 3 colFPN |
+|---|---|---|
+| 8 | 0.655 | 0.506 |
+| 4 | 0.717 | - |
+| 2 | **0.405** | **0.151** |
+
+The gain dependence is real and confirmed. Nodes pointed at dark parts of the
+room sit near the noise floor (~0.2) at every gain, because there is no signal
+to amplify - do not read those as "clean".
+
+Confirm with a visual check, which reported on a gain-8 frame: "column banding
+/ vertical fixed-pattern noise - thin, full-height vertical streaks that don't
+correspond to anything in the scene", on top of genuine vertical objects.
+
 ## What to do
 
 **Keep gain at or below 8.** That is the whole fix. Ratio 1.74 at gain 8 is
