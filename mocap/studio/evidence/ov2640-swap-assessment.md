@@ -1,3 +1,34 @@
+# RESOLVED - lens swapped, sensor kept
+
+The OV5640's IR-cut filter turned out to be bonded to the LENS, not the
+sensor die. The fix was therefore mechanical and needs no firmware change:
+buy OV2640 modules, remove the IR-cut filter from THEIR lenses, and screw
+those lenses onto the OV5640 sensors.
+
+**Nodes 2 and 3 now carry IR-pass lenses on OV5640 sensors.** FREX Mode 2
+and the measured 13-71 us synchronisation are fully preserved - none of the
+concerns below apply, because the sensor never changed.
+
+Verified 2026-09-21, node 2 (swapped) against node 0 (stock), identical
+settings:
+
+| exposure / gain | node 0 stock | node 2 IR-pass |
+|---|---|---|
+| 200 / 8 | luma 60.4, 234 px >200 | luma 92.9, **3358 px >200** |
+| 40 / 4 | luma 77.6, 306 px | luma 95.1, 2228 px |
+| 15 / 2 | **luma 7.4**, 47 px | **luma 95.6**, 1442 px |
+
+At exposure 15 / gain 2 the stock lens collapses to the noise floor while
+the IR-pass lens still reads 95.6 - a 13x difference, in exactly the short
+exposure a marker rig runs at. A visual check of that frame reports two
+saturated point sources that are invisible to the stock camera and calls it
+"the signature giveaway of a filterless (IR-sensitive) camera".
+
+The FREX sensor guard added alongside this assessment stays in - it is
+correct defensive code regardless, and would catch a genuine sensor swap.
+
+---
+
 # OV2640 swap: what works, what breaks
 
 Assessment 2026-09-21, before any code changes.
