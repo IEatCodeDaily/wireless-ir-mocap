@@ -1,45 +1,65 @@
-# OnShape build sheet — IR calibration wand v2
+# OnShape build sheet — IR calibration wand (flat-plate v3)
 
-Model it in OnShape against these numbers. Fixture triangle is FIXED:
-**230 / 200 / 170 mm, asymmetric on purpose** (non-collinear beats the P3P
-degenerate; unique pairwise distances give one consistent marker labelling —
-see Zotero `extrinsic-calibration`). Everything else is your call.
+Flat triangular plate you hand-model in OnShape. Three things mount to it:
+5 mm LEDs, an 18650 holder, a square latch switch.
 
-## Non-negotiables
+## Fixed (this IS the calibration)
 
-| What | Spec | Why |
-|---|---|---|
-| Vertex-to-vertex distances | AB 230, AC 200, BC 170 mm | the three LED centres ARE the fixture |
-| Overall footprint | ≤ 250 × 250 mm | Bambu A1 bed, flat, no diagonal |
-| LED bores | Ø5.2 mm, ≥6 mm deep, **axis 45° tilted up-and-out** at each vertex | 5 mm IR LEDs; cameras sit around the volume, not overhead |
-| Handle bore | Ø19.0 mm × ≥70 mm | 18650 cell (Ø18 × 65) slides in, 2 mm wall |
-| Switch | Ø12.2 mm hole through ≥10 mm of material | 12 mm latching pushbutton, panel mount |
-
-## Suggested layout
-
-- Handle = Ø22 mm tube running outward from vertex **A**, 82 mm long.
-- Switch pod = small box (≈20 × 16 × 12) on TOP of the tube, ~25 mm from A —
-  the cell fills the bore, so the switch can't go beside it.
-- Battery access: open end at the far end of the tube + separate press-fit
-  ring cap (Ø22.4 outer, Ø11 lip, 7 mm tall). No hinges, no threads.
-- Head bars ~Ø18 tubes/bars between vertices; fillet the three joints.
-- Wire channel: Ø4 groove along the tops, or accept exposed wires with zip
-  anchors — your call, wires are inside only if you bridge the head.
-
-## Vertex coordinates (A at origin)
+Triangle of **LED hole centres** — these three points must be exact:
 
 ```
-A = (0.00, 0.00)
-B = (230.00, 0.00)
-C = (139.13, 143.68)
+A = (0, 0)
+B = (230, 0)
+C = (139.13, 143.68)        -> sides: AB 230, AC 200, BC 170
 ```
+
+Sketch these three points FIRST, everything else hangs off them.
+
+## Plate
+
+- Sketch triangle through A/B/C, **offset 12 mm outward**, round corners R6.
+  (Holes end up 12 mm from any edge — enough material.)
+- Thickness **6 mm**. Prints flat, no supports.
+
+## LED holes — one at each vertex
+
+- **Ø5.2 mm through-hole** at A, B, C (5 mm LED, friction fit, glue optional).
+- LED inserted from the underside, tip flush with the top face.
+- Mark which is which: the holes are A/B/C; correspondence matters.
+- LEDs point perpendicular to the plate. You aim the plate at the cameras
+  while waving; that's fine for calibration.
+
+## 18650 holder — along the AB edge (the 230 mm bottom side)
+
+Your holder is ~72–78 × 20–22 mm; the AB edge is 230 mm, plenty of room.
+
+- **Primary: 3 zip-tie slots**, each **22 mm long × 4 mm wide**, spanning
+  across the AB edge, centred at x = 40, 115, 190 (measured from A along AB).
+  Zip the holder straight onto the plate — fits any holder, no precision.
+- Optional if your holder has M3 ears: 2× **Ø3.2 mm** holes instead, 60 mm
+  apart, centred on the same edge.
+
+## Square latch switch — near corner B, on the AB edge
+
+- **Square cutout 12.2 × 12.2 mm** (snap-in for a 12 mm square latch switch),
+  centred 30 mm from B along the AB edge.
+- If your switch has a flange: add 2× **Ø3.2 mm** holes, 15 mm pitch.
+
+## Wiring (underside)
+
+- Optional: 4 mm wide × 3 mm deep channels on the underside — one along AB
+  from the holder to the switch, two up the other edges to the LEDs.
+- Or skip the channels and hot-glue the wires. Calibration does not care.
+
+## Print
+
+- Flat on the bed, 4 walls, ≥25 % infill, no supports.
 
 ## The one rule
 
-When the print is done: **measure AB, AC, BC with calipers and write the
-numbers into `wand.json` → `measured_mm`.** Calibration uses measured, never
-nominal — the printer gives consistency, the calipers give truth. Whatever
-you change in OnShape is fine as long as the LED centres stay non-collinear
-and you measure afterwards.
+Measure the printed **hole-to-hole** distances with calipers (A–B, A–C, B–C)
+and write them into `mocap/extrinsic/wand.json` → `measured_mm`. The printer
+gives consistency; the calipers give truth. The extrinsic calibration uses
+the measured numbers.
 
-OnShape can export STL directly (`Right-click tab → Export → STL`), units mm.
+Export STL (mm) when done.
