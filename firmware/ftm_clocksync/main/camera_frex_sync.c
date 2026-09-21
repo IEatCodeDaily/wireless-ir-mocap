@@ -54,6 +54,25 @@ static bool frex_sync_enable_ordinary_owned(uint16_t exposure_lines)
         return false;
     }
 
+    /* FREX Mode 2 - starting an exposure by writing 0x3B08 over I2C - is an
+     * OV5640 feature. The 0x3B00-0x3B08 block does not exist on other parts:
+     * OV2640, for instance, has a bank-switched register map entirely, and its
+     * frame-exposure mode is driven by the external FREX and EXPST_B PINS,
+     * which no pin preset in camera_capture.c wires up.
+     *
+     * Writing this block to a different sensor would poke arbitrary registers
+     * and report success, so synchronized mode would silently produce
+     * free-running frames while claiming microsecond alignment. Refuse
+     * instead, loudly. */
+    if (s->id.PID != OV5640_PID) {
+        ESP_LOGE(TAG,
+                 "FREX sync requires OV5640 (PID 0x%04x); this sensor is "
+                 "0x%04x. Synchronized capture is unavailable - use "
+                 "free-running and align by capture_us.",
+                 OV5640_PID, s->id.PID);
+        return false;
+    }
+
     /* OmniVision's Mode-2/I2C sequence makes FREX an output (it carries the
      * shutter-control signal). The previous 0x7f value forced it to an input,
      * which is Mode 1 wiring and caused alternating/lost software triggers. */
