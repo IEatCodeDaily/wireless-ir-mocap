@@ -56,6 +56,21 @@ def find_console_port():
     return None
 
 
+def device_present():
+    """Is the camtest board on the USB bus?
+
+    The authoritative disconnect signal. DirectShow keeps replaying a stale
+    frame long after an unplug, but the serial port vanishes immediately, and
+    both live on the same physical device.
+    """
+    import serial.tools.list_ports as lp
+    for p in lp.comports():
+        h = p.hwid.upper()
+        if "303A:801E" in h or "1A86:55D3" in h:
+            return True
+    return False
+
+
 def find_hwid(port):
     """USB hardware id for a COM port, or None. Used to tell the board's own
     CDC (VID 303A) from a UART bridge, which need different handling."""
@@ -177,6 +192,17 @@ def supervisor():
     cap = None
     while True:
         try:
+            if not device_present():
+                status = "waiting for camtest (not on the USB bus)"
+                if cap is not None:
+                    cap.release()
+                    cap = None
+                close_console()
+                with frame_lock:
+                    latest_jpeg = None
+                time.sleep(RETRY_SECS)
+                continue
+
             if ser is None:
                 s, port = open_console(PORT)
                 if s is None:
@@ -210,27 +236,51 @@ def supervisor():
                 status = f"connected (camera index {index})"
 
             # Steady state: pump frames until the device stops delivering.
+            #
+            # DirectShow does NOT report an unplug: measured on this rig, after
+            # the device left the bus read() kept returning ok=True for 40+
+            # seconds (174 successes, 2 failures), handing back the same stale
+            # frame. So an empty-read counter never fires. Two things DO change:
+            # the COM port disappears, and each read starts taking ~1 s instead
+            # of ~40 ms. Watch both.
             misses = 0
-            while misses < 30:
+            last_port_check = 0.0
+            while True:
+                t_read = time.time()
                 ok, frame = cap.read()
-                if not ok or frame is None:
-                    misses += 1
-                    time.sleep(0.05)
-                    continue
-                misses = 0
-                ok, buf = cv2.imencode(".jpg", frame)
-                if ok:
-                    with frame_lock:
-                        latest_jpeg = buf.tobytes()
+                slow = (time.time() - t_read) > 0.5
 
-            # 30 consecutive empty reads: the device is gone (or asleep).
-            print("camera: stream stopped, reconnecting...")
+                if ok and frame is not None and not slow:
+                    misses = 0
+                    ok_enc, buf = cv2.imencode(".jpg", frame)
+                    if ok_enc:
+                        with frame_lock:
+                            latest_jpeg = buf.tobytes()
+                else:
+                    misses += 1
+                    if not ok or frame is None:
+                        time.sleep(0.05)
+                    if misses >= 5:
+                        print("camera: stream stalled")
+                        break
+
+                # Cheap authoritative check: if the board's serial port is
+                # gone, the video device is gone too, whatever read() claims.
+                now = time.time()
+                if now - last_port_check > 1.0:
+                    last_port_check = now
+                    if not device_present():
+                        print("camera: device left the bus")
+                        break
+
             status = "camera disconnected, rescanning..."
             cap.release()
             cap = None
             with frame_lock:
                 latest_jpeg = None
             close_console()
+            # Windows needs a moment to tear the old device down before the
+            # replugged one can be opened cleanly.
             time.sleep(RETRY_SECS)
 
         except OSError as exc:

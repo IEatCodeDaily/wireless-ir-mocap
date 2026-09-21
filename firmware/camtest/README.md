@@ -134,10 +134,39 @@ PASS gain moves the image: 11.46 -> 14.77
 ## Tests
 
 ```
-python3 test/b64_check.py
+python3 test/b64_check.py                     # no hardware needed
+py -3.11 test/reconnect_check.py              # supervisor state machine
+py -3.11 test/replug_check.py                 # REAL USB disconnect
 ```
 
-Lifts `emit_base64` straight out of `cam_console.c`, compiles it, and compares
-against Python's `base64` for every tail length and line-flush boundary. A
-tail-padding bug produces a JPEG that still decodes but with a corrupt final
-block — the kind of thing that gets blamed on the sensor.
+`b64_check.py` lifts `emit_base64` straight out of `cam_console.c`, compiles
+it, and compares against Python's `base64` for every tail length and
+line-flush boundary. A tail-padding bug produces a JPEG that still decodes but
+with a corrupt final block — the kind of thing that gets blamed on the sensor.
+
+`replug_check.py` needs the web UI running and connected. It reboots the board
+through the UI's own console endpoint, which drops it off the USB bus and
+re-enumerates it — a genuine unplug as far as the host is concerned, with no
+admin and no cable pulling. It then checks the UI notices, recovers, **and**
+that frames are advancing again, because "connected" alone can be true while
+DirectShow replays a stale image.
+
+Prefer it over `reconnect_check.py`: the fake-capture test passes even when
+disconnect detection is completely broken, because it fakes the one behaviour
+that actually matters.
+
+## Why disconnect detection looks over-engineered
+
+It isn't. Measured on this rig, after the board left the USB bus, DirectShow's
+`read()` kept returning **`ok=True` for 40+ seconds** (174 successes, 2
+failures), handing back the same stale frame. An empty-read counter never
+fires, so the obvious implementation leaves the UI frozen forever.
+
+Two signals do change, and both are used:
+
+- each `read()` starts taking ~1 s instead of ~40 ms
+- the board's serial port disappears from the port list
+
+With both removed, `replug_check.py` fails with *"UI never noticed the
+disconnect"* — which is exactly the bug that made the first two attempts at
+this look fine in testing and fail on the bench.
