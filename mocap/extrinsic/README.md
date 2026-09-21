@@ -14,6 +14,13 @@ Sides 230/200/170 mm — sized flat on the Bambu A1's 256x256 bed.
 AB/AC/BC with calipers, write the numbers into `wand.json` ->
 `measured_mm`. Calibration uses measured, never nominal.
 
+## CAD
+
+Designed in OnShape against `ONSHAPE_BUILD_SHEET.md` (v2: 18650 in the handle,
+12 mm latching pushbutton, 45-deg tilted LED bores). `gen_wand.py` remains as
+the parametric flat-plate fallback; `wand.json` stays the fixture definition
+the calibration tool reads.
+
 ## Verify before printing
 
 ```
