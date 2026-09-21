@@ -1,10 +1,10 @@
 {
   "fixture": "ir-wand",
-  "note": "Fill 'measured_mm' from calipers on the PRINTED part, vertex pairs per the labels embossed on the frame. Measured values are the calibration's absolute scale; do not assume the nominal values.",
+  "note": "Fill 'measured_mm' from calipers on the PRINTED part. Measured values are the calibration's absolute scale.",
   "nominal_mm": {
-    "AB": 230.0,
-    "AC": 200.0,
-    "BC": 170.0
+    "AB": 200.0,
+    "AC": 140.0,
+    "BC": 244.1
   },
   "measured_mm": {
     "AB": null,
@@ -20,14 +20,14 @@
     },
     "B": {
       "xy_mm": [
-        230.0,
+        200.0,
         0.0
       ]
     },
     "C": {
       "xy_mm": [
-        139.13,
-        143.676
+        0.0,
+        140.0
       ]
     }
   },

@@ -9,8 +9,8 @@ Triangle of **LED hole centres** — these three points must be exact:
 
 ```
 A = (0, 0)
-B = (230, 0)
-C = (139.13, 143.68)        -> sides: AB 230, AC 200, BC 170
+B = (200, 0)
+C = (0, 140)        -> sides: AB 200, AC 140, BC 244.1 (right angle at A)
 ```
 
 Sketch these three points FIRST, everything else hangs off them.
@@ -42,7 +42,7 @@ Your holder is ~72–78 × 20–22 mm; the AB edge is 230 mm, plenty of room.
 ## Square latch switch — near corner B, on the AB edge
 
 - **Square cutout 12.2 × 12.2 mm** (snap-in for a 12 mm square latch switch),
-  centred 30 mm from B along the AB edge.
+  centred 30 mm from B along the AB edge (200 mm leg).
 - If your switch has a flange: add 2× **Ø3.2 mm** holes, 15 mm pitch.
 
 ## Wiring (underside)
