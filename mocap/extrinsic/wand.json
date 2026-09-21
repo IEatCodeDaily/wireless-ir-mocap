@@ -1,0 +1,38 @@
+{
+  "fixture": "ir-wand",
+  "note": "Fill 'measured_mm' from calipers on the PRINTED part, vertex pairs per the labels embossed on the frame. Measured values are the calibration's absolute scale; do not assume the nominal values.",
+  "nominal_mm": {
+    "AB": 230.0,
+    "AC": 200.0,
+    "BC": 170.0
+  },
+  "measured_mm": {
+    "AB": null,
+    "AC": null,
+    "BC": null
+  },
+  "vertices": {
+    "A": {
+      "xy_mm": [
+        0.0,
+        0.0
+      ]
+    },
+    "B": {
+      "xy_mm": [
+        230.0,
+        0.0
+      ]
+    },
+    "C": {
+      "xy_mm": [
+        139.13,
+        143.676
+      ]
+    }
+  },
+  "led_bore_mm": {
+    "diameter": 5.2,
+    "depth": 6.5
+  }
+}
