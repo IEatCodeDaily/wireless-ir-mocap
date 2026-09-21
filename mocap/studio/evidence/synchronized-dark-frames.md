@@ -1,3 +1,27 @@
+# SUPERSEDED - the cause was a firmware register bug, not FREX
+
+**Read `exposure-register-split.md` first.** The dark synchronized frames
+documented below were caused by `camera_set_exposure_rows()` writing the
+exposure field with the wrong bit split, storing rows * 256 instead of
+rows * 16. Exposure was therefore uncontrollable in BOTH modes; the
+measurements below correctly recorded the symptom but the conclusion drawn
+from them - that FREX cannot expose in rolling-shutter mode - was wrong.
+
+After the fix (firmware `3130e4065719917a`), synchronized mode reaches
+luma 64-65 against free-running's 8.5-29 on the same scene. It is no longer
+the dark mode; it is the brighter one.
+
+What survives from below: the cross-camera alignment numbers (0.013-0.071 ms
+median spread), which were measured independently of exposure.
+
+The datasheet quote about rolling shutter and FREX is still accurate as a
+quote, but it did not explain this symptom. Exposure in synchronized mode
+now responds, though not smoothly - luma steps 7.8 / 7.8 / 65.2 at 50 / 150
+/ 400 rows rather than scaling linearly, so FREX does appear to gate the
+integration window in some way. That is open and not yet characterised.
+
+---
+
 # Why synchronized capture is dark: FREX cannot expose in rolling-shutter mode
 
 Measured 2026-09-20, firmware `3389820898c32014`, well-lit room, four nodes.
