@@ -25,18 +25,23 @@ PORT = sys.argv[1] if len(sys.argv) > 1 else None
 CAM_INDEX = int(sys.argv[2]) if len(sys.argv) > 2 else None
 HTTP_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 8080
 
+# How long to wait between reconnect attempts after an unplug. Short enough to
+# feel instant when the cable goes back in, long enough not to hammer the USB
+# stack while the board is absent.
+RETRY_SECS = 2.0
+
 # The console is a single shared resource: two HTTP requests writing commands
 # at once would interleave bytes and corrupt both. One lock, held per command.
 # ponytail: global lock - fine for one operator; split per-command if the UI
 # ever needs concurrent long-running operations.
-console_lock = threading.Lock()
+console_lock = threading.RLock()
 ser = None
+status = "starting..."
 
 # The camera can only be opened by one reader, so the capture lives in a
 # background thread and HTTP handlers just copy the newest frame.
 frame_lock = threading.Lock()
 latest_jpeg = None
-capture_error = None
 
 
 def find_console_port():
@@ -61,29 +66,19 @@ def find_hwid(port):
     return None
 
 
-def find_camera_index(max_index=4):
-    """Indices that actually deliver a frame."""
-    for index in range(max_index):
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-        if not cap.isOpened():
-            continue
-        ok, frame = cap.read()
-        cap.release()
-        if ok and frame is not None:
-            yield index
-
-
 def identify_camera(ser, max_index=4):
     """Find the ESP32's video index by making it change, then watching.
 
     PnP enumeration order is NOT DirectShow's order, so mapping names to
     indices by position silently puts the laptop webcam on screen while the
     knobs drive a camera nobody is watching. Verified on this rig: PnP listed
-    'UVC CAM1' first, but DirectShow served it at index 2.
+    'UVC CAM1' first, but DirectShow served it at index 2. Indices also shuffle
+    across a replug, so this has to be redone on every reattach rather than
+    remembered.
 
     The console is the only ground truth available - only the ESP32 obeys it.
-    Slam gain and exposure between extremes and whichever stream moves is the
-    board. Costs ~7 s per index at startup, once.
+    All candidates are opened at once and swept with a single pair of console
+    commands, so a reattach costs ~6 s total rather than ~7 s per index.
     """
     def mean_luma(cap, discard=8):
         for _ in range(discard):
@@ -96,33 +91,47 @@ def identify_camera(ser, max_index=4):
     # A webcam's own auto-exposure drifts a few counts between reads, which is
     # enough to look like a response. The ESP32 swinging gain 0->30 and
     # exposure 40->1200 moves luma by ~200, so demand a change far larger than
-    # any plausible drift. Measured on this rig: webcam 2.8, ESP32 216.
+    # any plausible drift. Measured on this rig: webcam 5.6, ESP32 234.
     MIN_DELTA = 25.0
 
-    best = (None, 0.0)
-    for index in find_camera_index(max_index):
+    caps = {}
+    for index in range(max_index):
         cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         if not cap.isOpened():
+            cap.release()
             continue
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            caps[index] = cap
+        else:
+            cap.release()
+
+    if not caps:
+        return None
+
+    try:
         send(ser, "cam gain 0", 1.0)
         send(ser, "cam exposure 40", 1.8)
-        dark = mean_luma(cap)
+        dark = {i: mean_luma(c) for i, c in caps.items()}
 
         send(ser, "cam gain 30", 1.0)
         send(ser, "cam exposure 1200", 1.8)
-        bright = mean_luma(cap)
-        cap.release()
+        bright = {i: mean_luma(c) for i, c in caps.items()}
+    finally:
+        for c in caps.values():
+            c.release()
+        send(ser, "cam gain auto", 1.0)
+        send(ser, "cam exposure auto", 1.0)
 
-        if dark is None or bright is None:
+    best = (None, 0.0)
+    for i in caps:
+        if dark.get(i) is None or bright.get(i) is None:
             continue
-        delta = abs(bright - dark)
-        print(f"camera: index {index} delta {delta:.1f} "
-              f"({dark:.1f} -> {bright:.1f})")
+        delta = abs(bright[i] - dark[i])
+        print(f"camera: index {i} delta {delta:.1f} "
+              f"({dark[i]:.1f} -> {bright[i]:.1f})")
         if delta > best[1]:
-            best = (index, delta)
-
-    send(ser, "cam gain auto", 1.0)
-    send(ser, "cam exposure auto", 1.0)
+            best = (i, delta)
 
     if best[0] is not None and best[1] >= MIN_DELTA:
         print(f"camera: index {best[0]} is the ESP32 (delta {best[1]:.1f})")
@@ -130,32 +139,138 @@ def identify_camera(ser, max_index=4):
     return None
 
 
-def capture_loop(index):
-    global latest_jpeg, capture_error
-    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        capture_error = f"could not open camera index {index}"
-        return
-    capture_error = None
+def open_console(port=None):
+    """Open the camtest console, returning (serial, port) or (None, None)."""
+    port = port or find_console_port()
+    if not port:
+        return None, None
+    try:
+        s = open_retry(port, attempts=2, delay=1.0)
+    except serial.SerialException:
+        return None, None
+    time.sleep(0.5)
+    # DTR/RTS drive the UART cable's auto-reset circuit. On the OTG CDC port
+    # they are meaningless, and some stacks treat a DTR drop as "host went
+    # away" - so only touch them on a real UART adapter.
+    if "303A" not in (find_hwid(port) or "").upper():
+        try:
+            s.setDTR(False)
+            s.setRTS(False)
+        except OSError:
+            pass
+    if not wait_for_prompt(s):
+        s.close()
+        return None, None
+    return s, port
+
+
+def supervisor():
+    """Own the console and the camera, and rebuild both after a replug.
+
+    A single thread holds both because they are one physical device: the video
+    index can only be identified by driving the console, so reconnecting them
+    independently would race. The whole cycle is torn down and redone on any
+    failure, which is simpler than tracking which half died and cannot leave a
+    half-open capture behind.
+    """
+    global ser, latest_jpeg, status
+    cap = None
     while True:
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            time.sleep(0.05)
-            continue
-        ok, buf = cv2.imencode(".jpg", frame)
-        if ok:
+        try:
+            if ser is None:
+                s, port = open_console(PORT)
+                if s is None:
+                    status = "waiting for camtest (no console port)"
+                    time.sleep(RETRY_SECS)
+                    continue
+                with console_lock:
+                    ser = s
+                print(f"console: {port}")
+
+            if cap is None:
+                index = CAM_INDEX
+                if index is None:
+                    status = "identifying camera..."
+                    with console_lock:
+                        index = identify_camera(ser)
+                if index is None:
+                    status = "no video stream responded to the knobs"
+                    time.sleep(RETRY_SECS)
+                    # The console may be stale too (board replugged mid-probe),
+                    # so drop it and rebuild everything next pass.
+                    close_console()
+                    continue
+                cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+                if not cap.isOpened():
+                    cap.release()
+                    cap = None
+                    time.sleep(RETRY_SECS)
+                    continue
+                print(f"camera: index {index}")
+                status = f"connected (camera index {index})"
+
+            # Steady state: pump frames until the device stops delivering.
+            misses = 0
+            while misses < 30:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    misses += 1
+                    time.sleep(0.05)
+                    continue
+                misses = 0
+                ok, buf = cv2.imencode(".jpg", frame)
+                if ok:
+                    with frame_lock:
+                        latest_jpeg = buf.tobytes()
+
+            # 30 consecutive empty reads: the device is gone (or asleep).
+            print("camera: stream stopped, reconnecting...")
+            status = "camera disconnected, rescanning..."
+            cap.release()
+            cap = None
             with frame_lock:
-                latest_jpeg = buf.tobytes()
+                latest_jpeg = None
+            close_console()
+            time.sleep(RETRY_SECS)
+
+        except OSError as exc:
+            # Unplug surfaces as an OSError from either the capture or the
+            # serial port; treat both the same and rebuild from scratch.
+            print(f"supervisor: {exc}; reconnecting...")
+            status = f"disconnected ({exc}), rescanning..."
+            if cap is not None:
+                cap.release()
+                cap = None
+            with frame_lock:
+                latest_jpeg = None
+            close_console()
+            time.sleep(RETRY_SECS)
+
+
+def close_console():
+    global ser
+    with console_lock:
+        if ser is not None:
+            try:
+                ser.close()
+            except OSError:
+                pass
+            ser = None
 
 
 def console(cmd, settle=1.0):
-    if ser is None:
-        return "no console port"
     with console_lock:
-        return send(ser, cmd, settle)
+        if ser is None:
+            return "(camtest not connected)"
+        try:
+            return send(ser, cmd, settle)
+        except OSError as exc:
+            # Do not clear `ser` here: the supervisor owns the lifecycle and
+            # will notice on its next read, avoiding a double close.
+            return f"(console error: {exc})"
 
 
-PAGE = """<!doctype html>
+PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <title>camtest</title>
 <style>
@@ -177,8 +292,10 @@ PAGE = """<!doctype html>
 </style>
 <div class="wrap">
   <div>
-    <img id="feed" src="/stream" width="640" height="480"
-         onerror="this.after('stream unavailable')">
+    <div id="conn" style="padding:6px 8px;margin-bottom:8px;border:1px solid #333">
+      connecting...
+    </div>
+    <img id="feed" src="/stream" width="640" height="480">
   </div>
   <div class="panel">
     <fieldset><legend>settings</legend><pre id="show">loading...</pre></fieldset>
@@ -248,7 +365,9 @@ async function refresh(){
   const r = await fetch('/cmd?c=' + encodeURIComponent('cam show'));
   const t = (await r.json()).output;
   show.textContent = t;
-  syncControls(t);
+  // Only sync from a real readback: a disconnect reply has no sensor lines,
+  // and parsing it would silently reset every control to its default.
+  if (t.includes('sensor:')) syncControls(t);
 }
 // Drive the controls FROM the sensor readback. A slider parked at its default
 // while the sensor sits elsewhere silently misreports the rig's state, which
@@ -278,6 +397,30 @@ function syncControls(t){
 }
 refresh();
 setInterval(refresh, 5000);
+
+// Poll connection state separately and faster than the settings dump, so an
+// unplug shows up in about a second instead of looking like a frozen frame.
+let wasLive = null;
+async function poll(){
+  try {
+    const j = await (await fetch('/status')).json();
+    conn.textContent = j.status;
+    conn.style.color = j.live ? '#8c8' : '#c88';
+    // The <img> keeps the old multipart stream, which stays open across a
+    // replug but carries no new frames, so force a fresh one once video
+    // returns. Without this the feed stays frozen after reconnect.
+    if (j.live && wasLive === false) {
+      feed.src = '/stream?t=' + Date.now();
+      refresh();
+    }
+    wasLive = j.live;
+  } catch (e) {
+    conn.textContent = 'web server unreachable';
+    conn.style.color = '#c88';
+  }
+}
+poll();
+setInterval(poll, 1000);
 </script>
 """
 
@@ -285,6 +428,19 @@ setInterval(refresh, 5000);
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass                                    # keep the console readable
+
+    def handle_one_request(self):
+        """Swallow client-side disconnects for EVERY route.
+
+        A browser that closes a tab or navigates away aborts whatever request
+        was in flight, and on Windows that surfaces as ConnectionAbortedError
+        (WinError 10053) from the socket write. Handling it per-route means the
+        next endpoint added forgets it, so catch it once here.
+        """
+        try:
+            super().handle_one_request()
+        except OSError:
+            self.close_connection = True
 
     def do_GET(self):
         url = urlparse(self.path)
@@ -313,7 +469,13 @@ class Handler(BaseHTTPRequestHandler):
                             f"Content-Length: {len(jpeg)}\r\n\r\n".encode())
                         self.wfile.write(jpeg)
                         self.wfile.write(b"\r\n")
-                    time.sleep(1 / 30)
+                        time.sleep(1 / 30)
+                    else:
+                        # Device unplugged. Hold the connection open rather
+                        # than ending the response: the browser would show a
+                        # broken image and never retry, so a replug would look
+                        # like a dead UI until a manual reload.
+                        time.sleep(0.25)
             except OSError:
                 # Browser navigated away, reloaded, or closed the tab. Windows
                 # raises ConnectionAbortedError (WinError 10053) where Linux
@@ -321,6 +483,16 @@ class Handler(BaseHTTPRequestHandler):
                 # naming platform-specific subclasses - a missed one dumps a
                 # traceback on every single page reload.
                 pass
+
+        elif url.path == "/status":
+            with frame_lock:
+                live = latest_jpeg is not None
+            body = json.dumps({"status": status, "live": live}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         elif url.path == "/cmd":
             c = parse_qs(url.query).get("c", [""])[0].strip()
@@ -337,39 +509,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ser
-
-    port = PORT or find_console_port()
-    if port:
-        try:
-            ser = open_retry(port)
-            time.sleep(0.5)
-            # DTR/RTS drive the UART cable's auto-reset circuit. On the OTG CDC
-            # port they are meaningless, and some stacks treat a DTR drop as
-            # "host went away" - so only touch them on a real UART adapter.
-            if "303A" not in (find_hwid(port) or "").upper():
-                ser.setDTR(False)
-                ser.setRTS(False)
-            if wait_for_prompt(ser):
-                print(f"console: {port}")
-            else:
-                print(f"console: {port} (no prompt yet)")
-        except serial.SerialException as exc:
-            print(f"console: FAILED on {port}: {exc}")
-    else:
-        print("console: no camtest port found")
-
-    index = CAM_INDEX
-    if index is None:
-        if ser is not None:
-            index = identify_camera(ser)
-        else:
-            print("camera: no console, cannot identify - pass an index argument")
-    if index is None:
-        print("camera: no stream responded to the knobs - is the OTG cable in?")
-    else:
-        print(f"camera: index {index}")
-        threading.Thread(target=capture_loop, args=(index,), daemon=True).start()
+    # The server comes up immediately, before any hardware: the page should
+    # load and report what it is waiting for rather than refusing to start
+    # because the board happens to be unplugged.
+    threading.Thread(target=supervisor, daemon=True).start()
 
     srv = ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), Handler)
     print(f"\n  http://127.0.0.1:{HTTP_PORT}\n")
