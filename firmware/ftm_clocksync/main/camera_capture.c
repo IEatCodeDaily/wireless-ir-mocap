@@ -1173,10 +1173,17 @@ static int camera_set_exposure_rows(sensor_t *s, int rows)
      * the hardware confirmed by reading back exactly 0x2e8 = 744 sixteenths.
      * The clamp in rows above is the correct one. */
     if (!s->set_reg) return s->set_aec_value(s, rows * 16);
+    /* The 20-bit field is 0x3500[3:0]:0x3501[7:0]:0x3502[7:4], i.e. rows with
+     * four FRACTIONAL bits, so the stored integer is rows * 16 split as
+     * [19:16][15:8][7:0]. An earlier version of this function reused the
+     * driver's shift pattern (>>12, >>4, <<4), which spreads the value one
+     * nibble too far left and stores rows * 256: `cam tune` reported
+     * exposure_rows=1600 for a 100-row request, 4800 for 300. The low nibble
+     * of 0x3502 is the fractional part and stays zero for whole rows. */
     int units = rows * 16;
-    int rc = s->set_reg(s, 0x3500, 0xff, (units >> 12) & 0x0f);
-    rc |= s->set_reg(s, 0x3501, 0xff, (units >> 4) & 0xff);
-    rc |= s->set_reg(s, 0x3502, 0xff, (units << 4) & 0xf0);
+    int rc = s->set_reg(s, 0x3500, 0xff, (units >> 16) & 0x0f);
+    rc |= s->set_reg(s, 0x3501, 0xff, (units >> 8) & 0xff);
+    rc |= s->set_reg(s, 0x3502, 0xff, units & 0xff);
     return rc;
 }
 
