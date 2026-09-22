@@ -69,6 +69,10 @@ struct AppState {
     preview_transition: Arc<tokio::sync::Mutex<()>>,
     tracking_transition: Arc<tokio::sync::Mutex<()>>,
     tracking_status: Arc<Mutex<TrackingStatus>>,
+    /* Latest per-camera marker detections, for the live "is it detecting?"
+     * readout. Bounded by node count, overwritten per datagram: a debug view
+     * of the newest frame, never a history buffer. */
+    tracking_detections: Arc<Mutex<HashMap<u8, CameraDetection>>>,
     metrics: Arc<ServerMetrics>,
     preview_epoch: Arc<AtomicU64>,
     preview_config: Arc<Mutex<Option<(u64, PreviewConfigSpec)>>>,
@@ -165,6 +169,40 @@ struct UdpSessionState {
     generation: u64,
     phase: UdpSessionPhase,
     attempt_started: Instant,
+    /* The timing this node was actually armed with. Without it the reuse check
+     * below compares only session+source, so a cadence or resolution change
+     * reused the existing state and never re-sent `mode udp <fps> <res>`:
+     * the node kept running its previous period (observed: requesting 10 and
+     * 25 FPS both left period_us=66667 from an earlier run, sync running=0)
+     * and the Studio's cadence control looked inert. */
+    armed_fps: u32,
+    armed_resolution: &'static str,
+    armed_timing: &'static str,
+}
+
+/* Whether an existing UDP session can be reused as-is, or must be re-armed.
+ *
+ * Extracted so the cadence rule is testable without an HTTP round trip: the
+ * bug this guards was invisible in unit tests precisely because the decision
+ * lived inline in a handler. */
+fn udp_session_is_current(
+    state: &UdpSessionState,
+    session: u64,
+    source: IpAddr,
+    fps: u32,
+    resolution: &str,
+    timing: &str,
+) -> bool {
+    state.session == session
+        && state.source == source
+        && state.phase != UdpSessionPhase::Failed
+        /* Reuse only if the node is already armed with THIS timing. Session
+         * equality is not enough: the same session serves many frame fetches,
+         * so a cadence/resolution change would otherwise short-circuit and
+         * never reach the `mode udp` re-arm. */
+        && state.armed_fps == fps
+        && state.armed_resolution == resolution
+        && state.armed_timing == timing
 }
 
 fn plan_udp_recovery(state: UdpSessionState, observed_generation: u64) -> (u64, bool) {
@@ -997,6 +1035,13 @@ struct PreviewConfigSpec {
     saturation: i8,
     #[serde(default)]
     sharpness: i8,
+    /* Synchronized-capture shutter: "rolling" (default) or "frex".
+     *
+     * Rolling images the LED on every node and its intra-frame skew is
+     * corrected per marker via row_period_ns; FREX latches globally but
+     * dropped a camera on this rig. Only meaningful when synchronized. */
+    #[serde(default)]
+    shutter_mode: Option<String>,
     /* Per-camera sensor tuning, keyed by node id as a string. Absent nodes
      * and absent fields fall back to the fleet-wide values above. */
     #[serde(default)]
@@ -1012,6 +1057,27 @@ fn default_jpeg_quality() -> u8 {
 }
 fn default_auto_control() -> i32 {
     -1
+}
+
+/* `cam syncfrex on|off` for the requested shutter, or None when the caller
+ * did not ask (leave the node's current mode alone).
+ *
+ * Only meaningful for synchronized capture: unsynchronized preview never
+ * consults the flag, so sending it there would be a no-op write. */
+fn shutter_mode_command(config: &PreviewConfigSpec) -> Result<Option<String>, String> {
+    let Some(mode) = config.shutter_mode.as_deref() else {
+        return Ok(None);
+    };
+    if !config.synchronized {
+        return Ok(None);
+    }
+    match mode.to_ascii_lowercase().as_str() {
+        "rolling" => Ok(Some("cam syncfrex off".to_string())),
+        "frex" => Ok(Some("cam syncfrex on".to_string())),
+        other => Err(format!(
+            "unknown shutter_mode {other:?}: expected \"rolling\" or \"frex\""
+        )),
+    }
 }
 
 fn tuning_command(config: &PreviewConfigSpec) -> String {
@@ -1102,6 +1168,11 @@ struct NodeTuningState {
     gain: Option<f32>,
     hts: Option<u32>,
     vts: Option<u32>,
+    /* Row period from the node's live HTS/SCLK. Exposure is programmed in
+     * rows, but an operator thinks in shutter time, so carry the conversion
+     * factor and the derived microseconds rather than making the UI guess. */
+    row_period_ns: Option<u32>,
+    exposure_us: Option<f32>,
     /* Exposure is only legal below VTS, and VTS changes with the capture
      * envelope, so the UI cannot derive the slider's maximum on its own. */
     max_exposure_rows: Option<u32>,
@@ -1124,11 +1195,20 @@ fn parse_live_tuning(reply: &str) -> NodeTuningState {
                 "gain" => state.gain = value.trim_end_matches('x').parse().ok(),
                 "hts" => state.hts = value.parse().ok(),
                 "vts" => state.vts = value.parse().ok(),
+                "row_period_ns" => state.row_period_ns = value.parse().ok(),
                 _ => {}
             }
         }
     }
     state.max_exposure_rows = state.vts.map(|vts| vts.saturating_sub(1));
+    /* Only meaningful when the node reported both halves; a zero row period
+     * means the sensor could not be read, not a zero-length exposure. */
+    state.exposure_us = match (state.exposure_rows, state.row_period_ns) {
+        (Some(rows), Some(ns)) if rows > 0 && ns > 0 => {
+            Some(rows as f32 * ns as f32 / 1000.0)
+        }
+        _ => None,
+    };
     state
 }
 
@@ -1954,6 +2034,9 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
                 contrast: 0,
                 saturation: 0,
                 sharpness: 0,
+                /* Sweeps measure capture timing, not shutter behaviour; leave
+                 * whatever mode the operator selected in place. */
+                shutter_mode: None,
                 node_tuning: Default::default(),
             };
             let start = if stream == "tracking" {
@@ -2746,6 +2829,7 @@ async fn configure_previews(
      * Without this lease concurrent Apply/Stop requests could leave sensors
      * in one profile while the session advertised another. */
     let _transition = state.preview_transition.lock().await;
+    let shutter_command = shutter_mode_command(&config).map_err(ApiError)?;
     /* Tuning is sensor state shared by UVC, UDP preview, and native-Y8
      * tracking. Apply and persist it before starting a new session; changing
      * only tuning keeps compatible host graphs alive. */
@@ -2795,7 +2879,19 @@ async fn configure_previews(
                 .iter()
                 .map(|(usb, ip, id, tuning)| {
                     let tuning = tuning.clone();
+                    let shutter = shutter_command.clone();
                     scope.spawn(move || {
+                        /* Shutter mode BEFORE tuning: the firmware latches it
+                         * when synchronized capture starts, so setting it
+                         * after the session is up has no effect until the
+                         * next restart. */
+                        if let Some(cmd) = shutter.as_deref() {
+                            send_idempotent_cmd_with_retry(usb, ip, cmd)
+                                .map(|_| ())
+                                .map_err(|error| {
+                                    format!("node {id} rejected shutter mode: {error}")
+                                })?;
+                        }
                         send_idempotent_cmd_with_retry(usb, ip, &tuning)
                             .map(|_| ())
                             .map_err(|error| format!("node {id} rejected camera tuning: {error}"))
@@ -2922,6 +3018,8 @@ async fn start_intrinsic_calibration(
         contrast: 0,
         saturation: 0,
         sharpness: 0,
+        /* Calibration captures unsynchronized, where the flag is ignored. */
+        shutter_mode: None,
         /* Calibration drives one node with explicit values; per-node overrides
          * are a capture-time concern. */
         node_tuning: Default::default(),
@@ -3931,9 +4029,7 @@ fn frame_blocking(
                 .get(&id)
                 .copied();
             if let Some(state) = existing.filter(|state| {
-                state.session == session
-                    && state.source == source
-                    && state.phase != UdpSessionPhase::Failed
+                udp_session_is_current(state, session, source, fps, resolution, timing)
             }) {
                 (state.generation, state.phase)
             } else {
@@ -3996,6 +4092,9 @@ fn frame_blocking(
                             generation,
                             phase,
                             attempt_started: Instant::now(),
+                            armed_fps: fps,
+                            armed_resolution: resolution,
+                            armed_timing: timing,
                         },
                     );
                 (generation, phase)
@@ -4959,6 +5058,58 @@ async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<Tracki
         .clone();
     Ok(Json(status))
 }
+
+/* One camera's most recent marker detections.
+ *
+ * `age_ms` matters as much as the marker list: a stale entry means the node
+ * stopped sending, which looks identical to "detecting nothing" if you only
+ * report a count. */
+#[derive(Clone, Serialize)]
+struct CameraDetection {
+    node_id: u8,
+    sequence: u32,
+    capture_us: u64,
+    width: u16,
+    height: u16,
+    row_period_ns: u32,
+    /* (x, y) in pixels, plus the marker's own capture instant in microseconds
+     * -- the rolling-shutter corrected time from marker_capture_us(). */
+    markers: Vec<(f32, f32, f64)>,
+    received_unix_ms: u64,
+}
+
+#[derive(Serialize)]
+struct DetectionSnapshot {
+    cameras: Vec<CameraDetectionView>,
+}
+
+#[derive(Serialize)]
+struct CameraDetectionView {
+    #[serde(flatten)]
+    detection: CameraDetection,
+    marker_count: usize,
+    age_ms: u64,
+}
+
+async fn tracking_detections(State(state): State<AppState>) -> ApiResult<Json<DetectionSnapshot>> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut cameras: Vec<CameraDetectionView> = state
+        .tracking_detections
+        .lock()
+        .values()
+        .cloned()
+        .map(|detection| CameraDetectionView {
+            marker_count: detection.markers.len(),
+            age_ms: now_ms.saturating_sub(detection.received_unix_ms),
+            detection,
+        })
+        .collect();
+    cameras.sort_by_key(|view| view.detection.node_id);
+    Ok(Json(DetectionSnapshot { cameras }))
+}
 #[derive(Default, Deserialize)]
 struct TrackingStartSpec {
     #[serde(default)]
@@ -5328,6 +5479,32 @@ fn start_background(state: AppState) {
                             points: pkt.markers.iter().map(|m| (m.x(), m.y())).collect(),
                         });
                     }
+                    /* Publish the newest detection for the live UI readout.
+                     * Markers carry marker_capture_us(), the rolling-shutter
+                     * corrected instant, so the panel shows the same time the
+                     * estimator groups on rather than the frame timestamp. */
+                    state.tracking_detections.lock().insert(
+                        pkt.camera_id,
+                        CameraDetection {
+                            node_id: pkt.camera_id,
+                            sequence: pkt.sequence,
+                            capture_us: pkt.capture_us,
+                            width: frame_width,
+                            height: frame_height,
+                            row_period_ns: pkt.row_period_ns,
+                            markers: pkt
+                                .markers
+                                .iter()
+                                .map(|m| {
+                                    (m.x() as f32, m.y() as f32, pkt.marker_capture_us(m))
+                                })
+                                .collect(),
+                            received_unix_ms: SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0),
+                        },
+                    );
                     if mocap_io::recording::is_recording() {
                         mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
                             host_time_ns: mocap_io::recording::CentroidRecord::now_ns(),
@@ -5574,6 +5751,7 @@ async fn main() {
         preview_transition: Arc::new(tokio::sync::Mutex::new(())),
         tracking_transition: Arc::new(tokio::sync::Mutex::new(())),
         tracking_status: Arc::new(Mutex::new(TrackingStatus::default())),
+        tracking_detections: Arc::new(Mutex::new(HashMap::new())),
         metrics: Arc::new(ServerMetrics::default()),
         preview_epoch: Arc::new(AtomicU64::new(0)),
         preview_config: Arc::new(Mutex::new(None)),
@@ -5681,6 +5859,7 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/tracking/start", post(start_tracking))
         .route("/api/tracking/stop", post(stop_tracking))
         .route("/api/tracking/status", get(tracking_status))
+        .route("/api/tracking/detections", get(tracking_detections))
         .route("/api/extrinsics/solve", post(solve_extrinsics))
         .route("/api/firmware/uart", post(flash_uart))
         .route("/api/firmware/ota", post(flash_ota))
@@ -5701,7 +5880,8 @@ mod response_tests {
         calibration_capture_fps, checked_reply, intrinsic_set_command, newer_sequence_delta,
         paced_tracking_fps,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
-        tuning_command, tuning_command_for_node,
+        udp_session_is_current,
+        shutter_mode_command, tuning_command, tuning_command_for_node,
         best_profiles, default_fps_ladder, node_telemetry_from_stats, parse_live_tuning, SyncTrial, spread_stats, sync_verdict, sweep_stream_kind, ESTIMATOR_WINDOW_US,
         validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, NodeTuning, PreviewConfigSpec,
         TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
@@ -5889,6 +6069,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            shutter_mode: None,
             node_tuning: Default::default(),
         };
 
@@ -5954,6 +6135,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            shutter_mode: None,
             node_tuning: Default::default(),
         };
         assert!(validate_preview_config(&config).is_err());
@@ -5984,6 +6166,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            shutter_mode: None,
             node_tuning: Default::default(),
         };
         let usb = PreviewConfigSpec {
@@ -6015,6 +6198,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            shutter_mode: None,
             node_tuning: Default::default(),
         };
 
@@ -6038,6 +6222,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            shutter_mode: None,
             node_tuning: Default::default(),
         };
 
@@ -6056,7 +6241,31 @@ mod response_tests {
             generation: 4,
             phase: UdpSessionPhase::Ready,
             attempt_started: Instant::now(),
+            armed_fps: 30,
+            armed_resolution: "qvga",
+            armed_timing: "sync",
         };
+        /* A cadence change must NOT be treated as the same armed session.
+         * Reusing on session+source alone left the node running its previous
+         * period: requesting 10 then 25 fps both measured 0 frames with the
+         * node still reporting the earlier period_us and sync running=0,
+         * because the `mode udp <fps>` re-arm was skipped. */
+        assert!(
+            udp_session_is_current(&ready, 9, source, 30, "qvga", "sync"),
+            "identical timing must reuse the armed session"
+        );
+        assert!(
+            !udp_session_is_current(&ready, 9, source, 25, "qvga", "sync"),
+            "a cadence change must force a re-arm"
+        );
+        assert!(
+            !udp_session_is_current(&ready, 9, source, 30, "vga", "sync"),
+            "a resolution change must force a re-arm"
+        );
+        assert!(
+            !udp_session_is_current(&ready, 9, source, 30, "qvga", "free"),
+            "a timing-mode change must force a re-arm"
+        );
         let (next_generation, owns) = plan_udp_recovery(ready, 4);
         assert!(owns);
         assert_eq!(next_generation, 5);
@@ -6129,6 +6338,7 @@ mod response_tests {
             contrast: 0,
             saturation: 0,
             sharpness: 0,
+            shutter_mode: None,
             node_tuning: Default::default(),
         }
     }
@@ -6266,6 +6476,67 @@ mod response_tests {
         /* Exposure must stay below VTS and VTS changes with resolution, so
          * the UI takes its slider maximum from here rather than guessing. */
         assert_eq!(state.max_exposure_rows, Some(499));
+    }
+
+    #[test]
+    fn shutter_mode_maps_to_firmware_command() {
+        /* Rolling is the default sync shutter (images the LED on every node);
+         * FREX stays reachable for skew-critical comparisons. */
+        let mut config = exposure_config();
+        config.synchronized = true;
+
+        config.shutter_mode = Some("rolling".into());
+        assert_eq!(
+            shutter_mode_command(&config).unwrap().as_deref(),
+            Some("cam syncfrex off")
+        );
+
+        config.shutter_mode = Some("FREX".into());
+        assert_eq!(
+            shutter_mode_command(&config).unwrap().as_deref(),
+            Some("cam syncfrex on")
+        );
+
+        /* Unsynchronized preview never reads the flag, so do not write it. */
+        config.synchronized = false;
+        assert_eq!(shutter_mode_command(&config).unwrap(), None);
+
+        /* Absent means "leave the node alone", not "force a default". */
+        config.synchronized = true;
+        config.shutter_mode = None;
+        assert_eq!(shutter_mode_command(&config).unwrap(), None);
+
+        /* A typo must be rejected, not silently treated as rolling. */
+        config.shutter_mode = Some("global".into());
+        assert!(shutter_mode_command(&config).is_err());
+    }
+
+    #[test]
+    fn live_tuning_derives_exposure_microseconds() {
+        /* The operator sets a shutter time; the sensor takes rows. The node
+         * reports its live row period so the conversion uses real timing
+         * rather than an assumed clock. 8 rows * 12260 ns = 98.08 us. */
+        let reply = "live: exposure_rows=8 gain_x16=16 gain=1.00x \
+                     hts=2060 vts=984 row_period_ns=12260";
+        let state = parse_live_tuning(reply);
+        assert_eq!(state.row_period_ns, Some(12260));
+        let us = state.exposure_us.expect("exposure_us from rows * row period");
+        assert!((us - 98.08).abs() < 0.01, "expected ~98.08us, got {us}");
+
+        /* A node that cannot read its sensor reports row_period_ns=0. That is
+         * missing timing, not a zero-second exposure: leave it unset so the
+         * UI shows "unknown" instead of a confident wrong number. */
+        let blind = parse_live_tuning(
+            "live: exposure_rows=8 gain_x16=16 gain=1.00x hts=0 vts=0 row_period_ns=0",
+        );
+        assert_eq!(blind.exposure_us, None);
+
+        /* Older firmware omits the field entirely. */
+        let legacy = parse_live_tuning(
+            "live: exposure_rows=495 gain_x16=495 gain=30.94x hts=1600 vts=500",
+        );
+        assert_eq!(legacy.row_period_ns, None);
+        assert_eq!(legacy.exposure_us, None);
     }
 
     #[test]
@@ -6613,6 +6884,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             preview_transition: Arc::new(tokio::sync::Mutex::new(())),
             tracking_transition: Arc::new(tokio::sync::Mutex::new(())),
             tracking_status: Arc::new(parking_lot::Mutex::new(TrackingStatus::default())),
+            tracking_detections: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             metrics: Arc::new(ServerMetrics::default()),
             preview_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             preview_config: Arc::new(parking_lot::Mutex::new(None)),

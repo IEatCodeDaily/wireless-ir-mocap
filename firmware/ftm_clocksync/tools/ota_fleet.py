@@ -17,6 +17,24 @@ from urllib.parse import quote
 ROOT=Path(__file__).resolve().parents[3]
 BUILD=ROOT/'firmware/ftm_clocksync/build-perf'
 
+def expected_gpios(build_dir):
+    """Strobe/identify GPIOs from the build that is being flashed.
+
+    These were hardcoded as 'gpio=41 identify_gpio=2', but the shipped config
+    sets identify_gpio=48, so the assertion could never pass and every flash
+    reported a false 'verification failed' while the image was in fact running.
+    Read them from the build's own sdkconfig so the check tracks the firmware
+    instead of drifting from it."""
+    gpios={}
+    header=Path(build_dir)/'config/sdkconfig.h'
+    if header.exists():
+        text=header.read_text(errors='replace')
+        for key,name in (('CONFIG_FTMCS_STROBE_GPIO','strobe'),
+                         ('CONFIG_FTMCS_IDENTIFY_RGB_GPIO','identify')):
+            found=re.search(r'#define\s+'+key+r'\s+(\d+)',text)
+            if found:gpios[name]=int(found.group(1))
+    return gpios
+
 
 def get(url, body=None):
     request=Request(url, data=None if body is None else json.dumps(body).encode(),
@@ -100,16 +118,40 @@ def main():
                 (folder/'readback-retries.json').write_text(json.dumps(readback_errors,indent=2))
                 if time.monotonic()>=deadline:raise
                 time.sleep(2)
-        if (after.get('node_id')!=node_id or after.get('build_id')!=args.build_id
-                or after.get('partition')==before.get('partition')
-                or not re.search(r'node_id='+str(node_id)+r'\b',status)
-                or f'role={node["role"]} ' not in status or 'gpio=41 identify_gpio=2' not in mode):
-            raise RuntimeError(f'Node {node_id} post-boot identity/role/pin verification failed')
+        gpios=expected_gpios(args.build_dir)
+        pin_expect=('gpio=%d identify_gpio=%d'%(gpios['strobe'],gpios['identify'])
+                    if {'strobe','identify'}<=set(gpios) else None)
+        # One named check per condition: a single ANDed assertion reported
+        # "verification failed" without saying which half was wrong, which is
+        # how a stale pin literal masqueraded as a bad flash for months.
+        checks={
+            'node_id':(after.get('node_id'),node_id,after.get('node_id')==node_id),
+            'build_id':(after.get('build_id'),args.build_id,
+                        after.get('build_id')==args.build_id),
+            'partition_changed':(after.get('partition'),'!= %s'%before.get('partition'),
+                                 after.get('partition')!=before.get('partition')),
+            'status_node_id':(status.strip()[:80],'node_id=%d'%node_id,
+                              bool(re.search(r'node_id='+str(node_id)+r'\b',status))),
+            'status_role':(status.strip()[:80],'role=%s'%node['role'],
+                           f'role={node["role"]} ' in status),
+        }
+        if pin_expect:
+            checks['pins']=(mode.strip()[:80],pin_expect,pin_expect in mode)
+        failed={name:detail for name,detail in checks.items() if not detail[2]}
+        (folder/'verification.json').write_text(json.dumps(
+            {name:{'saw':saw,'expected':want,'ok':ok}
+             for name,(saw,want,ok) in checks.items()},indent=2,default=str))
+        if failed:
+            summary='; '.join(f'{name}: saw {saw!r} expected {want!r}'
+                              for name,(saw,want,_) in failed.items())
+            raise RuntimeError(f'Node {node_id} verification failed -> {summary}')
         report=dict(node_id=node_id,before=before,after=after,status=status,mode=mode,
                     transport_uncertain=transport_uncertain,transport_returncode=result.returncode,
                     application_sha256=hashlib.sha256(image.read_bytes()).hexdigest())
         (folder/'verified.json').write_text(json.dumps(report,indent=2))
-        print(f'VERIFIED node {node_id}: {args.build_id}, strobe GPIO41, identify GPIO2',flush=True)
+        pins=(f", strobe GPIO{gpios['strobe']}, identify GPIO{gpios['identify']}"
+              if pin_expect else ", pins unverified (no sdkconfig.h in build dir)")
+        print(f'VERIFIED node {node_id}: {args.build_id}{pins}',flush=True)
         return report
     errors=[]
     # Boards share one USB supply. Sequential flash/reboot avoids coincident

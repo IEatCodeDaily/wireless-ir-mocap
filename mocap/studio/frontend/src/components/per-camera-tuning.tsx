@@ -4,6 +4,19 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 
+/* Exposure is programmed in sensor rows but an operator reasons in shutter
+ * time. row_period_ns comes from the node's live HTS/SCLK, so this is measured
+ * timing rather than an assumed clock. Returns null when the node could not
+ * read its sensor: "unknown" beats a confident wrong number. */
+export function formatShutter(rows: number | null, rowPeriodNs: number | null) {
+  if (rows == null || rowPeriodNs == null || rows <= 0 || rowPeriodNs <= 0) {
+    return null;
+  }
+  const us = (rows * rowPeriodNs) / 1000;
+  const text = us >= 1000 ? `${(us / 1000).toFixed(2)} ms` : `${us.toFixed(1)} µs`;
+  return { us, text, fraction: `1/${Math.round(1e6 / us).toLocaleString()}` };
+}
+
 export type NodeTuning = {
   exposure_lines?: number;
   gain?: number;
@@ -18,6 +31,8 @@ type TuningState = {
   node_id: number;
   online: boolean;
   exposure_rows: number | null;
+  row_period_ns: number | null;
+  exposure_us: number | null;
   gain: number | null;
   hts: number | null;
   vts: number | null;
@@ -114,6 +129,17 @@ export function PerCameraTuning({
           const live = state.find((s) => s.node_id === node);
           const draft = value[String(node)] ?? {};
           const maxRows = live?.max_exposure_rows ?? undefined;
+          const shutter = formatShutter(
+            live?.exposure_rows ?? null,
+            live?.row_period_ns ?? null,
+          );
+          /* Preview the shutter time for what the operator is typing, not just
+           * what the sensor currently holds, so the consequence is visible
+           * before Apply. */
+          const draftShutter = formatShutter(
+            draft.exposure_lines ?? null,
+            live?.row_period_ns ?? null,
+          );
           const over =
             draft.exposure_lines != null && maxRows != null && draft.exposure_lines >= maxRows;
           return (
@@ -127,6 +153,7 @@ export function PerCameraTuning({
                 </span>
                 <span className="text-xs tabular-nums text-muted-foreground">
                   {live?.exposure_rows != null ? `exp ${live.exposure_rows}` : "exp —"}
+                  {shutter ? ` (${shutter.text} · ${shutter.fraction})` : ""}
                   {live?.gain != null ? ` · gain ${live.gain}` : ""}
                   {live?.vts != null ? ` · VTS ${live.vts}` : ""}
                 </span>
@@ -146,6 +173,13 @@ export function PerCameraTuning({
                       over ? "border-red-500" : "border-input"
                     }`}
                   />
+                  <span className="mt-0.5 block tabular-nums text-muted-foreground">
+                    {draftShutter
+                      ? `${draftShutter.text} · ${draftShutter.fraction}`
+                      : shutter
+                        ? `now ${shutter.text}`
+                        : "shutter —"}
+                  </span>
                 </label>
                 <label className="text-xs">
                   Gain

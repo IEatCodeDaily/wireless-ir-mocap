@@ -51,6 +51,19 @@ bool sync_capture_running(void);
  * all-black JPEG on the installed OV5640 modules. `cam hirate on` re-enables
  * it for throughput experiments. */
 bool sync_capture_set_high_rate_qvga(bool enable);
+
+/* Synchronized capture without FREX.
+ *
+ * FREX latches the whole array at the trigger instant, so exposure start is
+ * identical on every row. Disabling it means the trigger still fires on the
+ * shared FTM tick -- inter-node cadence is unchanged -- but rows expose
+ * sequentially, so a frame carries the usual rolling skew of
+ * (line_time * active_rows). For a short-exposure IR marker that is normally
+ * irrelevant; for anything needing a true global shutter it is not.
+ *
+ * Default is true (FREX on) to preserve existing behaviour. */
+bool sync_capture_set_frex_enabled(bool enable);
+bool sync_capture_frex_enabled(void);
 bool sync_capture_high_rate_qvga(void);
 
 /* Per-frame timing CSV is an explicit diagnostic because formatting and a

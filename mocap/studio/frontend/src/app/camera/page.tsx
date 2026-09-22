@@ -8,6 +8,7 @@ import {
   normalizePreviewConfig,
   previewMaxFps,
   type CaptureTiming,
+  type ShutterMode,
   type ColorMode,
   type PreviewConfig,
   type PreviewResolution,
@@ -34,17 +35,25 @@ import { RecordToggle } from "@/components/record-toggle";
 import { CadenceSelect, cadenceShortfall, latestProfileFor } from "@/components/cadence-select";
 import { shouldReportOutage } from "./preview-outage";
 import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning";
+import { TrackingDetectPanel } from "@/components/tracking-detect-panel";
 
 
 interface AppliedPreviewConfig extends PreviewConfig {
   session: number;
 }
 
-const CAMERA_SETTINGS_KEY = "ftmcs.camera.settings.v7";
+const CAMERA_SETTINGS_KEY = "ftmcs.camera.settings.v8";
 const DEFAULT_CAMERA_SETTINGS: PreviewConfig = {
-  // All video uses the paced UDP path.
-  transport: "udp",
+  /* Prefer USB when a node is cabled: no Wi-Fi contention or packet loss, and
+   * a higher sustained bitrate, so the picture is better. UDP remains a
+   * first-class choice - it is the transport the deployed rig actually uses
+   * for tracking across untethered nodes - and is selectable in the UI.
+   *
+   * The settings key is bumped because saved preferences from before this
+   * change all carry the old forced "udp" and would mask the new default. */
+  transport: "usb",
   timing: "unsynchronized",
+  shutterMode: "rolling",
   color: "color",
   resolution: "qvga",
   fpsCap: 0,
@@ -723,10 +732,16 @@ export default function CameraPage() {
   const [localApplied, setApplied] = useState<AppliedPreviewConfig | null>(null);
   const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
   const serverPreview = system.data?.preview;
+  /* Reuse the existing system-status poll rather than adding a second one;
+   * it already carries tracking state at 1s, fast enough to gate a panel. */
+  const trackingRunning = system.data?.tracking?.running ?? false;
   const serverApplied: AppliedPreviewConfig | null = serverPreview ? {
     session: serverPreview.session,
     transport: serverPreview.config.transport as CameraTransport,
     timing: serverPreview.config.synchronized ? "synchronized" : "unsynchronized",
+    /* The server may report null (mode left untouched); fall back to the
+     * default rather than inventing a mode the node may not be in. */
+    shutterMode: serverPreview.config.shutter_mode ?? "rolling",
     color: serverPreview.config.prefer_jpeg ? "color" : "gray",
     resolution: serverPreview.config.resolution as PreviewResolution,
     fpsCap: serverPreview.config.capture_fps,
@@ -834,6 +849,7 @@ export default function CameraPage() {
         resolution: next.resolution,
         transport: next.transport,
         synchronized: next.timing === "synchronized",
+        shutter_mode: next.shutterMode,
         capture_fps: next.fpsCap,
         jpeg_quality: next.jpegQuality,
         exposure_lines: next.exposureLines,
@@ -903,7 +919,11 @@ export default function CameraPage() {
   const preferJpeg = selected.color === "color";
   const usbGray = draft.color === "gray";
   const selectableMaxFps = previewMaxFps(draft);
-  const routeDescription = `${selected.timing === "synchronized" ? "Experimental FREX capture timing. " : "Free-running capture. "}UDP preview displays complete recent frames; missing or late fragments discard a frame.`;
+  const routeDescription = `${
+    selected.timing === "synchronized"
+      ? `Synchronized capture, ${selected.shutterMode === "frex" ? "FREX global shutter" : "rolling shutter"}. `
+      : "Free-running capture. "
+  }UDP preview displays complete recent frames; missing or late fragments discard a frame.`;
 
   return (
     <div className="space-y-4">
@@ -932,6 +952,27 @@ export default function CameraPage() {
               </SelectContent>
             </Select>
           </label>
+          {draft.timing === "synchronized" && (
+            <label className="space-y-1.5">
+              <span className="block text-xs font-medium text-muted-foreground">Shutter</span>
+              <Select
+                value={draft.shutterMode}
+                onValueChange={(value) =>
+                  value && setDraft({ ...draft, shutterMode: value as ShutterMode })
+                }
+              >
+                <SelectTrigger className="w-[210px]" title="Synchronized-capture shutter">
+                  <SelectValue>
+                    {draft.shutterMode === "frex" ? "FREX (global)" : "Rolling"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="rolling">Rolling (recommended)</SelectItem>
+                  <SelectItem value="frex">FREX (global shutter)</SelectItem>
+                </SelectContent>
+              </Select>
+            </label>
+          )}
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Transport</span>
             <Select value={draft.transport} onValueChange={(value) => value && setTransport(value as CameraTransport)}>
@@ -1156,6 +1197,10 @@ export default function CameraPage() {
               : "Free-running preview uses full-field geometry over UDP. Max requests up to 120 FPS for JPEG or 5 FPS for exact QVGA grayscale; sensor speed and network load determine delivered FPS."}
           </span>
         </div>
+      </Card>
+      <Card className="space-y-2 p-4">
+        <h2 className="text-sm font-medium">Tracking detection</h2>
+        <TrackingDetectPanel enabled={trackingRunning} />
       </Card>
       {cams.length === 0 ? (
         <div className="rounded-lg border border-border p-8 text-center text-muted-foreground">

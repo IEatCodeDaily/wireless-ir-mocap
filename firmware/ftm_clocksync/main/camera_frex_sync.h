@@ -45,6 +45,13 @@ bool frex_sync_trigger(void);
  * pulse when the completed framebuffer is collected. */
 bool frex_sync_active(void);
 
+/* Whether an asserted FREX exposure is still outstanding.
+ *
+ * 1 = still pending, 0 = retired (the triggered frame has been read out),
+ * -1 = unknown (readback failed, or FREX is not enabled). Callers must treat
+ * -1 as "not confirmed synchronized"; it is not a synonym for 0. */
+int frex_sync_request_pending(void);
+
 /* Disable FREX Mode 2: restore normal autonomous streaming. */
 void frex_sync_disable(void);
 

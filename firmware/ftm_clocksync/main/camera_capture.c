@@ -1877,6 +1877,30 @@ bool camera_set_tracking_hts(unsigned hts)
  * 1 ms of a 28.6 ms tracking budget if it ran per frame. HTS only changes on
  * a mode/preview transition, so a stale second costs at most one second of
  * frames timestamped with the previous line length. */
+/* SCLK from the sensor's own PLL registers.
+ *
+ * s_tracking_sclk_khz is only assigned by the tracking/fast-PLL paths, so in
+ * plain preview or synchronized capture it stays 0 and the row period reported
+ * 0 ns, which made every exposure-time display unavailable outside tracking.
+ *
+ * This mirrors the already-qualified formula used when programming the clock
+ * (SCLK = XVCLK * multiplier / (8 * sys_div), see the native Y8 branch) rather
+ * than a re-derived PLL model: same arithmetic, registers instead of locals.
+ * The arithmetic check is the sensor's own frame interval, row_period * VTS
+ * against the measured source interval. */
+static uint32_t camera_sclk_khz_from_pll(void)
+{
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s || !s->get_reg) return 0;
+    const int pll1 = s->get_reg(s, 0x3035, 0xff);   /* [7:4] sys_div */
+    const int pll2 = s->get_reg(s, 0x3036, 0xff);   /* multiplier */
+    if (pll1 < 0 || pll2 < 0 || pll2 == 0) return 0;
+    uint32_t sys_div = (uint32_t)((pll1 >> 4) & 0x0f);
+    if (sys_div == 0) sys_div = 16;
+    return (uint32_t)((uint64_t)CONFIG_FTMCS_CAM_XCLK_MHZ * (uint32_t)pll2 * 1000ULL
+                      / (8ULL * sys_div));
+}
+
 uint32_t camera_row_period_ns(void)
 {
     static uint32_t cached_ns;
@@ -1888,9 +1912,16 @@ uint32_t camera_row_period_ns(void)
     uint16_t gain = 0, hts = 0, vts = 0;
     cached_at_us = now_us;
     cached_ns = 0;
-    if (!s_tracking_sclk_khz) return 0;
+    /* Registers first: s_tracking_sclk_khz is a cache from whenever the
+     * tracking PLL was last programmed, and a later preview/sync mode change
+     * reprograms the clock without updating it. Trusting the cache reported
+     * 112.5 MHz on a sensor actually running at 135 MHz (row 18311 ns vs a
+     * true 15259 ns). The live registers cannot go stale. */
+    uint32_t sclk_khz = camera_sclk_khz_from_pll();
+    if (!sclk_khz) sclk_khz = s_tracking_sclk_khz;
+    if (!sclk_khz) return 0;
     if (!camera_read_live_exposure(&rows, &gain, &hts, &vts) || !hts) return 0;
-    cached_ns = (uint32_t)(((uint64_t)hts * 1000000ULL) / s_tracking_sclk_khz);
+    cached_ns = (uint32_t)(((uint64_t)hts * 1000000ULL) / sclk_khz);
     return cached_ns;
 }
 
@@ -1946,6 +1977,141 @@ bool camera_set_tracking_subsample(uint8_t factor)
     return result;
 }
 
+/* One full-field sensor envelope for EVERY resolution.
+ *
+ * This used to be two different things: QVGA got a complete profile (full
+ * 1896x984 field, 2x binning, explicit PLL tier, DVP divider), while VGA/HD/
+ * SXGA/FHD got a two-register fragment that raised the PLL and left the
+ * geometry and DVP timing at whatever the driver had configured.
+ *
+ * That split is what broke 480p synchronized capture. Measured on node 0,
+ * same scene, same commanded exposure of 128 rows:
+ *
+ *     QVGA  luma mean   7.0   (dark field, IR markers resolve as distinct spots)
+ *     VGA   luma mean 224.5   (saturated wash, no features at all)
+ *
+ * and the VGA frame did not respond to the exposure control at all: sweeping
+ * 128 -> 64 -> 32 -> 16 -> 8 rows and dropping gain 7.94x -> 0.94x moved the
+ * mean only 224 -> 221. An exposure that does not change the image is not the
+ * exposure the frame was taken with.
+ *
+ * The cause is the geometry half of the profile being skipped. Without the
+ * explicit full-field window and the 0x3a02/0x3a14 AEC ceiling, the sensor
+ * keeps the driver's own window and its own idea of the frame length, so the
+ * FREX exposure - which is counted in row periods of THIS envelope - no longer
+ * corresponds to the rows actually being read out.
+ *
+ * Programming the same envelope everywhere costs nothing (it is the timing the
+ * sensor spends anyway) and makes behaviour predictable across modes: one
+ * geometry, one PLL discipline, one exposure meaning. Resolution differs only
+ * in the ISP output size. */
+static bool camera_program_sensor_envelope(sensor_t *s,
+                                           uint32_t requested_fps,
+                                           uint16_t out_w, uint16_t out_h)
+{
+    /* Discrete, conservative PLL tiers. One of the three OV5640 modules
+     * produced invalid entropy at the old all-or-nothing 0x60 multiplier, so
+     * the rate ladder stays explicit rather than "fastest that links". */
+    const uint8_t multiplier = requested_fps <= 50 ? 0x30 :
+        requested_fps <= 60 ? 0x38 :
+        requested_fps <= 90 ? 0x48 :
+        requested_fps < 120 ? 0x50 : 0x60;
+
+    /* FULL SENSOR FIELD AT THE OUTPUT'S ASPECT RATIO.
+     *
+     * A crop that narrows the field silently changes the effective intrinsics
+     * after calibration, so every mode reads as much of the array as it can.
+     * But the array is 2624x1944 (1.350, i.e. 4:3) and not every output is:
+     *
+     *     qvga 320x240   1.333    close enough (0.988x)
+     *     vga  640x480   1.333    close enough (0.988x)
+     *     hd   1280x720  1.778    1.317x HORIZONTAL STRETCH
+     *     sxga 1280x1024 1.250    0.926x squeeze
+     *     fhd  1920x1080 1.778    1.317x HORIZONTAL STRETCH
+     *
+     * Feeding the whole 4:3 window into a 16:9 frame is what made 720p look
+     * stretched, and the uneven vertical resample that came with it is what
+     * striped it: adjacent-row difference measured 2.24-2.35x the
+     * adjacent-column difference at HD, against 0.75-1.23x at SXGA.
+     *
+     * So letterbox the READ WINDOW to the output's aspect instead of
+     * distorting the picture: keep the full width when the output is wider
+     * than the array, the full height when it is taller, and centre the
+     * result. Pixels outside that band are genuinely not imaged, which is
+     * honest and uniform, rather than imaged and then squashed.
+     *
+     * Calibration stays valid per mode because the window is deterministic
+     * for a given output size - it is a property of the mode, not of runtime
+     * state. */
+    const uint16_t win_x0 = 0, win_y0 = 4;
+    const uint16_t win_w = 2624, win_h = 1944;
+    uint16_t crop_w = win_w;
+    uint16_t crop_h = (uint16_t)(((uint32_t)win_w * out_h + out_w / 2) / out_w);
+    if (crop_h > win_h) {
+        crop_h = win_h;
+        crop_w = (uint16_t)(((uint32_t)win_h * out_w + out_h / 2) / out_h);
+    }
+    const uint16_t start_x = (uint16_t)(win_x0 + (win_w - crop_w) / 2);
+    const uint16_t start_y = (uint16_t)(win_y0 + (win_h - crop_h) / 2);
+    const uint16_t end_x = (uint16_t)(start_x + crop_w - 1);
+    const uint16_t end_y = (uint16_t)(start_y + crop_h - 1);
+
+    /* Bin when the output fits in the binned readout: it costs a quarter of
+     * the pixels per line for the same field of view. Binning a taller output
+     * (SXGA 1024, FHD 1080 rows) would force the ISP to upscale, inventing
+     * detail, so those read unbinned. */
+    const bool bin = (out_w <= (crop_w / 2) && out_h <= (crop_h / 2));
+    const uint16_t total_x = bin ? 1896 : 2844;
+    const uint16_t total_y = bin ? 984 : 1968;
+
+    int ret = s->set_res_raw(s,
+                             start_x, start_y, end_x, end_y,
+                             16, 6,
+                             total_x, total_y,
+                             out_w, out_h,
+                             bin, bin);
+    ret |= s->set_reg(s, 0x3035, 0xff, 0x14);
+    ret |= s->set_reg(s, 0x3036, 0xff, multiplier);
+    ret |= s->set_reg(s, 0x3c07, 0xff, 0x08);
+    ret |= s->set_reg(s, 0x3c09, 0xff, 0x1c);
+    ret |= s->set_reg(s, 0x3c0a, 0xff, 0x9c);
+    ret |= s->set_reg(s, 0x3c0b, 0xff, 0x40);
+    ret |= s->set_reg(s, 0x3618, 0xff, 0x00);
+    ret |= s->set_reg(s, 0x3612, 0xff, 0x29);
+    ret |= s->set_reg(s, 0x3708, 0xff, 0x64);
+    ret |= s->set_reg(s, 0x3709, 0xff, 0x52);
+    ret |= s->set_reg(s, 0x370c, 0xff, 0x03);
+    /* AEC frame-length ceiling must match the envelope, or the exposure clamp
+     * is computed against a frame length the sensor is not using. */
+    ret |= s->set_reg(s, 0x3a02, 0xffff, total_y);
+    ret |= s->set_reg(s, 0x3a14, 0xffff, total_y);
+    /* 0x60 would drive the JPEG DVP output at roughly 48 MHz, above the
+     * ESP32-S3 camera peripheral's qualified 40 MHz ceiling. A /3 output
+     * divider keeps 120 Hz sensor timing while presenting about 32 MHz to DVP.
+     * Lower tiers stay at /2. */
+    ret |= s->set_reg(s, 0x3824, 0xff, requested_fps >= 120 ? 0x03 : 0x02);
+    ret |= s->set_reg(s, 0x4001, 0xff, 0x02);
+    /* BLC line count: 2 is the sensor minimum, so the per-column black level
+     * is estimated from two noisy rows and every column keeps a slightly wrong
+     * offset - column fixed-pattern noise, worst in dark areas. 32 lines of
+     * averaging costs only vertical blanking the sensor spends anyway. */
+    ret |= s->set_reg(s, 0x4004, 0xff, 0x20);
+    ret |= s->set_reg(s, 0x4713, 0xff, 0x03);
+    ret |= s->set_reg(s, 0x4407, 0xff, 0x04);
+    ret |= s->set_reg(s, 0x460b, 0xff, 0x35);
+    ret |= s->set_reg(s, 0x460c, 0xff, 0x22);
+    ret |= s->set_reg(s, 0x5001, 0xff, 0xa3);
+    if (ret != 0) {
+        ESP_LOGW(TAG, "OV5640 envelope %ux%u failed: %d", out_w, out_h, ret);
+        return false;
+    }
+    ESP_LOGI(TAG,
+             "OV5640 envelope: request=%lu multiplier=0x%02x timing=%ux%u output=%ux%u",
+             (unsigned long)requested_fps, multiplier, total_x, total_y,
+             out_w, out_h);
+    return true;
+}
+
 static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps)
 {
     /* Y8 stays refused. Tried 2026-09-17: the 1600x500 turbo envelope programs
@@ -1955,139 +2121,35 @@ static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps
      * The raw path's lever is PCLK (see the VCO table in fast_tracking), not
      * this envelope. */
     if (!s_inited || s_is_gray) return false;
-    if (s_res == CAM_RES_QVGA) {
-        sensor_t *s = esp_camera_sensor_get();
-        if (!s || s->id.PID != 0x5640 || !s->set_res_raw || !s->set_reg) {
-            return false;
-        }
-
-        /* The old all-or-nothing max profile used multiplier 0x60
-         * (~57.6 MHz PCLK). Two modules sustained it, but the third OV5640
-         * produced invalid entropy. Expose discrete, conservative PLL tiers
-         * so UVC COMMIT rate selection performs a real integrity sweep rather
-         * than claiming 120 FPS from one overclock. */
-        const uint8_t multiplier = requested_fps <= 50 ? 0x30 :
-            requested_fps <= 60 ? 0x38 :
-            requested_fps <= 90 ? 0x48 :
-            requested_fps < 120 ? 0x50 : 0x60;
-        /* FULL SENSOR FIELD, ALWAYS.
-         *
-         * This used to switch to a centred 640x480 raw ROI above 50 FPS -
-         * 1/16th of the array - trading field of view for cadence. That is the
-         * wrong trade for a motion-capture rig: the calibration solved for one
-         * camera geometry, and a crop silently changes the effective intrinsics
-         * and throws away the marker coverage the whole system depends on. A
-         * fast frame of the wrong 1/16th of the scene is worth less than a
-         * slower frame of all of it.
-         *
-         * The full-field 1896x984 envelope with 2x binning and ISP scaling to
-         * 320x240 is kept at every rate. If a requested cadence cannot be met
-         * at full field, the sweep reports the honest lower ceiling rather than
-         * the UI quietly narrowing what each camera can see. */
-        const uint16_t total_x = 1896;
-        const uint16_t total_y = 984;
-        int ret = s->set_res_raw(s,
-                                 0, 4, 2623, 1947,
-                                 16, 6,
-                                 total_x, total_y,
-                                 320, 240,
-                                 true, true);
-        ret |= s->set_reg(s, 0x3035, 0xff, 0x14);
-        ret |= s->set_reg(s, 0x3036, 0xff, multiplier);
-        ret |= s->set_reg(s, 0x3c07, 0xff, 0x08);
-        ret |= s->set_reg(s, 0x3c09, 0xff, 0x1c);
-        ret |= s->set_reg(s, 0x3c0a, 0xff, 0x9c);
-        ret |= s->set_reg(s, 0x3c0b, 0xff, 0x40);
-        ret |= s->set_reg(s, 0x3618, 0xff, 0x00);
-        ret |= s->set_reg(s, 0x3612, 0xff, 0x29);
-        ret |= s->set_reg(s, 0x3708, 0xff, 0x64);
-        ret |= s->set_reg(s, 0x3709, 0xff, 0x52);
-        ret |= s->set_reg(s, 0x370c, 0xff, 0x03);
-        ret |= s->set_reg(s, 0x3a02, 0xffff, total_y);
-        ret |= s->set_reg(s, 0x3a14, 0xffff, total_y);
-        /* 0x60 would otherwise drive the JPEG DVP output at roughly 48 MHz,
-         * above the ESP32-S3 camera peripheral's qualified 40 MHz ceiling.
-         * A /3 output divider keeps 120 Hz sensor timing independent while
-         * presenting about 32 MHz to DVP. Lower tiers stay at /2. */
-        ret |= s->set_reg(s, 0x3824, 0xff,
-                          requested_fps >= 120 ? 0x03 : 0x02);
-        ret |= s->set_reg(s, 0x4001, 0xff, 0x02);
-        /* 0x4004 is the BLC line count: how many black rows are averaged to
-         * derive the per-column black-level offset. 0x02 is the minimum, so
-         * the estimate is dominated by noise in those two rows and every
-         * column keeps a slightly wrong offset - column fixed-pattern noise,
-         * seen as vertical bars that are worst in dark areas.
-         *
-         * Measured on delivered frames as mean |adjacent column mean
-         * difference| against the same for rows: a real scene varies about
-         * equally both ways, but these read 2.3-3.3x higher horizontally.
-         * 32 lines of averaging costs nothing at runtime - it is vertical
-         * blanking the sensor spends anyway. */
-        ret |= s->set_reg(s, 0x4004, 0xff, 0x20);
-        ret |= s->set_reg(s, 0x4713, 0xff, 0x03);
-        ret |= s->set_reg(s, 0x4407, 0xff, 0x04);
-        ret |= s->set_reg(s, 0x460b, 0xff, 0x35);
-        ret |= s->set_reg(s, 0x460c, 0xff, 0x22);
-        ret |= s->set_reg(s, 0x5001, 0xff, 0xa3);
-        if (ret != 0) {
-            ESP_LOGW(TAG, "OV5640 preview PLL tier failed: %d", ret);
-            return false;
-        }
-        ESP_LOGI(TAG,
-                 "OV5640 QVGA preview tier: request=%lu multiplier=0x%02x geometry=full-field-2x timing=%ux%u",
-                 (unsigned long)requested_fps, multiplier,
-                 total_x, total_y);
-        return true;
-    }
 
     sensor_t *s = esp_camera_sensor_get();
-    if (!s || s->id.PID != 0x5640 || !s->set_reg) return false;
-
-    /* VGA keeps the driver's own PLL. The profile below raises the pixel clock
-     * to ~1.71x the driver default (0x3036 0x38 -> 0x60), which 720p tolerates
-     * because it is a near-1:1 readout of the binned array. VGA is not: it also
-     * runs the ISP downscaler from 2623x1951 to 640x480, and at 1.71x the pixel
-     * rate the scaler cannot retire a line in time. The DVP then repeats lines,
-     * which is visible as vertical striping - constant rows, varying columns.
-     *
-     * Measured per frame as the standard deviation of row means vs column
-     * means, synchronized mode, same scene:
-     *   VGA with this profile   row 1.06  col 21.74   (striped, 17 luma levels)
-     *   720p with this profile  row 22.25 col 14.33   (clean, 253 luma levels)
-     *   QVGA (separate branch)  row 26.68 col  9.66   (clean)
-     *
-     * VGA at the driver's PCLK still meets the 10-30 fps this rig records at,
-     * so the throughput this profile buys is not worth an unreadable image. */
-    /* The custom profile is SPLIT rather than applied or skipped wholesale.
-     *
-     * Skipping it entirely removed the vertical bars but cost far more than it
-     * bought: the driver's own JPEG modes run 0x3035 = 0x41, a system divider
-     * of 4, against 0x14 (divider 1) on the QVGA path. That is a 4x slower
-     * pixel clock, which capped VGA and 720p near 15 fps and left frames dark,
-     * while QVGA - still on its own branch - kept 60 fps. Measured on the
-     * nodes: hd/vga read 3035=0x41 3824=0x04, qvga reads 3035=0x14 3824=0x02.
-     *
-     * The striping is a per-COLUMN defect, so it follows the registers that
-     * govern how pixels are clocked OUT of the array (the DVP scaler divider
-     * and DVP output timing), not the ones that only set the rate. Keep the
-     * PLL so the frame rate and exposure budget come back; leave the DVP and
-     * scaler registers at the driver's values.
-     *
-     * ponytail: if bars return, bisect 0x3824 against 0x460b/0x460c rather
-     * than reverting the PLL - the rate is not the cause. */
-    int ret = s->set_reg(s, 0x3035, 0xff, 0x14);
-    ret |= s->set_reg(s, 0x3036, 0xff, 0x60);
-    /* BLC line count: 2 is the sensor minimum, so the per-column black level
-     * is estimated from two noisy rows. 32 costs only vertical blanking the
-     * sensor spends anyway. */
-    ret |= s->set_reg(s, 0x4004, 0xff, 0x20);
-    if (ret != 0) {
-        ESP_LOGW(TAG, "OV5640 high-rate %ux%u PLL profile failed: %d",
-                 s_w, s_h, ret);
+    if (!s || s->id.PID != 0x5640 || !s->set_res_raw || !s->set_reg) {
         return false;
     }
-    ESP_LOGI(TAG, "OV5640 high-rate %ux%u PLL profile active", s_w, s_h);
-    return true;
+
+    /* Every resolution gets the SAME full-field envelope.
+     *
+     * The previous split - a complete profile for QVGA, a two-register PLL
+     * fragment for everything else - is what broke 480p synchronized capture:
+     * the fragment raised the pixel clock without programming the geometry or
+     * the AEC frame-length ceiling, so the commanded exposure stopped
+     * corresponding to the rows actually read out. VGA sat at luma 224 and did
+     * not respond to a 16x exposure sweep at all.
+     *
+     * An older note here warned that applying the full profile to VGA caused
+     * vertical striping (column std 21.74 against row std 1.06, only 17
+     * distinct luma levels). That measurement was taken with the driver's
+     * unbinned window, where the ISP downscales 2623x1951 to 640x480 and the
+     * scaler cannot retire a line at 1.71x pixel rate. This envelope bins 2x
+     * first, so the scaler sees 1896x984 instead - roughly a quarter of the
+     * pixels per line - and the timing it could not previously meet is no
+     * longer being asked for.
+     *
+     * ponytail: striping is a per-COLUMN defect, so if bars return bisect
+     * 0x3824 against 0x460b/0x460c rather than reverting the PLL; the rate is
+     * not the cause. Verify with the row-mean/column-mean std ratio, not by
+     * eye. */
+    return camera_program_sensor_envelope(s, requested_fps, s_w, s_h);
 }
 
 bool camera_enable_high_rate_stream(uint32_t requested_fps)

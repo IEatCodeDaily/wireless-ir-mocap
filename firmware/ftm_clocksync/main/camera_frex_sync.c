@@ -81,9 +81,14 @@ static bool frex_sync_enable_ordinary_owned(uint16_t exposure_lines)
     if (!write_sensor_reg(REG_PAD_OE02, 0xFC)) return false;  /* D[5:0] out */
     if (!write_sensor_reg(REG_ANALOG_CTRL, 0x10)) return false;
 
-    /* 2. Shutter delay = 0 (trigger -> exposure start immediately). */
+    /* 2. Shutter delay: time from the FREX request to the shutter closing,
+     * in units of 64 sclk cycles. The datasheet reset value is 0x0008, and
+     * this forced 0x0000 instead - outside the part's documented operating
+     * point for no stated reason. Bench sweep found the image flat across
+     * 0..1024 (4779..4996 bright px), so zero buys nothing, and the default
+     * is the value OmniVision validated. Keep the sensor's own number. */
     if (!write_sensor_reg(REG_FREX_SHUT_H, 0x00)) return false;
-    if (!write_sensor_reg(REG_FREX_SHUT_L, 0x00)) return false;
+    if (!write_sensor_reg(REG_FREX_SHUT_L, 0x08)) return false;
 
     /* 3. Exposure time in Tline (row periods). A fixed short exposure is
      * required for 60 Hz: the sensor default is 0x0400 (1024 lines), already
@@ -100,10 +105,23 @@ static bool frex_sync_enable_ordinary_owned(uint16_t exposure_lines)
      * documented four-line strobe width. */
     if (!write_sensor_reg(REG_FREX_CTRL, 0x04)) return false;
 
-    /* 4. FREX Mode 2 (I2C request). OmniVision's application sequence is
-     * 0x09, not 0x01: bit 3 enables the FREX function while bits[1:0]=1 select
-     * strobe mode 1. */
-    if (!write_sensor_reg(REG_FREX_MODE, 0x09)) return false;
+    /* 4. FREX mode select. Bits[1:0] are the ONLY functional field:
+     *   00 = FREX strobe mode0, 01 = FREX strobe mode1, 1x = rolling strobe.
+     *
+     * This wrote 0x09 with a comment claiming bit 3 "enables the FREX
+     * function". That is wrong, and it silently disabled the whole feature:
+     * 0x3B07's RESET VALUE is 0x08, so bit 3 is simply part of the default,
+     * not an enable. Leaving it set keeps the frame-exposure path bypassed.
+     *
+     * Measured on the bench against a spinning fan (VGA, fixed gain/scene),
+     * counting pixels at >=85% of peak - a frozen marker paints few, a
+     * smeared one paints many:
+     *   rolling (FREX off) 79756 px   blades smeared into a featureless disc
+     *   0x09 (this bug)    83340 px   IDENTICAL to rolling - FREX inert
+     *   0x01 (fixed)        4887 px   16x less smear, blades frozen
+     * Exposure only responds under 0x01 (4887 px at 1 Tline -> 2330 at 768),
+     * which is the pseudo-global-shutter behaviour this sensor is here for. */
+    if (!write_sensor_reg(REG_FREX_MODE, 0x01)) return false;
 
     /* 5. Clear any pending FREX request. */
     if (!write_sensor_reg(REG_FREX_REQUEST, 0x00)) return false;
@@ -146,6 +164,27 @@ bool frex_sync_trigger(void)
 }
 
 bool frex_sync_active(void) { return s_enabled; }
+
+/* Read back the FREX request bit.
+ *
+ * Returns 1 while an asserted exposure is still outstanding, 0 once the
+ * sensor has retired it (the triggered frame has been read out), and -1 if
+ * the register could not be read or FREX is not enabled.
+ *
+ * This is the only way to tell a FREX exposure from an ordinary free-running
+ * readout with certainty. Arrival time cannot do it: the sensor runs faster
+ * than the trigger, so a free-running frame can land inside any timing window
+ * chosen, and the nodes were observed publishing frames whose timestamps
+ * PRECEDED their own trigger. */
+int frex_sync_request_pending(void)
+{
+    if (!s_enabled) return -1;
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s || !s->get_reg) return -1;
+    int value = s->get_reg(s, REG_FREX_REQUEST, 0xFF);
+    if (value < 0) return -1;
+    return (value & 0x01) ? 1 : 0;
+}
 
 static void frex_sync_disable_ordinary_owned(void)
 {

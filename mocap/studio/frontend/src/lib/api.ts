@@ -232,7 +232,7 @@ export interface SyncSweepHistoryEntry {
 
 export interface SystemStatus {
   control: { mode: "idle" | "preview" | "sync-sweep" | "tracking" | "full-calibration" | "intrinsic" | "extrinsic"; [key: string]: unknown };
-  preview: { session: number; config: { resolution: string; transport: string; target_node_ids: number[]; synchronized: boolean; prefer_jpeg: boolean; capture_fps: number; jpeg_quality: number; exposure_lines: number; gain: number; white_balance: number; brightness: number; contrast: number; saturation: number; sharpness: number } } | null;
+  preview: { session: number; config: { resolution: string; transport: string; target_node_ids: number[]; synchronized: boolean; shutter_mode?: "rolling" | "frex" | null; prefer_jpeg: boolean; capture_fps: number; jpeg_quality: number; exposure_lines: number; gain: number; white_balance: number; brightness: number; contrast: number; saturation: number; sharpness: number } } | null;
   full_calibration: Record<string, unknown> | null;
   tracking: TrackingStatus & { resolution: string };
   intrinsic: { calibration_id: number; key: string; node_id: number; preview_session: number; recorded: number; target_frames: number; phase: string }[];
@@ -477,6 +477,23 @@ export const api = {
   startTracking: (spec?: { target_node_ids?: number[]; resolution?: string; fps?: number }) =>
     postText("/api/tracking/start", spec),
   stopTracking: () => postText("/api/tracking/stop"),
+  /* Live per-camera marker detections. Poll while tracking to answer "is this
+   * camera seeing the markers right now"; age_ms distinguishes "detecting
+   * nothing" from "node stopped sending". */
+  trackingDetections: () =>
+    getJson<{
+      cameras: {
+        node_id: number;
+        sequence: number;
+        capture_us: number;
+        width: number;
+        height: number;
+        row_period_ns: number;
+        markers: [number, number, number][];
+        marker_count: number;
+        age_ms: number;
+      }[];
+    }>("/api/tracking/detections"),
   trackingStatus: () => getJson<TrackingStatus>("/api/tracking/status"),
   // Tauri returns marker + dimensions + bytes: T=JPEG, G=packed 8-bit Y.
   frame: (
@@ -504,6 +521,9 @@ export const api = {
     resolution: string;
     transport: CameraTransport;
     synchronized: boolean;
+    /* Only honoured for synchronized capture; omitted leaves the node's
+     * current shutter untouched. */
+    shutter_mode?: "rolling" | "frex";
     capture_fps: number;
     jpeg_quality: number;
     exposure_lines: number;
@@ -546,6 +566,8 @@ export const api = {
         gain: number | null;
         hts: number | null;
         vts: number | null;
+        row_period_ns: number | null;
+        exposure_us: number | null;
         max_exposure_rows: number | null;
         error: string | null;
       }[]

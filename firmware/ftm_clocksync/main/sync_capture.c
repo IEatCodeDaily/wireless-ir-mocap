@@ -118,6 +118,29 @@ bool sync_capture_set_high_rate_qvga(bool enable)
 
 bool sync_capture_high_rate_qvga(void) { return s_high_rate_qvga; }
 
+/* Rolling shutter is the default synchronized mode.
+ *
+ * Measured on the IR rig, same exposure/gain on all three nodes: rolling put
+ * the LED on 3/3 nodes (peak 133/125/126, background 6.0), FREX on 2/3 - node
+ * 0 came back dead (peak 6). A mode that silently drops a camera costs a
+ * triangulation ray, which outweighs FREX's zero intra-frame skew.
+ *
+ * FREX's advantage is already neutralised in software: every IRP1 packet
+ * carries row_period_ns and Irp1Packet::marker_capture_us() gives each marker
+ * its own capture instant, so rolling skew is corrected analytically per
+ * marker rather than asserted away by the sensor.
+ *
+ * FREX stays reachable with `cam syncfrex on` for skew-critical comparisons. */
+static bool s_frex_enabled = false;
+
+bool sync_capture_set_frex_enabled(bool enable)
+{
+    s_frex_enabled = enable;
+    return true;
+}
+
+bool sync_capture_frex_enabled(void) { return s_frex_enabled; }
+
 /* Exposure handed to FREX, in sensor row periods (Tlines).
  *
  * FREX takes over the shutter in synchronized mode, so this - not the sensor's
@@ -213,11 +236,15 @@ static bool configure_udp_sensor(cam_res_t res, uint32_t cadence_fps)
             }
         }
         if (!camera_enable_high_rate_stream(sensor_rate)) return false;
-        /* Reapply the persisted/user-selected profile after the high-rate
-         * timing registers. JPEG quality and color/exposure are independent
-         * tuning controls, not hidden throughput knobs. */
-        if (!camera_apply_tuning()) return false;
     }
+    /* Reapply the persisted/user-selected profile after ANY sensor timing
+     * change. This used to sit inside the high-rate branch, so with the
+     * envelope disabled the commanded exposure/gain never reached the sensor
+     * and AEC kept driving it - observed as 885 rows / gain 15.5 on a node
+     * commanded to 8 rows / gain 1, which is what made synchronized frames
+     * look black on one node and blown out on another. JPEG quality and
+     * exposure are tuning controls, not throughput knobs. */
+    if (!camera_apply_tuning()) return false;
     return true;
 }
 
@@ -408,17 +435,25 @@ static void scheduler_task(void *arg)
      * call starts a fresh exposure deterministically -- no waiting for the
      * sensor's free-running VSYNC. This is what collapses the ~13ms sensor-
      * phase offset to sub-ms. */
-    bool frex_ok = frex_sync_active() || frex_sync_enable(frex_exposure_lines());
-    s_stats_frex = frex_ok;
-    if (frex_ok) {
-        ESP_LOGI(TAG, "FREX Mode 2 active: I2C-triggered exposure sync");
+    bool frex_ok = false;
+    if (s_frex_enabled) {
+        frex_ok = frex_sync_active() || frex_sync_enable(frex_exposure_lines());
+        if (!frex_ok) {
+            /* FREX was asked for and the sensor refused. Never label
+             * free-running images as synchronized: fail closed. */
+            ESP_LOGE(TAG, "FREX unavailable; refusing synchronized capture");
+            s_running = false;
+        } else {
+            ESP_LOGI(TAG, "FREX Mode 2 active: I2C-triggered exposure sync");
+        }
     } else {
-        /* Never label free-running images as synchronized. The start path
-         * pre-arms FREX, but fail closed if the sensor state changed before
-         * this task began. */
-        ESP_LOGE(TAG, "FREX unavailable; refusing synchronized capture");
-        s_running = false;
+        /* Deliberate rolling-shutter sync: the tick below still fires on the
+         * shared FTM cadence, so nodes stay aligned; only the intra-frame
+         * row skew returns. */
+        frex_sync_disable();
+        ESP_LOGW(TAG, "FREX disabled: rolling-shutter synchronized capture");
     }
+    s_stats_frex = frex_ok;
 
     while (s_running) {
         /* --- compute the next global sync tick --- */
@@ -665,7 +700,8 @@ bool sync_capture_start(uint32_t period_ms, cam_res_t res)
     /* Synchronized Wi-Fi preview is native Y8. The server only transmits
      * scheduler-produced frames and never grabs independently. */
     if (!camera_start_grayscale(res) || !camera_config_sync_mode() ||
-        !camera_server_start_sync(res) || !frex_sync_enable(frex_exposure_lines())) {
+        !camera_server_start_sync(res) ||
+        (s_frex_enabled && !frex_sync_enable(frex_exposure_lines()))) {
         ESP_LOGE(TAG, "sync camera configuration failed");
         frex_sync_disable();
         if (camera_server_running()) (void)camera_server_stop();
@@ -725,7 +761,8 @@ bool sync_capture_start_udp(uint32_t fps, cam_res_t res)
      *   VGA sync   17 distinct luma levels, sharpness 0.07
      *
      * Hand FREX the operator's requested exposure so the two agree. */
-    if (!configure_udp_sensor(res, fps) || !frex_sync_enable(frex_exposure_lines())) {
+    if (!configure_udp_sensor(res, fps) ||
+        (s_frex_enabled && !frex_sync_enable(frex_exposure_lines()))) {
         ESP_LOGE(TAG, "synchronized UDP camera configuration failed");
         frex_sync_disable();
         camera_stop();

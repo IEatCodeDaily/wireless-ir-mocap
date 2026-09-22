@@ -9,12 +9,17 @@ import type { CameraTransport } from "@/lib/api";
 export type PreviewResolution = "qvga" | "vga" | "hd" | "sxga" | "fhd";
 export type ColorMode = "gray" | "color";
 export type CaptureTiming = "unsynchronized" | "synchronized";
+/* Synchronized-capture shutter. Rolling is the default: it imaged the IR LED
+ * on every node where FREX dropped one, and its intra-frame skew is corrected
+ * per marker from row_period_ns. FREX stays selectable for comparison. */
+export type ShutterMode = "rolling" | "frex";
 export type WhiteBalanceMode =
   | "auto" | "sunny" | "cloudy" | "office" | "home" | "off";
 
 export interface PreviewConfig {
   transport: CameraTransport;
   timing: CaptureTiming;
+  shutterMode: ShutterMode;
   color: ColorMode;
   resolution: PreviewResolution;
   fpsCap: number;
@@ -63,7 +68,24 @@ export function previewMaxFps(settings: PreviewConfig): number {
 
 export function normalizePreviewConfig(settings: PreviewConfig): PreviewConfig {
   const next = { ...settings };
-  next.transport = "udp";
+  /* Honour the requested transport instead of forcing one.
+   *
+   * This used to hard-assign "udp", which silently discarded a USB selection:
+   * the UI offered the choice and the server implemented it, but every config
+   * arrived as UDP regardless. USB is the better link when a node is cabled -
+   * no Wi-Fi contention, no packet loss, higher sustained bitrate - so it is
+   * the preferred default, while UDP stays fully supported because it is the
+   * real deployment transport for tracking across untethered nodes.
+   *
+   * Only fall back when the request is missing or not one we support. */
+  if (next.transport !== "usb" && next.transport !== "udp") {
+    next.transport = "usb";
+  }
+  /* Guard the persisted value: v8 settings in localStorage predate this
+   * field, and an unknown string would be rejected by the server. */
+  if (next.shutterMode !== "rolling" && next.shutterMode !== "frex") {
+    next.shutterMode = "rolling";
+  }
   if (next.color === "gray") next.resolution = "qvga";
   if (next.timing === "synchronized") {
     /* Synchronized capture runs at every resolution the sensor exposes. It

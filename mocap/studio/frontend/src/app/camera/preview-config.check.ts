@@ -100,4 +100,23 @@ const capped = normalizePreviewConfig({
 });
 assert.ok(capped.fpsCap <= previewMaxFps(capped));
 
+/* Transport must be HONOURED, not overwritten.
+ *
+ * normalizePreviewConfig used to hard-assign "udp", so a USB selection was
+ * silently discarded even though the UI offered it and the server implemented
+ * it. USB is preferred when a node is cabled, but UDP must stay reachable: it
+ * is the transport the deployed rig uses for tracking across untethered
+ * nodes. */
+assert.equal(
+  normalizePreviewConfig({ ...base, transport: "usb" }).transport, "usb",
+  "a USB selection must survive normalisation");
+assert.equal(
+  normalizePreviewConfig({ ...base, transport: "udp" }).transport, "udp",
+  "UDP must remain selectable - it is the real deployment transport");
+assert.equal(
+  normalizePreviewConfig({
+    ...base, transport: "wifi" as PreviewConfig["transport"],
+  }).transport, "usb",
+  "an unsupported transport falls back to the preferred one");
+
 console.log(`PASS: synchronized preview rules (qvga<=${qvga} vga<=${vga} hd<=${hd} fps)`);

@@ -37,6 +37,7 @@
 #include "esp_wifi.h"
 
 #include "camera_capture.h"
+#include "camera_frex_sync.h"
 #include "camera_server.h"
 #include "camera_udp.h"
 #include "centroid_packet.h"
@@ -63,7 +64,7 @@ static int cmd_cam(int argc, char **argv)
 {
     int nerr = arg_parse(argc, argv, (void **)&cam_args);
     if (nerr != 0 || cam_args.sub->count == 0) {
-        printf("usage: cam <detect|on|off|exp|orient|tune|stats|selftest|pattern|rate|scan|fslog|crc> [value]\n");
+        printf("usage: cam <detect|on|off|exp|orient|tune|stats|selftest|frexon|frexoff|frexexp|pattern|rate|scan|fslog|crc> [value]\n");
         return 1;
     }
     const char *sub = cam_args.sub->sval[0];
@@ -250,6 +251,23 @@ static int cmd_cam(int argc, char **argv)
         bool ok = sscanf(value, "%u%c", &quality, &extra) == 1 &&
                   quality <= 63 && camera_set_jpeg_quality((uint8_t)quality);
         printf("cam rawquality %s: %s\n", value, ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "syncfrex") == 0) {
+        /* Selects the synchronized-capture shutter mode. Read only when
+         * sync_capture starts, so it is safe to set while a preview runs and
+         * is deliberately NOT behind the STROBE_OFF perf guard -- the whole
+         * point is to flip modes between back-to-back comparison runs. */
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        bool on = strcmp(value, "on") == 0 || strcmp(value, "1") == 0;
+        bool off = strcmp(value, "off") == 0 || strcmp(value, "0") == 0;
+        if (!on && !off) {
+            printf("usage: cam syncfrex <on|off>  (now: %s)\n",
+                   sync_capture_frex_enabled() ? "on" : "off");
+            return 1;
+        }
+        bool ok = sync_capture_set_frex_enabled(on);
+        printf("cam syncfrex %s: %s\n", on ? "on" : "off", ok ? "OK" : "FAILED");
         return ok ? 0 : 1;
     }
     /* Settings that reconfigure buffers, clocks or DMA cannot change under a
@@ -472,9 +490,14 @@ static int cmd_cam(int argc, char **argv)
         {
             uint32_t live_rows = 0; uint16_t live_gain = 0, live_hts = 0, live_vts = 0;
             if (camera_read_live_exposure(&live_rows, &live_gain, &live_hts, &live_vts)) {
-                printf("live: exposure_rows=%u gain_x16=%u gain=%.2fx hts=%u vts=%u\n",
+                /* row_period_ns lets the host express exposure as time rather
+                 * than rows: exposure_us = exposure_rows * row_period_ns/1000.
+                 * Sourced from camera_row_period_ns() so it tracks the live
+                 * HTS/SCLK instead of a hardcoded assumption. */
+                printf("live: exposure_rows=%u gain_x16=%u gain=%.2fx hts=%u vts=%u row_period_ns=%u\n",
                        (unsigned)live_rows, (unsigned)live_gain,
-                       (double)live_gain / 16.0, (unsigned)live_hts, (unsigned)live_vts);
+                       (double)live_gain / 16.0, (unsigned)live_hts, (unsigned)live_vts,
+                       (unsigned)camera_row_period_ns());
             } else {
                 printf("live: unavailable (camera not initialised)\n");
             }
@@ -585,6 +608,68 @@ static int cmd_cam(int argc, char **argv)
         bool ok = mode_ctrl_run_centroid_selftest();
         printf("centroid selftest: %s\n", ok ? "PASS" : "FAILED");
         return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "frexexp") == 0) {
+        /* Re-arm FREX with an explicit exposure, WITHOUT touching the rolling
+         * shutter registers (0x3500-02) that `cam exp` drives.
+         *
+         * This is the decisive test of whether FREX actually governs the
+         * delivered image. Both exposures are normally programmed to the same
+         * value, so they cannot be told apart. Drive them to different values
+         * and the brightness reveals which one the sensor obeyed:
+         *   brightness tracks this value  -> FREX owns the shutter
+         *   brightness ignores this value -> the frame is a rolling-shutter
+         *                                    readout and sync is cosmetic */
+        if (cam_args.opts->count == 0) {
+            printf("usage: cam frexexp <tlines>\n");
+            return 1;
+        }
+        char *end = NULL;
+        long lines = strtol(cam_args.opts->sval[0], &end, 10);
+        if (!end || *end != '\0' || lines < 1 || lines > 65535) {
+            printf("Error: FREX exposure must be 1..65535 Tlines\n");
+            return 1;
+        }
+        if (!frex_sync_active()) {
+            printf("Error: FREX not enabled; start a synchronized mode first\n");
+            return 1;
+        }
+        if (!frex_sync_enable((uint16_t)lines)) {
+            printf("Error: FREX re-arm failed\n");
+            return 1;
+        }
+        printf("frex exposure set: %ld Tlines (rolling shutter untouched)\n", lines);
+        return 0;
+    }
+    if (strcmp(sub, "frexoff") == 0 || strcmp(sub, "frexon") == 0) {
+        /* Toggle FREX WITHOUT restarting capture, so an A/B test changes
+         * exactly one variable.
+         *
+         * Every previous attempt to prove FREX compared different capture
+         * sessions (synchronized vs free-running), which also changes the
+         * trigger cadence, the grab path and the sensor restart. Those
+         * confound the result. Here the capture loop keeps running and only
+         * the frame-exposure mode changes, so any difference in motion blur
+         * is attributable to FREX alone. */
+        bool want_on = (strcmp(sub, "frexon") == 0);
+        if (!sync_capture_running()) {
+            printf("Error: start a synchronized capture first\n");
+            return 1;
+        }
+        if (want_on) {
+            camera_tuning_t t;
+            camera_get_tuning(&t);
+            uint16_t lines = (t.exposure_lines > 0) ? (uint16_t)t.exposure_lines : 128;
+            if (!frex_sync_enable(lines)) {
+                printf("frex: enable FAILED\n");
+                return 1;
+            }
+            printf("frex: ENABLED (%u Tlines)\n", lines);
+        } else {
+            frex_sync_disable();
+            printf("frex: DISABLED (sensor free-runs; triggers become no-ops)\n");
+        }
+        return 0;
     }
     if (strcmp(sub, "rate") == 0) {
         uint32_t requested_mhz = 0;
