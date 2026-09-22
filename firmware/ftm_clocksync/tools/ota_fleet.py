@@ -55,7 +55,15 @@ def main():
     for node_id in args.nodes:
         matches=[n for n in nodes if n.get('node_id')==node_id and n.get('online')]
         if len(matches)!=1: raise RuntimeError(f'Node {node_id} not uniquely online; no uploads started')
-        chosen.append(matches[0])
+        node=dict(matches[0])
+        # Always drive control commands over the network transport. Discovery
+        # may resolve a node to a COMxx port when it is attached by USB, but a
+        # USB-OTG board exposes no serial console there, so /api/nodes/COMxx/
+        # command returns 400 and the OTA reports a false verification failure.
+        # The node is reachable by IP regardless of how it is cabled.
+        if node.get('ip_address') and not str(node.get('port','')).startswith('net@'):
+            node['port']='net@'+node['ip_address']
+        chosen.append(node)
     def update(node):
         node_id=node['node_id'];ip=node['ip_address'];folder=out/f'node{node_id}';folder.mkdir()
         health_url=f'http://{ip}:8082/health'

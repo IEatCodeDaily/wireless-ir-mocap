@@ -1,0 +1,58 @@
+--- a/firmware/ftm_clocksync/main/centroid_detector.c
++++ b/firmware/ftm_clocksync/main/centroid_detector.c
+@@ -296,10 +296,13 @@
+     return true;
+ }
+ 
+-static unsigned s_algorithm = 3; /* 0 scalar, 1 SWAR, 2 prefix PIE, 3 PIE between runs */
++/* Experimental row staging preserves every Y8 value and bounds extra internal
++ * RAM independently of frame height. Width validation caps inputs at 4095. */
++_Alignas(16) static uint8_t s_scan_row[4096];
++static unsigned s_algorithm = 3; /* 4: algorithm 3 with internal-RAM row staging */
+ bool centroid_detector_set_algorithm(unsigned algorithm)
+ {
+-    if (s_stream.active || algorithm > 3) return false;
++    if (s_stream.active || algorithm > 4) return false;
+     s_algorithm = algorithm;
+     return true;
+ }
+@@ -402,6 +405,10 @@
+     int curr_n = 0;
+     const int width = s_stream.width;
+     const uint8_t threshold = s_stream.cfg.threshold;
++    if (s_algorithm == 4) {
++        memcpy(s_scan_row, row, (size_t)width);
++        row = s_scan_row;
++    }
+     int x = 0;
+ #if CONFIG_FTMCS_CENTROID_PIE && CONFIG_IDF_TARGET_ESP32S3 && SOC_SIMD_INSTRUCTION_SUPPORTED
+     /* PIE 128-bit loads silently align addresses down, so never invoke the
+@@ -415,7 +422,7 @@
+     int prev_scan = 0;
+     while (x < width) {
+ #if CONFIG_FTMCS_CENTROID_PIE && CONFIG_IDF_TARGET_ESP32S3 && SOC_SIMD_INSTRUCTION_SUPPORTED
+-        if (s_algorithm == 3) {
++        if (s_algorithm >= 3) {
+             while (x < width && (((uintptr_t)(row + x)) & 15U) && row[x] < threshold) x++;
+             if (x + 16 <= width && (((uintptr_t)(row + x)) & 15U) == 0)
+                 x += (int)centroid_pie_skip_dark16(row + x, (size_t)(width - x), &s_pie_ctx);
+@@ -903,7 +910,7 @@
+         cfg.min_area = 1; cfg.max_area = 1024;
+         centroid_t reference[16] = {0};
+         int expected = centroid_detect_impl(noisy, false, w, h, &cfg, reference, 16);
+-        for (unsigned algorithm = 0; algorithm < 4; ++algorithm) {
++        for (unsigned algorithm = 0; algorithm < 5; ++algorithm) {
+             centroid_t actual[16] = {0}; s_algorithm = algorithm;
+             int found = centroid_detect(noisy, w, h, &cfg, actual, 16);
+             if (found != expected || memcmp(reference, actual, expected * sizeof(centroid_t)) != 0) {
+--- a/firmware/ftm_clocksync/main/centroid_detector.h
++++ b/firmware/ftm_clocksync/main/centroid_detector.h
+@@ -101,6 +101,8 @@
+  * unaligned rows and verifies exact component geometry/moments. Do not call
+  * concurrently with centroid_detect(); both intentionally reuse one workspace. */
+ bool centroid_detector_selftest(void);
++/* 0 scalar, 1 SWAR, 2 prefix PIE, 3 PIE between runs, 4 exact row staging.
++ * Algorithm 4 is experimental; the default remains 3. */
+ bool centroid_detector_set_algorithm(unsigned algorithm);
+ 
+ #ifdef __cplusplus

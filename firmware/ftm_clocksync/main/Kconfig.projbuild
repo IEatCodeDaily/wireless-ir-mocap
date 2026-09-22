@@ -138,15 +138,17 @@ config FTMCS_TELEMETRY_UDP_PORT
       'mode' command): LIVE_TRACK pulses per-frame, 1HZ toggles once per global
       second, FRAME_SYNC pulses per synced grab. Camera-safe on all presets
         (GPIO 4 collides with the SCCB SDA on 3 of 4 presets). GPIO41 is the
-        dedicated timing output; GPIO2 is reserved for the board identify LED.
+        dedicated timing output; the addressable RGB identify LED is separate.
 
-  config FTMCS_IDENTIFY_GPIO
-      int "Board identify LED GPIO"
-      default 2
+  config FTMCS_IDENTIFY_RGB_GPIO
+      int "Onboard addressable RGB identify LED GPIO"
+      default 48
+      range -1 48
       help
-        Independent LED output for the identify command. Use -1 to disable.
-        Keep this separate from FTMCS_STROBE_GPIO so identify cannot disturb
-        timing measurements.
+        WS2812-compatible onboard RGB LED used by the identify command. GPIO48
+        is the ESP32-S3 DevKitC default. Set -1 when the board has no addressable
+        LED. This remains separate from FTMCS_STROBE_GPIO so identify cannot
+        disturb timing measurements.
 
 config FTMCS_CAPTURE_TRIGGER_WIDTH_US
     int "Default strobe pulse width (us)"

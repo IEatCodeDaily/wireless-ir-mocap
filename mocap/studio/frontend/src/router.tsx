@@ -6,6 +6,7 @@ const NodesPage = lazy(() => import("@/app/page"));
 const CameraPage = lazy(() => import("@/app/camera/page"));
 const FirmwarePage = lazy(() => import("@/app/firmware/page"));
 const PatternPage = lazy(() => import("@/app/pattern/page"));
+const FullCalibrationPage = lazy(() => import("@/app/calibration/page"));
 const IntrinsicPage = lazy(() => import("@/app/intrinsic/page"));
 const ExtrinsicPage = lazy(() => import("@/app/extrinsic/page"));
 const TrackingPage = lazy(() => import("@/app/tracking/page"));
@@ -28,6 +29,7 @@ const routes = [
   createRoute({ getParentRoute: () => rootRoute, path: "/camera", component: CameraPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/firmware", component: FirmwarePage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/pattern", component: PatternPage }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/calibration", component: FullCalibrationPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/intrinsic", component: IntrinsicPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/extrinsic", component: ExtrinsicPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/sync-sweep", component: SyncSweepPage }),

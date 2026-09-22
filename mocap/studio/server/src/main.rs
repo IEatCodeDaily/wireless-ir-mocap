@@ -30,6 +30,7 @@ mod ota_flash;
 mod uart_flash;
 mod udp_camera;
 mod usb_camera;
+mod sync_probe;
 use calibration::{CalibrationManager, CalibrationSolution, StartCalibration};
 use udp_camera::UdpCameraHub;
 use usb_camera::{
@@ -77,6 +78,35 @@ struct AppState {
     shutdown: Arc<Notify>,
     events: broadcast::Sender<String>,
     estimator: Arc<Mutex<Option<Estimator>>>,
+    operations: Arc<Mutex<HashMap<String, OperationStatus>>>,
+    operation_aborts: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    full_calibration: Arc<Mutex<Option<serde_json::Value>>>,
+    control_mode: Arc<Mutex<ControlMode>>,
+    sync_probe: Arc<sync_probe::SyncProbe>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+enum ControlMode {
+    Idle,
+    Preview { session: u64 },
+    SyncSweep { started_unix_ms: u64 },
+    Tracking,
+    FullCalibration { phase: String },
+    Intrinsic { node_id: u8 },
+    Extrinsic,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct OperationStatus {
+    kind: String,
+    phase: String,
+    started_unix_ms: u64,
+    updated_unix_ms: u64,
+    request: serde_json::Value,
+    progress: serde_json::Value,
+    result: Option<serde_json::Value>,
+    error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -830,16 +860,21 @@ async fn camera_off(State(state): State<AppState>, Path(key): Path<String>) -> A
     .await
 }
 async fn stop_previews(State(state): State<AppState>) -> ApiResult<String> {
-    let _transition = state.preview_transition.lock().await;
+    /* User-visible cancellation must never wait for DirectShow, FFmpeg, or a
+     * slow node command. Invalidate the session first; teardown runs behind the
+     * transition lock so a later configure still serializes correctly. */
     state.preview_epoch.fetch_add(1, Ordering::SeqCst);
-    let stopping_config = state
-        .preview_config
-        .lock()
-        .as_ref()
-        .map(|(_, config)| config.clone());
-    *state
-        .preview_config
-        .lock() = None;
+    let stopping_config = state.preview_config.lock().take().map(|(_, config)| config);
+    let cleanup_state = state.clone();
+    let transition = state.preview_transition.clone();
+    tokio::spawn(async move {
+        let _transition = transition.lock().await;
+        cleanup_previews(cleanup_state, stopping_config).await;
+    });
+    Ok("camera preview stop accepted".into())
+}
+
+async fn cleanup_previews(state: AppState, stopping_config: Option<PreviewConfigSpec>) {
     {
         let mut cameras = state
             .usb_cameras
@@ -891,17 +926,16 @@ async fn stop_previews(State(state): State<AppState>) -> ApiResult<String> {
             })
             .map(|node| (node.usb_port.clone(), node.ip.clone(), node.node_id))
             .collect();
-        tokio::task::spawn_blocking(move || {
+        if let Err(error) = tokio::task::spawn_blocking(move || {
             for (usb, ip, id) in nodes {
                 if let Err(error) = send_idempotent_cmd_with_retry(&usb, &ip, "mode off --nomesh") {
                     eprintln!("node {id:?} preview stop failed: {error}");
                 }
             }
-        })
-        .await
-        .map_err(|error| ApiError(format!("stop preview worker failed: {error}")))?;
+        }).await {
+            eprintln!("stop preview worker failed: {error}");
+        }
     }
-    Ok("camera preview stopped".into())
 }
 
 async fn shutdown_server(State(state): State<AppState>) -> ApiResult<String> {
@@ -931,7 +965,7 @@ async fn shutdown_server(State(state): State<AppState>) -> ApiResult<String> {
     Ok("Studio server is shutting down".into())
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct PreviewConfigSpec {
     /// Empty means every discovered node. Tests and canary tools can select a
     /// strict subset without changing or stopping the rest of the fleet.
@@ -1109,7 +1143,7 @@ async fn recording_start(
     State(state): State<AppState>,
     Json(spec): Json<RecordStartSpec>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    const SOURCES: [&str; 4] = ["preview", "intrinsic", "extrinsic", "tracking"];
+    const SOURCES: [&str; 5] = ["preview", "intrinsic", "extrinsic", "tracking", "full"];
     if !SOURCES.contains(&spec.source.as_str()) {
         return Err(ApiError(format!(
             "unknown source `{}`, expected one of {SOURCES:?}",
@@ -1244,6 +1278,61 @@ async fn recording_list() -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(serde_json::json!({ "recordings": items })))
 }
 
+#[derive(serde::Deserialize)]
+struct RecordingDeleteRequest {
+    name: String,
+}
+
+/// Validate a browser-supplied recording filename before it is joined onto a
+/// filesystem path. Returns the safe bare name.
+///
+/// This is a trust boundary: the value comes from the network and is used to
+/// delete a file. Only a bare `*.rrd` filename is accepted.
+fn safe_recording_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim().to_string();
+    if name.is_empty()
+        || name.contains('/')
+        /* Windows treats \ as a separator too, so Path::components() alone
+         * would pass "..\\..\\x.rrd" on Linux builds. Reject both explicitly. */
+        || name.contains('\\')
+        || name.contains("..")
+        || std::path::Path::new(&name).components().count() != 1
+    {
+        return Err("recording name must be a bare filename".into());
+    }
+    if !name.ends_with(".rrd") {
+        return Err("only .rrd recordings can be deleted".into());
+    }
+    Ok(name)
+}
+
+async fn recording_delete(
+    State(state): State<AppState>,
+    Json(request): Json<RecordingDeleteRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let name = safe_recording_name(&request.name).map_err(ApiError)?;
+    let dir = recordings_root().join("rerun");
+    let path = dir.join(&name);
+    /* Deleting the file the recorder is still writing would leave the writer
+     * appending to an unlinked handle and lose the run with no error. */
+    if state.recorder.is_active() {
+        if let Some(active) = state.recorder.current_path() {
+            if active.file_name().and_then(|n| n.to_str()) == Some(name.as_str()) {
+                return Err(ApiError(
+                    "that recording is still being written; stop it first".into(),
+                ));
+            }
+        }
+    }
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    std::fs::remove_file(&path)
+        .map_err(|error| ApiError(format!("cannot delete {name}: {error}")))?;
+    Ok(Json(serde_json::json!({
+        "deleted": name,
+        "bytes": bytes,
+    })))
+}
+
 async fn recording_stop(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let recorded = state.recorder.recorded();
     let dropped = state.recorder.dropped();
@@ -1332,7 +1421,7 @@ async fn camera_tuning_state(State(state): State<AppState>) -> ApiResult<Json<Ve
  * Every frame carries the trigger tick it answered and the instant it was
  * captured, both in hub time. Group by tick; the spread inside a group is how
  * far apart the cameras fired for one trigger. */
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct SyncSweepSpec {
     /* Empty means "sweep the default ladder for each resolution". */
     #[serde(default)]
@@ -1343,13 +1432,21 @@ struct SyncSweepSpec {
     dwell_ms: Option<u64>,
     #[serde(default)]
     target_node_ids: Vec<u8>,
+    /// "camera" (JPEG/UDP preview) or "tracking" (IRP1 centroids).
+    #[serde(default)]
+    stream: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct SyncTrial {
     resolution: String,
     fps: u32,
+    /// Which pipeline produced this row.
+    stream: String,
     cameras: usize,
+    /// The node ids actually measured, so a trial can never be read as a
+    /// fleet result when only part of the fleet answered.
+    camera_ids: Vec<u8>,
     slots_seen: usize,
     slots_all_cameras: usize,
     full_slot_yield: f64,
@@ -1358,8 +1455,46 @@ struct SyncTrial {
     spread_p95_us: Option<u64>,
     spread_max_us: Option<u64>,
     median_bytes: Option<usize>,
+    /// Seconds actually measured, so slots/s can be audited.
+    measured_s: f64,
+    /// Per-node evidence: frames, misses, jitter, offset, payload size.
+    nodes: Vec<sync_probe::NodeStats>,
+    /// Firmware counters read from each node right after the trial.
+    telemetry: Vec<NodeTelemetry>,
     verdict: String,
     reason: String,
+}
+
+/// A trial that never produced data. Keeps the failure rows as richly typed as
+/// the successful ones instead of scattering struct literals.
+fn failed_trial(
+    resolution: &str,
+    fps: u32,
+    stream: &str,
+    cameras: &[u8],
+    verdict: &str,
+    reason: String,
+) -> SyncTrial {
+    SyncTrial {
+        resolution: resolution.to_string(),
+        fps,
+        stream: stream.to_string(),
+        cameras: cameras.len(),
+        camera_ids: cameras.to_vec(),
+        slots_seen: 0,
+        slots_all_cameras: 0,
+        full_slot_yield: 0.0,
+        full_slots_per_s: 0.0,
+        spread_median_us: None,
+        spread_p95_us: None,
+        spread_max_us: None,
+        median_bytes: None,
+        measured_s: 0.0,
+        nodes: Vec::new(),
+        telemetry: Vec::new(),
+        verdict: verdict.to_string(),
+        reason: reason.chars().take(200).collect(),
+    }
 }
 
 /* What the sweep can and cannot tell you.
@@ -1423,7 +1558,7 @@ impl FrameSizeTally {
  * it removes the guesswork that produced most of this rig's wrong settings -
  * a fixed fps that works at QVGA silently starves at HD, because the frame
  * budget, not the sensor, is the ceiling. */
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct SyncProfile {
     resolution: String,
     fps: u32,
@@ -1461,10 +1596,13 @@ fn best_profiles(trials: &[SyncTrial]) -> Vec<SyncProfile> {
     profiles
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct SyncSweepReport {
     estimator_window_us: u64,
     cameras: Vec<u8>,
+    /// Which pipeline was measured: the two have different load profiles and
+    /// their results must never be compared as if interchangeable.
+    stream: String,
     trials: Vec<SyncTrial>,
     /* The recommended fps per resolution with the evidence attached.
      * Single source: an earlier duplicate `best` field was pure max PASS
@@ -1472,18 +1610,47 @@ struct SyncSweepReport {
     profiles: Vec<SyncProfile>,
 }
 
+/// Camera stream = JPEG frames over UDP (network-bound).
+/// Tracking stream = IRP1 centroids (compute-bound on the node).
+fn sweep_stream_kind(stream: &str) -> Result<&'static str, ApiError> {
+    match stream {
+        "" | "camera" => Ok("camera"),
+        "tracking" => Ok("tracking"),
+        other => Err(ApiError(format!(
+            "sweep stream must be \"camera\" or \"tracking\", got {other:?}"
+        ))),
+    }
+}
+
 /* The estimator groups observations captured within this window, so a slot
  * wider than it cannot be treated as a single instant. */
 const ESTIMATOR_WINDOW_US: u64 = 20_000;
 
-fn default_fps_ladder(resolution: &str) -> Vec<u32> {
-    /* Bigger frames eat more of the shared UDP budget, so the useful ceiling
-     * falls as resolution rises; probing far above it only wastes dwell time. */
-    match resolution {
-        "qvga" => vec![10, 15, 20, 30, 45, 60],
-        "vga" => vec![5, 10, 15, 20, 30],
-        "hd" => vec![5, 8, 10, 15],
-        _ => vec![5, 10, 15],
+fn default_fps_ladder(resolution: &str, stream: &str) -> Vec<u32> {
+    /* Granular by design. The old ladder stepped 30 -> 45 -> 60, so a fleet
+     * whose real ceiling sat at 34 fps was told "30", wasting a third of the
+     * available rate, and a fleet that failed at 45 learned nothing about
+     * 32-44. Finer steps near the usable range are what make the result
+     * actionable; the cost is dwell time, which the caller controls.
+     *
+     * Tracking runs a serial trigger -> grab -> detect -> send loop on the
+     * node, so its usable band is lower and denser than the camera stream's. */
+    match (stream, resolution) {
+        ("tracking", "qvga") => vec![10, 15, 20, 24, 28, 30, 34, 38, 42, 46, 50, 55, 60],
+        ("tracking", "vga") => vec![5, 10, 15, 18, 20, 22, 25, 28, 30, 35, 40],
+        ("tracking", "hd") => vec![5, 8, 10, 12, 15, 18, 20, 25],
+        /* SXGA is 1280x1024 and FHD 1920x1080: 1.4x and 2.2x the pixels of HD,
+         * so the usable band starts lower. Probe them explicitly instead of
+         * inheriting the HD ladder and reporting a wall of LOW_YIELD rows. */
+        ("tracking", "sxga") => vec![3, 5, 8, 10, 12, 15],
+        ("tracking", "fhd") => vec![2, 3, 5, 8, 10, 12],
+        ("tracking", _) => vec![5, 8, 10, 12, 15, 18, 20, 25],
+        (_, "qvga") => vec![10, 15, 20, 25, 30, 34, 38, 42, 46, 50, 55, 60],
+        (_, "vga") => vec![5, 10, 15, 18, 20, 22, 25, 28, 30, 35, 40],
+        (_, "hd") => vec![5, 8, 10, 12, 15, 18, 20, 25],
+        (_, "sxga") => vec![3, 5, 8, 10, 12, 15, 18],
+        (_, "fhd") => vec![2, 3, 5, 8, 10, 12, 15],
+        _ => vec![5, 8, 10, 12, 15, 20],
     }
 }
 
@@ -1522,7 +1689,13 @@ fn sync_verdict(
     }
     /* Tight slots do not help if the fleet rarely lands in one together: 8
      * full slots out of 481 measured excellent spread and was still useless
-     * for triangulation. */
+     * for triangulation.
+     *
+     * Graded, because "is it stable?" is the actual question. A 50% yield used
+     * to PASS, which told an operator a cadence was good while half of all
+     * triggers were missing a camera - measured live at qvga@10 with one node
+     * delivering 7.45 fps against its peers' 10.0. Only a fleet that almost
+     * always lands together is a cadence you can build on. */
     if full_slot_yield < 0.5 {
         return (
             "LOW_YIELD".into(),
@@ -1532,13 +1705,141 @@ fn sync_verdict(
             ),
         );
     }
+    if full_slot_yield < 0.9 {
+        return (
+            "MARGINAL".into(),
+            format!(
+                "{:.0}% of slots had every camera; usable but not stable",
+                full_slot_yield * 100.0
+            ),
+        );
+    }
     ("PASS".into(), String::new())
 }
 
-async fn sync_sweep(
-    State(state): State<AppState>,
-    Json(spec): Json<SyncSweepSpec>,
-) -> ApiResult<Json<SyncSweepReport>> {
+/// Firmware counters captured straight after a trial, so a failure can be
+/// attributed to the node that caused it instead of guessed at.
+///
+/// These come from `cam stats`, which already reports everything the sweep
+/// cannot see from the host: frames the node never published, grabs that
+/// failed, frames dropped before transmit, queue ages, and radio conditions.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+struct NodeTelemetry {
+    node_id: u8,
+    /// Frames the sync scheduler actually published.
+    frames_published: Option<u64>,
+    grab_attempts: Option<u64>,
+    grab_failures: Option<u64>,
+    /// Frames dropped because the transport could not keep up: the single
+    /// clearest signal that a cadence exceeds the link, not the sensor.
+    transport_drops: Option<u64>,
+    tx_sent: Option<u64>,
+    tx_replaced: Option<u64>,
+    stale_rejects: Option<u64>,
+    clock_failures: Option<u64>,
+    trigger_failures: Option<u64>,
+    trigger_slots: Option<u64>,
+    invalid_waits: Option<u64>,
+    /// Host-side queue pressure inside the node.
+    queue_age_max_us: Option<u64>,
+    queue_age_samples: Option<u64>,
+    admission_skipped_before_copy: Option<u64>,
+    admission_replaced: Option<u64>,
+    admission_queue_failed: Option<u64>,
+    /// Radio conditions, which bound the achievable rate independently of CPU.
+    rssi_dbm: Option<i64>,
+    txpower_quarter_dbm: Option<i64>,
+    /// Memory headroom; exhaustion here shows up as dropped frames.
+    psram_free: Option<u64>,
+    internal_free: Option<u64>,
+    error: Option<String>,
+}
+
+/// Pull `key=value` pairs out of a `cam stats` reply.
+///
+/// The firmware prints grouped lines ("sync: running=1 frames=123 ..."), so a
+/// flat scan over every token is both simplest and robust to new fields being
+/// added upstream - which they regularly are.
+fn parse_cam_stats(reply: &str) -> std::collections::HashMap<String, i64> {
+    let mut values = std::collections::HashMap::new();
+    for token in reply.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else { continue };
+        /* Counters are printed as "a/b" in a few places (recover=1/0); take
+         * the first number so the key still yields a usable series. */
+        let head = value.split('/').next().unwrap_or(value);
+        if let Ok(parsed) = head.parse::<i64>() {
+            values.insert(key.to_string(), parsed);
+        }
+    }
+    values
+}
+
+fn node_telemetry_from_stats(node_id: u8, reply: &str) -> NodeTelemetry {
+    let values = parse_cam_stats(reply);
+    let get = |key: &str| values.get(key).copied();
+    let unsigned = |key: &str| get(key).and_then(|value| u64::try_from(value).ok());
+    NodeTelemetry {
+        node_id,
+        frames_published: unsigned("frames"),
+        grab_attempts: unsigned("grabs"),
+        grab_failures: unsigned("grab_fail"),
+        transport_drops: unsigned("tx_drop"),
+        tx_sent: unsigned("tx_sent"),
+        tx_replaced: unsigned("tx_replaced"),
+        stale_rejects: unsigned("stale"),
+        clock_failures: unsigned("clock_fail"),
+        trigger_failures: unsigned("trigger_fail"),
+        trigger_slots: unsigned("trigger_slots"),
+        invalid_waits: unsigned("wait_bad"),
+        queue_age_max_us: unsigned("max_us"),
+        queue_age_samples: unsigned("samples"),
+        admission_skipped_before_copy: unsigned("skipped_before_copy"),
+        admission_replaced: unsigned("replaced"),
+        admission_queue_failed: unsigned("queue_failed"),
+        rssi_dbm: get("rssi_dbm"),
+        txpower_quarter_dbm: get("txpower_quarter_dbm"),
+        psram_free: unsigned("psram_free"),
+        internal_free: unsigned("internal_free"),
+        error: None,
+    }
+}
+
+async fn collect_node_telemetry(state: &AppState, cameras: &[u8]) -> Vec<NodeTelemetry> {
+    let channels: Vec<(Option<String>, Option<String>, u8)> = {
+        let registry = state.registry.lock();
+        registry
+            .snapshot()
+            .iter()
+            .filter_map(|node| {
+                let id = node.node_id?;
+                let usb = node.ip.is_none().then(|| node.usb_port.clone()).flatten();
+                cameras.contains(&id).then(|| (usb, node.ip.clone(), id))
+            })
+            .collect()
+    };
+    tokio::task::spawn_blocking({
+        let gate = state.discovery.clone();
+        move || {
+            let _control = gate.lock();
+            channels
+                .into_iter()
+                .map(|(usb, ip, id)| match send_cmd_lockfree(&usb, &ip, "cam stats") {
+                    Ok(reply) => node_telemetry_from_stats(id, &reply),
+                    Err(error) => NodeTelemetry {
+                        node_id: id,
+                        error: Some(error.chars().take(160).collect()),
+                        ..Default::default()
+                    },
+                })
+                .collect()
+        }
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncSweepReport> {
+    let stream = sweep_stream_kind(&spec.stream)?;
     let resolutions = if spec.resolutions.is_empty() {
         vec!["qvga".to_string(), "vga".to_string(), "hd".to_string()]
     } else {
@@ -1548,11 +1849,16 @@ async fn sync_sweep(
      * change; a short dwell reports a still-starting fleet as broken. */
     let dwell = Duration::from_millis(spec.dwell_ms.unwrap_or(20_000).clamp(8_000, 90_000));
 
-    /* Responder nodes cannot range themselves and never carry a clock model,
-     * so counting them would make "every camera" unreachable by definition. */
+    /* Every node with a camera counts.
+     *
+     * This used to drop RESPONDER nodes, which silently shrank a 2-camera
+     * target to 1 - and a single camera satisfies "every camera was in the
+     * slot" by definition, reporting 100% yield at 0 us spread for a fleet
+     * that was never actually measured. The role describes FTM ranging duty,
+     * not whether the node has a sensor or answers the trigger. */
     let cameras: Vec<u8> = {
         let registry = state.registry.lock();
-        registry
+        let mut ids: Vec<u8> = registry
             .snapshot()
             .iter()
             .filter_map(|node| {
@@ -1560,32 +1866,77 @@ async fn sync_sweep(
                 if !spec.target_node_ids.is_empty() && !spec.target_node_ids.contains(&id) {
                     return None;
                 }
-                (node.role != "RESPONDER").then_some(id)
+                Some(id)
             })
-            .collect()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     };
     if cameras.is_empty() {
         return Err(ApiError("no camera nodes are available to sweep".into()));
+    }
+    /* Refuse to score a "synchronized" claim that one camera cannot support.
+     * Reporting PASS from a single node is worse than reporting nothing. */
+    if cameras.len() < 2 {
+        return Err(ApiError(format!(
+            "sync needs at least 2 cameras; only node {} is available. Requested targets: {:?}",
+            cameras[0], spec.target_node_ids
+        )));
+    }
+    /* Name any requested node that never appeared, instead of quietly
+     * measuring a smaller fleet than the operator asked for. */
+    let absent: Vec<u8> = spec
+        .target_node_ids
+        .iter()
+        .copied()
+        .filter(|id| !cameras.contains(id))
+        .collect();
+    if !absent.is_empty() {
+        return Err(ApiError(format!(
+            "requested nodes {absent:?} are not discovered; sweeping a partial fleet would misreport sync"
+        )));
     }
 
     let mut trials: Vec<SyncTrial> = Vec::new();
     for resolution in &resolutions {
         let ladder = if spec.candidates_fps.is_empty() {
-            default_fps_ladder(resolution)
+            default_fps_ladder(resolution, stream)
         } else {
             spec.candidates_fps.clone()
         };
         for fps in ladder {
+            if let Some(status) = state.operations.lock().get_mut("sync-qualification") {
+                status.updated_unix_ms = rays_capture_us() / 1000;
+                status.progress = serde_json::json!({
+                    "message": format!("Testing {stream} stream: {resolution} at {fps} FPS"),
+                    "stream": stream,
+                    "resolution": resolution,
+                    "fps": fps,
+                    "cameras": cameras,
+                    "completed_trials": trials.len(),
+                    "latest_trial": trials.last(),
+                });
+            }
             /* Synchronized capture forbids auto exposure/gain/WB: FREX drives
              * the shutter, and the auto loops fight the external trigger.
              * Exposure is in ROWS and must stay under VTS, which changes with
-             * the capture envelope (500 at QVGA, 744-984 at VGA/HD), so a
-             * constant would be illegal at some resolutions. */
+             * the capture envelope (500 at QVGA, 744-984 at VGA/HD).
+             *
+             * These sit near a quarter of VTS. The sweep previously used
+             * 400/600/780 rows - most of the frame period at VGA/HD - which
+             * clipped to pure white and scored the image as if it were a
+             * timing result. Sync yield does not depend on exposure, but a
+             * blown-out frame makes the trial useless for judging anything
+             * else, so keep the sweep's picture inspectable. */
             let exposure_rows = match resolution.as_str() {
-                "qvga" => 400,
-                "hd" => 600,
-                _ => 780,
+                "qvga" => 128,
+                "hd" => 186,
+                _ => 246,
             };
+            /* The sweep's own gain must not clip either: 16 on top of a
+             * quarter-VTS exposure was chosen when exposure was 3x longer. */
+            let sweep_gain = 8;
             let config = PreviewConfigSpec {
                 target_node_ids: cameras.clone(),
                 /* Raw Y8 is free-running QVGA only, so a synchronized sweep
@@ -1597,7 +1948,7 @@ async fn sync_sweep(
                 capture_fps: fps,
                 jpeg_quality: 20,
                 exposure_lines: exposure_rows,
-                gain: 16,
+                gain: sweep_gain,
                 white_balance: 3,
                 brightness: 0,
                 contrast: 0,
@@ -1605,28 +1956,27 @@ async fn sync_sweep(
                 sharpness: 0,
                 node_tuning: Default::default(),
             };
-            let start = configure_previews(State(state.clone()), Json(config)).await;
+            let start = if stream == "tracking" {
+                /* Tracking does not use the preview pipeline at all; the nodes
+                 * run detection locally and emit IRP1 centroids. */
+                Ok(Json(PreviewSession { session: 0 }))
+            } else {
+                configure_previews(State(state.clone()), Json(config)).await
+            };
             let _session = match start {
                 Ok(Json(PreviewSession { session })) => session,
                 Err(ApiError(message)) => {
                     /* Surface the fleet's own words. A generic "start failed"
                      * hides whether this is an unsupported combination, a
                      * validation rule, or a node that did not answer. */
-                    trials.push(SyncTrial {
-                        resolution: resolution.clone(),
+                    trials.push(failed_trial(
+                        resolution,
                         fps,
-                        cameras: cameras.len(),
-                        slots_seen: 0,
-                        slots_all_cameras: 0,
-                        full_slot_yield: 0.0,
-                        full_slots_per_s: 0.0,
-                        spread_median_us: None,
-                        spread_p95_us: None,
-                        spread_max_us: None,
-                        median_bytes: None,
-                        verdict: "START_FAILED".into(),
-                        reason: message.chars().take(200).collect(),
-                    });
+                        stream,
+                        &cameras,
+                        "START_FAILED",
+                        message,
+                    ));
                     continue;
                 }
             };
@@ -1657,7 +2007,11 @@ async fn sync_sweep(
                     })
                     .collect()
             };
-            let mode = format!("mode udp {fps} {resolution} sync --nomesh");
+            let mode = if stream == "tracking" {
+                format!("mode live {fps} {resolution} --nomesh")
+            } else {
+                format!("mode udp {fps} {resolution} sync --nomesh")
+            };
             let mode_errors = tokio::task::spawn_blocking({
                 let gate = state.discovery.clone();
                 move || {
@@ -1684,21 +2038,14 @@ async fn sync_sweep(
             .unwrap_or_else(|error| vec![format!("mode worker failed: {error}")]);
 
             if !mode_errors.is_empty() {
-                trials.push(SyncTrial {
-                    resolution: resolution.clone(),
+                trials.push(failed_trial(
+                    resolution,
                     fps,
-                    cameras: cameras.len(),
-                    slots_seen: 0,
-                    slots_all_cameras: 0,
-                    full_slot_yield: 0.0,
-                    full_slots_per_s: 0.0,
-                    spread_median_us: None,
-                    spread_p95_us: None,
-                    spread_max_us: None,
-                    median_bytes: None,
-                    verdict: "START_FAILED".into(),
-                    reason: mode_errors.join("; ").chars().take(200).collect(),
-                });
+                    stream,
+                    &cameras,
+                    "START_FAILED",
+                    mode_errors.join("; "),
+                ));
                 continue;
             }
             /* Settle scales with frame size. A fixed window measured HD right
@@ -1721,72 +2068,47 @@ async fn sync_sweep(
              * measured 89%, 98%, 0% and 0% on consecutive runs. Repeating and
              * taking the median keeps a single unlucky window - or a group
              * still re-forming - from condemning a usable cadence. */
-            let mut runs: Vec<(f64, Vec<u64>, Vec<usize>, FrameSizeTally, usize, usize)> =
-                Vec::new();
-            let poll = (1000 / fps.max(1) / 4).clamp(2, 40) as u64;
+            let mut runs: Vec<(f64, sync_probe::ProbeStats)> = Vec::new();
             let measure =
                 Duration::from_millis((dwell.as_millis() as f64 * settle_scale) as u64);
-            let mut elapsed_total = 0.0_f64;
+
+            /* Tracking centroids carry no shared trigger instant, so slots are
+             * recovered by quantising each node's capture time to the commanded
+             * period. Camera frames carry tick_us and group on it exactly. */
+            let slot_source = if stream == "tracking" {
+                sync_probe::SlotSource::QuantizedCapture(1_000_000 / fps.max(1) as u64)
+            } else {
+                sync_probe::SlotSource::TriggerTick
+            };
 
             for _ in 0..SWEEP_REPEATS {
-                let mut slots: std::collections::HashMap<
-                    u64,
-                    std::collections::HashMap<u8, u64>,
-                > = Default::default();
-                let mut sizes: Vec<usize> = Vec::new();
-                let mut size_tally = FrameSizeTally::default();
-                let started = std::time::Instant::now();
-                while started.elapsed() < measure {
-                    for frame in state.udp_camera.snapshot_all() {
-                        if !cameras.contains(&frame.node_id) {
-                            continue;
-                        }
-                        let slot = slots.entry(frame.tick_us).or_default();
-                        if slot.insert(frame.node_id, frame.capture_us).is_none() {
-                            sizes.push(frame.data.len());
-                            size_tally.record(frame.width, frame.height);
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(poll)).await;
-                }
-                let run_elapsed = started.elapsed().as_secs_f64().max(0.001);
-                elapsed_total += run_elapsed;
-
-                let full: Vec<&std::collections::HashMap<u8, u64>> = slots
-                    .values()
-                    .filter(|slot| slot.len() == cameras.len())
-                    .collect();
-                let run_spreads: Vec<u64> = full
-                    .iter()
-                    .map(|slot| {
-                        let times = slot.values().copied();
-                        let max = times.clone().max().unwrap_or(0);
-                        let min = times.min().unwrap_or(0);
-                        max.saturating_sub(min)
-                    })
-                    .collect();
-                let run_yield = if slots.is_empty() {
+                /* Measure from the publish path, not by polling snapshots: a
+                 * poller sees only each node's newest frame, so anything
+                 * replaced between polls is invisible and the yield wanders. */
+                state.sync_probe.start(&cameras, slot_source);
+                tokio::time::sleep(measure).await;
+                let stats = state.sync_probe.finish().unwrap_or_default();
+                let run_yield = if stats.slots_seen == 0 {
                     0.0
                 } else {
-                    full.len() as f64 / slots.len() as f64
+                    stats.slots_all_cameras as f64 / stats.slots_seen as f64
                 };
-                runs.push((
-                    run_yield,
-                    run_spreads,
-                    sizes,
-                    size_tally,
-                    full.len(),
-                    slots.len(),
-                ));
+                runs.push((run_yield, stats));
             }
 
             /* Median run by yield: the representative window, not the luckiest
              * and not the one that caught the group mid-handshake. */
             runs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let (full_slot_yield, spreads, mut sizes, size_tally, full_count, slots_seen) =
-                runs.swap_remove(runs.len() / 2);
-            let elapsed = (elapsed_total / SWEEP_REPEATS as f64).max(0.001);
-            let (median, p95, max) = spread_stats(spreads);
+            let (full_slot_yield, stats) = runs.swap_remove(runs.len() / 2);
+            let mut sizes = stats.sizes.clone();
+            let full_count = stats.slots_all_cameras;
+            let slots_seen = stats.slots_seen;
+            let elapsed = stats.elapsed_s.max(0.001);
+            let mut size_tally = FrameSizeTally::default();
+            for (width, height) in &stats.dimensions {
+                size_tally.record(*width as usize, *height as usize);
+            }
+            let (median, p95, max) = spread_stats(stats.spreads_us.clone());
             let (mut verdict, mut reason) = sync_verdict(full_count, full_slot_yield, p95);
             /* Confirm the fleet actually moved to the requested resolution.
              * Nothing else in the scoring can tell - a sweep that never
@@ -1800,7 +2122,9 @@ async fn sync_sweep(
                 "fhd" => (1920, 1080),
                 _ => (0, 0),
             };
-            if expected.0 != 0 {
+            /* Centroid packets carry no image, so there is no delivered frame
+             * size to compare - only the camera stream can be checked this way. */
+            if expected.0 != 0 && stream != "tracking" {
                 if let Some(reason_text) = size_tally.mixed_sizes_reason() {
                     verdict = "WRONG_RESOLUTION".into();
                     reason = reason_text;
@@ -1814,12 +2138,32 @@ async fn sync_sweep(
                     }
                 }
             }
+            /* A node that sent nothing cannot be hidden behind a fleet average:
+             * name it, because that is the actionable finding. */
+            let silent: Vec<u8> = stats
+                .nodes
+                .iter()
+                .filter(|node| node.frames == 0)
+                .map(|node| node.node_id)
+                .collect();
+            if !silent.is_empty() && verdict == "PASS" {
+                verdict = "NODE_SILENT".into();
+                reason = format!("nodes {silent:?} delivered no frames");
+            }
             sizes.sort_unstable();
 
-            trials.push(SyncTrial {
+            /* Read the firmware's own counters while the trial's configuration
+             * is still loaded. Host-side stats say a frame never arrived;
+             * only these say whether the node never captured it, failed the
+             * grab, or dropped it at the transport. */
+            let telemetry = collect_node_telemetry(&state, &cameras).await;
+
+            let trial = SyncTrial {
                 resolution: resolution.clone(),
                 fps,
+                stream: stream.to_string(),
                 cameras: cameras.len(),
+                camera_ids: cameras.clone(),
                 slots_seen,
                 slots_all_cameras: full_count,
                 full_slot_yield: (full_slot_yield * 1000.0).round() / 1000.0,
@@ -1828,19 +2172,274 @@ async fn sync_sweep(
                 spread_p95_us: p95,
                 spread_max_us: max,
                 median_bytes: sizes.get(sizes.len() / 2).copied(),
+                measured_s: (elapsed * 100.0).round() / 100.0,
+                nodes: stats.nodes.clone(),
+                telemetry,
                 verdict,
                 reason,
-            });
+            };
+            /* Record every trial into the sweep's own .rrd so the full
+             * experiment - configs, per-trial scores, per-node telemetry and
+             * the frames that produced them - is reviewable in Rerun, not just
+             * the summary. */
+            state.recorder.record_calibration_metadata(serde_json::json!({
+                "schema_version": 2,
+                "kind": "sync-sweep-trial",
+                "stream": stream,
+                "measured_unix_ms": rays_capture_us() / 1000,
+                "estimator_window_us": ESTIMATOR_WINDOW_US,
+                "cameras": cameras,
+                "settle_scale": settle_scale,
+                "dwell_ms": dwell.as_millis() as u64,
+                "repeats": SWEEP_REPEATS,
+                "measured_seconds": elapsed,
+                "slot_source": if stream == "tracking" { "quantized_capture" } else { "trigger_tick" },
+                "trial": trial,
+                "nodes": trial.nodes,
+                "telemetry": trial.telemetry,
+            }));
+            /* One scalar series per node per metric, so Rerun can plot yield
+             * and jitter against cadence instead of only replaying a blob. */
+            for node in &trial.nodes {
+                state.recorder.record_calibration_metadata(serde_json::json!({
+                    "schema_version": 2,
+                    "kind": "sync-sweep-node",
+                    "stream": stream,
+                    "measured_unix_ms": rays_capture_us() / 1000,
+                    "resolution": resolution,
+                    "fps": fps,
+                    "node_id": node.node_id,
+                    "node": node,
+                    "telemetry": trial.telemetry.iter().find(|item| item.node_id == node.node_id),
+                }));
+            }
+            trials.push(trial);
         }
     }
 
     let profiles = best_profiles(&trials);
-    Ok(Json(SyncSweepReport {
+    if state.recorder.is_active() {
+        state.recorder.record_calibration_metadata(serde_json::json!({
+            "schema_version": 2,
+            "kind": "sync-fps-qualification",
+            "stream": stream,
+            "measured_unix_ms": rays_capture_us() / 1000,
+            "estimator_window_us": ESTIMATOR_WINDOW_US,
+            "cameras": cameras,
+            "request": { "resolutions": resolutions, "dwell_ms": dwell.as_millis() as u64, "repeats": SWEEP_REPEATS, "stream": stream },
+            "trials": trials,
+            "profiles": profiles,
+        }));
+    }
+    Ok(SyncSweepReport {
         estimator_window_us: ESTIMATOR_WINDOW_US,
         cameras,
+        stream: stream.to_string(),
         trials,
         profiles,
+    })
+}
+
+fn sync_sweep_history_path() -> std::path::PathBuf {
+    recordings_root().join("sync-sweeps.json")
+}
+
+fn append_sync_sweep_history(started_unix_ms: u64, request: &serde_json::Value, report: &SyncSweepReport, recording_path: Option<&std::path::Path>) -> Result<(), String> {
+    let path = sync_sweep_history_path();
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    let mut history: Vec<serde_json::Value> = std::fs::read(&path).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    history.push(serde_json::json!({
+        "started_unix_ms": started_unix_ms,
+        "completed_unix_ms": rays_capture_us() / 1000,
+        "request": request,
+        "report": report,
+        "rerun_path": recording_path.map(|path| path.to_string_lossy().into_owned()),
+    }));
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec_pretty(&history).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&temporary, &path).map_err(|e| e.to_string())
+}
+
+async fn sync_sweep_history() -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let path = sync_sweep_history_path();
+    let history = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| ApiError(format!("decode sync sweep history: {e}")))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(ApiError(format!("read sync sweep history: {error}"))),
+    };
+    Ok(Json(history))
+}
+
+async fn start_sync_qualification(
+    State(state): State<AppState>,
+    Json(spec): Json<SyncSweepSpec>,
+) -> ApiResult<Json<OperationStatus>> {
+    const KEY: &str = "sync-qualification";
+    {
+        let mut mode = state.control_mode.lock();
+        if !matches!(*mode, ControlMode::Idle) {
+            return Err(ApiError(format!("system is busy in mode {:?}; stop it before starting sync sweep", *mode)));
+        }
+        *mode = ControlMode::SyncSweep { started_unix_ms: rays_capture_us() / 1000 };
+    }
+    if let Some(existing) = state.operations.lock().get(KEY).cloned() {
+        if existing.phase == "running" {
+            return Ok(Json(existing));
+        }
+    }
+    let now = rays_capture_us() / 1000;
+    if state.recorder.is_active() {
+        *state.control_mode.lock() = ControlMode::Idle;
+        return Err(ApiError("stop the active recording before starting a sync sweep".into()));
+    }
+    /* The authoritative path comes from recorder.stop() once the file is
+     * flushed; this only proves the recording could be created before the
+     * sweep claims the FSM. */
+    let _recording_path = state.recorder.start(&recordings_root().join("rerun"), &format!("sync-sweep-{}", sweep_stream_kind(&spec.stream)?)).map_err(|error| {
+        *state.control_mode.lock() = ControlMode::Idle;
+        ApiError(error)
+    })?;
+    let request = serde_json::to_value(&spec).map_err(|error| ApiError(error.to_string()))?;
+    let status = OperationStatus {
+        kind: KEY.into(),
+        phase: "running".into(),
+        started_unix_ms: now,
+        updated_unix_ms: now,
+        request,
+        progress: serde_json::json!({ "message": "measuring synchronized capture candidates" }),
+        result: None,
+        error: None,
+    };
+    state.operations.lock().insert(KEY.into(), status.clone());
+    let worker_state = state.clone();
+    let task = tokio::spawn(async move {
+        let outcome = run_sync_sweep(worker_state.clone(), spec).await;
+        /* Close the recording before writing history so the .rrd referenced by
+         * the saved entry is complete on disk, not still being flushed. */
+        let saved_path = worker_state.recorder.stop().ok();
+        {
+            let mut operations = worker_state.operations.lock();
+            let Some(status) = operations.get_mut(KEY) else { return };
+            status.updated_unix_ms = rays_capture_us() / 1000;
+            match outcome {
+                Ok(report) => {
+                    status.phase = "completed".into();
+                    status.progress = serde_json::json!({
+                        "message": "sync sweep complete",
+                        "latest_trial": report.trials.last(),
+                        "rerun_path": saved_path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                    });
+                    status.result = serde_json::to_value(&report).ok();
+                    status.error = append_sync_sweep_history(status.started_unix_ms, &status.request, &report, saved_path.as_deref()).err();
+                }
+                Err(error) => {
+                    status.phase = "failed".into();
+                    status.error = Some(error.0);
+                }
+            }
+        }
+        worker_state.operation_aborts.lock().remove(KEY);
+        *worker_state.control_mode.lock() = ControlMode::Idle;
+        let _ = stop_previews(State(worker_state)).await;
+    });
+    state.operation_aborts.lock().insert(KEY.into(), task.abort_handle());
+    Ok(Json(status))
+}
+
+async fn operation_status(
+    State(state): State<AppState>,
+    Path(kind): Path<String>,
+) -> ApiResult<Json<OperationStatus>> {
+    state.operations.lock().get(&kind).cloned().map(Json)
+        .ok_or_else(|| ApiError(format!("operation `{kind}` has not started")))
+}
+
+async fn operation_list(State(state): State<AppState>) -> Json<Vec<OperationStatus>> {
+    Json(state.operations.lock().values().cloned().collect())
+}
+
+async fn system_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let preview = state.preview_config.lock().as_ref().map(|(session, config)| serde_json::json!({
+        "session": session, "config": config,
+    }));
+    let tracking = state.tracking_status.lock().clone();
+    let intrinsic = state.calibrations.lock().statuses();
+    let operations: Vec<_> = state.operations.lock().values().cloned().collect();
+    let full_calibration = state.full_calibration.lock().clone();
+    let control = state.control_mode.lock().clone();
+    Json(serde_json::json!({
+        "control": control,
+        "preview": preview,
+        "full_calibration": full_calibration,
+        "tracking": tracking,
+        "intrinsic": intrinsic,
+        "recording": {
+            "active": state.recorder.is_active(),
+            "source": state.recorder.current_source(),
+            "path": state.recorder.current_path().map(|path| path.to_string_lossy().into_owned()),
+            "recorded": state.recorder.recorded(),
+            "dropped": state.recorder.dropped(),
+        },
+        "operations": operations,
     }))
+}
+
+async fn full_calibration_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.full_calibration.lock().clone().unwrap_or(serde_json::Value::Null))
+}
+
+async fn update_full_calibration(
+    State(state): State<AppState>,
+    Json(snapshot): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let phase = snapshot.get("phase").and_then(|value| value.as_str())
+        .ok_or_else(|| ApiError("full calibration snapshot requires phase".into()))?;
+    if !matches!(phase, "intrinsics" | "extrinsic" | "complete" | "failed") {
+        return Err(ApiError("invalid full calibration phase".into()));
+    }
+    *state.full_calibration.lock() = Some(snapshot.clone());
+    Ok(Json(snapshot))
+}
+
+async fn stop_activity(State(state): State<AppState>, Path(kind): Path<String>) -> ApiResult<String> {
+    match kind.as_str() {
+        "preview" => stop_previews(State(state)).await,
+        "tracking" => stop_tracking(State(state)).await,
+        "recording" => {
+            state.recorder.stop().map_err(ApiError)?;
+            Ok("recording stopped".into())
+        }
+        "intrinsic" => {
+            let sessions = state.calibrations.lock().cancel_all();
+            for (node_id, _) in sessions { state.usb_cameras.lock().stop_node(node_id); }
+            if state.recorder.current_source().as_deref() == Some("intrinsic") { let _ = state.recorder.stop(); }
+            Ok("intrinsic calibration stopped".into())
+        }
+        "full-calibration" => {
+            state.calibrations.lock().cancel_all();
+            *state.full_calibration.lock() = None;
+            if state.recorder.current_source().is_some_and(|source| source.starts_with("full")) { let _ = state.recorder.stop(); }
+            Ok("full calibration stopped".into())
+        }
+        operation => {
+            state.operation_aborts.lock().remove(operation)
+                .ok_or_else(|| ApiError(format!("activity `{operation}` is not stoppable")))?.abort();
+            if let Some(status) = state.operations.lock().get_mut(operation) {
+                status.phase = "cancelled".into();
+                status.updated_unix_ms = rays_capture_us() / 1000;
+                status.progress = serde_json::json!({ "message": "cancelled" });
+            }
+            *state.control_mode.lock() = ControlMode::Idle;
+            if operation == "sync-qualification" {
+                if state.recorder.current_source().is_some_and(|source| source.starts_with("sync-sweep")) {
+                    let _ = state.recorder.stop();
+                }
+                let _ = stop_previews(State(state.clone())).await;
+            }
+            Ok(format!("{operation} stopped"))
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -2293,37 +2892,32 @@ async fn start_intrinsic_calibration(
 ) -> ApiResult<Json<calibration::StartCalibrationResult>> {
     request.validate().map_err(ApiError)?;
     let (resolution, width, height) = geometry(&request.resolution)?;
-    if !matches!(resolution, "qvga" | "vga" | "fhd") {
-        return Err(ApiError(
-            "intrinsic calibration currently supports QVGA, VGA, and FHD; HD framebuffer capture is disabled and SXGA is not exposed by UVC".into(),
-        ));
+    if !matches!(resolution, "qvga" | "vga" | "hd" | "fhd") {
+        return Err(ApiError("unsupported intrinsic calibration resolution".into()));
     }
     let (usb, ip, node_id) = node_channels(&state, &key)?;
     let node_id = node_id.ok_or_else(|| ApiError("calibration target has no node ID".into()))?;
-    if ip.is_none() {
-        return Err(ApiError(
-            "intrinsic calibration requires the node's Wi-Fi address for UDP frames"
-                .into(),
-        ));
-    }
-
     let config = PreviewConfigSpec {
         target_node_ids: vec![node_id],
-        /* QVGA tracking uses the native Y8 sensor profile. Calibrate that
-         * exact geometry rather than a differently cropped JPEG preview. */
-        prefer_jpeg: resolution != "qvga",
+        /* Synchronized USB capture is MJPEG: UVC carries authoritative FREX
+         * tick/capture timing in APP15 without the UDP bitrate/drop ceiling. */
+        prefer_jpeg: true,
         resolution: resolution.into(),
-        transport: "udp".into(),
-        synchronized: false,
+        transport: request.transport.clone(),
+        /* Calibration must use the same global-shutter emulation as tracking.
+         * FREX starts every exposure from a shared tick; a free-running board
+         * view would bake rolling-shutter pose error into the lens model. */
+        synchronized: true,
         /* Calibration values quality and geometry over advertised peak FPS. */
         /* Raw Y8 has a transport-defined cadence. A zero request means
          * "native" and preview_usb_profile resolves that to the descriptor's
          * 6 FPS; passing 6 here violates the public raw-frame contract. */
-        capture_fps: calibration_capture_fps(resolution),
+        capture_fps: if request.capture_fps == 0 { calibration_capture_fps(resolution) } else { request.capture_fps },
         jpeg_quality: request.jpeg_quality,
         exposure_lines: request.exposure_lines,
         gain: request.gain,
-        white_balance: 0,
+        /* FREX calibration must not let AWB change the image between views. */
+        white_balance: 1,
         brightness: 0,
         contrast: 0,
         saturation: 0,
@@ -2409,6 +3003,7 @@ async fn start_intrinsic_calibration(
         .lock() =
         Some((session, config));
 
+    let recording_config = request.clone();
     let started = state
         .calibrations
         .lock()
@@ -2422,6 +3017,41 @@ async fn start_intrinsic_calibration(
             height,
         )
         .map_err(ApiError)?;
+    if !state.recorder.current_source().is_some_and(|source| source.split('-').next() == Some("full")) {
+        if state.recorder.is_active() {
+            let _ = state.recorder.stop();
+        }
+        state.recorder.start(&recordings_root().join("rerun"), "intrinsic")
+            .map_err(ApiError)?;
+    }
+    state.recorder.record_calibration_metadata(serde_json::json!({
+        "schema_version": 1,
+        "kind": "intrinsic",
+        "started_unix_ms": rays_capture_us() / 1000,
+        "calibration_id": started.calibration_id,
+        "node_ids": [node_id],
+        "sensor_pid": sensor_pid,
+        "capture": {
+            "transport": recording_config.transport,
+            "capture_fps": recording_config.capture_fps,
+            "synchronized": true,
+            "resolution": recording_config.resolution,
+            "width": width,
+            "height": height,
+            "jpeg_quality": recording_config.jpeg_quality,
+            "exposure_lines": recording_config.exposure_lines,
+            "gain": recording_config.gain,
+            "white_balance": 1,
+            "hmirror": recording_config.hmirror,
+            "vflip": recording_config.vflip,
+        },
+        "pattern_at_capture": {
+            "cols": recording_config.cols,
+            "rows": recording_config.rows,
+            "square_size_mm": recording_config.square_size_mm,
+            "advisory_only": true,
+        },
+    }));
     publish(
         &state,
         "calibration",
@@ -2440,7 +3070,7 @@ async fn record_intrinsic_frame(
     State(state): State<AppState>,
     Path((key, calibration_id)): Path<(String, u64)>,
 ) -> ApiResult<Json<calibration::RecordResult>> {
-    let (preview_session, expected_node_id, prefer_jpeg, capture_fps, resolution, width, height) = {
+    let (preview_session, expected_node_id, prefer_jpeg, capture_fps, resolution, transport, width, height) = {
         let calibrations = state
             .calibrations
             .lock();
@@ -2450,9 +3080,10 @@ async fn record_intrinsic_frame(
         (
             session.preview_session,
             session.node_id,
-            session.config.resolution != "qvga",
-            calibration_capture_fps(&session.config.resolution),
+            true,
+            if session.config.capture_fps == 0 { calibration_capture_fps(&session.config.resolution) } else { session.config.capture_fps },
             session.config.resolution.clone(),
+            session.config.transport.clone(),
             session.width,
             session.height,
         )
@@ -2463,6 +3094,7 @@ async fn record_intrinsic_frame(
         ));
     }
     let (resolution_name, _, _) = geometry(&resolution)?;
+    let capture_transport = PreviewTransport::parse(&transport).map_err(ApiError)?;
     /* UVC descriptor changes can give the CDC interface a new COM number.
      * The calibration session is bound to the immutable node ID, so resolve
      * its current transport identity instead of the original route key. */
@@ -2494,8 +3126,8 @@ async fn record_intrinsic_frame(
                 ip,
                 node_id,
                 prefer_jpeg,
-                PreviewTransport::Udp,
-                false,
+                capture_transport,
+                true,
                 capture_fps,
                 resolution_name,
                 width,
@@ -2507,16 +3139,23 @@ async fn record_intrinsic_frame(
     .await
     .map_err(|error| ApiError(format!("calibration capture worker failed: {error}")))?
     .map_err(ApiError)?;
+    let source_sequence = payload.source_sequence as u32;
     let payload = payload.payload;
     if payload.len() < 26 {
         return Err(ApiError(
             "calibration capture returned an empty frame".into(),
         ));
     }
+    let tick_us = u64::from_le_bytes(payload[9..17].try_into().expect("frame header"));
+    let capture_us = u64::from_le_bytes(payload[17..25].try_into().expect("frame header"));
+    if tick_us == 0 {
+        return Err(ApiError(
+            "intrinsic calibration requires FREX-synchronized frames; camera returned a free-running frame".into(),
+        ));
+    }
+    let is_jpeg = matches!(payload[0], b'T' | b't' | b'U');
     let recorded = {
-        let mut calibrations = state
-            .calibrations
-            .lock();
+        let mut calibrations = state.calibrations.lock();
         match payload[0] {
             b'T' | b't' | b'U' => calibrations.record_jpeg(calibration_id, &key, &payload[25..]),
             b'G' | b'g' | b'V' => calibrations.record_gray(calibration_id, &key, &payload[25..]),
@@ -2526,6 +3165,25 @@ async fn record_intrinsic_frame(
         }
         .map_err(ApiError)?
     };
+    /* Record the exact accepted source frame, not a concurrent preview sample.
+     * This binds solve input to Rerun replay by node, shared FREX tick and
+     * per-node sequence. Raw QVGA is retained by the calibration session; Rerun
+     * currently accepts encoded images, so JPEG calibration modes are logged. */
+    if !recorded.duplicate && is_jpeg {
+        state.recorder.record(frame_recorder::RecordedFrame {
+            node_id: expected_node_id,
+            tick_us,
+            capture_us,
+            sequence: source_sequence,
+            arrival_unix_us: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0),
+            width: width as u32,
+            height: height as u32,
+            jpeg: payload[25..].to_vec(),
+        });
+    }
     publish(
         &state,
         "calibration",
@@ -2541,14 +3199,29 @@ async fn record_intrinsic_frame(
     Ok(Json(recorded))
 }
 
+#[derive(Deserialize)]
+struct SolveIntrinsicBody {
+    cols: i32,
+    rows: i32,
+    square_size_mm: f64,
+}
+
 async fn solve_intrinsic_calibration(
     State(state): State<AppState>,
     Path((key, calibration_id)): Path<(String, u64)>,
+    Json(pattern): Json<SolveIntrinsicBody>,
 ) -> ApiResult<Json<CalibrationSolution>> {
-    let (manifest, solver, generation) = state
-        .calibrations
-        .lock()
-        .prepare_solve(calibration_id, &key)
+    let (manifest, solver, generation) = {
+        let mut calibrations = state.calibrations.lock();
+        calibrations.set_pattern(
+            calibration_id,
+            &key,
+            pattern.cols,
+            pattern.rows,
+            pattern.square_size_mm,
+        ).map_err(ApiError)?;
+        calibrations.prepare_solve(calibration_id, &key)
+    }
         .map_err(ApiError)?;
     publish(
         &state,
@@ -2594,6 +3267,20 @@ async fn solve_intrinsic_calibration(
         .ok()
         .map(|session| session.node_id);
     record_calibration_solution(&state, "intrinsic", node_id, &solution);
+    state.recorder.record_calibration_metadata(serde_json::json!({
+        "schema_version": 1,
+        "kind": "intrinsic-result",
+        "solved_unix_ms": rays_capture_us() / 1000,
+        "pattern": {
+            "cols": pattern.cols,
+            "rows": pattern.rows,
+            "square_size_mm": pattern.square_size_mm,
+        },
+        "result": solution,
+    }));
+    if !state.recorder.current_source().is_some_and(|source| source.split('-').next() == Some("full")) {
+        let _ = state.recorder.stop();
+    }
     Ok(Json(solution))
 }
 
@@ -2606,6 +3293,9 @@ async fn cancel_intrinsic_calibration(
         .lock()
         .cancel(calibration_id, &key)
         .map_err(ApiError)?;
+    if state.recorder.current_source().as_deref() == Some("intrinsic") {
+        let _ = state.recorder.stop();
+    }
     if state.preview_epoch.load(Ordering::SeqCst) == preview_session {
         state.preview_epoch.fetch_add(1, Ordering::SeqCst);
         *state
@@ -4288,9 +4978,13 @@ async fn stop_tracking(State(s): State<AppState>) -> ApiResult<String> {
 
 #[derive(Deserialize)]
 struct SolveExtrinsicsBody {
+    #[serde(default)]
+    target: extrinsic::ExtrinsicTarget,
     cols: i32,
     rows: i32,
     square_size_mm: f64,
+    #[serde(default)]
+    constellation_points_mm: Vec<[f64; 3]>,
     frames: Vec<extrinsic::ExtrinsicFrame>,
 }
 
@@ -4298,10 +4992,49 @@ async fn solve_extrinsics(
     State(state): State<AppState>,
     Json(body): Json<SolveExtrinsicsBody>,
 ) -> ApiResult<Json<extrinsic::ExtrinsicSolution>> {
+    if !state.recorder.current_source().is_some_and(|source| source.split('-').next() == Some("full")) {
+        if state.recorder.is_active() {
+            let _ = state.recorder.stop();
+        }
+        state.recorder.start(&recordings_root().join("rerun"), "extrinsic")
+            .map_err(ApiError)?;
+    }
+    let node_ids: Vec<u8> = body.frames.iter().map(|frame| frame.camera_id).collect();
+    let captured_us = rays_capture_us();
+    state.recorder.record_calibration_metadata(serde_json::json!({
+        "schema_version": 1,
+        "kind": "extrinsic",
+        "started_unix_ms": captured_us / 1000,
+        "node_ids": node_ids,
+        "capture": { "synchronized": true, "frame_count": body.frames.len() },
+        "pattern": { "cols": body.cols, "rows": body.rows, "square_size_mm": body.square_size_mm },
+    }));
+    use base64::Engine as _;
+    for (sequence, frame) in body.frames.iter().enumerate() {
+        if let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(&frame.jpeg_base64) {
+            if let Some((width, height)) = usb_camera::jpeg_dimensions(&jpeg) {
+                state.recorder.record(frame_recorder::RecordedFrame {
+                    node_id: frame.camera_id,
+                    tick_us: captured_us,
+                    capture_us: captured_us,
+                    sequence: sequence as u32,
+                    arrival_unix_us: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_micros() as u64)
+                        .unwrap_or(0),
+                    width: width as u32,
+                    height: height as u32,
+                    jpeg,
+                });
+            }
+        }
+    }
     let request = extrinsic::ExtrinsicRequest {
+        target: body.target,
         cols: body.cols,
         rows: body.rows,
         square_size_mm: body.square_size_mm,
+        constellation_points_mm: body.constellation_points_mm,
         frames: body.frames,
     };
     let solution = tokio::task::spawn_blocking(move || extrinsic::solve(&request))
@@ -4358,6 +5091,15 @@ async fn solve_extrinsics(
             values,
             solution.n_images as u32,
         );
+    }
+    state.recorder.record_calibration_metadata(serde_json::json!({
+        "schema_version": 1,
+        "kind": "extrinsic-result",
+        "solved_unix_ms": rays_capture_us() / 1000,
+        "result": solution,
+    }));
+    if !state.recorder.current_source().is_some_and(|source| source.split('-').next() == Some("full")) {
+        let _ = state.recorder.stop();
     }
     Ok(Json(solution))
 }
@@ -4550,6 +5292,18 @@ fn start_background(state: AppState) {
                         let (_, w, h) = geometry(&status.resolution).expect("validated tracking resolution");
                         (w as u16, h as u16)
                     };
+                    /* Tracking-stream sync measurement. Separate from the camera
+                     * stream on purpose: this path is compute-bound (detect on
+                     * node, centroids on the wire) while JPEG preview is
+                     * network-bound, so their cadences must be qualified apart. */
+                    state.sync_probe.observe(sync_probe::Observation {
+                        node_id: pkt.camera_id,
+                        tick_us: 0,
+                        capture_us: pkt.capture_us,
+                        bytes: 0,
+                        width: frame_width,
+                        height: frame_height,
+                    });
                     if state.recorder.is_active() {
                         /* Same instant as the MCAP record below, but on the
                          * Rerun timeline so markers overlay the frame that
@@ -4565,6 +5319,10 @@ fn start_background(state: AppState) {
                              * align to frames only as well as the clock sync
                              * allows - which is the honest representation. */
                             tick_us: 0,
+                            arrival_unix_us: SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_micros() as u64)
+                                .unwrap_or(0),
                             width: frame_width,
                             height: frame_height,
                             points: pkt.markers.iter().map(|m| (m.x(), m.y())).collect(),
@@ -4804,6 +5562,8 @@ async fn main() {
     let udp_camera = Arc::new(UdpCameraHub::bind().expect("bind synchronized camera UDP receiver"));
     let recorder = Arc::new(frame_recorder::FrameRecorder::new());
     udp_camera.set_recorder(recorder.clone());
+    let sync_probe = Arc::new(sync_probe::SyncProbe::default());
+    udp_camera.set_sync_probe(sync_probe.clone());
     let state = AppState {
         recorder,
         registry: Arc::new(Mutex::new(NodeRegistry::new())),
@@ -4823,6 +5583,11 @@ async fn main() {
         shutdown: Arc::new(Notify::new()),
         events,
         estimator: Arc::new(Mutex::new(None)),
+        operations: Arc::new(Mutex::new(HashMap::new())),
+        operation_aborts: Arc::new(Mutex::new(HashMap::new())),
+        full_calibration: Arc::new(Mutex::new(None)),
+        control_mode: Arc::new(Mutex::new(ControlMode::Idle)),
+        sync_probe: sync_probe.clone(),
     };
     let shutdown = state.shutdown.clone();
     start_background(state.clone());
@@ -4898,10 +5663,17 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/recording/stop", post(recording_stop))
         .route("/api/recording/status", get(recording_status))
         .route("/api/recording/list", get(recording_list))
+        .route("/api/recording/delete", post(recording_delete))
         /* The .rrd files themselves, so the embedded Rerun viewer can fetch
          * one by URL instead of the operator hunting for it on disk. */
         .nest_service("/recordings/rerun", ServeDir::new(recordings_root().join("rerun")))
-        .route("/api/camera/sync-sweep", post(sync_sweep))
+        .route("/api/camera/sync-sweep", post(start_sync_qualification))
+        .route("/api/camera/sync-sweep/history", get(sync_sweep_history))
+        .route("/api/operations", get(operation_list))
+        .route("/api/operations/{kind}", get(operation_status))
+        .route("/api/system/status", get(system_status))
+        .route("/api/full-calibration/status", get(full_calibration_status).post(update_full_calibration))
+        .route("/api/system/activities/{kind}/stop", post(stop_activity))
         .route("/api/tracking/autotune", post(autotune_cadence))
         .route("/api/camera/snapshot", get(sync_snapshot))
         .route("/api/camera/stop", post(stop_previews))
@@ -4930,11 +5702,11 @@ mod response_tests {
         paced_tracking_fps,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
         tuning_command, tuning_command_for_node,
-        best_profiles, default_fps_ladder, parse_live_tuning, SyncTrial, spread_stats, sync_verdict, ESTIMATOR_WINDOW_US,
+        best_profiles, default_fps_ladder, node_telemetry_from_stats, parse_live_tuning, SyncTrial, spread_stats, sync_verdict, sweep_stream_kind, ESTIMATOR_WINDOW_US,
         validate_preview_config, verify_intrinsic_readback, verify_mode_readback, CalibrationSolution, NodeTuning, PreviewConfigSpec,
         TrackingRxStream, UdpSessionPhase, UdpSessionState, UsbFormat,
         FrameSizeTally, SyncSweepReport,
-        studio_router, AppState, ServerMetrics,
+        studio_router, AppState, ControlMode, ServerMetrics,
     };
     use crate::calibration::CalibrationQuality;
     use std::time::Instant;
@@ -5510,8 +6282,11 @@ mod response_tests {
     #[test]
     fn tight_sync_passes() {
         // Measured at 720p: 260/260 shared slots inside the 20 ms window.
-        let (verdict, _) = sync_verdict(260, 0.87, Some(1630));
+        let (verdict, _) = sync_verdict(260, 0.97, Some(1630));
         assert_eq!(verdict, "PASS");
+        /* 87% was previously a PASS, but one trigger in eight losing a camera
+         * is not a cadence to build a capture session on. */
+        assert_eq!(sync_verdict(260, 0.87, Some(1630)).0, "MARGINAL");
     }
 
     #[test]
@@ -5537,8 +6312,66 @@ mod response_tests {
     }
 
     #[test]
+    fn cam_stats_parsing_attributes_drops_to_the_right_counter() {
+        /* Real firmware output shape: grouped lines of key=value, including a
+         * "recover=a/b" pair that must not poison the scan. */
+        let reply = "sync: running=1 udp=1 frex=1 period_us=33333 frames=241 \
+grabs=243 grab_fail=2 stale=0 recover=1/0 clock_fail=0 clock_gen=4 \
+wait_bad=0 trigger_fail=0 trigger_slots=250 tx_drop=9 tx_sent=232 tx_replaced=1 \
+tx_pending=0 tx_inflight=1 last_latency=1200 epoch_rejects=0\n\
+udp queue_age: samples=232 total_us=1000 max_us=4200 invalid=0\n\
+udp admission: no_replace=0 skipped_before_copy=3 copied=232 copied_bytes=99 replaced=1 queue_failed=0\n\
+radio profile: txpower_quarter_dbm=60 rssi_dbm=-52 boot_quarter_dbm=60\n\
+heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest=77824";
+        let telemetry = node_telemetry_from_stats(3, reply);
+        assert_eq!(telemetry.node_id, 3);
+        assert_eq!(telemetry.frames_published, Some(241));
+        assert_eq!(telemetry.grab_failures, Some(2));
+        /* The counter that distinguishes "link too slow" from "sensor too
+         * slow" - the whole reason for reading firmware stats at all. */
+        assert_eq!(telemetry.transport_drops, Some(9));
+        assert_eq!(telemetry.queue_age_max_us, Some(4200));
+        assert_eq!(telemetry.admission_skipped_before_copy, Some(3));
+        assert_eq!(telemetry.rssi_dbm, Some(-52), "negative values must survive");
+        assert_eq!(telemetry.psram_free, Some(4_000_000));
+        assert!(telemetry.error.is_none());
+    }
+
+    #[test]
+    fn unreachable_node_telemetry_is_reported_not_faked() {
+        /* A node that cannot be reached must be visibly empty, never a row of
+         * zeros that reads like healthy hardware. */
+        let telemetry = node_telemetry_from_stats(1, "");
+        assert_eq!(telemetry.frames_published, None);
+        assert_eq!(telemetry.transport_drops, None);
+    }
+
+    #[test]
+    fn half_the_triggers_missing_a_camera_is_not_a_pass() {
+        /* Measured live: qvga@10 across nodes 0/2/3 scored 41 full slots of 82
+         * because one node delivered 7.45 fps against its peers' 10.0. The old
+         * threshold called that PASS and recommended the cadence. */
+        let (verdict, reason) = sync_verdict(41, 0.5, Some(188));
+        assert_eq!(verdict, "MARGINAL", "{reason}");
+        let (stable, _) = sync_verdict(200, 0.98, Some(188));
+        assert_eq!(stable, "PASS");
+    }
+
+    #[test]
+    fn only_stable_trials_become_recommendations() {
+        /* A MARGINAL rate must never be handed to preview or tracking as a
+         * verified cadence. */
+        let trials = vec![trial("qvga", 30, 0.5, "MARGINAL"), trial("qvga", 10, 0.99, "PASS")];
+        let profiles = best_profiles(&trials);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].fps, 10, "the unstable 30 fps row must not win");
+    }
+
+    #[test]
     fn sync_verdict_boundaries() {
-        assert_eq!(sync_verdict(100, 0.51, Some(500)).0, "PASS");
+        assert_eq!(sync_verdict(100, 0.91, Some(500)).0, "PASS");
+        assert_eq!(sync_verdict(100, 0.89, Some(500)).0, "MARGINAL");
+        assert_eq!(sync_verdict(100, 0.51, Some(500)).0, "MARGINAL");
         assert_eq!(sync_verdict(100, 0.49, Some(500)).0, "LOW_YIELD");
         assert_eq!(
             sync_verdict(100, 0.9, Some(ESTIMATOR_WINDOW_US)).0,
@@ -5565,12 +6398,34 @@ mod response_tests {
         /* Bigger frames take more of the shared UDP budget, so the ceiling
          * must fall with resolution or the sweep wastes dwell time on
          * configurations that cannot deliver. */
-        let qvga = *default_fps_ladder("qvga").iter().max().unwrap();
-        let vga = *default_fps_ladder("vga").iter().max().unwrap();
-        let hd = *default_fps_ladder("hd").iter().max().unwrap();
+        let qvga = *default_fps_ladder("qvga", "camera").iter().max().unwrap();
+        let vga = *default_fps_ladder("vga", "camera").iter().max().unwrap();
+        let hd = *default_fps_ladder("hd", "camera").iter().max().unwrap();
         assert!(qvga > vga, "qvga {qvga} should exceed vga {vga}");
         assert!(vga > hd, "vga {vga} should exceed hd {hd}");
-        assert!(!default_fps_ladder("unknown").is_empty());
+        assert!(!default_fps_ladder("unknown", "camera").is_empty());
+    }
+
+    #[test]
+    fn fps_ladder_is_granular_enough_to_locate_a_real_ceiling() {
+        /* The old ladder jumped 30 -> 45 -> 60, so a fleet topping out at 34
+         * was told "30" and a failure at 45 said nothing about 32-44. */
+        let qvga = default_fps_ladder("qvga", "camera");
+        let widest = qvga.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+        assert!(widest <= 5, "ladder gap {widest} is too coarse to find a ceiling");
+    }
+
+    #[test]
+    fn tracking_and_camera_streams_get_their_own_ladders() {
+        /* Tracking runs detection on the node, so its usable band differs from
+         * the network-bound preview path; sharing one ladder hid that. */
+        assert_ne!(
+            default_fps_ladder("vga", "tracking"),
+            default_fps_ladder("hd", "tracking"),
+        );
+        assert_eq!(sweep_stream_kind("").unwrap(), "camera");
+        assert_eq!(sweep_stream_kind("tracking").unwrap(), "tracking");
+        assert!(sweep_stream_kind("nonsense").is_err(), "unknown streams must not silently default");
     }
 
     #[test]
@@ -5599,7 +6454,9 @@ mod response_tests {
         SyncTrial {
             resolution: resolution.into(),
             fps,
+            stream: "camera".into(),
             cameras: 3,
+            camera_ids: vec![0, 1, 2],
             slots_seen: 200,
             slots_all_cameras: (200.0 * yield_) as usize,
             full_slot_yield: yield_,
@@ -5608,6 +6465,9 @@ mod response_tests {
             spread_p95_us: Some(1600),
             spread_max_us: Some(4000),
             median_bytes: Some(2900),
+            measured_s: 20.0,
+            nodes: Vec::new(),
+            telemetry: Vec::new(),
             verdict: verdict.into(),
             reason: String::new(),
         }
@@ -5762,6 +6622,11 @@ mod response_tests {
             shutdown: Arc::new(tokio::sync::Notify::new()),
             events: tokio::sync::broadcast::channel(256).0,
             estimator: Arc::new(parking_lot::Mutex::new(None)),
+            operations: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            operation_aborts: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            full_calibration: Arc::new(parking_lot::Mutex::new(None)),
+            control_mode: Arc::new(parking_lot::Mutex::new(ControlMode::Idle)),
+            sync_probe: Arc::new(crate::sync_probe::SyncProbe::default()),
         }
     }
 
@@ -5930,6 +6795,7 @@ mod response_tests {
         let report = SyncSweepReport {
             estimator_window_us: ESTIMATOR_WINDOW_US,
             cameras: vec![0, 1, 2],
+            stream: "camera".into(),
             trials: trials.clone(),
             profiles: best_profiles(&trials),
         };
@@ -5954,6 +6820,41 @@ mod response_tests {
             tally.mixed_sizes_reason().is_some(),
             "two different frame sizes in one trial must be reported"
         );
+    }
+
+    #[test]
+    fn delete_rejects_names_that_escape_the_recordings_dir() {
+        use crate::safe_recording_name;
+        // The only accepted shape: a bare .rrd filename.
+        assert_eq!(
+            safe_recording_name("sync-sweep-camera-1790042240.rrd").unwrap(),
+            "sync-sweep-camera-1790042240.rrd"
+        );
+        assert_eq!(safe_recording_name("  preview-1.rrd  ").unwrap(), "preview-1.rrd");
+        // Traversal and absolute paths, both separators.
+        for bad in [
+            "../secrets.rrd",
+            "..\\secrets.rrd",
+            "../../etc/passwd.rrd",
+            "sub/dir.rrd",
+            "sub\\dir.rrd",
+            "/etc/passwd.rrd",
+            "C:\\Windows\\system32\\config.rrd",
+            "",
+            "   ",
+        ] {
+            assert!(
+                safe_recording_name(bad).is_err(),
+                "accepted an unsafe recording name: {bad:?}"
+            );
+        }
+        // Only .rrd may be deleted, so a stray name cannot remove config/data.
+        for bad in ["sdkconfig", "notes.txt", "sync-sweeps.json", "tracking.mcap"] {
+            assert!(
+                safe_recording_name(bad).is_err(),
+                "accepted a non-.rrd name: {bad:?}"
+            );
+        }
     }
 
     #[test]

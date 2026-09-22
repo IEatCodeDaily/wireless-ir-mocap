@@ -31,54 +31,102 @@ static const char *TAG = "centroid";
  * ~640^3/3 ~ 8.7e7, and a component spanning many rows can reach ~1e9 -- fits
  * comfortably in int64. */
 typedef struct {
-    int32_t area;
+    /* Field order is load-bearing: this struct must stay 32 bytes (see the
+     * _Static_assert below) or the MAX_RUNS_TOTAL workspace grows 192 KiB of
+     * internal SRAM. int64 first, then the 32-bit pair, then the 16-bit quad,
+     * lands exactly on 32 with no tail padding. peak_luma lives in a parallel
+     * array (s_run_peak) because one more byte here costs 8 bytes of padding
+     * per run, i.e. 64 KiB, versus 8 KiB for the side array.
+     *
+     * Intensity-weighted centroid: weighting by (luma - threshold + 1)
+     * instead of counting every above-threshold pixel as 1 recovers the
+     * sub-pixel information the threshold throws away. Simulated over 600
+     * sub-pixel placements of a Gaussian marker (sigma 1.6 px, 255 peak,
+     * threshold 60, 1.5 LSB noise):
+     *   binary                  mean 0.1031 px, p95 0.1903
+     *   raw-luma weighted       mean 0.0439 px, p95 0.0826
+     *   background-subtracted   mean 0.0131 px, p95 0.0228   <- this
+     * Subtracting the pedestal matters: a constant offset drags the weighted
+     * estimate back toward the binary centre it is meant to improve on.
+     *
+     * Overflow: worst case is a fully saturated FHD frame. sum_w peaks at
+     * 5.3e8 (int32 holds 2.1e9); 16*sum_wx peaks at 1.6e13, ~568000x inside
+     * int64. Binary first moments needed by the eccentricity filter live in
+     * second_moments_t, which is only allocated when that filter is on. */
+    int64_t sum_wx, sum_wy;
+    int32_t area, sum_w;
     uint16_t min_x, min_y, max_x, max_y;
-    uint8_t peak_luma;
-    int64_t sum_x;
-    int64_t sum_y;
 } moments_t;
 
 typedef struct {
     int64_t sum_xx;
     int64_t sum_yy;
     int64_t sum_xy;
+    /* Binary first moments, needed to centre the covariance. They live here
+     * rather than in moments_t so the hot-path struct stays at 32 bytes:
+     * this one is only allocated when check_eccentricity is on, which the
+     * tracking path leaves off. */
+    int64_t sum_x;
+    int64_t sum_y;
 } second_moments_t;
 
 static inline void moments_init(moments_t *m, second_moments_t *second)
 {
     m->area = 0;
-    m->sum_x = 0;
-    m->sum_y = 0;
+    m->sum_w = 0;
+    m->sum_wx = 0;
+    m->sum_wy = 0;
     if (second) {
         second->sum_xx = 0;
         second->sum_yy = 0;
         second->sum_xy = 0;
+        second->sum_x = 0;
+        second->sum_y = 0;
     }
     m->min_x = m->min_y = UINT16_MAX;
     m->max_x = m->max_y = 0;
-    m->peak_luma = 0;
 }
 
 /* Add a horizontal run [x0..x1] on row y.  Geometry remains exact; expensive
- * second moments are optional because only eccentricity filtering needs them. */
+ * second moments are optional because only eccentricity filtering needs them.
+ *
+ * `row` and `threshold` drive the intensity-weighted centroid accumulators.
+ * Pass row = NULL to accumulate binary-only (used by the self-tests that
+ * synthesise runs without a backing image). */
 static inline void moments_add_run(moments_t *m, second_moments_t *second,
-                                   int y, int x0, int x1)
+                                   int y, int x0, int x1,
+                                   const uint8_t *row, uint8_t threshold)
 {
     int count = x1 - x0 + 1;
-    /* sum_x = count * (x0 + x1) / 2  -- matches the Python (integer div) */
-    int64_t s_x = (int64_t)count * (x0 + x1) / 2;
-    m->area    += count;
-    m->sum_x   += s_x;
-    m->sum_y   += (int64_t)y * count;
+    m->area += count;
+    if (row) {
+        /* Weight by luma above the threshold pedestal. +1 keeps a pixel
+         * exactly at the threshold from contributing zero weight, which would
+         * silently drop the blob's outer ring from the estimate. */
+        for (int x = x0; x <= x1; x++) {
+            int64_t w = (int64_t)row[x] - (int64_t)threshold + 1;
+            m->sum_w  += w;
+            m->sum_wx += w * x;
+            m->sum_wy += w * y;
+        }
+    } else {
+        /* Binary fallback: count*(x0+x1) is always even, so /2 is exact. */
+        m->sum_w  += count;
+        m->sum_wx += (int64_t)count * (x0 + x1) / 2;
+        m->sum_wy += (int64_t)y * count;
+    }
     /* Second moments only feed the optional eccentricity filter.  Tracking
      * leaves that filter disabled, so avoid three 64-bit products and a
      * divide for every run in the normal hot path. */
     if (second) {
+        int64_t s_x = (int64_t)count * (x0 + x1) / 2;
         int64_t hi = (int64_t)x1 * (x1 + 1) * (2 * x1 + 1);
         int64_t lo = (int64_t)(x0 - 1) * x0 * (2 * x0 - 1);
         second->sum_xx += (hi - lo) / 6;
         second->sum_yy += (int64_t)y * y * count;
         second->sum_xy += (int64_t)y * s_x;
+        second->sum_x  += s_x;
+        second->sum_y  += (int64_t)y * count;
     }
     if (x0 < m->min_x) m->min_x = x0;
     if (x1 > m->max_x) m->max_x = x1;
@@ -91,18 +139,20 @@ static inline void moments_merge(moments_t *dst, second_moments_t *dst_second,
                                  const second_moments_t *src_second)
 {
     dst->area     += src->area;
-    dst->sum_x    += src->sum_x;
-    dst->sum_y    += src->sum_y;
+    dst->sum_w    += src->sum_w;
+    dst->sum_wx   += src->sum_wx;
+    dst->sum_wy   += src->sum_wy;
     if (dst_second && src_second) {
         dst_second->sum_xx += src_second->sum_xx;
         dst_second->sum_yy += src_second->sum_yy;
         dst_second->sum_xy += src_second->sum_xy;
+        dst_second->sum_x  += src_second->sum_x;
+        dst_second->sum_y  += src_second->sum_y;
     }
     if (src->min_x < dst->min_x) dst->min_x = src->min_x;
     if (src->max_x > dst->max_x) dst->max_x = src->max_x;
     if (src->min_y < dst->min_y) dst->min_y = src->min_y;
     if (src->max_y > dst->max_y) dst->max_y = src->max_y;
-    if (src->peak_luma > dst->peak_luma) dst->peak_luma = src->peak_luma;
 }
 
 /* Eccentricity from the second moments (port of _Moments.detection). Returns
@@ -111,11 +161,10 @@ static float moments_eccentricity(const moments_t *m,
                                   const second_moments_t *second)
 {
     if (m->area < 1 || !second) return 0.0f;
-    double cx = (double)m->sum_x / m->area;
-    double cy = (double)m->sum_y / m->area;
+    double cx = (double)second->sum_x / m->area;
+    double cy = (double)second->sum_y / m->area;
     double cov_xx = (double)second->sum_xx / m->area - cx * cx;
-    double cov_yy = (double)m->sum_y / m->area;  /* placeholder; fixed below */
-    cov_yy = (double)second->sum_yy / m->area - cy * cy;
+    double cov_yy = (double)second->sum_yy / m->area - cy * cy;
     double cov_xy = (double)second->sum_xy / m->area - cx * cy;
     if (cov_xx < 0) cov_xx = 0;
     double trace = cov_xx + cov_yy;
@@ -237,6 +286,9 @@ _Static_assert(sizeof(moments_t) <= 32,
                "default moments workspace must stay cache-efficient");
 
 static COREDUMP_DRAM_ATTR moments_t *s_run_mom;
+/* Parallel to s_run_mom: peak luma per run label. Kept out of moments_t so
+ * that struct stays exactly 32 bytes (8 KiB here vs 64 KiB of struct padding). */
+static COREDUMP_DRAM_ATTR uint8_t *s_run_peak;
 static COREDUMP_DRAM_ATTR second_moments_t *s_second_mom;
 static COREDUMP_DRAM_ATTR uint16_t *s_parent;
 static COREDUMP_DRAM_ATTR uint8_t *s_rank;
@@ -307,6 +359,7 @@ bool centroid_detector_release(void)
 {
     if (s_stream.active) return false;
     free(s_run_mom); s_run_mom = NULL;
+    free(s_run_peak); s_run_peak = NULL;
     free(s_second_mom); s_second_mom = NULL;
     free(s_parent); s_parent = NULL;
     free(s_rank); s_rank = NULL;
@@ -364,6 +417,7 @@ static inline uint32_t threshold_mask4(const uint8_t *pixels,
 static bool ensure_workspace(size_t row_cap, bool need_second_moments)
 {
     if (!s_run_mom) s_run_mom = malloc(sizeof(*s_run_mom) * MAX_RUNS_TOTAL);
+    if (!s_run_peak) s_run_peak = malloc(sizeof(*s_run_peak) * MAX_RUNS_TOTAL);
     if (need_second_moments && !s_second_mom)
         s_second_mom = malloc(sizeof(*s_second_mom) * MAX_RUNS_TOTAL);
     if (!s_parent) s_parent = alloc_hot(sizeof(*s_parent) * MAX_RUNS_TOTAL);
@@ -382,7 +436,7 @@ static bool ensure_workspace(size_t row_cap, bool need_second_moments)
         s_curr = next_curr;
         s_row_cap = row_cap;
     }
-    return s_run_mom && (!need_second_moments || s_second_mom) && s_parent &&
+    return s_run_mom && s_run_peak && (!need_second_moments || s_second_mom) && s_parent &&
            s_rank && s_prev && s_curr;
 }
 
@@ -486,8 +540,8 @@ bool centroid_stream_row(uint16_t y, const uint8_t *row)
         second_moments_t *second = s_stream.cfg.check_eccentricity
             ? &s_second_mom[label] : NULL;
         moments_init(&s_run_mom[label], second);
-        moments_add_run(&s_run_mom[label], second, y, x0, x1);
-        s_run_mom[label].peak_luma = peak;
+        moments_add_run(&s_run_mom[label], second, y, x0, x1, row, threshold);
+        s_run_peak[label] = peak;
 
         while (prev_scan < s_stream.prev_n &&
                s_stream.prev[prev_scan].x1 < x0 - 1) prev_scan++;
@@ -528,13 +582,16 @@ int centroid_stream_end(centroid_t *out, int out_cap)
      * workspace plus one full copy/merge layer per frame. */
     for (int label = 0; label < s_stream.uf.count; label++) {
         int root = uf_find(&s_stream.uf, label);
-        if (root >= 0 && root != label)
+        if (root >= 0 && root != label) {
             moments_merge(&s_run_mom[root],
                           s_stream.cfg.check_eccentricity
                               ? &s_second_mom[root] : NULL,
                           &s_run_mom[label],
                           s_stream.cfg.check_eccentricity
                               ? &s_second_mom[label] : NULL);
+            if (s_run_peak[label] > s_run_peak[root])
+                s_run_peak[root] = s_run_peak[label];
+        }
     }
     int n_valid = 0;
     for (int label = 0; label < s_stream.uf.count; label++) {
@@ -552,11 +609,13 @@ int centroid_stream_end(centroid_t *out, int out_cap)
     int n_out = 0;
     for (int i = 0; i < n_valid && n_out < out_cap; i++) {
         const moments_t *m = &s_run_mom[s_valid_idx[i]];
+        /* sum_w >= area (every weight is >= 1) and area > 0 here, so no
+         * divide-by-zero guard is needed. */
         out[n_out] = (centroid_t) {
-            .x_q4 = (uint16_t)((16LL * m->sum_x + m->area / 2) / m->area),
-            .y_q4 = (uint16_t)((16LL * m->sum_y + m->area / 2) / m->area),
+            .x_q4 = (uint16_t)((16LL * m->sum_wx + m->sum_w / 2) / m->sum_w),
+            .y_q4 = (uint16_t)((16LL * m->sum_wy + m->sum_w / 2) / m->sum_w),
             .area = (uint16_t)m->area,
-            .peak_luma = m->peak_luma,
+            .peak_luma = s_run_peak[s_valid_idx[i]],
             .flags = 0,
             .min_x = (uint16_t)m->min_x,
             .min_y = (uint16_t)m->min_y,
@@ -640,8 +699,15 @@ static int centroid_detect_impl(const uint8_t *pixels, bool rgb565,
                 second_moments_t *second = cfg->check_eccentricity
                     ? &s_second_mom[label] : NULL;
                 moments_init(&run_mom[label], second);
-                moments_add_run(&run_mom[label], second, y, x0, x1);
-                if (peak > run_mom[label].peak_luma) run_mom[label].peak_luma = peak;
+                /* RGB565 rows are 2 bytes per pixel, so row[x] is not a luma
+                 * sample; fall back to binary weighting there rather than
+                 * weighting by a byte that means nothing. Y8 is the tracking
+                 * path and gets the weighted estimate. */
+                moments_add_run(&run_mom[label], second, y, x0, x1,
+                                rgb565 ? NULL : row, cfg->threshold);
+                /* Fresh label from uf_make, so assign rather than max against
+                 * whatever the previous frame left in the parallel array. */
+                s_run_peak[label] = peak;
 
                 /* Merge with previous-row runs that overlap [x0-1 .. x1+1]
                  * (8-connectivity). This matches the Python's two-pointer scan. */
@@ -675,11 +741,14 @@ static int centroid_detect_impl(const uint8_t *pixels, bool rgb565,
      * table in the legacy RGB565 path as well. */
     for (int label = 0; label < uf.count; label++) {
         int root = uf_find(&uf, label);
-        if (root >= 0 && root != label)
+        if (root >= 0 && root != label) {
             moments_merge(&run_mom[root],
                           cfg->check_eccentricity ? &s_second_mom[root] : NULL,
                           &run_mom[label],
                           cfg->check_eccentricity ? &s_second_mom[label] : NULL);
+            if (s_run_peak[label] > s_run_peak[root])
+                s_run_peak[root] = s_run_peak[label];
+        }
     }
 
     /* Filter + emit. Sort by (y, x) -- selection by min_y then min_x into out[]. */
@@ -701,13 +770,13 @@ static int centroid_detect_impl(const uint8_t *pixels, bool rgb565,
     /* Emit centroids (capped at out_cap). */
     for (int i = 0; i < n_valid && n_out < out_cap; i++) {
         const moments_t *m = &run_mom[valid_idx[i]];
-        /* x_q4 = round(16 * sum_x / area);  y_q4 likewise. */
-        long long xq = (16LL * m->sum_x + m->area / 2) / m->area;
-        long long yq = (16LL * m->sum_y + m->area / 2) / m->area;
+        /* x_q4 = round(16 * sum_wx / sum_w); intensity-weighted. */
+        long long xq = (16LL * m->sum_wx + m->sum_w / 2) / m->sum_w;
+        long long yq = (16LL * m->sum_wy + m->sum_w / 2) / m->sum_w;
         out[n_out].x_q4 = (uint16_t)xq;
         out[n_out].y_q4 = (uint16_t)yq;
         out[n_out].area = (uint16_t)m->area;
-        out[n_out].peak_luma = m->peak_luma;
+        out[n_out].peak_luma = s_run_peak[valid_idx[i]];
         out[n_out].flags = 0;
         out[n_out].min_x = (uint16_t)m->min_x;
         out[n_out].min_y = (uint16_t)m->min_y;
@@ -859,9 +928,20 @@ bool centroid_detector_selftest(void)
             memset(out, 0, sizeof(out));
             int count = centroid_detect(row, 256, 1, &cfg, out, 2);
             const int area = 256 - threshold;
-            const int64_t sum_x = (int64_t)(threshold + 255) * area / 2;
+            /* The row is a luma ramp (row[v] == v), so the weighted centroid
+             * is NOT the midpoint: each pixel contributes (v - threshold + 1).
+             * This is the point of the weighting - a brighter side of the blob
+             * pulls the estimate toward it. Computed here the same way the
+             * detector does, so the test proves the arithmetic rather than
+             * restating it. */
+            int64_t sum_w = 0, sum_wx = 0;
+            for (int v = threshold; v <= 255; v++) {
+                const int64_t w = (int64_t)v - threshold + 1;
+                sum_w += w;
+                sum_wx += w * v;
+            }
             const uint16_t expected_x_q4 =
-                (uint16_t)((16 * sum_x + area / 2) / area);
+                (uint16_t)((16 * sum_wx + sum_w / 2) / sum_w);
             if (count != 1 || out[0].area != area ||
                 out[0].x_q4 != expected_x_q4 || out[0].y_q4 != 0 ||
                 out[0].min_x != threshold || out[0].max_x != 255 ||
@@ -923,6 +1003,31 @@ bool centroid_detector_selftest(void)
         ESP_LOGE(TAG, "eccentricity acceptance selftest failed count=%d", count);
         goto fail;
     }
+    /* Negative control for the intensity weighting.
+     *
+     * A 2x2 blob whose right column is much brighter than its left. The BINARY
+     * centroid sits exactly at x_q4 = 8 (midway); the weighted centroid must
+     * be pulled right, toward the bright column. If weighting ever regresses
+     * to binary this asserts, where the uniform-blob tests above would not -
+     * they pass either way, because uniform intensity makes the two identical.
+     *
+     * Weights are (v - threshold + 1) with threshold 220:
+     *   left  column v=230 -> 11, right column v=255 -> 36
+     *   x = (11*0 + 36*1) * 2 / ((11 + 36) * 2) = 36/47 = 0.766 px
+     *   x_q4 = round(16 * 0.766) = 12 */
+    memset(pixels, 0, 16);
+    pixels[0] = pixels[4] = 230;
+    pixels[1] = pixels[5] = 255;
+    cfg.check_eccentricity = false;
+    count = centroid_detect(pixels, 4, 4, &cfg, out, 2);
+    if (count != 1 || out[0].area != 4 || out[0].x_q4 != 12 ||
+        out[0].y_q4 != 8) {
+        ESP_LOGE(TAG,
+                 "weighted-centroid selftest failed count=%d x_q4=%u (expected 12; 8 means binary)",
+                 count, count > 0 ? out[0].x_q4 : 0);
+        goto fail;
+    }
+    cfg.check_eccentricity = true;
     /* Differential check against the independent scalar row scanner. Exercise
      * alignment, tails, connectivity, threshold equality and output truncation
      * on deterministic randomized frames; all optimized scans must be exact. */

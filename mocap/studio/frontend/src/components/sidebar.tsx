@@ -9,6 +9,7 @@ const NAV = [
   { href: "/camera", label: "Camera", icon: Video },
   { href: "/firmware", label: "Firmware", icon: HardDriveUpload },
   { href: "/pattern", label: "Pattern", icon: Grid3x3 },
+  { href: "/calibration", label: "Full calibration", icon: Activity },
   { href: "/intrinsic", label: "Intrinsic", icon: Camera },
   { href: "/extrinsic", label: "Extrinsic", icon: Boxes },
   { href: "/tracking", label: "Tracking", icon: Radar },

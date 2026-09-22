@@ -39,6 +39,7 @@ export default function RecordingsPage() {
   const [selected, setSelected] = useState<Recording | null>(null);
   const [filter, setFilter] = useState<string>("all");
   const [err, setErr] = useState("");
+  const [deleting, setDeleting] = useState<string | null>(null);
   const host = useRef<HTMLDivElement | null>(null);
   const pane = useRef<HTMLDivElement | null>(null);
   const viewer = useRef<WebViewer | null>(null);
@@ -58,6 +59,31 @@ export default function RecordingsPage() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const remove = useCallback(
+    async (item: Recording) => {
+      if (!window.confirm(`Delete ${item.name} (${formatBytes(item.bytes)})?`)) return;
+      setDeleting(item.name);
+      try {
+        const response = await fetch("/api/recording/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-mocap-studio": "1" },
+          body: JSON.stringify({ name: item.name }),
+        });
+        if (!response.ok) throw new Error((await response.text()) || `delete failed: ${response.status}`);
+        /* Clear the viewer if the open recording just went away, otherwise it
+         * keeps showing a file that no longer exists. */
+        if (selected?.name === item.name) setSelected(null);
+        await refresh();
+        setErr("");
+      } catch (error) {
+        setErr(error instanceof Error ? error.message : String(error));
+      } finally {
+        setDeleting(null);
+      }
+    },
+    [refresh, selected],
+  );
 
   /* One viewer instance for the page; switching recordings swaps the loaded
    * file rather than tearing down the canvas and its WebGPU context.
@@ -198,12 +224,12 @@ export default function RecordingsPage() {
             </li>
           ) : (
             shown.map((item) => (
-              <li key={item.name}>
+              <li key={item.name} className="flex items-start gap-1">
                 <button
                   type="button"
                   onClick={() => setSelected(item)}
                   aria-current={selected?.name === item.name ? "true" : undefined}
-                  className={`w-full rounded px-2 py-1 text-left text-sm ${
+                  className={`min-w-0 flex-1 rounded px-2 py-1 text-left text-sm ${
                     selected?.name === item.name ? "bg-muted font-medium" : "hover:bg-muted/50"
                   }`}
                 >
@@ -211,6 +237,19 @@ export default function RecordingsPage() {
                   <span className="block text-xs text-muted-foreground">
                     {formatBytes(item.bytes)} · {formatWhen(item.modified)}
                   </span>
+                </button>
+                {/* Deleting frees real disk: sweeps run hundreds of MB each.
+                  * confirm() is the native guard - no dialog component needed
+                  * for an action this rare. */}
+                <button
+                  type="button"
+                  aria-label={`Delete ${item.name}`}
+                  title={`Delete ${item.name}`}
+                  onClick={() => void remove(item)}
+                  disabled={deleting === item.name}
+                  className="shrink-0 rounded px-2 py-1 text-sm text-muted-foreground hover:bg-red-500/10 hover:text-red-500 disabled:opacity-40"
+                >
+                  {deleting === item.name ? "…" : "✕"}
                 </button>
               </li>
             ))

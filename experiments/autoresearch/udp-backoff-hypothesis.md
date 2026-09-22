@@ -1,0 +1,7 @@
+# Capped backoff after transient local send failure
+
+Evidence motivating this experiment:63eeb node0 retry8 improved every HD60s pair002353 and reduced local failures236to2, but supplementary delivered-frame residual p95-minus-median increased in two pairs (86.51to111.94ms;88.63to178.40ms), decreased in the third (84.33to66.45ms). This residual cancels constant clock offset, but includes rate drift, capture/transport/host variation and delivered-frame survivor bias. It is not absolute frame latency or clock-sync jitter. Keep default retry4.
+
+Hypothesis: waiting64/128ms in the exponential tail is unnecessarily long for brief local queue shortages. Keep8 retries but cap each pause at4,8 or16ms, giving cumulative programmed backoff budgets27,47 or79ms instead of255ms. Original4 retries/cap128 is15ms. No accepted datagram is resent; frame-age and stop checks remain active between calls. More frequent attempts could worsen shared-radio pressure; peers and health are mandatory outcomes.
+
+New OFF-only volatile cam txbackoff4|8|16|128; default128 preserves prior behavior. First compare same-build original4/128,8/128 and8/4,8/8,8/16 in30s shared HD20 trials with return controls, after sensor-pattern and native retry contracts. Use unchanged FPS/image evaluator and supplementary delivery variation on both sides. Then three paired60s repeats for a candidate that improves completion without a repeatable tail-delay regression. No build or OTA during hardware measurements.

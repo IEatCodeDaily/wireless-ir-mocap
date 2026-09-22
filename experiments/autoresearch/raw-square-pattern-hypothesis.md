@@ -1,0 +1,19 @@
+# Two-dimensional raw capture validity experiment
+
+Status: proposed; host prototype tested with synthetic fixtures only. No firmware change, sensor register write, capture, or FPS result accompanies this proposal.
+
+The existing `camera_check_raw_pattern()` reduces the frame to four vertical bands by eight horizontal cells, requires contrast in each band, and bounds differences between bands. Vertical bars are constant along rows, so reordering identical rows cannot change that image. Coarse cell averages also conceal small local errors. This weakness matters before considering faster VCO or DMA arrangements; earlier direct-DMA and short-HTS experiments demonstrated why a high frame counter is insufficient.
+
+Linux and Zephyr both implement stationary color squares by writing **0x82 to register 0x503d**: enable bit 7 plus square selector value 2, with rolling bit 6 clear. Linux names the register `OV5640_REG_PRE_ISP_TEST_SET1`; Zephyr uses `PRE_ISP_TEST_SET1`. These sources establish the register selection, not our board's output square dimensions, colors, luminance, crop phase, or orientation. Sources inspected 2026-09-10: [Linux OV5640 driver](https://github.com/torvalds/linux/blob/master/drivers/media/i2c/ov5640.c), [Zephyr OV5640 driver](https://github.com/zephyrproject-rtos/zephyr/blob/main/drivers/video/ov5640.c).
+
+Our esp32-camera `set_colorbar()` uses a masked write with `TEST_COLOR_BAR=0xC0`, enabling a rolling bar. Simply calling that function after selecting squares could leave different selector bits or enable movement. A future dedicated diagnostic needs an explicit full-register 0x82 write and readback, PID verification, saved original register value, fresh-frame flush, and restoration on every exit. It must not change normal camera settings or relax frame acceptance. None of that firmware code has been added here.
+
+Before using squares as a gate:
+
+1. On a stable board and already validated conservative capture profile, acquire full native Y8 frames at each resolution. Use UDP if transporting pixels. Preserve exact geometry, capture identity, build ID, VCO/ring/DMA settings, orientation/crop register readbacks, test register value, and complete bytes. No JPEG conversion or inferred colors.
+2. Inspect actual squares and repeat frames to establish stationary output and observed row equivalence classes. Compare independent conservative configurations where practical; a consistently corrupted baseline is not made correct by repetition. Keep existing length, sequence, health, guard, and bar checks.
+3. Lock a reference per geometry/orientation. The prototype compares every pixel at its fixed coordinate and reports exact mismatch counts/rows. It deliberately does not realign, rotate, learn colors from the candidate, or average away errors. Exact comparison is provisional: if real baseline frames vary, investigate and explicitly qualify bounded tolerances from baseline data before candidate experiments.
+4. Inject row moves, repeated/dropped rows, DMA-sized chunk swaps, byte shifts, and individual bit errors into real saved references. Measure which faults are observable before deploying a gate. The synthetic tests only establish the comparator's behavior.
+5. Apply precisely the same established gate to controls and faster candidates, then baseline/candidate/return controls and repeated throughput tests. Pattern changes are validity work, not an FPS optimization.
+
+`raw_square_pattern_validator.py` and its unit test file are a host prototype. No sensor fixture currently validates the expected pattern. `hardware_qualified` always remains false. Squares improve observability only across distinguishable rows: swaps within constant tiles, repeated periods, and equal-luminance colors can remain invisible in Y8. Arbitrary row-order correctness cannot be proven by a repeating pattern alone. Capture identity/freshness, exposure timing, and transport completeness remain separate checks.

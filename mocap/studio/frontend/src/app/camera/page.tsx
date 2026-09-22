@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useStore } from "@/lib/store";
 import {
   MJPEG_CAPTURE_FPS,
@@ -30,6 +31,7 @@ import {
 } from "@/components/ui/select";
 import { Usb, Wifi, Lightbulb, Play, Square, Info } from "lucide-react";
 import { RecordToggle } from "@/components/record-toggle";
+import { CadenceSelect, cadenceShortfall, latestProfileFor } from "@/components/cadence-select";
 import { shouldReportOutage } from "./preview-outage";
 import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning";
 
@@ -116,7 +118,11 @@ function validCameraSettings(value: unknown): PreviewConfig | null {
   if (!(["qvga", "vga", "hd", "sxga", "fhd"] as unknown[]).includes(candidate.resolution)) {
     candidate.resolution = d.resolution;
   }
-  if (![0, 5, 6, 10, 15, 20, 25, 30, 50, 60, 90, 100, 120].includes(candidate.fpsCap ?? -1)) {
+  /* Cadence is an operator-chosen integer, not a menu pick: a value that only
+   * a sweep proved good must survive a reload. Range-check instead of
+   * whitelisting, which silently reset every custom rate to the default. */
+  const cadence = candidate.fpsCap;
+  if (!Number.isInteger(cadence) || (cadence as number) < 0 || (cadence as number) > 120) {
     candidate.fpsCap = d.fpsCap;
   }
   if (!Number.isInteger(candidate.jpegQuality) || candidate.jpegQuality < 0 || candidate.jpegQuality > 63) {
@@ -365,6 +371,7 @@ const CameraTile = memo(function CameraTile({
   resolution: string;
   fpsCap: number;
 }) {
+  const sweepHistory = useQuery({ queryKey: ["sync-sweep-history"], queryFn: api.syncSweepHistory, staleTime: 15_000 }).data;
   const [format, setFormat] = useState<"jpeg" | "gray" | null>(null);
   const [transport, setTransport] = useState<"usb" | "tcp" | "udp" | null>(null);
   const [fps, setFps] = useState(0);
@@ -578,6 +585,11 @@ const CameraTile = memo(function CameraTile({
     };
   }, [nodeKey, ip, active, session, startupOrder, transportPreference, synchronized, preferJpeg, resolution, fpsCap]);
 
+  /* Flag a stream that under-delivers at a cadence the sweep already proved,
+   * which means the saved evidence no longer matches the rig. */
+  const verifiedFps = latestProfileFor(sweepHistory, resolution)?.profile.fps ?? null;
+  const cadenceWarning = active ? cadenceShortfall(fpsCap > 0 ? fpsCap : verifiedFps ?? 0, sourceFps, verifiedFps) : null;
+
   return (
     <Card className="overflow-hidden">
       <div className="flex items-center justify-between px-3 py-2 border-b border-border">
@@ -592,7 +604,11 @@ const CameraTile = memo(function CameraTile({
         </div>
         <div className="flex items-center gap-2 text-muted-foreground">
           {format && transport && (
-            <Badge variant="outline" className="text-[10px] tabular-nums">
+            <Badge
+              variant="outline"
+              className={`text-[10px] tabular-nums ${cadenceWarning ? "border-amber-500/60 text-amber-300" : ""}`}
+              title={cadenceWarning ?? undefined}
+            >
               {transport.toUpperCase()} · {format === "gray" ? "GRAY" : "JPEG"} · {dimensions || resolution.toUpperCase()} · view {fps.toFixed(1)} · source {sourceFps.toFixed(1)} FPS
               {sourceReplaced ? ` · host skipped ${sourceReplaced}` : ""}
               {captureOffset !== null ? ` · Δ ${captureOffset >= 0 ? "+" : ""}${captureOffset} µs` : ""}
@@ -704,7 +720,26 @@ export default function CameraPage() {
   );
   const [draft, setDraft] = useState<PreviewConfig>(DEFAULT_CAMERA_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const [applied, setApplied] = useState<AppliedPreviewConfig | null>(null);
+  const [localApplied, setApplied] = useState<AppliedPreviewConfig | null>(null);
+  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
+  const serverPreview = system.data?.preview;
+  const serverApplied: AppliedPreviewConfig | null = serverPreview ? {
+    session: serverPreview.session,
+    transport: serverPreview.config.transport as CameraTransport,
+    timing: serverPreview.config.synchronized ? "synchronized" : "unsynchronized",
+    color: serverPreview.config.prefer_jpeg ? "color" : "gray",
+    resolution: serverPreview.config.resolution as PreviewResolution,
+    fpsCap: serverPreview.config.capture_fps,
+    jpegQuality: serverPreview.config.jpeg_quality,
+    exposureLines: serverPreview.config.exposure_lines,
+    gain: serverPreview.config.gain,
+    whiteBalance: (Object.keys(WHITE_BALANCE_CODE) as WhiteBalanceMode[]).find((key) => WHITE_BALANCE_CODE[key] === serverPreview.config.white_balance) ?? "auto",
+    brightness: serverPreview.config.brightness,
+    contrast: serverPreview.config.contrast,
+    saturation: serverPreview.config.saturation,
+    sharpness: serverPreview.config.sharpness,
+  } : null;
+  const applied = serverApplied ?? localApplied;
   const [applying, setApplying] = useState(false);
   const [settlingSession, setSettlingSession] = useState<number | null>(null);
 
@@ -954,45 +989,21 @@ export default function CameraPage() {
               </SelectContent>
             </Select>
           </label>
-          <label className="space-y-1.5">
+          <div className="space-y-1.5">
             <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               Capture FPS
               <TrackingLimitTooltip />
             </span>
-            <Select
-              value={String(draft.fpsCap)}
-              onValueChange={(value) => value && setDraft((current) => normalizePreviewConfig({ ...current, fpsCap: Number(value) }))}
-            >
-              <SelectTrigger className="w-[190px]" title="Capture or preview FPS ceiling">
-                <SelectValue>
-                  {draft.fpsCap === 0
-                    ? draft.timing === "synchronized"
-                      ? draft.resolution === "qvga" ? "60 FPS (validated max)" : "60 Hz cadence (drop late)"
-                      : "Max (120 FPS ceiling)"
-                    : `${draft.fpsCap} FPS`}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="0">
-                  {draft.timing === "synchronized"
-                    ? draft.resolution === "qvga" ? "60 FPS (validated max)" : "60 Hz cadence (drop late)"
-                    : "Max (120 FPS ceiling)"}
-                </SelectItem>
-                <SelectItem value="120" disabled={selectableMaxFps < 120}>120 FPS ceiling</SelectItem>
-                <SelectItem value="100" disabled={selectableMaxFps < 100}>100 FPS ceiling</SelectItem>
-                <SelectItem value="90" disabled={selectableMaxFps < 90}>90 FPS ceiling</SelectItem>
-                <SelectItem value="60" disabled={selectableMaxFps < 60}>60 FPS ceiling</SelectItem>
-                <SelectItem value="50" disabled={selectableMaxFps < 50}>50 FPS</SelectItem>
-                <SelectItem value="30" disabled={selectableMaxFps < 30}>30 FPS</SelectItem>
-                <SelectItem value="25" disabled={selectableMaxFps < 25}>25 FPS</SelectItem>
-                <SelectItem value="20" disabled={selectableMaxFps < 20}>20 FPS</SelectItem>
-                <SelectItem value="15" disabled={selectableMaxFps < 15}>15 FPS</SelectItem>
-                <SelectItem value="10" disabled={selectableMaxFps < 10}>10 FPS</SelectItem>
-                <SelectItem value="6" disabled={selectableMaxFps < 6 || (draft.timing === "synchronized" && draft.color === "color")}>6 FPS</SelectItem>
-                <SelectItem value="5" disabled={selectableMaxFps < 5}>5 FPS</SelectItem>
-              </SelectContent>
-            </Select>
-          </label>
+            <CadenceSelect
+              value={draft.fpsCap}
+              resolution={draft.resolution}
+              maximum={selectableMaxFps}
+              autoLabel={draft.timing === "synchronized"
+                ? draft.resolution === "qvga" ? "Auto · 60 FPS (validated max)" : "Auto · 60 Hz cadence (drop late)"
+                : "Auto · max (120 FPS ceiling)"}
+              onChange={(fps) => setDraft((current) => normalizePreviewConfig({ ...current, fpsCap: fps }))}
+            />
+          </div>
           <Button size="lg" disabled={applying || (running && !dirty)} onClick={() => void applyPreview()}>
             <Play />
             {applying ? "Applying…" : running ? "Apply settings" : "Start previews"}

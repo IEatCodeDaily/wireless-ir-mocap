@@ -1,27 +1,21 @@
 //! Extrinsic calibration: one shared static checkerboard, per-camera solvePnP.
 //!
-//! Flow (mirrors the intrinsic pipeline's subprocess contract — OpenCV stays
-//! out of the Rust process, see tools/calibrate_intrinsics.py):
+//! Flow:
 //!  1. Caller (frontend) puts every node into `mode frame`, grabs one JPEG per
 //!     node, and POSTs them here with the camera IDs.
-//!  2. `solve` writes a manifest (frames + the saved intrinsics from the host
-//!     `calibrations/` directory) and runs tools/solve_extrinsics.py.
-//!  3. The helper returns per-camera R/t/reproj_error in the board frame,
-//!     which becomes the shared world frame for tracking.
+//!  2. `solve` detects the exact requested board and loads saved intrinsics.
+//!  3. A distortion-aware planar pose is solved per camera in-process.
 
+use calib_targets_chessboard::{
+    default_chess_config, detect_corners, ChessboardDetection, ChessboardDetector,
+    ChessboardParams, GrayImageView,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use vision_calibration::core::{FxFyCxCySkew, Mat3, Pt2, Pt3};
+use vision_calibration::geometry::homography::dlt_homography;
+use vision_calibration::linear::{planar_pose::estimate_planar_pose_from_h, pnp::PnpSolver};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ExtrinsicFrame {
@@ -30,21 +24,50 @@ pub struct ExtrinsicFrame {
     pub jpeg_base64: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtrinsicTarget {
+    CheckerboardMagenta,
+    CheckerboardAmbiguous,
+    IrConstellation,
+}
+
+impl Default for ExtrinsicTarget {
+    fn default() -> Self { Self::CheckerboardMagenta }
+}
+
+fn default_target() -> ExtrinsicTarget { ExtrinsicTarget::default() }
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ExtrinsicRequest {
+    #[serde(default = "default_target")]
+    pub target: ExtrinsicTarget,
     pub cols: i32,
     pub rows: i32,
     pub square_size_mm: f64,
+    #[serde(default)]
+    pub constellation_points_mm: Vec<[f64; 3]>,
     pub frames: Vec<ExtrinsicFrame>,
 }
 
 impl ExtrinsicRequest {
     pub fn validate(&self) -> Result<(), String> {
-        if !(3..=20).contains(&self.cols) || !(3..=16).contains(&self.rows) {
-            return Err("checkerboard inner corners must be within 3..20 by 3..16".into());
-        }
-        if !self.square_size_mm.is_finite() || !(1.0..=500.0).contains(&self.square_size_mm) {
-            return Err("checkerboard square size must be within 1..500 mm".into());
+        match self.target {
+            ExtrinsicTarget::IrConstellation => {
+                if !(4..=8).contains(&self.constellation_points_mm.len())
+                    || self.constellation_points_mm.iter().flatten().any(|value| !value.is_finite())
+                {
+                    return Err("IR constellation requires 4..8 finite XYZ points in millimetres".into());
+                }
+            }
+            _ => {
+                if !(3..=20).contains(&self.cols) || !(3..=16).contains(&self.rows) {
+                    return Err("checkerboard inner corners must be within 3..20 by 3..16".into());
+                }
+                if !self.square_size_mm.is_finite() || !(1.0..=500.0).contains(&self.square_size_mm) {
+                    return Err("checkerboard square size must be within 1..500 mm".into());
+                }
+            }
         }
         if self.frames.len() < 2 {
             return Err("need at least 2 camera frames to define a world frame".into());
@@ -73,10 +96,6 @@ impl ExtrinsicRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExtrinsicEntry {
     pub camera_id: u8,
-    // The solver emits "R" (rotation matrix, conventional capital) while Rust
-    // fields are snake_case. Without this rename the endpoint fails to decode
-    // its own solver's output with `missing field 'r'` - which is why the HTTP
-    // path never worked even though the CLI solver was correct.
     #[serde(rename = "R")]
     pub r: Vec<Vec<f64>>,
     pub t: Vec<f64>,
@@ -101,13 +120,14 @@ fn load_saved_intrinsics() -> Result<serde_json::Value, String> {
 }
 
 /// Same, for an explicit studio root (used by the live 3D tracker).
-pub fn load_saved_intrinsics_for_tracking(
-    studio: &Path,
-) -> Result<serde_json::Value, String> {
+pub fn load_saved_intrinsics_for_tracking(studio: &Path) -> Result<serde_json::Value, String> {
     load_intrinsics(studio, None)
 }
 
-pub fn load_saved_intrinsics_at_resolution(studio: &Path, resolution: &str) -> Result<serde_json::Value, String> {
+pub fn load_saved_intrinsics_at_resolution(
+    studio: &Path,
+    resolution: &str,
+) -> Result<serde_json::Value, String> {
     load_intrinsics(studio, Some(resolution))
 }
 
@@ -133,144 +153,449 @@ fn load_intrinsics(studio: &Path, resolution: Option<&str>) -> Result<serde_json
         if !name.starts_with("node-") || !name.ends_with(".json") {
             continue;
         }
-        let bytes = fs::read(&path)
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
         let record: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|error| format!("parse {}: {error}", path.display()))?;
-        if resolution.is_some_and(|res| record.get("resolution").and_then(|v| v.as_str()) != Some(res)) {
+        if resolution
+            .is_some_and(|res| record.get("resolution").and_then(|v| v.as_str()) != Some(res))
+        {
             continue;
         }
         let node_id = match record.get("node_id").and_then(|v| v.as_u64()) {
             Some(id) if id <= 15 => id,
             _ => continue,
         };
-        let solution = record.get("solution").cloned().unwrap_or(serde_json::Value::Null);
+        let solution = record
+            .get("solution")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         if per_node.insert(node_id.to_string(), solution).is_some() {
-            return Err(format!("ambiguous intrinsics for node {node_id}; select one matching resolution"));
+            return Err(format!(
+                "ambiguous intrinsics for node {node_id}; select one matching resolution"
+            ));
         }
     }
     if per_node.is_empty() {
         return Err(
-            "no saved intrinsics found in studio/calibrations; calibrate intrinsics first"
-                .into(),
+            "no saved intrinsics found in studio/calibrations; calibrate intrinsics first".into(),
         );
     }
     Ok(serde_json::Value::Object(per_node))
 }
 
-fn decode_jpeg(frame: &ExtrinsicFrame, directory: &Path, index: usize) -> Result<PathBuf, String> {
+#[derive(Clone, Copy, Debug)]
+struct SavedIntrinsics {
+    k: [[f64; 3]; 3],
+    dist: [f64; 5],
+}
+
+fn parse_intrinsics(
+    intrinsics: &serde_json::Value,
+    camera_id: u8,
+) -> Result<SavedIntrinsics, String> {
+    let solution = intrinsics
+        .get(camera_id.to_string())
+        .ok_or_else(|| format!("camera {camera_id}: no saved intrinsics"))?;
+    let k: [[f64; 3]; 3] = serde_json::from_value(
+        solution
+            .get("k")
+            .cloned()
+            .ok_or_else(|| format!("camera {camera_id}: saved intrinsics have no k matrix"))?,
+    )
+    .map_err(|error| format!("camera {camera_id}: invalid k matrix: {error}"))?;
+    let coefficients: Vec<f64> = serde_json::from_value(
+        solution
+            .get("dist")
+            .cloned()
+            .ok_or_else(|| format!("camera {camera_id}: saved intrinsics have no distortion"))?,
+    )
+    .map_err(|error| format!("camera {camera_id}: invalid distortion: {error}"))?;
+    if coefficients.len() < 5 {
+        return Err(format!(
+            "camera {camera_id}: expected k1,k2,p1,p2,k3 distortion"
+        ));
+    }
+    if k.iter().flatten().any(|value| !value.is_finite())
+        || coefficients[..5].iter().any(|value| !value.is_finite())
+        || k[0][0] <= 0.0
+        || k[1][1] <= 0.0
+    {
+        return Err(format!("camera {camera_id}: invalid saved camera model"));
+    }
+    Ok(SavedIntrinsics {
+        k,
+        dist: [
+            coefficients[0],
+            coefficients[1],
+            coefficients[2],
+            coefficients[3],
+            coefficients[4],
+        ],
+    })
+}
+
+fn decode_jpeg(frame: &ExtrinsicFrame) -> Result<image::DynamicImage, String> {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(frame.jpeg_base64.as_bytes())
         .map_err(|error| format!("camera {}: base64 decode failed: {error}", frame.camera_id))?;
-    if bytes.len() < 4 || &bytes[..2] != b"\xff\xd8" {
+    if bytes.len() < 4 || !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
         return Err(format!("camera {}: payload is not a JPEG", frame.camera_id));
     }
-    let path = directory.join(format!("cam{}.jpg", frame.camera_id));
-    fs::write(&path, &bytes).map_err(|error| format!("write {}: {error}", path.display()))?;
-    let _ = index;
-    Ok(path)
+    image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+        .map_err(|error| format!("camera {}: decode JPEG: {error}", frame.camera_id))
+}
+
+fn magenta_centroid(image: &image::DynamicImage) -> Option<Pt2> {
+    let rgb = image.to_rgb8();
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut count = 0usize;
+    for (x, y, pixel) in rgb.enumerate_pixels() {
+        let [r, g, b] = pixel.0;
+        if r > 140 && b > 140 && g.saturating_mul(2) < r.min(b) {
+            sx += f64::from(x);
+            sy += f64::from(y);
+            count += 1;
+        }
+    }
+    (count >= 12).then(|| Pt2::new(sx / count as f64, sy / count as f64))
+}
+
+fn orient_to_magenta(mut points: Vec<Pt2>, cols: i32, rows: i32, marker: Pt2) -> Vec<Pt2> {
+    let corners = [0, (cols - 1) as usize, ((rows - 1) * cols) as usize, (rows * cols - 1) as usize];
+    let nearest = corners.into_iter().min_by(|a, b| {
+        (points[*a] - marker).norm_squared().total_cmp(&(points[*b] - marker).norm_squared())
+    }).unwrap_or(0);
+    let flip_x = nearest == (cols - 1) as usize || nearest == (rows * cols - 1) as usize;
+    let flip_y = nearest == ((rows - 1) * cols) as usize || nearest == (rows * cols - 1) as usize;
+    if flip_x || flip_y {
+        let old = points.clone();
+        for row in 0..rows as usize {
+            for col in 0..cols as usize {
+                let src_row = if flip_y { rows as usize - 1 - row } else { row };
+                let src_col = if flip_x { cols as usize - 1 - col } else { col };
+                points[row * cols as usize + col] = old[src_row * cols as usize + src_col];
+            }
+        }
+    }
+    points
+}
+
+fn exact_board_corners(
+    detection: ChessboardDetection,
+    cols: i32,
+    rows: i32,
+) -> Result<Vec<Pt2>, String> {
+    let min_u = detection
+        .corners
+        .iter()
+        .map(|corner| corner.grid.u)
+        .min()
+        .ok_or_else(|| "detected chessboard has no corners".to_string())?;
+    let max_u = detection
+        .corners
+        .iter()
+        .map(|corner| corner.grid.u)
+        .max()
+        .unwrap();
+    let min_v = detection
+        .corners
+        .iter()
+        .map(|corner| corner.grid.v)
+        .min()
+        .unwrap();
+    let max_v = detection
+        .corners
+        .iter()
+        .map(|corner| corner.grid.v)
+        .max()
+        .unwrap();
+    let detected_cols = max_u - min_u + 1;
+    let detected_rows = max_v - min_v + 1;
+    let transpose = detected_cols == rows && detected_rows == cols;
+    if !(detected_cols == cols && detected_rows == rows) && !transpose {
+        return Err(format!(
+            "detected {detected_cols}x{detected_rows} inner corners, requested {cols}x{rows}"
+        ));
+    }
+
+    let mut ordered = vec![None; (cols * rows) as usize];
+    for corner in detection.corners {
+        let mut u = corner.grid.u - min_u;
+        let mut v = corner.grid.v - min_v;
+        if transpose {
+            std::mem::swap(&mut u, &mut v);
+        }
+        if (0..cols).contains(&u) && (0..rows).contains(&v) {
+            ordered[(v * cols + u) as usize] = Some(Pt2::new(
+                f64::from(corner.position.x),
+                f64::from(corner.position.y),
+            ));
+        }
+    }
+    if ordered.iter().any(Option::is_none) {
+        return Err(format!(
+            "checkerboard detection is incomplete: found {} of {} requested inner corners",
+            ordered.iter().filter(|corner| corner.is_some()).count(),
+            cols * rows
+        ));
+    }
+    Ok(ordered.into_iter().map(Option::unwrap).collect())
+}
+
+fn detect_exact_board(image: &image::GrayImage, cols: i32, rows: i32) -> Result<Vec<Pt2>, String> {
+    let view = GrayImageView {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        data: image.as_raw(),
+    };
+    let corners = detect_corners(&view, &default_chess_config());
+    let detector = ChessboardDetector::new(ChessboardParams::default())
+        .map_err(|error| format!("configure chessboard detector: {error}"))?;
+    let detection = detector
+        .detect(&corners)
+        .ok_or_else(|| "requested checkerboard was not detected".to_string())?;
+    exact_board_corners(detection, cols, rows)
+}
+
+fn distort_normalized(point: Pt2, dist: [f64; 5]) -> Pt2 {
+    let [k1, k2, p1, p2, k3] = dist;
+    let x = point.x;
+    let y = point.y;
+    let r2 = x * x + y * y;
+    let radial = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+    Pt2::new(
+        x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+        y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
+    )
+}
+
+fn undistort_pixel(pixel: Pt2, intrinsics: SavedIntrinsics) -> Result<Pt2, String> {
+    let fx = intrinsics.k[0][0];
+    let skew = intrinsics.k[0][1];
+    let fy = intrinsics.k[1][1];
+    let cx = intrinsics.k[0][2];
+    let cy = intrinsics.k[1][2];
+    let distorted_y = (pixel.y - cy) / fy;
+    let distorted_x = (pixel.x - cx - skew * distorted_y) / fx;
+    let target = Pt2::new(distorted_x, distorted_y);
+    let mut estimate = target;
+
+    for _ in 0..12 {
+        let projected = distort_normalized(estimate, intrinsics.dist);
+        let error = target - projected;
+        estimate += error;
+        if error.norm_squared() < 1.0e-24 {
+            break;
+        }
+    }
+    if !estimate.x.is_finite() || !estimate.y.is_finite() {
+        return Err("distortion inversion did not converge".into());
+    }
+    Ok(estimate)
+}
+
+fn project_pixel(point: Pt2, intrinsics: SavedIntrinsics) -> Pt2 {
+    let distorted = distort_normalized(point, intrinsics.dist);
+    Pt2::new(
+        intrinsics.k[0][0] * distorted.x + intrinsics.k[0][1] * distorted.y + intrinsics.k[0][2],
+        intrinsics.k[1][1] * distorted.y + intrinsics.k[1][2],
+    )
+}
+
+fn bright_blob_centroids(image: &image::DynamicImage, count: usize) -> Result<Vec<Pt2>, String> {
+    let gray = image.to_luma8();
+    let threshold = gray.pixels().map(|p| p[0]).max().unwrap_or(0).saturating_sub(35).max(180);
+    let (width, height) = gray.dimensions();
+    let mut seen = vec![false; (width * height) as usize];
+    let mut blobs: Vec<(usize, Pt2)> = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let index = (y * width + x) as usize;
+            if seen[index] || gray.get_pixel(x, y)[0] < threshold { continue; }
+            let mut stack = vec![(x, y)];
+            seen[index] = true;
+            let (mut n, mut sx, mut sy) = (0usize, 0.0, 0.0);
+            while let Some((px, py)) = stack.pop() {
+                n += 1; sx += f64::from(px); sy += f64::from(py);
+                for (nx, ny) in [(px.wrapping_sub(1), py), (px + 1, py), (px, py.wrapping_sub(1)), (px, py + 1)] {
+                    if nx >= width || ny >= height { continue; }
+                    let ni = (ny * width + nx) as usize;
+                    if !seen[ni] && gray.get_pixel(nx, ny)[0] >= threshold {
+                        seen[ni] = true; stack.push((nx, ny));
+                    }
+                }
+            }
+            if n >= 3 { blobs.push((n, Pt2::new(sx / n as f64, sy / n as f64))); }
+        }
+    }
+    blobs.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
+    if blobs.len() < count { return Err(format!("detected {} bright blobs, need {count}", blobs.len())); }
+    Ok(blobs.into_iter().take(count).map(|(_, point)| point).collect())
+}
+
+fn permutations(values: &mut [Pt2], start: usize, visit: &mut impl FnMut(&[Pt2])) {
+    if start == values.len() { visit(values); return; }
+    for index in start..values.len() {
+        values.swap(start, index);
+        permutations(values, start + 1, visit);
+        values.swap(start, index);
+    }
+}
+
+fn solve_constellation_pose(camera_id: u8, image: &image::DynamicImage, points_mm: &[[f64; 3]], intrinsics: SavedIntrinsics) -> Result<ExtrinsicEntry, String> {
+    if !(4..=8).contains(&points_mm.len()) { return Err("IR constellation requires 4..8 known points".into()); }
+    let world: Vec<Pt3> = points_mm.iter().map(|p| Pt3::new(p[0] / 1000.0, p[1] / 1000.0, p[2] / 1000.0)).collect();
+    let mut detected = bright_blob_centroids(image, world.len())?;
+    let normalized_k = FxFyCxCySkew { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0, skew: 0.0 };
+    let mut best: Option<(f64, vision_calibration::core::Iso3)> = None;
+    permutations(&mut detected, 0, &mut |pixels| {
+        let Ok(normalized) = pixels.iter().copied().map(|p| undistort_pixel(p, intrinsics)).collect::<Result<Vec<_>, _>>() else { return; };
+        let Ok(pose) = PnpSolver::epnp(&world, &normalized, &normalized_k) else { return; };
+        if world.iter().any(|p| pose.transform_point(p).z <= 0.0) { return; }
+        let error = world.iter().zip(pixels).map(|(point, observed)| {
+            let p = pose.transform_point(point);
+            (project_pixel(Pt2::new(p.x / p.z, p.y / p.z), intrinsics) - observed).norm_squared()
+        }).sum::<f64>();
+        if best.as_ref().is_none_or(|(old, _)| error < *old) { best = Some((error, pose)); }
+    });
+    let (squared_error, pose) = best.ok_or_else(|| format!("camera {camera_id}: no valid IR constellation correspondence"))?;
+    let rotation_binding = pose.rotation.to_rotation_matrix();
+    let rotation = rotation_binding.matrix();
+    let t = pose.translation.vector;
+    Ok(ExtrinsicEntry {
+        camera_id,
+        r: (0..3).map(|row| (0..3).map(|col| rotation[(row, col)]).collect()).collect(),
+        t: vec![t.x, t.y, t.z],
+        reproj_error: (squared_error / world.len() as f64).sqrt(),
+    })
+}
+
+fn solve_planar_pose(
+    camera_id: u8,
+    pixels: &[Pt2],
+    cols: i32,
+    rows: i32,
+    square_size_mm: f64,
+    intrinsics: SavedIntrinsics,
+) -> Result<ExtrinsicEntry, String> {
+    if pixels.len() != (cols * rows) as usize {
+        return Err(format!(
+            "camera {camera_id}: expected {} corners, got {}",
+            cols * rows,
+            pixels.len()
+        ));
+    }
+    let square_size_m = square_size_mm / 1000.0;
+    let board = (0..rows)
+        .flat_map(|row| {
+            (0..cols).map(move |col| {
+                Pt2::new(
+                    f64::from(col) * square_size_m,
+                    f64::from(row) * square_size_m,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let normalized = pixels
+        .iter()
+        .copied()
+        .map(|pixel| undistort_pixel(pixel, intrinsics))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("camera {camera_id}: {error}"))?;
+    let homography = dlt_homography(&board, &normalized)
+        .map_err(|error| format!("camera {camera_id}: estimate homography: {error}"))?;
+    let pose = estimate_planar_pose_from_h(&Mat3::identity(), &homography)
+        .map_err(|error| format!("camera {camera_id}: recover planar pose: {error}"))?;
+
+    let rotation_binding = pose.rotation.to_rotation_matrix();
+    let rotation = rotation_binding.matrix();
+    let translation = pose.translation.vector;
+    if translation.z <= 0.0 {
+        return Err(format!(
+            "camera {camera_id}: checkerboard is behind the camera"
+        ));
+    }
+
+    let squared_error = board
+        .iter()
+        .zip(pixels)
+        .map(|(board_point, observed)| {
+            let camera_point = pose.transform_point(&vision_calibration::core::Pt3::new(
+                board_point.x,
+                board_point.y,
+                0.0,
+            ));
+            let normalized = Pt2::new(
+                camera_point.x / camera_point.z,
+                camera_point.y / camera_point.z,
+            );
+            (project_pixel(normalized, intrinsics) - observed).norm_squared()
+        })
+        .sum::<f64>();
+
+    Ok(ExtrinsicEntry {
+        camera_id,
+        r: (0..3)
+            .map(|row| (0..3).map(|col| rotation[(row, col)]).collect())
+            .collect(),
+        t: vec![translation.x, translation.y, translation.z],
+        reproj_error: (squared_error / pixels.len() as f64).sqrt(),
+    })
 }
 
 pub fn solve(request: &ExtrinsicRequest) -> Result<ExtrinsicSolution, String> {
     request.validate()?;
-    let intrinsics = load_saved_intrinsics()?;
+    let saved = load_saved_intrinsics()?;
+    let mut extrinsics = Vec::with_capacity(request.frames.len());
 
+    for frame in &request.frames {
+        let intrinsics = parse_intrinsics(&saved, frame.camera_id)?;
+        let image = decode_jpeg(frame)?;
+        let entry = match request.target {
+            ExtrinsicTarget::IrConstellation => solve_constellation_pose(
+                frame.camera_id,
+                &image,
+                &request.constellation_points_mm,
+                intrinsics,
+            )?,
+            target => {
+                let mut pixels = detect_exact_board(&image.to_luma8(), request.cols, request.rows)
+                    .map_err(|error| format!("camera {}: {error}", frame.camera_id))?;
+                if matches!(target, ExtrinsicTarget::CheckerboardMagenta) {
+                    let marker = magenta_centroid(&image).ok_or_else(|| format!(
+                        "camera {}: magenta origin marker not detected",
+                        frame.camera_id
+                    ))?;
+                    pixels = orient_to_magenta(pixels, request.cols, request.rows, marker);
+                }
+                solve_planar_pose(
+                    frame.camera_id,
+                    &pixels,
+                    request.cols,
+                    request.rows,
+                    request.square_size_mm,
+                    intrinsics,
+                )?
+            }
+        };
+        extrinsics.push(entry);
+    }
+    extrinsics.sort_by_key(|entry| entry.camera_id);
+
+    let solution = ExtrinsicSolution {
+        world: "checkerboard".into(),
+        n_images: extrinsics.len(),
+        extrinsics,
+    };
     let work = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extrinsic-frames");
     fs::create_dir_all(&work).map_err(|error| format!("create work directory: {error}"))?;
-    let mut images = Vec::new();
-    for (index, frame) in request.frames.iter().enumerate() {
-        let path = decode_jpeg(frame, &work, index)?;
-        images.push(serde_json::json!({
-            "camera_id": frame.camera_id,
-            "path": path.to_string_lossy(),
-        }));
-    }
-
-    let manifest_path = work.join("manifest.json");
-    let manifest = serde_json::json!({
-        "cols": request.cols,
-        "rows": request.rows,
-        "square_size_mm": request.square_size_mm,
-        "intrinsics": intrinsics,
-        "images": images,
-    });
     fs::write(
-        &manifest_path,
-        serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("write extrinsic manifest: {error}"))?;
-
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tools")
-        .join("solve_extrinsics.py");
-    if !script.is_file() {
-        return Err(format!("extrinsic solver is missing: {}", script.display()));
-    }
-
-    // Default interpreter: on Windows a bare `python` usually resolves to the
-    // Microsoft Store alias, which prints an install advert instead of running
-    // the script - the failure surfaces as an opaque 400 from this endpoint.
-    // The `py` launcher is the reliable entry point there; keep `python3`
-    // elsewhere. MOCAP_PYTHON overrides both.
-    let default_python = if cfg!(windows) { "py" } else { "python3" };
-    let python = std::env::var("MOCAP_PYTHON").unwrap_or_else(|_| default_python.into());
-    let mut command = Command::new(&python);
-    command.arg(&script).arg("--manifest").arg(&manifest_path);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("start extrinsic solver `{python}`: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("poll extrinsic solver: {error}"))?
-        {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("extrinsic solver exceeded its 60-second limit".into());
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or_else(|| "extrinsic solver stdout unavailable".to_string())?
-        .take(1024 * 1024)
-        .read_to_end(&mut stdout)
-        .map_err(|error| format!("read extrinsic solver output: {error}"))?;
-    child
-        .stderr
-        .take()
-        .ok_or_else(|| "extrinsic solver stderr unavailable".to_string())?
-        .take(64 * 1024)
-        .read_to_end(&mut stderr)
-        .map_err(|error| format!("read extrinsic solver error: {error}"))?;
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("extrinsic solver exited with {status}")
-        } else {
-            stderr
-        });
-    }
-
-    let solution: ExtrinsicSolution = serde_json::from_slice(&stdout)
-        .map_err(|error| format!("decode extrinsic solver result: {error}"))?;
-
-    // Keep the accepted frames + result for offline inspection; harmless size.
-    let _ = fs::write(
         work.join("last-solution.json"),
         serde_json::to_vec_pretty(&solution).map_err(|error| error.to_string())?,
-    );
+    )
+    .map_err(|error| format!("save extrinsic solution: {error}"))?;
     Ok(solution)
 }
 
@@ -280,9 +605,11 @@ mod tests {
 
     fn request(frames: Vec<(u8, &str)>) -> ExtrinsicRequest {
         ExtrinsicRequest {
+            target: ExtrinsicTarget::CheckerboardAmbiguous,
             cols: 9,
             rows: 7,
             square_size_mm: 30.0,
+            constellation_points_mm: Vec::new(),
             frames: frames
                 .into_iter()
                 .map(|(camera_id, data)| ExtrinsicFrame {
@@ -305,16 +632,102 @@ mod tests {
         big.frames[0].jpeg_base64 = "a".repeat(13 * 1024 * 1024);
         assert!(big.validate().is_err());
     }
+
+    #[test]
+    fn synthetic_planar_pose_uses_saved_intrinsics_and_distortion() {
+        let intrinsics = SavedIntrinsics {
+            k: [[820.0, 0.0, 320.0], [0.0, 805.0, 240.0], [0.0, 0.0, 1.0]],
+            dist: [0.04, -0.015, 0.001, -0.0008, 0.002],
+        };
+        let pose = vision_calibration::core::Iso3::translation(0.08, -0.04, 0.9)
+            * vision_calibration::core::Iso3::rotation(vision_calibration::core::Vec3::new(
+                0.12, -0.09, 0.04,
+            ));
+        let cols = 9;
+        let rows = 7;
+        let square_size_mm = 30.0;
+        let pixels = (0..rows)
+            .flat_map(|row| {
+                (0..cols).map(move |col| {
+                    let point = pose.transform_point(&vision_calibration::core::Pt3::new(
+                        col as f64 * square_size_mm / 1000.0,
+                        row as f64 * square_size_mm / 1000.0,
+                        0.0,
+                    ));
+                    project_pixel(Pt2::new(point.x / point.z, point.y / point.z), intrinsics)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let solved = solve_planar_pose(3, &pixels, cols, rows, square_size_mm, intrinsics).unwrap();
+        assert!(solved.reproj_error < 1.0e-5, "{}", solved.reproj_error);
+        assert!((solved.t[0] - 0.08).abs() < 1.0e-5);
+        assert!((solved.t[1] + 0.04).abs() < 1.0e-5);
+        assert!((solved.t[2] - 0.9).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn negative_control_wrong_intrinsics_raise_reprojection_error() {
+        let true_intrinsics = SavedIntrinsics {
+            k: [[800.0, 0.0, 320.0], [0.0, 790.0, 240.0], [0.0, 0.0, 1.0]],
+            dist: [0.03, -0.01, 0.001, -0.001, 0.0],
+        };
+        let pose = vision_calibration::core::Iso3::translation(0.04, -0.02, 0.85)
+            * vision_calibration::core::Iso3::rotation(vision_calibration::core::Vec3::new(
+                0.1, -0.07, 0.03,
+            ));
+        let pixels = (0..7)
+            .flat_map(|row| {
+                (0..9).map(move |col| {
+                    let point = pose.transform_point(&vision_calibration::core::Pt3::new(
+                        col as f64 * 0.03,
+                        row as f64 * 0.03,
+                        0.0,
+                    ));
+                    project_pixel(
+                        Pt2::new(point.x / point.z, point.y / point.z),
+                        true_intrinsics,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let correct = solve_planar_pose(0, &pixels, 9, 7, 30.0, true_intrinsics).unwrap();
+        let wrong = solve_planar_pose(
+            0,
+            &pixels,
+            9,
+            7,
+            30.0,
+            SavedIntrinsics {
+                k: [[650.0, 0.0, 280.0], [0.0, 650.0, 210.0], [0.0, 0.0, 1.0]],
+                dist: [0.0; 5],
+            },
+        )
+        .unwrap();
+        assert!(correct.reproj_error < 1.0e-5);
+        assert!(wrong.reproj_error > 0.1);
+    }
+
     #[test]
     fn tracking_intrinsics_match_resolution_and_reject_ambiguity() {
-        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("mocap-calibration-test-{}-{suffix}", std::process::id()));
-        let directory = root.join("calibrations"); fs::create_dir_all(&directory).unwrap();
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mocap-calibration-test-{}-{suffix}",
+            std::process::id()
+        ));
+        let directory = root.join("calibrations");
+        fs::create_dir_all(&directory).unwrap();
         let qvga = directory.join("node-1-qvga.json");
         let vga = directory.join("node-1-vga.json");
         let duplicate = directory.join("node-1-copy.json");
-        let record = |resolution: &str, focal: f64| serde_json::json!({"node_id":1, "resolution":resolution,
-            "solution":{"k":[[focal,0,160],[0,focal,120],[0,0,1]]}}).to_string();
+        let record = |resolution: &str, focal: f64| {
+            serde_json::json!({"node_id":1, "resolution":resolution,
+            "solution":{"k":[[focal,0,160],[0,focal,120],[0,0,1]]}})
+            .to_string()
+        };
         fs::write(&qvga, record("qvga", 500.0)).unwrap();
         fs::write(&vga, record("vga", 1000.0)).unwrap();
         let selected = load_saved_intrinsics_at_resolution(&root, "qvga").unwrap();
@@ -323,8 +736,10 @@ mod tests {
         assert!(load_saved_intrinsics_for_tracking(&root).is_err());
         fs::write(&duplicate, record("qvga", 600.0)).unwrap();
         assert!(load_saved_intrinsics_at_resolution(&root, "qvga").is_err());
-        for file in [qvga,vga,duplicate] { fs::remove_file(file).unwrap(); }
-        fs::remove_dir(directory).unwrap(); fs::remove_dir(root).unwrap();
+        for file in [qvga, vga, duplicate] {
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(directory).unwrap();
+        fs::remove_dir(root).unwrap();
     }
-
 }

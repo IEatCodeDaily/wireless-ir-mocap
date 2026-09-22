@@ -2,6 +2,7 @@ import "./globals.css";
 import { Sidebar } from "@/components/sidebar";
 import { WebSocketProvider } from "@/components/ws-provider";
 import { MetricsDrawer } from "@/components/metrics-drawer";
+import { ActivityDock } from "@/components/activity-dock";
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -16,6 +17,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <Sidebar />
         <main className="min-h-0 flex-1 overflow-auto p-6">{children}</main>
         <MetricsDrawer />
+        <ActivityDock />
       </div>
     </WebSocketProvider>
   );

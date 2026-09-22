@@ -1,7 +1,7 @@
 "use client";
 
-import { RecordToggle } from "@/components/record-toggle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useStore } from "@/lib/store";
 import { api } from "@/lib/api";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -61,15 +61,26 @@ export default function IntrinsicPage() {
   const [rows, setRows] = useState(6);
   const [squareMm, setSquareMm] = useState(30);
   const [resolution, setResolution] = useState("vga");
+  const [transport, setTransport] = useState<"udp" | "usb">("udp");
+  const [captureFps, setCaptureFps] = useState(15);
   const [targetFrames, setTargetFrames] = useState(20);
   const [hmirror, setHmirror] = useState(true);
   const [vflip, setVflip] = useState(true);
   const [jpegQuality, setJpegQuality] = useState(12);
-  const [exposureLines, setExposureLines] = useState(-1);
-  const [gain, setGain] = useState(-1);
+  const [exposureLines, setExposureLines] = useState(300);
+  const [gain, setGain] = useState(8);
   const [busy, setBusy] = useState<BusyAction>(null);
-  const [session, setSession] = useState<{ calibrationId: number; previewSession: number; targetFrames: number; routeKey: string } | null>(null);
-  const [recorded, setRecorded] = useState(0);
+  const [localSession, setLocalSession] = useState<{ calibrationId: number; previewSession: number; targetFrames: number; routeKey: string } | null>(null);
+  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
+  const serverSession = system.data?.intrinsic.find((item) => !selected || String(item.node_id) === selected);
+  const session = localSession ?? (serverSession ? {
+    calibrationId: serverSession.calibration_id,
+    previewSession: serverSession.preview_session,
+    targetFrames: serverSession.target_frames,
+    routeKey: serverSession.key,
+  } : null);
+  const [localRecorded, setRecorded] = useState(0);
+  const recorded = serverSession?.recorded ?? localRecorded;
   const [previewUrl, setPreviewUrl] = useState("");
   const [result, setResult] = useState<IntrinsicResult | null>(null);
   const [error, setError] = useState("");
@@ -172,6 +183,8 @@ export default function IntrinsicPage() {
       rows,
       square_size_mm: squareMm,
       resolution,
+      transport,
+      capture_fps: captureFps,
       target_frames: targetFrames,
       hmirror,
       vflip,
@@ -181,7 +194,7 @@ export default function IntrinsicPage() {
     });
     setRecorded(0);
     setResult(null);
-    setSession({ calibrationId: started.calibration_id, previewSession: started.preview_session, targetFrames: started.target_frames, routeKey });
+    setLocalSession({ calibrationId: started.calibration_id, previewSession: started.preview_session, targetFrames: started.target_frames, routeKey });
   });
 
   const record = () => session && run("record", async () => {
@@ -191,7 +204,11 @@ export default function IntrinsicPage() {
   });
 
   const solve = () => session && run("solve", async () => {
-    setResult(await api.solveIntrinsicCalibration(session.routeKey, session.calibrationId));
+    setResult(await api.solveIntrinsicCalibration(session.routeKey, session.calibrationId, {
+      cols,
+      rows,
+      square_size_mm: squareMm,
+    }));
   });
 
   const save = () => session && result && run("save", async () => {
@@ -200,7 +217,7 @@ export default function IntrinsicPage() {
 
   const reset = () => session && run("start", async () => {
     await api.cancelIntrinsicCalibration(session.routeKey, session.calibrationId);
-    setSession(null);
+    setLocalSession(null);
     setRecorded(0);
     setResult(null);
   });
@@ -230,8 +247,6 @@ export default function IntrinsicPage() {
         </div>
       </div>
 
-      <RecordToggle source="intrinsic" />
-
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="flex items-center gap-2"><Ruler className="h-5 w-5" />1. Pattern and physical measurement</CardTitle>
@@ -247,9 +262,9 @@ export default function IntrinsicPage() {
               </div>
 
               <div className="grid grid-cols-2 gap-3">
-                <div><Label htmlFor="intrinsic-cols">Inner corners across</Label><Input id="intrinsic-cols" disabled={locked} type="number" min={3} max={20} value={cols} onChange={(event) => setCols(Number(event.target.value))} /></div>
-                <div><Label htmlFor="intrinsic-rows">Inner corners down</Label><Input id="intrinsic-rows" disabled={locked} type="number" min={3} max={16} value={rows} onChange={(event) => setRows(Number(event.target.value))} /></div>
-                <div className="col-span-2"><Label htmlFor="intrinsic-square-mm">Measured square edge (mm)</Label><Input id="intrinsic-square-mm" disabled={locked} type="number" min={1} max={500} step={0.1} value={squareMm} onChange={(event) => setSquareMm(Number(event.target.value))} /></div>
+                <div><Label htmlFor="intrinsic-cols">Inner corners across</Label><Input id="intrinsic-cols" type="number" min={3} max={20} value={cols} onChange={(event) => setCols(Number(event.target.value))} /></div>
+                <div><Label htmlFor="intrinsic-rows">Inner corners down</Label><Input id="intrinsic-rows" type="number" min={3} max={16} value={rows} onChange={(event) => setRows(Number(event.target.value))} /></div>
+                <div className="col-span-2"><Label htmlFor="intrinsic-square-mm">Measured square edge (mm)</Label><Input id="intrinsic-square-mm" type="number" min={1} max={500} step={0.1} value={squareMm} onChange={(event) => setSquareMm(Number(event.target.value))} /></div>
               </div>
 
               <div className="grid grid-cols-2 gap-2 rounded-lg border bg-muted/30 p-3 text-sm">
@@ -315,6 +330,8 @@ export default function IntrinsicPage() {
               <div className="grid grid-cols-2 gap-3">
                 <div><Label htmlFor="intrinsic-view-count">Minimum diverse views</Label><Input id="intrinsic-view-count" disabled={locked} type="number" min={8} max={50} value={targetFrames} onChange={(event) => setTargetFrames(Number(event.target.value))} /><p className="mt-1 text-xs text-muted-foreground">You can capture up to {MAX_RECORDED_VIEWS}; solving unlocks after this minimum.</p></div>
                 <div><Label>Resolution</Label><Select value={resolution} disabled={locked} onValueChange={(value: string | null) => value && setResolution(value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="qvga">QVGA · 320×240</SelectItem><SelectItem value="vga">VGA · 640×480</SelectItem><SelectItem value="hd">HD · 1280×720</SelectItem><SelectItem value="fhd">FHD · 1920×1080</SelectItem></SelectContent></Select></div>
+                <div><Label>Transport</Label><Select value={transport} disabled={locked} onValueChange={(value: string | null) => value && setTransport(value as "udp" | "usb")}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="udp">Wi-Fi UDP</SelectItem><SelectItem value="usb">USB UVC</SelectItem></SelectContent></Select></div>
+                <div><Label>Qualified FPS</Label><Input disabled={locked} type="number" min={1} max={120} value={captureFps} onChange={(event) => setCaptureFps(Number(event.target.value))} /></div>
                 <div><Label>JPEG quality (0 best)</Label><Input disabled={locked} type="number" min={0} max={30} value={jpegQuality} onChange={(event) => setJpegQuality(Number(event.target.value))} /></div>
                 <div><Label>Exposure lines (-1 auto)</Label><Input disabled={locked} type="number" min={-1} max={1200} value={exposureLines} onChange={(event) => setExposureLines(Number(event.target.value))} /></div>
                 <div><Label>Gain (-1 auto)</Label><Input disabled={locked} type="number" min={-1} max={64} value={gain} onChange={(event) => setGain(Number(event.target.value))} /></div>

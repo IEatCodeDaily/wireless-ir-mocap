@@ -77,3 +77,7 @@ mocap/studio/src-tauri/libs/*.dll
 
 # Blender calibration simulation output (regenerate with tools/blender_sim.py)
 test-output/blender-sim/
+
+# Capture output: large binaries, reproducible by re-running a capture.
+recordings/
+test-output/

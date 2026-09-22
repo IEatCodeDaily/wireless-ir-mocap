@@ -20,6 +20,7 @@
 #include "driver/gptimer.h"
 #include "driver/mcpwm_prelude.h"
 #include "hal/mcpwm_ll.h"
+#include "led_strip.h"
 #include "esp_wifi.h"
 #include <string.h>
 #include "task_cores.h"
@@ -383,9 +384,6 @@ static void stop_hz(void)
 void strobe_gpio_init(int gpio_num)
 {
     s_gpio = gpio_num;
-    if (CONFIG_FTMCS_IDENTIFY_GPIO >= 0 && CONFIG_FTMCS_IDENTIFY_GPIO != gpio_num) {
-        configure_pin(CONFIG_FTMCS_IDENTIFY_GPIO);
-    }
     if (gpio_num < 0) {
         ESP_LOGI(TAG, "disabled (gpio<0)");
         return;
@@ -449,18 +447,26 @@ uint32_t strobe_gpio_get_width_us(void) { return s_width_us; }
 
 bool strobe_gpio_identify(void)
 {
-    const int led_gpio = CONFIG_FTMCS_IDENTIFY_GPIO;
+    const int led_gpio = CONFIG_FTMCS_IDENTIFY_RGB_GPIO;
     if (led_gpio < 0) return false;
-    /* Preserve support for explicitly configured legacy shared-pin builds. */
-    const bool shared = led_gpio == s_gpio;
-    strobe_mode_t previous = shared ? strobe_gpio_set_mode(STROBE_OFF) : s_mode;
+    led_strip_config_t strip_config = {
+        .strip_gpio_num = led_gpio, .max_leds = 1,
+        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+        .led_model = LED_MODEL_WS2812,
+    };
+    led_strip_rmt_config_t rmt_config = {
+        .clk_src = RMT_CLK_SRC_DEFAULT, .resolution_hz = 10000000,
+    };
+    led_strip_handle_t strip = NULL;
+    if (led_strip_new_rmt_device(&strip_config, &rmt_config, &strip) != ESP_OK) return false;
     for (int i = 0; i < 4; i++) {
-        gpio_set_level(led_gpio, 1);
-        vTaskDelay(pdMS_TO_TICKS(120));
-        gpio_set_level(led_gpio, 0);
+        led_strip_set_pixel(strip, 0, 255, 255, 255);
+        led_strip_refresh(strip);
+        vTaskDelay(pdMS_TO_TICKS(180));
+        led_strip_clear(strip);
         vTaskDelay(pdMS_TO_TICKS(120));
     }
-    if (shared) strobe_gpio_set_mode(previous);
+    led_strip_del(strip);
     return true;
 }
 

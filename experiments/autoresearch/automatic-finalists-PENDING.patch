@@ -1,0 +1,60 @@
+--- a/firmware/ftm_clocksync/main/camera_capture.c
++++ b/firmware/ftm_clocksync/main/camera_capture.c
+@@ -36,10 +36,13 @@
+ static unsigned s_preview_hts, s_effective_preview_hts;
+ static bool s_direct_dma;
+ static bool s_raw_direct_dma; /* Explicit experiment only; JPEG keeps bounce DMA. */
+-static unsigned s_raw_dma_ring_kib = 32;
+-size_t ftmcs_camera_raw_dma_ring_bytes(void)
+-{
+-    return (size_t)s_raw_dma_ring_kib * 1024;
++static unsigned s_raw_dma_ring_kib; /* 0: resolution-selected ring. */
++size_t ftmcs_camera_raw_dma_ring_bytes(unsigned width, unsigned height)
++{
++    /* Use incoming dimensions; s_res can still describe the previous mode. */
++    unsigned kib = s_raw_dma_ring_kib ? s_raw_dma_ring_kib :
++                   (width == 640 && height == 480 ? 64U : 32U);
++    return (size_t)kib * 1024;
+ }
+ bool ftmcs_camera_psram_dma(const camera_config_t *config)
+ {
+@@ -861,7 +864,7 @@
+     s_jpeg_buffer_count = count;
+     return true;
+ }
+-static unsigned s_qvga_pclk_div = 0; /* 0: qualified 87.5/35 MHz */
++static unsigned s_qvga_pclk_div = 8; /* 100/25 MHz; 0 retains 87.5/35 control. */
+ bool camera_set_qvga_pclk_div(unsigned divisor)
+ {
+     if (divisor != 0 && (divisor < 5 || divisor > 8)) return false;
+@@ -876,7 +879,7 @@
+ }
+ bool camera_set_raw_dma_ring(unsigned kib)
+ {
+-    if (kib != 32 && kib != 48 && kib != 64) return false;
++    if (kib != 0 && kib != 32 && kib != 48 && kib != 64) return false;
+     s_profile_dirty = true;
+     s_raw_dma_ring_kib = kib;
+     return true;
+@@ -924,7 +927,7 @@
+          * when output width is 1280 or 1920. Validate before using frames. */
+         if (!s->set_pll || !s->get_reg) return false;
+         const unsigned selected_vco = s_tracking_vco_mhz ? s_tracking_vco_mhz :
+-                                      s_res == CAM_RES_VGA ? 640U : 560U;
++                                      s_res == CAM_RES_VGA ? 400U : 560U;
+         const uint32_t multiplier = (s_perf_profile ? selected_vco : 560U) / CONFIG_FTMCS_CAM_XCLK_MHZ;
+         /* HD/FHD need a complete wide output line. Keep SCLK=PCLK for those
+          * modes; their previous 2:1 profiles dropped frames or stalled. VGA
+--- a/firmware/ftm_clocksync/patches/esp32-camera-raw-dma-ring.patch
++++ b/firmware/ftm_clocksync/patches/esp32-camera-raw-dma-ring.patch
+@@ -7,8 +7,8 @@
+ +    /* Keep the original EOF chunk size. More owned internal chunks absorb
+ +     * sensor bursts without changing JPEG or enabling direct PSRAM DMA. */
+ +    if (!cam->psram_mode && cam->in_bytes_per_pixel == 1 && cam->fb_bytes_per_pixel == 1) {
+-+        extern size_t ftmcs_camera_raw_dma_ring_bytes(void) __attribute__((weak));
+-+        size_t requested = ftmcs_camera_raw_dma_ring_bytes ? ftmcs_camera_raw_dma_ring_bytes() : 0;
+++        extern size_t ftmcs_camera_raw_dma_ring_bytes(unsigned width, unsigned height) __attribute__((weak));
+++        size_t requested = ftmcs_camera_raw_dma_ring_bytes ? ftmcs_camera_raw_dma_ring_bytes(cam->width, cam->height) : 0;
+ +        if (requested >= 32768 && requested <= 65536 && requested > dma_buffer_max)
+ +            dma_buffer_max = requested;
+ +    }

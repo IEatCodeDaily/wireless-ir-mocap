@@ -1,0 +1,9 @@
+# Persistent byte pacing and bounded local retries
+
+Candidate 63eebdb131d864f4 restores baseline442f dynamic TX32, RX BA6 and disabled PSRAM Wi-Fi allocation preference. Only node0 receives the candidate; nodes1/2 remain442f. Default policy0/retries4 preserves the selected sender behavior. This follows the fixed-evaluator, baseline/candidate/return-control loop adapted from https://github.com/karpathy/autoresearch.
+
+Hypothesis: the frame-relative sender can catch up after a local send retry, causing a burst that fills the available TX queue. A byte token bucket, retained across frames and capped at four datagrams, may improve completed-frame delivery. Separately, increasing the local retry budget from4 to6 or8 may avoid abandoning partially sent frames. These are local failed-send retries, not retransmission of accepted UDP datagrams; overall frame age remains bounded at500ms and shutdown remains cancellable.
+
+Run node0 raw integrity checks and JPEG HD color bars for each tested policy before FPS credit. Then run node0 QVGA/VGA tracking controls and a30s shared HD20 factorial with node0-only policy changes. Keep radio52,1MB/s,burst4, source profiles and evaluator unchanged. Include repeated0/4 controls to expose time variation. Promising policies require three paired60s repeats and300s sustained checks before promotion. Record node0 gain, effects on peers, sender failures/retries/stale drops, receiver expiry, heap, health latency, boot continuity and cleanup. A passing gate alone is not loss-free delivery or a throughput win.
+
+Native contracts passed:3079 exact detector comparisons,16 token-bucket cases and28 retry-budget cases. Generated sdkconfig was explicitly revalidated after restoring a snapshot with an old timestamp. No new external timing or optical target evidence is available.

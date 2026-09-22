@@ -14,6 +14,7 @@
     "@react-three/drei": "^10.7.8",
     "@react-three/fiber": "^9.7.0",
     "@rerun-io/web-viewer": "file:rerun-io-web-viewer-0.38.1.tgz",
+    "@tanstack/react-query": "^5.103.1",
     "@tanstack/react-router": "^1.131.35",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

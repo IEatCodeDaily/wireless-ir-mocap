@@ -1,6 +1,5 @@
 "use client";
 
-import { RecordToggle } from "@/components/record-toggle";
 import { useState, useEffect, useRef, Suspense } from "react";
 import { Canvas } from "@react-three/fiber";
 import { OrbitControls, Html, Line } from "@react-three/drei";
@@ -67,6 +66,8 @@ export default function ExtrinsicPage() {
   const [cols, setCols] = useState(9);
   const [rows, setRows] = useState(7);
   const [squareMm, setSquareMm] = useState(30);
+  const [target, setTarget] = useState<"checkerboard_magenta" | "checkerboard_ambiguous" | "ir_constellation">("checkerboard_magenta");
+  const [constellation, setConstellation] = useState("0,0,0\n100,0,0\n0,100,0\n0,0,100");
   const [solveError, setSolveError] = useState("");
   const [simulated, setSimulated] = useState(false);
   const [frames, setFrames] = useState<Record<string, string>>({}); // port -> object URL
@@ -235,10 +236,21 @@ export default function ExtrinsicPage() {
         camera_id: Number(id),
         jpeg_base64: btoa(String.fromCharCode(...data)),
       }));
+      const constellationPoints = target === "ir_constellation"
+        ? constellation.trim().split(/\n+/).map((line) => {
+            const values = line.split(",").map(Number);
+            if (values.length !== 3 || values.some((value) => !Number.isFinite(value))) {
+              throw new Error(`Invalid constellation point: ${line}`);
+            }
+            return values as [number, number, number];
+          })
+        : [];
       const result = await api.solveExtrinsics({
+        target,
         cols,
         rows,
         square_size_mm: squareMm,
+        constellation_points_mm: constellationPoints,
         frames,
       });
       setExtrinsics(
@@ -274,8 +286,6 @@ export default function ExtrinsicPage() {
           node{initiators.length === 1 ? "" : "s"} online ({netCount} on Wi-Fi).
         </p>
       </div>
-
-      <RecordToggle source="extrinsic" />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         {/* 3D scene — placeholder until the solver is ported. */}
@@ -404,7 +414,20 @@ export default function ExtrinsicPage() {
               <CardTitle>Extrinsic Result</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
-              <div className="grid grid-cols-3 gap-2">
+              <label className="block text-xs text-muted-foreground">
+                Calibration target
+                <select value={target} onChange={(event) => setTarget(event.target.value as typeof target)} className="mt-1 w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground">
+                  <option value="checkerboard_magenta">Checkerboard + magenta origin</option>
+                  <option value="ir_constellation">Custom IR constellation</option>
+                  <option value="checkerboard_ambiguous">Plain checkerboard (ambiguous)</option>
+                </select>
+              </label>
+              {target === "ir_constellation" ? (
+                <label className="block text-xs text-muted-foreground">
+                  LED coordinates (X,Y,Z millimetres; one per line, 4–8 points)
+                  <textarea value={constellation} onChange={(event) => setConstellation(event.target.value)} rows={6} className="mt-1 w-full rounded-md border border-border bg-background px-3 py-2 font-mono text-sm text-foreground" />
+                </label>
+              ) : <div className="grid grid-cols-3 gap-2">
                 <label className="text-xs text-muted-foreground">
                   Cols
                   <Input
@@ -438,7 +461,7 @@ export default function ExtrinsicPage() {
                     className="mt-1"
                   />
                 </label>
-              </div>
+              </div>}
               <Button
                 className="w-full"
                 onClick={solveExtrinsics}

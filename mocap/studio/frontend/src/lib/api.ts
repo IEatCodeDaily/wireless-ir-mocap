@@ -139,6 +139,107 @@ export interface TrackingStatus {
 
 export type CameraTransport = "auto" | "usb" | "wifi" | "udp";
 
+export interface OperationStatus {
+  kind: string;
+  phase: "running" | "completed" | "failed" | "cancelled";
+  started_unix_ms: number;
+  updated_unix_ms: number;
+  request: Record<string, unknown>;
+  progress: Record<string, unknown>;
+  result: unknown | null;
+  error: string | null;
+}
+
+export interface SyncSweepNodeStats {
+  node_id: number;
+  frames: number;
+  slots_present: number;
+  slots_missing: number;
+  duplicate_slots: number;
+  median_interval_us: number | null;
+  p95_interval_us: number | null;
+  max_interval_us: number | null;
+  measured_fps: number;
+  median_bytes: number | null;
+  min_bytes: number | null;
+  max_bytes: number | null;
+  width: number | null;
+  height: number | null;
+  median_offset_us: number | null;
+}
+
+export interface SyncSweepNodeTelemetry {
+  node_id: number;
+  frames_published: number | null;
+  grab_attempts: number | null;
+  grab_failures: number | null;
+  transport_drops: number | null;
+  tx_sent: number | null;
+  tx_replaced: number | null;
+  stale_rejects: number | null;
+  clock_failures: number | null;
+  trigger_failures: number | null;
+  trigger_slots: number | null;
+  invalid_waits: number | null;
+  queue_age_max_us: number | null;
+  queue_age_samples: number | null;
+  admission_skipped_before_copy: number | null;
+  admission_replaced: number | null;
+  admission_queue_failed: number | null;
+  rssi_dbm: number | null;
+  txpower_quarter_dbm: number | null;
+  psram_free: number | null;
+  internal_free: number | null;
+  error: string | null;
+}
+
+export type SyncSweepStream = "camera" | "tracking";
+
+export interface SyncSweepTrial {
+  resolution: string;
+  fps: number;
+  stream: SyncSweepStream;
+  cameras: number;
+  camera_ids: number[];
+  slots_seen: number;
+  slots_all_cameras: number;
+  full_slot_yield: number;
+  full_slots_per_s: number;
+  spread_median_us: number | null;
+  spread_p95_us: number | null;
+  spread_max_us: number | null;
+  median_bytes: number | null;
+  measured_s: number;
+  nodes: SyncSweepNodeStats[];
+  telemetry: SyncSweepNodeTelemetry[];
+  verdict: string;
+  reason: string;
+}
+
+export interface SyncSweepHistoryEntry {
+  started_unix_ms: number;
+  completed_unix_ms: number;
+  rerun_path: string | null;
+  request: { resolutions?: string[]; candidates_fps?: number[]; dwell_ms?: number; target_node_ids?: number[]; stream?: SyncSweepStream };
+  report: {
+    estimator_window_us: number;
+    cameras: number[];
+    stream: SyncSweepStream;
+    trials: SyncSweepTrial[];
+    profiles: { resolution: string; fps: number; spread_median_us: number | null; full_slot_yield: number; full_slots_per_s: number }[];
+  };
+}
+
+export interface SystemStatus {
+  control: { mode: "idle" | "preview" | "sync-sweep" | "tracking" | "full-calibration" | "intrinsic" | "extrinsic"; [key: string]: unknown };
+  preview: { session: number; config: { resolution: string; transport: string; target_node_ids: number[]; synchronized: boolean; prefer_jpeg: boolean; capture_fps: number; jpeg_quality: number; exposure_lines: number; gain: number; white_balance: number; brightness: number; contrast: number; saturation: number; sharpness: number } } | null;
+  full_calibration: Record<string, unknown> | null;
+  tracking: TrackingStatus & { resolution: string };
+  intrinsic: { calibration_id: number; key: string; node_id: number; preview_session: number; recorded: number; target_frames: number; phase: string }[];
+  recording: { active: boolean; source: string | null; path: string | null; recorded: number; dropped: number };
+  operations: OperationStatus[];
+}
+
 async function getCameraFrame(
   port: string,
   session: number,
@@ -373,7 +474,8 @@ export const api = {
       body: firmware,
     }));
   },
-  startTracking: () => postText("/api/tracking/start"),
+  startTracking: (spec?: { target_node_ids?: number[]; resolution?: string; fps?: number }) =>
+    postText("/api/tracking/start", spec),
   stopTracking: () => postText("/api/tracking/stop"),
   trackingStatus: () => getJson<TrackingStatus>("/api/tracking/status"),
   // Tauri returns marker + dimensions + bytes: T=JPEG, G=packed 8-bit Y.
@@ -536,6 +638,18 @@ export const api = {
     }
     return URL.createObjectURL(new Blob([bytes], { type: "image/bmp" }));
   },
+  operations: () => getJson<OperationStatus[]>("/api/operations"),
+  systemStatus: () => getJson<SystemStatus>("/api/system/status"),
+  updateFullCalibration: (snapshot: Record<string, unknown>) => postJson<Record<string, unknown>>("/api/full-calibration/status", snapshot),
+  stopActivity: (kind: string) => postText(`/api/system/activities/${encodeURIComponent(kind)}/stop`),
+  startSyncQualification: (request: {
+    resolutions: string[];
+    dwell_ms: number;
+    target_node_ids: number[];
+    candidates_fps?: number[];
+    stream?: SyncSweepStream;
+  }) => postJson<OperationStatus>("/api/camera/sync-sweep", request),
+  syncSweepHistory: () => getJson<SyncSweepHistoryEntry[]>("/api/camera/sync-sweep/history"),
   // Below: not yet ported to Rust (phases 2/3). Present so the UI imports
   // resolve; calling them rejects with a clear message.
   setNodeIp: (port: string, ip: string) => {
@@ -548,6 +662,8 @@ export const api = {
     rows: number;
     square_size_mm: number;
     resolution: string;
+    transport: "udp" | "usb";
+    capture_fps: number;
     target_frames: number;
     hmirror: boolean;
     vflip: boolean;
@@ -565,10 +681,14 @@ export const api = {
     target_frames: number;
     duplicate: boolean;
   }>(`${nodePath(port)}/calibration/${calibrationId}/record`),
-  solveIntrinsicCalibration: (port: string, calibrationId: number) =>
-    postJson<IntrinsicCalibrationSolution>(
-      `${nodePath(port)}/calibration/${calibrationId}/solve`,
-    ),
+  solveIntrinsicCalibration: (port: string, calibrationId: number, pattern: {
+    cols: number;
+    rows: number;
+    square_size_mm: number;
+  }) => postJson<IntrinsicCalibrationSolution>(
+    `${nodePath(port)}/calibration/${calibrationId}/solve`,
+    pattern,
+  ),
   cancelIntrinsicCalibration: (port: string, calibrationId: number) =>
     postText(`${nodePath(port)}/calibration/${calibrationId}/cancel`),
   saveIntrinsicCalibration: (port: string, calibrationId: number) =>
@@ -578,9 +698,11 @@ export const api = {
   getIntrinsics: () => Promise.resolve([] as IntrinsicEntry[]),
   getExtrinsics: () => Promise.resolve([]),
   solveExtrinsics: async (payload: {
+    target: "checkerboard_magenta" | "checkerboard_ambiguous" | "ir_constellation";
     cols: number;
     rows: number;
     square_size_mm: number;
+    constellation_points_mm: [number, number, number][];
     frames: { camera_id: number; jpeg_base64: string }[];
   }) => {
     const response = await fetch("/api/extrinsics/solve", {

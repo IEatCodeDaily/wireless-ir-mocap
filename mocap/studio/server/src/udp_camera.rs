@@ -66,6 +66,7 @@ pub(crate) struct Shared {
     /* Set once at startup. Lives on Shared because publish_frame already holds
      * this lock, so the tap costs no extra synchronisation. */
     recorder: Option<Arc<crate::frame_recorder::FrameRecorder>>,
+    sync_probe: Option<Arc<crate::sync_probe::SyncProbe>>,
     latest: HashMap<StreamKey, UdpCameraFrame>,
     streams: HashMap<StreamKey, StreamStats>,
     generations: HashMap<StreamKey, u64>,
@@ -114,6 +115,14 @@ impl UdpCameraHub {
     pub fn set_recorder(&self, recorder: Arc<crate::frame_recorder::FrameRecorder>) {
         if let Ok(mut shared) = self.shared.0.lock() {
             shared.recorder = Some(recorder);
+        }
+    }
+
+    /// Attach the sweep's measurement probe. Called once at startup; the probe
+    /// itself is inert until a sweep arms it.
+    pub fn set_sync_probe(&self, probe: Arc<crate::sync_probe::SyncProbe>) {
+        if let Ok(mut shared) = self.shared.0.lock() {
+            shared.sync_probe = Some(probe);
         }
     }
 
@@ -373,6 +382,7 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                                     tick_us: frame.tick_us,
                                     capture_us: frame.capture_us,
                                     sequence: frame.sequence,
+                                    arrival_unix_us: frame.arrival_unix_us,
                                     width: frame.width as u32,
                                     height: frame.height as u32,
                                     jpeg: frame.data.clone(),
@@ -596,13 +606,30 @@ fn publish_frame(state: &mut Shared, frame: UdpCameraFrame) -> bool {
      * `latest` freeze. Observed as a hub reporting 4449 complete frames with
      * arrival ages growing past 87 s.
      *
-     * Treat a large backwards jump as a restart rather than a reorder. UDP
-     * reordering is bounded by the assembly TTL - a few frames - so anything
-     * beyond that is a new sender, not a late packet. */
+     * Two independent restart signals, because neither alone is enough:
+     *
+     *  - A large BACKWARDS JUMP. UDP reordering is bounded by the assembly TTL
+     *    (a few frames), so anything beyond that is a new sender.
+     *
+     *  - A GAP IN TIME. The jump test needs last_sequence > RESTART_GAP to fire
+     *    at all: a node that had only sent 862 frames and restarted at 1 gives
+     *    backwards = 861 < 1024, so it was classified a reorder and EVERY
+     *    subsequent frame was dropped. That is exactly what a mode change does
+     *    - re-arm the camera and the sequence starts over - which silently cost
+     *    a sync sweep every frame from every node while the nodes themselves
+     *    reported tx_sent climbing normally. If nothing has arrived for longer
+     *    than any plausible reorder window, the stream is a new epoch whatever
+     *    the sequence numbers say. */
     const RESTART_GAP: u32 = 1024;
+    const RESTART_SILENCE: Duration = Duration::from_millis(750);
     if let Some(last) = stream.last_sequence {
         let backwards = last.wrapping_sub(frame.sequence);
-        let restarted = backwards > RESTART_GAP && backwards < 0x8000_0000;
+        let jumped_back = backwards > RESTART_GAP && backwards < 0x8000_0000;
+        let went_quiet = stream
+            .last_arrival
+            .map(|at| at.elapsed() >= RESTART_SILENCE)
+            .unwrap_or(true);
+        let restarted = jumped_back || went_quiet;
         if !restarted && !sequence_is_newer(frame.sequence, last) {
             return false;
         }
@@ -612,6 +639,19 @@ fn publish_frame(state: &mut Shared, frame: UdpCameraFrame) -> bool {
     stream.last_sequence = Some(frame.sequence);
     stream.last_tick_us = frame.tick_us;
     stream.last_arrival = Some(Instant::now());
+    /* Measure here, not from snapshot_all(): a poller only ever sees each
+     * node's newest frame, so frames replaced between polls vanish and the
+     * sweep blames the fleet for its own sampling gap. */
+    if let Some(probe) = state.sync_probe.as_ref() {
+        probe.observe(crate::sync_probe::Observation {
+            node_id: frame.node_id,
+            tick_us: frame.tick_us,
+            capture_us: frame.capture_us,
+            bytes: frame.data.len(),
+            width: frame.width as u16,
+            height: frame.height as u16,
+        });
+    }
     state.latest.insert(key, frame);
     true
 }
@@ -727,6 +767,7 @@ mod tests {
             tick_us: 1_000,
             capture_us: 1_005,
             sequence: 7,
+            arrival_unix_us: 1_700_000_000_000_000,
             width: 640,
             height: 480,
             jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
@@ -792,6 +833,48 @@ mod tests {
         assert!(!sequence_is_newer(41, 42));
         assert!(sequence_is_newer(0, u32::MAX));
         assert!(!sequence_is_newer(u32::MAX, 0));
+    }
+
+    /* The jump test alone is not enough. A node that had sent fewer than
+     * RESTART_GAP frames and then restarts produces a SMALL backwards jump,
+     * which read as a reorder - so every frame after a mode change was dropped
+     * and a sync sweep measured 0 frames from all four nodes while the nodes
+     * reported tx_sent climbing. Real numbers from that failure: 862 -> 1.
+     *
+     * Negative control: remove the `went_quiet` term in publish_frame and this
+     * test fails, while restarted_sender_resumes_instead_of_wedging above
+     * still passes - which is exactly why it missed the bug. */
+    #[test]
+    fn short_lived_sender_restart_is_not_mistaken_for_a_reorder() {
+        let source = "192.168.137.110".parse().unwrap();
+        let key = (0, source);
+        let mut shared = Shared::default();
+        shared.generations.insert(key, 1);
+        let frame = |sequence, tick_us| UdpCameraFrame {
+            is_gray: false,
+            source,
+            node_id: 0,
+            sequence,
+            tick_us,
+            capture_us: tick_us + 5_000,
+            width: 320,
+            height: 240,
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+            arrival_unix_us: 0,
+            generation: 1,
+        };
+        assert!(publish_frame(&mut shared, frame(862, 9_000_000)));
+        /* A mode change re-arms the camera; the sequence starts over at 1.
+         * backwards = 861, under RESTART_GAP, so only the silence signal can
+         * classify this correctly. Simulate the mode-change pause. */
+        if let Some(stream) = shared.streams.get_mut(&key) {
+            stream.last_arrival = Some(Instant::now() - Duration::from_secs(3));
+        }
+        assert!(
+            publish_frame(&mut shared, frame(1, 12_000_000)),
+            "a short-lived sender that restarts must be adopted, not dropped as a reorder"
+        );
+        assert_eq!(shared.latest.get(&key).unwrap().sequence, 1);
     }
 
     /* A restarted sender resets its sequence low. Before the restart check,

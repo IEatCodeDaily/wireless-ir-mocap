@@ -844,7 +844,7 @@ static int cmd_mode(int argc, char **argv)
                strobe_gpio_mode_name(strobe_gpio_get_mode()),
                mode_ctrl_get_threshold(),
                (unsigned long)strobe_gpio_get_width_us(),
-               CONFIG_FTMCS_STROBE_GPIO, CONFIG_FTMCS_IDENTIFY_GPIO);
+               CONFIG_FTMCS_STROBE_GPIO, CONFIG_FTMCS_IDENTIFY_RGB_GPIO);
         strobe_gpio_print_clock_status();
         return 0;
     }

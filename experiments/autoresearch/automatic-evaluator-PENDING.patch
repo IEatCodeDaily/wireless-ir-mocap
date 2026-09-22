@@ -1,0 +1,48 @@
+--- a/firmware/ftm_clocksync/tools/test_live_pipeline.py
++++ b/firmware/ftm_clocksync/tools/test_live_pipeline.py
+@@ -10,6 +10,7 @@
+ import websocket
+ from saleae import automation
+ from run_timing_methods import screenshot
++from audit_fps_profiles import audit as audit_profiles
+ from pipeline_frame_metrics import validate_frame, summarize_frames, health_regressions
+ 
+ p=argparse.ArgumentParser()
+@@ -23,7 +24,7 @@
+ p.add_argument('--expected-jpeg-dma-chunk',type=int,choices=[1024,2048],default=1024,help='Readback gate for the installed candidate; does not change firmware settings')
+ p.add_argument('--raw-vco',type=int)
+ p.add_argument('--raw-dma',choices=['on','off'],help='Explicit raw-only direct PSRAM DMA experiment')
+-p.add_argument('--raw-ring',type=int,choices=[32,48,64],help='Internal raw bounce-ring KiB; preserves chunk size')
++p.add_argument('--raw-ring',type=int,choices=[0,32,48,64],help='Internal raw bounce-ring KiB; preserves chunk size')
+ p.add_argument('--expected-raw-chunk',type=int,help='Gate unchanged raw EOF chunk bytes in a ring-capacity comparison')
+ p.add_argument('--raw-buffers',type=int,choices=[2,3,4])
+ p.add_argument('--qvga-div',type=int,choices=[0,5,6,7,8])
+@@ -271,7 +272,8 @@
+                 chunk=int(fields.get('dma_chunk','0'))
+                 if a.expected_raw_chunk is not None and chunk!=a.expected_raw_chunk:
+                     failures.append(f'Node {n}: raw EOF chunk changed during ring comparison')
+-                expected=(a.raw_ring*1024//chunk)*chunk if chunk else 0
++                ring_kib=a.raw_ring or (64 if a.resolution=='vga' else 32)
++                expected=(ring_kib*1024//chunk)*chunk if chunk else 0
+                 if fields.get('raw_ring_kib')!=str(a.raw_ring) or not expected or int(fields.get('dma_buffer','0'))!=expected:
+                     failures.append(f'Node {n}: requested internal raw DMA ring did not become active')
+             if a.mode=='tracking' and a.raw_buffers is not None and fields.get('buffers')!=str(a.raw_buffers):
+@@ -285,6 +287,7 @@
+         before=report.get('health_before',{}).get(str(n),{})
+         after=report['health_after'].get(str(n),{})
+         failures.extend(f'Node {n}: {reason}' for reason in health_regressions(before,after))
++    failures.extend(audit_profiles(report))
+     report['validation_errors']=failures
+     report['health_poll_summary']={}
+     for n in a.nodes:
+--- a/firmware/ftm_clocksync/tools/check_raw_sensor_matrix.py
++++ b/firmware/ftm_clocksync/tools/check_raw_sensor_matrix.py
+@@ -20,7 +20,7 @@
+     parser.add_argument('--nodes',type=int,nargs='+',default=[2])
+     parser.add_argument('--resolutions',nargs='+',choices=['qvga','vga','hd','sxga','fhd'],default=['qvga','vga','hd','sxga','fhd'])
+     parser.add_argument('--raw-dma',choices=['on','off'],default='off')
+-    parser.add_argument('--raw-ring',type=int,choices=[32,48,64])
++    parser.add_argument('--raw-ring',type=int,choices=[0,32,48,64])
+     parser.add_argument('--perf',choices=['on','off'],default='on')
+     parser.add_argument('--raw-vco',type=int,default=0)
+     parser.add_argument('--qvga-div',type=int,default=0)

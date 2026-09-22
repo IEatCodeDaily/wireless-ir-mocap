@@ -783,7 +783,7 @@ fn read_gray_frames(stdout: impl Read, frames: Arc<FrameSlot>, width: usize, hei
     }
 }
 
-fn jpeg_dimensions(frame: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn jpeg_dimensions(frame: &[u8]) -> Option<(usize, usize)> {
     if frame.len() < 4 || !frame.starts_with(&[0xFF, 0xD8]) {
         return None;
     }

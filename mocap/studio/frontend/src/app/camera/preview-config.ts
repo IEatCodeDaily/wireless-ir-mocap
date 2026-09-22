@@ -36,30 +36,27 @@ export const MJPEG_CAPTURE_FPS: Record<PreviewResolution, readonly number[]> = {
   fhd: [30, 25, 20, 15, 10, 5],
 };
 
-/* Measured JPEG sizes at quality 20 on this fleet. */
-const BYTES_PER_FRAME: Record<PreviewResolution, number> = {
-  qvga: 2900, vga: 9000, hd: 27000, sxga: 45000, fhd: 60000,
-};
-
 /* Exposure is in ROWS and the OV5640 requires exposure < VTS. VTS is a
  * property of the capture envelope, not a constant. */
 const VTS_BY_RESOLUTION: Record<PreviewResolution, number> = {
   qvga: 500, vga: 984, hd: 744, sxga: 984, fhd: 984,
 };
 
-const UDP_BUDGET_BYTES_PER_S = 1_000_000;
-const FLEET_NODES = 4;
+/* Hard ceiling per resolution: what the sensor/DVP path can present at all.
+ *
+ * This is NOT a bandwidth guess. The previous rule divided a hardcoded
+ * 1 MB/s "UDP budget" by a hardcoded frame size, which computed VGA = 27 and
+ * silently overrode any operator choice - including 35, which a four-node
+ * sweep then measured at 96% full-slot yield (430/448 slots). A model that
+ * contradicts the measurement is worse than no model: the sweep exists to
+ * answer this question with evidence, so the UI must not pre-empt it. */
+const SENSOR_MAX_FPS: Record<PreviewResolution, number> = {
+  qvga: 120, vga: 60, hd: 30, sxga: 20, fhd: 15,
+};
 
 export function previewMaxFps(settings: PreviewConfig): number {
   if (settings.color === "gray") return 5;
-  if (settings.timing === "synchronized") {
-    /* The ceiling is the shared UDP budget, not the sensor. Four nodes at
-     * HD/15 demand 1.62 MB/s against 1 MB/s; the link then sheds frames from
-     * arbitrary nodes, which presents as cameras that "do not work". */
-    const perFrame = BYTES_PER_FRAME[settings.resolution] * FLEET_NODES;
-    const fits = Math.floor(UDP_BUDGET_BYTES_PER_S / perFrame);
-    return Math.max(5, Math.min(120, fits));
-  }
+  if (settings.timing === "synchronized") return SENSOR_MAX_FPS[settings.resolution];
   // A requested cap is not a guaranteed sensor or network delivery rate.
   return 120;
 }
@@ -81,13 +78,22 @@ export function normalizePreviewConfig(settings: PreviewConfig): PreviewConfig {
      * fight the external trigger and pump brightness. Deterministic starting
      * values, still editable in Sensor tuning.
      *
-     * A fixed 256 rows is ~5 ms at QVGA. In a dim room these sensors clip to
-     * black rather than degrading gracefully, which looked like two dead
-     * cameras. Scale with the envelope and start bright. */
+     * Exposure is a FRACTION OF VTS, and 0.8 was far too hot for the larger
+     * envelopes: VGA's VTS is 984, so 0.8 asked for 787 rows - about 80% of
+     * the frame period - and delivered a pure white image on this rig, which
+     * read as "synchronized VGA does not work". QVGA survived only because
+     * its VTS is half as long.
+     *
+     * 0.25 keeps the same "start bright enough to see something" intent
+     * without clipping, and Sensor tuning remains the real control: these
+     * sensors want per-scene exposure, not a constant. */
     if (next.exposureLines < 0) {
-      next.exposureLines = Math.floor(VTS_BY_RESOLUTION[next.resolution] * 0.8);
+      next.exposureLines = Math.max(
+        32,
+        Math.floor(VTS_BY_RESOLUTION[next.resolution] * 0.25),
+      );
     }
-    if (next.gain < 0) next.gain = 24;
+    if (next.gain < 0) next.gain = 8;
     if (next.whiteBalance === "auto") next.whiteBalance = "office";
   }
   const maximum = previewMaxFps(next);

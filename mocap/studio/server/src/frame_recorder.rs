@@ -48,6 +48,12 @@ pub struct RecordedFrame {
     /// frame exactly: tick_us names the slot every node was commanded to
     /// expose, sequence names which frame this node delivered for it.
     pub sequence: u32,
+    /// Host wall-clock (microseconds since the unix epoch) when the hub
+    /// finished receiving this frame. Used ONLY to anchor the synchronized
+    /// node clock to real time once; see `anchor_unix_us`. Never used
+    /// per-frame, because arrival includes network jitter that the node's own
+    /// capture instant does not.
+    pub arrival_unix_us: u64,
     pub width: u32,
     pub height: u32,
     pub jpeg: Vec<u8>,
@@ -61,6 +67,19 @@ pub struct RecordedFrame {
 /// 0 on that path and the node's own capture time is the best available.
 pub fn centroid_slot_us(tick_us: u64, capture_us: u64) -> u64 {
     if tick_us > 0 { tick_us } else { capture_us }
+}
+
+/// Offset that converts the shared node timebase to unix microseconds.
+///
+/// Set once from the first usable sample and reused for every later one: a
+/// per-sample offset would fold that sample's network transit into the
+/// timestamp, which destroys the microsecond-level comparison between nodes
+/// that the absolute timeline exists to support.
+fn anchor_unix_us(anchor: &mut Option<i64>, node_us: u64, unix_us: u64) -> Option<i64> {
+    if anchor.is_none() && unix_us > 0 && node_us > 0 {
+        *anchor = Some(unix_us as i64 - node_us as i64);
+    }
+    *anchor
 }
 
 /// Rerun application id for a recording named `<source>[-<label>]`.
@@ -77,6 +96,10 @@ pub fn application_id_for(source: &str) -> &'static str {
         "intrinsic" => "mocap_intrinsic",
         "extrinsic" => "mocap_extrinsic",
         "tracking" => "mocap_tracking",
+        "full" => "mocap_full_calibration",
+        /* "sync-sweep" splits to "sync"; give it its own id so the sweep
+         * opens with its own blueprint instead of the generic fallback. */
+        "sync" => "mocap_sync_sweep",
         _ => "mocap",
     }
 }
@@ -103,6 +126,9 @@ pub struct RecordedCentroids {
     /// index the timeline by this, so centroids must carry it to land on the
     /// same point as the image they came from.
     pub tick_us: u64,
+    /// Host wall-clock (microseconds since the unix epoch) at receive, used
+    /// only to anchor the node timebase to real time. See RecordedFrame.
+    pub arrival_unix_us: u64,
     pub width: u16,
     pub height: u16,
     /// (x, y) in pixels, already row-corrected by the caller if applicable.
@@ -221,6 +247,8 @@ pub enum Sample {
     Track(RecordedTrack),
     NodeState(RecordedNodeState),
     Calibration(RecordedCalibration),
+    /// Versioned JSON describing a calibration capture/solve.
+    CalibrationMetadata(String),
 }
 
 struct Inner {
@@ -301,6 +329,30 @@ impl FrameRecorder {
          * that silently cost every labelled capture its saved layout. */
         let app_id = application_id_for(source);
         let stream = rerun::RecordingStreamBuilder::new(app_id)
+            /* Batch aggressively. This is a FILE recording read after the run,
+             * not a live link, so the default 200ms / 2 MiB flush tick buys
+             * nothing and costs a lot: a 23-trial sweep logs 7 entities per
+             * frame (image + 6 scalars), so ~89k log calls landed in many
+             * small chunks and a 79.6 MB JPEG payload became a 426.6 MB file -
+             * 5.4x bloat, ~33 KB on disk per ~6 KB frame. Per-chunk metadata
+             * and schema repetition dominate when chunks are small.
+             *
+             * This is also THE fix for slow loading. The web viewer streams the
+             * file through a reader and decodes chunk by chunk, so its load time
+             * tracks chunk COUNT and total bytes, not link speed - which is why
+             * it crawled at ~1 MB/s in the browser while the same file served
+             * at 123 MB/s to curl. Measured at 32 MiB: 33387 -> 12045 bytes per
+             * frame, 2.8x less to fetch and parse.
+             *
+             * flush_tick is effectively disabled (1 hour) so size alone decides
+             * when a chunk closes; a time-based flush only fragments a file
+             * nobody reads until it is closed. */
+            .batcher_config(rerun::log::ChunkBatcherConfig {
+                flush_tick: std::time::Duration::from_secs(3600),
+                flush_num_bytes: 256 * 1024 * 1024,
+                flush_num_rows: u64::MAX,
+                ..Default::default()
+            })
             .save(&path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
 
@@ -313,6 +365,28 @@ impl FrameRecorder {
             .name("rerun-writer".into())
             .spawn(move || {
                 let mut first_tick: Option<u64> = None;
+                /* Anchor for the absolute `timestamp` timeline.
+                 *
+                 * Node clocks count microseconds since their own boot, so they
+                 * mean nothing as wall time on their own. The FTM clock model
+                 * already puts every node on ONE shared timebase, so a single
+                 * offset converts that timebase to real time for all of them:
+                 *
+                 *     unix_us = node_us + anchor
+                 *
+                 * Take the offset from the FIRST sample only and reuse it. A
+                 * per-sample offset would re-derive it from each frame's
+                 * arrival, folding network jitter into the timestamp and
+                 * destroying exactly the microsecond-level inter-node
+                 * comparison this timeline exists to support. With one fixed
+                 * anchor the SPREAD between nodes stays true to the sensors;
+                 * only the common origin carries the host's estimate.
+                 *
+                 * ponytail: anchor accuracy is bounded by one frame's transit
+                 * time (sub-millisecond on the local link). If absolute
+                 * accuracy ever needs to beat that, take the anchor from an
+                 * FTM exchange instead - relative accuracy is unaffected. */
+                let mut unix_anchor_us: Option<i64> = None;
                 while let Ok(sample) = receiver.recv() {
                     match sample {
                         Sample::Frame(frame) => {
@@ -334,6 +408,22 @@ impl FrameRecorder {
                                 tick_offset_secs(frame.capture_us, base),
                             );
                             stream.set_time_sequence("trigger", frame.tick_us as i64);
+                            /* Absolute wall-clock instant this node's sensor
+                             * actually exposed, in native Rerun timestamp form
+                             * so the viewer can use it as the time axis and
+                             * read real dates. capture_us (not tick_us) is the
+                             * physical event; the microsecond resolution is
+                             * what makes per-node skew visible here. */
+                            if let Some(anchor) = anchor_unix_us(
+                                &mut unix_anchor_us,
+                                frame.capture_us,
+                                frame.arrival_unix_us,
+                            ) {
+                                stream.set_timestamp_nanos_since_epoch(
+                                    "timestamp",
+                                    (frame.capture_us as i64 + anchor) * 1_000,
+                                );
+                            }
 
                             let entity = format!("camera/image/node{}", frame.node_id);
                             let image =
@@ -409,6 +499,19 @@ impl FrameRecorder {
                                 tick_offset_secs(c.capture_us, base),
                             );
                             stream.set_time_sequence("trigger", slot_us as i64);
+                            /* Same absolute timeline as frames, so a detection
+                             * and the image it came from sit on one wall-clock
+                             * axis and can be compared across recordings. */
+                            if let Some(anchor) = anchor_unix_us(
+                                &mut unix_anchor_us,
+                                c.capture_us,
+                                c.arrival_unix_us,
+                            ) {
+                                stream.set_timestamp_nanos_since_epoch(
+                                    "timestamp",
+                                    (c.capture_us as i64 + anchor) * 1_000,
+                                );
+                            }
 
                             let points: Vec<[f32; 2]> =
                                 c.points.iter().map(|&(x, y)| [x, y]).collect();
@@ -421,6 +524,27 @@ impl FrameRecorder {
                                 format!("camera/marker_count/node{}", c.node_id),
                                 &rerun::Scalars::single(count),
                             );
+                            /* Same frame-identity scalars the camera path logs.
+                             * Without these a tracking recording carried only
+                             * relative timeline offsets, so a detection could
+                             * not be tied back to its absolute slot or to the
+                             * matching row in a camera recording. tick_us is
+                             * the SHARED slot id across nodes; capture_us is
+                             * this node's own sensor instant. */
+                            let _ = stream.log(
+                                format!("camera/tick_us/node{}", c.node_id),
+                                &rerun::Scalars::single(slot_us as f64),
+                            );
+                            let _ = stream.log(
+                                format!("camera/capture_us/node{}", c.node_id),
+                                &rerun::Scalars::single(c.capture_us as f64),
+                            );
+                            let _ = stream.log(
+                                format!("camera/skew_us/node{}", c.node_id),
+                                &rerun::Scalars::single(
+                                    (c.capture_us as i64 - slot_us as i64) as f64,
+                                ),
+                            );
                         }
                         Sample::Pose(p) => {
                             /* The pipeline's output on the same timeline as its
@@ -432,6 +556,14 @@ impl FrameRecorder {
                                 (p.capture_us.saturating_sub(base)) as f64 / 1e6,
                             );
                             stream.set_time_sequence("trigger", p.capture_us as i64);
+                            /* A solved pose lands on the same wall-clock axis
+                             * as the frames and centroids that produced it. */
+                            if let Some(anchor) = unix_anchor_us {
+                                stream.set_timestamp_nanos_since_epoch(
+                                    "timestamp",
+                                    (p.capture_us as i64 + anchor) * 1_000,
+                                );
+                            }
 
                             let _ = stream.log(
                                 format!("world/marker{}", p.marker_id),
@@ -440,6 +572,15 @@ impl FrameRecorder {
                             let _ = stream.log(
                                 format!("world/marker{}/hits", p.marker_id),
                                 &rerun::Scalars::single(p.hits as f64),
+                            );
+                            /* Absolute slot for the solved pose, logged as a
+                             * scalar for the same reason frames and centroids
+                             * carry one: a reader should be able to join a pose
+                             * to the exact slot that produced it without
+                             * reconstructing timeline offsets. */
+                            let _ = stream.log(
+                                format!("world/marker{}/tick_us", p.marker_id),
+                                &rerun::Scalars::single(p.capture_us as f64),
                             );
                             if let Some(q) = p.quorum_yield {
                                 let _ = stream
@@ -569,6 +710,12 @@ impl FrameRecorder {
                             if let Some(v) = n.largest_dma { scalar("largest_dma", v as f64); }
                             if let Some(v) = n.free_internal { scalar("free_internal", v as f64); }
                         }
+                        Sample::CalibrationMetadata(json) => {
+                            let _ = stream.log_static(
+                                "calibration/session",
+                                &rerun::TextDocument::new(json).with_media_type("application/json"),
+                            );
+                        }
                         Sample::Calibration(c) => {
                             let entity = match c.node_id {
                                 Some(node) => format!("calibration/{}/node{node}", c.kind),
@@ -696,6 +843,13 @@ impl FrameRecorder {
         self.submit(Sample::NodeState(state));
     }
 
+    /// Record the machine-readable calibration session contract.
+    pub fn record_calibration_metadata(&self, metadata: serde_json::Value) {
+        if let Ok(json) = serde_json::to_string_pretty(&metadata) {
+            self.submit(Sample::CalibrationMetadata(json));
+        }
+    }
+
     /// Record a calibration solve result.
     pub fn record_calibration(&self, calibration: RecordedCalibration) {
         self.submit(Sample::Calibration(calibration));
@@ -729,11 +883,50 @@ pub type SharedRecorder = Arc<FrameRecorder>;
 mod tests {
     use super::*;
 
+    #[test]
+    fn absolute_timestamps_preserve_inter_node_skew() {
+        /* The absolute timeline exists so a frame can be identified to
+         * microsecond accuracy in real time. Two properties must hold:
+         *
+         *  1. The anchor is taken ONCE. If it were recomputed per sample, each
+         *     node's network transit would leak into its timestamp and the
+         *     measured skew between nodes would become transit noise rather
+         *     than sensor reality.
+         *  2. Differences survive exactly. node_us -> unix_us is a pure offset,
+         *     so a 300 us sensor skew must still read as 300 us. */
+        let mut anchor = None;
+        // First sample fixes the offset: unix 1_700_000_000_000_000 at node 5_000_000.
+        let first = anchor_unix_us(&mut anchor, 5_000_000, 1_700_000_000_000_000).unwrap();
+        assert_eq!(first, 1_700_000_000_000_000 - 5_000_000);
+
+        /* A later frame arriving 40 ms late (queueing, retransmit, scheduler)
+         * must NOT move the anchor. */
+        let second = anchor_unix_us(&mut anchor, 5_100_000, 1_700_000_000_140_000).unwrap();
+        assert_eq!(second, first, "anchor must be taken once, not re-derived");
+
+        // Two nodes exposing 300 us apart on the shared timebase.
+        let node_a = 6_000_000u64;
+        let node_b = 6_000_300u64;
+        let unix_a = node_a as i64 + first;
+        let unix_b = node_b as i64 + first;
+        assert_eq!(unix_b - unix_a, 300, "skew must survive the conversion");
+        // And the absolute value lands where it should.
+        assert_eq!(unix_a, 1_700_000_001_000_000);
+
+        /* Garbage in must not poison the anchor: a sample with no wall-clock
+         * (unix 0) or no node clock leaves it unset rather than producing
+         * timestamps near 1970. */
+        let mut empty = None;
+        assert!(anchor_unix_us(&mut empty, 5_000_000, 0).is_none());
+        assert!(anchor_unix_us(&mut empty, 0, 1_700_000_000_000_000).is_none());
+    }
+
     fn centroids(node: u8, capture: u64) -> RecordedCentroids {
         RecordedCentroids {
             node_id: node,
             capture_us: capture,
                 tick_us: 0,
+            arrival_unix_us: 1_700_000_000_000_000,
             width: 320,
             height: 240,
             points: vec![(10.0, 20.0), (30.0, 40.0)],
@@ -746,6 +939,7 @@ mod tests {
             tick_us: tick,
             capture_us: tick,
                 sequence: 1,
+            arrival_unix_us: 1_700_000_000_000_000,
             width: 320,
             height: 240,
             jpeg: vec![0xFF, 0xD8, 0x00, 0x01],

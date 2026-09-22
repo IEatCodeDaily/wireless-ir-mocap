@@ -243,7 +243,7 @@ static int cmd_restart(int argc, char **argv)
 static int cmd_identify(int argc, char **argv)
 {
     (void)argc; (void)argv;
-    printf("identify: blinking GPIO%d\n", CONFIG_FTMCS_IDENTIFY_GPIO);
+    printf("identify: blinking onboard RGB GPIO%d\n", CONFIG_FTMCS_IDENTIFY_RGB_GPIO);
     fflush(stdout);
     if (!strobe_gpio_identify()) {
         printf("identify failed: output disabled\n");

@@ -1,21 +1,31 @@
+use calib_targets_chessboard::{
+    default_chess_config, detect_corners, ChessboardDetection, ChessboardDetector,
+    ChessboardParams, GrayImageView,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use vision_calibration::planar_intrinsics::{run_calibration, PlanarIntrinsicsProblem};
+use vision_calibration::prelude::{
+    CalibrationSession as VisionCalibrationSession, CorrespondenceView, PlanarDataset, Pt2, Pt3,
+    View,
+};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSION_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SESSION_FRAMES: usize = 200;
 static SESSION_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Deserialize)]
+struct SolverManifest {
+    images: Vec<PathBuf>,
+    cols: i32,
+    rows: i32,
+    square_size_mm: f64,
+    min_views: usize,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct StartCalibration {
@@ -23,6 +33,10 @@ pub struct StartCalibration {
     pub rows: i32,
     pub square_size_mm: f64,
     pub resolution: String,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub capture_fps: u32,
     pub target_frames: usize,
     pub hmirror: bool,
     pub vflip: bool,
@@ -42,9 +56,20 @@ fn default_auto() -> i32 {
     -1
 }
 
+fn default_transport() -> String {
+    "udp".into()
+}
+
 impl StartCalibration {
     pub fn validate(&mut self) -> Result<(), String> {
         self.resolution.make_ascii_lowercase();
+        self.transport.make_ascii_lowercase();
+        if !matches!(self.transport.as_str(), "udp" | "usb") {
+            return Err("calibration transport must be udp or usb".into());
+        }
+        if self.capture_fps > 120 {
+            return Err("calibration capture rate must be at most 120 FPS".into());
+        }
         if !(3..=20).contains(&self.cols) || !(3..=16).contains(&self.rows) {
             return Err("checkerboard inner corners must be within 3..20 by 3..16".into());
         }
@@ -135,6 +160,17 @@ impl Drop for CalibrationSession {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct CalibrationSessionStatus {
+    pub calibration_id: u64,
+    pub key: String,
+    pub node_id: u8,
+    pub preview_session: u64,
+    pub recorded: usize,
+    pub target_frames: usize,
+    pub phase: &'static str,
+}
+
 #[derive(Default)]
 pub struct CalibrationManager {
     next_id: u64,
@@ -142,6 +178,24 @@ pub struct CalibrationManager {
 }
 
 impl CalibrationManager {
+    pub fn statuses(&self) -> Vec<CalibrationSessionStatus> {
+        self.sessions.iter().map(|(&calibration_id, session)| CalibrationSessionStatus {
+            calibration_id,
+            key: session.key.clone(),
+            node_id: session.node_id,
+            preview_session: session.preview_session,
+            recorded: session.frames.len(),
+            target_frames: session.config.target_frames,
+            phase: if session.solving { "solving" } else if session.solution.is_some() { "solved" } else { "capturing" },
+        }).collect()
+    }
+
+    pub fn cancel_all(&mut self) -> Vec<(u8, u64)> {
+        let identities = self.sessions.values().map(|session| (session.node_id, session.preview_session)).collect();
+        self.sessions.clear();
+        identities
+    }
+
     pub fn start(
         &mut self,
         key: String,
@@ -279,6 +333,29 @@ impl CalibrationManager {
         })
     }
 
+    pub fn set_pattern(
+        &mut self,
+        id: u64,
+        key: &str,
+        cols: i32,
+        rows: i32,
+        square_size_mm: f64,
+    ) -> Result<(), String> {
+        let session = self.sessions.get_mut(&id)
+            .ok_or_else(|| format!("calibration session {id} does not exist"))?;
+        if session.key != key {
+            return Err("calibration session belongs to another node".into());
+        }
+        let mut config = session.config.clone();
+        config.cols = cols;
+        config.rows = rows;
+        config.square_size_mm = square_size_mm;
+        config.validate()?;
+        session.config = config;
+        session.solution = None;
+        Ok(())
+    }
+
     pub fn prepare_solve(&mut self, id: u64, key: &str) -> Result<(PathBuf, PathBuf, u64), String> {
         let session = self
             .sessions
@@ -368,57 +445,310 @@ impl CalibrationManager {
     }
 }
 
-pub fn run_solver(manifest: &Path, script: &Path) -> Result<CalibrationSolution, String> {
-    let python = std::env::var("MOCAP_PYTHON").unwrap_or_else(|_| "python".into());
-    let mut command = Command::new(&python);
-    command.arg(script).arg("--manifest").arg(manifest);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("start Python calibration solver `{python}`: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("poll calibration solver: {error}"))?
-        {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("calibration solver exceeded its 120-second limit".into());
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or_else(|| "calibration solver stdout unavailable".to_string())?
-        .take(1024 * 1024)
-        .read_to_end(&mut stdout)
-        .map_err(|error| format!("read calibration solver output: {error}"))?;
-    child
-        .stderr
-        .take()
-        .ok_or_else(|| "calibration solver stderr unavailable".to_string())?
-        .take(64 * 1024)
-        .read_to_end(&mut stderr)
-        .map_err(|error| format!("read calibration solver error: {error}"))?;
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("calibration solver exited with {status}")
-        } else {
-            stderr
-        });
+fn decode_luma(path: &Path) -> Result<image::GrayImage, String> {
+    image::ImageReader::open(path)
+        .map_err(|error| format!("open {}: {error}", path.display()))?
+        .with_guessed_format()
+        .map_err(|error| format!("identify {}: {error}", path.display()))?
+        .decode()
+        .map_err(|error| format!("decode {}: {error}", path.display()))
+        .map(|image| image.to_luma8())
+}
+
+fn exact_board_corners(
+    detection: ChessboardDetection,
+    cols: i32,
+    rows: i32,
+) -> Result<Vec<Pt2>, String> {
+    let min_u = detection
+        .corners
+        .iter()
+        .map(|corner| corner.grid.u)
+        .min()
+        .ok_or_else(|| "detected chessboard has no corners".to_string())?;
+    let max_u = detection
+        .corners
+        .iter()
+        .map(|corner| corner.grid.u)
+        .max()
+        .unwrap();
+    let min_v = detection
+        .corners
+        .iter()
+        .map(|corner| corner.grid.v)
+        .min()
+        .unwrap();
+    let max_v = detection
+        .corners
+        .iter()
+        .map(|corner| corner.grid.v)
+        .max()
+        .unwrap();
+
+    let detected_cols = max_u - min_u + 1;
+    let detected_rows = max_v - min_v + 1;
+    let transpose = detected_cols == rows && detected_rows == cols;
+    if !(detected_cols == cols && detected_rows == rows) && !transpose {
+        return Err(format!(
+            "detected {detected_cols}x{detected_rows} inner corners, requested {cols}x{rows}"
+        ));
     }
-    serde_json::from_slice(&stdout)
-        .map_err(|error| format!("decode calibration solver result: {error}"))
+
+    let mut ordered = vec![None; (cols * rows) as usize];
+    for corner in detection.corners {
+        let mut u = corner.grid.u - min_u;
+        let mut v = corner.grid.v - min_v;
+        if transpose {
+            std::mem::swap(&mut u, &mut v);
+        }
+        if !(0..cols).contains(&u) || !(0..rows).contains(&v) {
+            continue;
+        }
+        ordered[(v * cols + u) as usize] = Some(Pt2::new(
+            f64::from(corner.position.x),
+            f64::from(corner.position.y),
+        ));
+    }
+
+    if ordered.iter().any(Option::is_none) {
+        return Err(format!(
+            "checkerboard detection is incomplete: found {} of {} requested inner corners",
+            ordered.iter().filter(|point| point.is_some()).count(),
+            cols * rows
+        ));
+    }
+    Ok(ordered.into_iter().map(Option::unwrap).collect())
+}
+
+fn detect_exact_board(image: &image::GrayImage, cols: i32, rows: i32) -> Result<Vec<Pt2>, String> {
+    let view = GrayImageView {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        data: image.as_raw(),
+    };
+    let corners = detect_corners(&view, &default_chess_config());
+    let detector = ChessboardDetector::new(ChessboardParams::default())
+        .map_err(|error| format!("configure chessboard detector: {error}"))?;
+    let detection = detector
+        .detect(&corners)
+        .ok_or_else(|| "requested checkerboard was not detected".to_string())?;
+    exact_board_corners(detection, cols, rows)
+}
+
+fn board_points(cols: i32, rows: i32, square_size_mm: f64) -> Vec<Pt3> {
+    let square_size_m = square_size_mm / 1000.0;
+    (0..rows)
+        .flat_map(|row| {
+            (0..cols).map(move |col| {
+                Pt3::new(
+                    f64::from(col) * square_size_m,
+                    f64::from(row) * square_size_m,
+                    0.0,
+                )
+            })
+        })
+        .collect()
+}
+
+fn coverage_metrics(points: &[Vec<Pt2>], width: usize, height: usize) -> (usize, f64) {
+    let mut bins = [false; 16];
+    let mut min_spacing = f64::INFINITY;
+    let mut max_spacing: f64 = 0.0;
+    for view in points {
+        for point in view {
+            let x = ((point.x / width as f64) * 4.0).floor().clamp(0.0, 3.0) as usize;
+            let y = ((point.y / height as f64) * 4.0).floor().clamp(0.0, 3.0) as usize;
+            bins[y * 4 + x] = true;
+        }
+        for pair in view.windows(2) {
+            let spacing = (pair[1] - pair[0]).norm();
+            if spacing.is_finite() && spacing > 0.0 {
+                min_spacing = min_spacing.min(spacing);
+                max_spacing = max_spacing.max(spacing);
+            }
+        }
+    }
+    (
+        bins.into_iter().filter(|occupied| *occupied).count(),
+        if min_spacing.is_finite() && min_spacing > 0.0 {
+            max_spacing / min_spacing
+        } else {
+            1.0
+        },
+    )
+}
+
+fn reprojection_errors(
+    views: &[CorrespondenceView],
+    export: &vision_calibration::planar_intrinsics::PlanarIntrinsicsExport,
+) -> Result<Vec<f64>, String> {
+    let camera = export
+        .params
+        .build_camera()
+        .map_err(|error| format!("build calibrated camera: {error}"))?;
+    if export.params.camera_se3_target.len() != views.len() {
+        return Err("calibration returned a pose count that does not match its views".into());
+    }
+
+    views
+        .iter()
+        .zip(&export.params.camera_se3_target)
+        .map(|(view, pose)| {
+            let squared = view
+                .points_3d
+                .iter()
+                .zip(&view.points_2d)
+                .map(|(point, observed)| {
+                    let camera_point = pose.transform_point(point);
+                    let projected = camera
+                        .project_point(&camera_point)
+                        .ok_or_else(|| "calibrated point projects behind the camera".to_string())?;
+                    Ok((projected - observed).norm_squared())
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok((squared.iter().sum::<f64>() / squared.len() as f64).sqrt())
+        })
+        .collect()
+}
+
+pub fn run_solver(manifest: &Path, _script: &Path) -> Result<CalibrationSolution, String> {
+    let manifest: SolverManifest =
+        serde_json::from_slice(&fs::read(manifest).map_err(|error| {
+            format!("read calibration manifest {}: {error}", manifest.display())
+        })?)
+        .map_err(|error| format!("parse calibration manifest: {error}"))?;
+
+    if !(3..=20).contains(&manifest.cols) || !(3..=16).contains(&manifest.rows) {
+        return Err("checkerboard inner corners must be within 3..20 by 3..16".into());
+    }
+    if manifest.images.len() < manifest.min_views || manifest.min_views < 3 {
+        return Err(format!(
+            "need at least {} recorded views, got {}",
+            manifest.min_views,
+            manifest.images.len()
+        ));
+    }
+
+    let object_points = board_points(manifest.cols, manifest.rows, manifest.square_size_mm);
+    let mut image_size: Option<[usize; 2]> = None;
+    let mut detected_points = Vec::new();
+    let mut accepted_indices = Vec::new();
+    let mut rejected_indices = Vec::new();
+
+    for (index, path) in manifest.images.iter().enumerate() {
+        let image = decode_luma(path)?;
+        let size = [image.width() as usize, image.height() as usize];
+        match image_size {
+            Some(expected) if expected != size => {
+                return Err(format!(
+                    "{} is {}x{}, expected {}x{}",
+                    path.display(),
+                    size[0],
+                    size[1],
+                    expected[0],
+                    expected[1]
+                ));
+            }
+            None => image_size = Some(size),
+            _ => {}
+        }
+        match detect_exact_board(&image, manifest.cols, manifest.rows) {
+            Ok(points) => {
+                accepted_indices.push(index);
+                detected_points.push(points);
+            }
+            Err(_) => rejected_indices.push(index),
+        }
+    }
+
+    if detected_points.len() < manifest.min_views {
+        return Err(format!(
+            "requested {} usable {}x{} checkerboard views, detected {}",
+            manifest.min_views,
+            manifest.cols,
+            manifest.rows,
+            detected_points.len()
+        ));
+    }
+
+    let correspondences = detected_points
+        .iter()
+        .map(|points| {
+            CorrespondenceView::new(object_points.clone(), points.clone())
+                .map_err(|error| format!("build calibration view: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let views = correspondences
+        .iter()
+        .cloned()
+        .map(View::without_meta)
+        .collect();
+    let dataset =
+        PlanarDataset::new(views).map_err(|error| format!("build calibration set: {error}"))?;
+    let mut session = VisionCalibrationSession::<PlanarIntrinsicsProblem>::new();
+    session
+        .set_input(dataset)
+        .map_err(|error| format!("set calibration input: {error}"))?;
+    run_calibration(&mut session).map_err(|error| format!("calibrate camera: {error}"))?;
+    let export = session
+        .export()
+        .map_err(|error| format!("export calibration: {error}"))?;
+
+    let intrinsics = export.params.intrinsics();
+    let distortion = export
+        .params
+        .distortion()
+        .ok_or_else(|| "calibration did not return Brown-Conrady distortion".to_string())?;
+    let per_image_errors = reprojection_errors(&correspondences, &export)?;
+    let squared_error_sum = per_image_errors
+        .iter()
+        .map(|error| error * error)
+        .sum::<f64>();
+    let rms = (squared_error_sum / per_image_errors.len() as f64).sqrt();
+    let image_size = image_size.ok_or_else(|| "calibration has no images".to_string())?;
+    let (coverage_bins, scale_ratio) =
+        coverage_metrics(&detected_points, image_size[0], image_size[1]);
+
+    Ok(CalibrationSolution {
+        rms,
+        k: [
+            [intrinsics.fx, intrinsics.skew, intrinsics.cx],
+            [0.0, intrinsics.fy, intrinsics.cy],
+            [0.0, 0.0, 1.0],
+        ],
+        // Preserve the OpenCV-compatible k1,k2,p1,p2,k3 order consumed by nodes.
+        dist: vec![
+            distortion.k1,
+            distortion.k2,
+            distortion.p1,
+            distortion.p2,
+            distortion.k3,
+        ],
+        image_size,
+        n_images: detected_points.len(),
+        per_image_errors,
+        accepted_indices,
+        rejected_indices: rejected_indices.clone(),
+        quality: CalibrationQuality {
+            recorded: manifest.images.len(),
+            detected: detected_points.len(),
+            diverse: detected_points.len(),
+            coverage_bins,
+            scale_ratio,
+            angle_span_deg: 0.0,
+            outliers_rejected: rejected_indices.len(),
+        },
+        fov_x_deg: 2.0
+            * (image_size[0] as f64 / (2.0 * intrinsics.fx))
+                .atan()
+                .to_degrees(),
+        fov_y_deg: 2.0
+            * (image_size[1] as f64 / (2.0 * intrinsics.fy))
+                .atan()
+                .to_degrees(),
+        pushed_to_node: false,
+        verified_on_node: false,
+    })
 }
 
 pub fn persist_host_solution(
@@ -463,15 +793,9 @@ pub fn persist_host_solution(
     Ok(path)
 }
 
+// Kept in the manager contract so main.rs does not need an unrelated edit.
 fn solver_path() -> Result<PathBuf, String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tools")
-        .join("calibrate_intrinsics.py");
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!("calibration solver is missing: {}", path.display()))
-    }
+    Ok(PathBuf::new())
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -491,6 +815,8 @@ mod tests {
             rows: 6,
             square_size_mm: 27.0,
             resolution: "VGA".into(),
+            transport: "udp".into(),
+            capture_fps: 15,
             target_frames: 12,
             hmirror: true,
             vflip: true,
@@ -512,6 +838,8 @@ mod tests {
             rows: 6,
             square_size_mm: 27.0,
             resolution: "vga".into(),
+            transport: "udp".into(),
+            capture_fps: 15,
             target_frames: 8,
             hmirror: true,
             vflip: true,
@@ -545,6 +873,8 @@ mod tests {
             rows: 6,
             square_size_mm: 30.0,
             resolution: "vga".into(),
+            transport: "udp".into(),
+            capture_fps: 15,
             target_frames: 8,
             hmirror: true,
             vflip: true,
@@ -579,6 +909,8 @@ mod tests {
             rows: 6,
             square_size_mm: 27.0,
             resolution: "qvga".into(),
+            transport: "udp".into(),
+            capture_fps: 15,
             target_frames: 8,
             hmirror: true,
             vflip: true,
@@ -610,6 +942,8 @@ mod tests {
             rows: 6,
             square_size_mm: 27.0,
             resolution: "vga".into(),
+            transport: "udp".into(),
+            capture_fps: 15,
             target_frames: 8,
             hmirror: true,
             vflip: true,
@@ -625,5 +959,67 @@ mod tests {
             (2, 9)
         );
         assert!(manager.session(started.calibration_id, "node-2").is_err());
+    }
+
+    fn synthetic_view(
+        cols: i32,
+        rows: i32,
+        square_mm: f64,
+        fx: f64,
+        fy: f64,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rz: f64,
+        tx: f64,
+        ty: f64,
+        tz: f64,
+    ) -> View<vision_calibration::core::NoMeta> {
+        let rotation = vision_calibration::core::Iso3::rotation(
+            vision_calibration::core::Vec3::new(rx, ry, rz),
+        );
+        let pose = vision_calibration::core::Iso3::translation(tx, ty, tz) * rotation;
+        let points_3d = board_points(cols, rows, square_mm);
+        let points_2d = points_3d
+            .iter()
+            .map(|point| {
+                let point = pose.transform_point(point);
+                Pt2::new(fx * point.x / point.z + cx, fy * point.y / point.z + cy)
+            })
+            .collect();
+        View::without_meta(CorrespondenceView::new(points_3d, points_2d).unwrap())
+    }
+
+    #[test]
+    fn synthetic_zhang_solve_recovers_intrinsics() {
+        let views = vec![
+            synthetic_view(
+                8, 6, 30.0, 800.0, 790.0, 320.0, 240.0, 0.05, -0.08, 0.02, -0.08, -0.05, 0.8,
+            ),
+            synthetic_view(
+                8, 6, 30.0, 800.0, 790.0, 320.0, 240.0, -0.12, 0.04, -0.05, 0.03, -0.02, 0.9,
+            ),
+            synthetic_view(
+                8, 6, 30.0, 800.0, 790.0, 320.0, 240.0, 0.09, 0.13, 0.04, -0.04, 0.04, 1.0,
+            ),
+            synthetic_view(
+                8, 6, 30.0, 800.0, 790.0, 320.0, 240.0, -0.06, -0.15, 0.08, 0.06, 0.01, 0.85,
+            ),
+            synthetic_view(
+                8, 6, 30.0, 800.0, 790.0, 320.0, 240.0, 0.14, 0.06, -0.09, 0.01, -0.06, 1.1,
+            ),
+        ];
+        let dataset = PlanarDataset::new(views).unwrap();
+        let mut session = VisionCalibrationSession::<PlanarIntrinsicsProblem>::new();
+        session.set_input(dataset).unwrap();
+        run_calibration(&mut session).unwrap();
+        let export = session.export().unwrap();
+        let k = export.params.intrinsics();
+        assert!((k.fx - 800.0).abs() < 1.0, "fx={}", k.fx);
+        assert!((k.fy - 790.0).abs() < 1.0, "fy={}", k.fy);
+        assert!((k.cx - 320.0).abs() < 1.0, "cx={}", k.cx);
+        assert!((k.cy - 240.0).abs() < 1.0, "cy={}", k.cy);
+        assert!(export.mean_reproj_error < 1.0e-4);
     }
 }

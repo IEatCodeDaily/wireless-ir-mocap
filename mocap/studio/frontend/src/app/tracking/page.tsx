@@ -1,7 +1,9 @@
 "use client";
 
 import { RecordToggle } from "@/components/record-toggle";
+import { CadenceSelect, cadenceShortfall, latestProfileFor } from "@/components/cadence-select";
 import { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { STUDIO_EVENT, useStore, type StudioEvent } from "@/lib/store";
 import { api } from "@/lib/api";
 import { Card } from "@/components/ui/card";
@@ -61,6 +63,10 @@ interface Pose3D {
 export default function TrackingPage() {
   const nodes = useStore((s) => s.nodes);
   const [pose, setPose] = useState<Pose3D | null>(null);
+  /* Cadence and resolution are unsaved form input until Start sends them. */
+  const [resolution, setResolution] = useState("qvga");
+  const [cadence, setCadence] = useState(0);
+  const sweepHistory = useQuery({ queryKey: ["sync-sweep-history"], queryFn: api.syncSweepHistory, staleTime: 15_000 });
   const [running, setRunning] = useState(false);
   const [phase, setPhase] = useState("stopped");
   const [busy, setBusy] = useState(true);
@@ -226,7 +232,7 @@ export default function TrackingPage() {
     setPhase("starting");
     setControlError(null);
     try {
-      const msg = await api.startTracking();
+      const msg = await api.startTracking({ resolution, fps: cadence > 0 ? cadence : undefined });
       arrivalsRef.current = {};
       sequenceRef.current = {};
       latestRef.current = {};
@@ -299,6 +305,11 @@ export default function TrackingPage() {
 
   const cameraNodes = nodes.filter((n) => n.node_id !== null);
   const camList = Object.values(cams).sort((a, b) => a.camera_id - b.camera_id);
+  /* Judge the run by the slowest camera: tracking needs every camera on the
+   * same slot, so one node lagging is the failure the operator must see. */
+  const slowestFps = camList.length ? Math.min(...camList.map((camera) => camera.fps)) : 0;
+  const verifiedFps = latestProfileFor(sweepHistory.data, resolution, "tracking")?.profile.fps ?? null;
+  const sweepShortfall = running ? cadenceShortfall(cadence > 0 ? cadence : verifiedFps ?? 0, slowestFps, verifiedFps) : null;
 
   return (
     <div className="space-y-4">
@@ -326,9 +337,38 @@ export default function TrackingPage() {
         </div>
       </div>
 
-      <div>
-        <RecordToggle source="tracking" />
-      </div>
+      <Card className="flex flex-wrap items-end gap-4 p-4">
+        <label className="space-y-1.5 text-xs font-medium text-muted-foreground">
+          Resolution
+          <select
+            className="ml-0 block rounded border bg-background px-2 py-1.5 text-sm text-foreground"
+            value={resolution}
+            disabled={running || busy}
+            onChange={(event) => setResolution(event.target.value)}
+          >
+            <option value="qvga">320×240 (QVGA)</option>
+            <option value="vga">640×480 (VGA)</option>
+            <option value="hd">1280×720 (HD)</option>
+          </select>
+        </label>
+        <CadenceSelect
+          value={cadence}
+          resolution={resolution}
+          stream="tracking"
+          disabled={running || busy}
+          autoLabel="Auto · uncapped"
+          onChange={setCadence}
+        />
+        <div className="ml-auto">
+          <RecordToggle source="tracking" />
+        </div>
+      </Card>
+
+      {sweepShortfall && (
+        <div className="rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
+          {sweepShortfall}
+        </div>
+      )}
 
       {streamWarning && (
         <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">

@@ -1970,35 +1970,28 @@ static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps
             requested_fps <= 60 ? 0x38 :
             requested_fps <= 90 ? 0x48 :
             requested_fps < 120 ? 0x50 : 0x60;
-        /* Above 50 FPS, clocking the existing 1896x984 full-field timing
-         * envelope harder is not enough: FREX still takes about 50 ms on the
-         * installed modules. Turbo preview uses a centred 640x480 raw ROI with
-         * the OV5640 driver's maintained 2x-binning mode, yielding native
-         * 320x240 and a 1600x500 timing envelope. Linux's maintained OV5640
-         * DVP modes retain HTS=1600 even at QVGA; an 800-clock experiment
-         * produced no framebuffers on the installed modules. This deliberately trades
-         * field of view for sensor cadence; <=50 FPS retains the full field for
-         * calibration. A prior 0x71 full-field 4x-subsampling experiment was
-         * rejected because these modules produced no DVP framebuffers. */
-        const bool turbo_roi = requested_fps > 50;
-        const uint16_t total_x = turbo_roi ? 1600 : 1896;
-        /* The 2x-binned ROI has 240 active output rows. Keeping the earlier
-         * 500-row VTS capped measured output near 60 FPS regardless of the
-         * 100/120 PLL tier. Use 300 rows above 90 Hz: enough vertical blanking
-         * for the OV5640 while allowing about 100 physical frames/s. */
-        const uint16_t total_y = turbo_roi
-            ? (requested_fps > 90 ? 300 : 500)
-            : 984;
+        /* FULL SENSOR FIELD, ALWAYS.
+         *
+         * This used to switch to a centred 640x480 raw ROI above 50 FPS -
+         * 1/16th of the array - trading field of view for cadence. That is the
+         * wrong trade for a motion-capture rig: the calibration solved for one
+         * camera geometry, and a crop silently changes the effective intrinsics
+         * and throws away the marker coverage the whole system depends on. A
+         * fast frame of the wrong 1/16th of the scene is worth less than a
+         * slower frame of all of it.
+         *
+         * The full-field 1896x984 envelope with 2x binning and ISP scaling to
+         * 320x240 is kept at every rate. If a requested cadence cannot be met
+         * at full field, the sweep reports the honest lower ceiling rather than
+         * the UI quietly narrowing what each camera can see. */
+        const uint16_t total_x = 1896;
+        const uint16_t total_y = 984;
         int ret = s->set_res_raw(s,
-                                 turbo_roi ? 992 : 0,
-                                 turbo_roi ? 736 : 4,
-                                 turbo_roi ? 1631 : 2623,
-                                 turbo_roi ? 1215 : 1947,
-                                 turbo_roi ? 0 : 16,
-                                 turbo_roi ? 0 : 6,
+                                 0, 4, 2623, 1947,
+                                 16, 6,
                                  total_x, total_y,
                                  320, 240,
-                                 !turbo_roi, true);
+                                 true, true);
         ret |= s->set_reg(s, 0x3035, 0xff, 0x14);
         ret |= s->set_reg(s, 0x3036, 0xff, multiplier);
         ret |= s->set_reg(s, 0x3c07, 0xff, 0x08);
@@ -2041,9 +2034,8 @@ static bool camera_enable_high_rate_stream_ordinary_owned(uint32_t requested_fps
             return false;
         }
         ESP_LOGI(TAG,
-                 "OV5640 QVGA preview tier: request=%lu multiplier=0x%02x geometry=%s timing=%ux%u",
+                 "OV5640 QVGA preview tier: request=%lu multiplier=0x%02x geometry=full-field-2x timing=%ux%u",
                  (unsigned long)requested_fps, multiplier,
-                 turbo_roi ? "central-ROI-2x" : "full-field-2x",
                  total_x, total_y);
         return true;
     }

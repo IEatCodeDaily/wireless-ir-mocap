@@ -1,0 +1,43 @@
+{
+  "build_id": "ea7323fc02dec5c0",
+  "state": "prepared_only_no_hardware",
+  "patterns": [
+    {
+      "nodes": [
+        2
+      ],
+      "resolutions": [
+        "qvga",
+        "vga",
+        "hd",
+        "sxga",
+        "fhd"
+      ],
+      "raw_dma": "off",
+      "perf": "on",
+      "raw_ring": 0,
+      "raw_vco": 0,
+      "qvga_div": 8,
+      "raw_chunk": 0
+    },
+    {
+      "nodes": [
+        2
+      ],
+      "resolutions": [
+        "qvga"
+      ],
+      "raw_dma": "off",
+      "perf": "on",
+      "raw_ring": 32,
+      "raw_vco": 0,
+      "qvga_div": 8,
+      "raw_chunk": 3840
+    }
+  ],
+  "recheck": "experiments/autoresearch/raw-chunk-recovery-recheck-plan.json",
+  "soak": "experiments/autoresearch/raw-chunk-recovery-soak-plan.json",
+  "soak_gate": "All6 native pattern checks, all3 recheck trials/profile/event/extended audits pass before starting300s; same image and frozenQPC evaluator; candidateFPS must exceedbothcontrols. Preserve tails/losses.",
+  "cleanup": "modeOFF thenrawchunk0 andverify; peersOFF; node3UARTuntouched",
+  "promotion": false
+}
