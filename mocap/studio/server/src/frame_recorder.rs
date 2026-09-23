@@ -148,6 +148,26 @@ pub struct RecordedPose {
     /// Fraction of capture instants seen by enough cameras to triangulate.
     pub quorum_yield: Option<f64>,
     pub late_observations: u64,
+    /// mm/s, world frame, from the estimator's track filter.
+    pub velocity: [f32; 3],
+    /// "tentative" | "confirmed" | "coasting".
+    pub state: &'static str,
+    pub quality: f64,
+}
+
+/// One camera of the rig in use: K, resolution and world pose (OpenCV
+/// camera = R * world + t, millimetres). Logged once per recording so the
+/// viewer draws frustums and projects each camera's centroids through it.
+pub struct RecordedCamera {
+    pub node_id: u8,
+    pub fx: f32,
+    pub fy: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub width: u16,
+    pub height: u16,
+    pub r: [[f32; 3]; 3],
+    pub t: [f32; 3],
 }
 
 /// Per-node sensor configuration and health, sampled periodically.
@@ -243,6 +263,7 @@ pub enum Sample {
     Frame(RecordedFrame),
     Centroids(RecordedCentroids),
     Pose(RecordedPose),
+    Rig(Vec<RecordedCamera>),
     Rays(RecordedRays),
     Track(RecordedTrack),
     NodeState(RecordedNodeState),
@@ -253,6 +274,7 @@ pub enum Sample {
 
 struct Inner {
     sender: SyncSender<Sample>,
+    writer: std::thread::JoinHandle<()>,
     path: PathBuf,
     source: String,
 }
@@ -261,6 +283,8 @@ struct Inner {
 pub struct FrameRecorder {
     inner: Mutex<Option<Inner>>,
     active: AtomicBool,
+    /// Set by start(); the tracking path logs the rig once when it sees it.
+    rig_pending: AtomicBool,
     recorded: AtomicU64,
     dropped: AtomicU64,
 }
@@ -276,6 +300,7 @@ impl FrameRecorder {
         Self {
             inner: Mutex::new(None),
             active: AtomicBool::new(false),
+            rig_pending: AtomicBool::new(false),
             recorded: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         }
@@ -361,7 +386,7 @@ impl FrameRecorder {
         /* The writer owns the stream. Every expensive operation - JPEG bytes
          * into the log, timeline bookkeeping, disk - happens here, never on
          * the publish path. */
-        std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("rerun-writer".into())
             .spawn(move || {
                 let mut first_tick: Option<u64> = None;
@@ -387,6 +412,11 @@ impl FrameRecorder {
                  * accuracy ever needs to beat that, take the anchor from an
                  * FTM exchange instead - relative accuracy is unaffected. */
                 let mut unix_anchor_us: Option<i64> = None;
+                /* Rays and tracks fire inside the estimator flush, which has
+                 * no packet in scope; they arrive with capture_us 0 and take
+                 * the instant of the packet that triggered the flush, whose
+                 * centroids were enqueued just before them. */
+                let mut last_capture_us = 0u64;
                 while let Ok(sample) = receiver.recv() {
                     match sample {
                         Sample::Frame(frame) => {
@@ -513,11 +543,14 @@ impl FrameRecorder {
                                 );
                             }
 
+                            last_capture_us = c.capture_us;
                             let points: Vec<[f32; 2]> =
                                 c.points.iter().map(|&(x, y)| [x, y]).collect();
                             let count = points.len() as f64;
+                            /* Under the camera's Pinhole entity, so the 3D view
+                             * draws them on that camera's image plane. */
                             let _ = stream.log(
-                                format!("camera/centroids/node{}", c.node_id),
+                                format!("world/cameras/node{}/centroids", c.node_id),
                                 &rerun::Points2D::new(points),
                             );
                             let _ = stream.log(
@@ -565,12 +598,29 @@ impl FrameRecorder {
                                 );
                             }
 
+                            /* One entity per estimator track id, so a track
+                             * keeps its path (and colour) for its lifetime. */
+                            let track = format!("world/tracks/{}", p.marker_id);
                             let _ = stream.log(
-                                format!("world/marker{}", p.marker_id),
-                                &rerun::Points3D::new([p.position]),
+                                track.as_str(),
+                                &rerun::Points3D::new([p.position])
+                                    .with_labels([format!("{} {}", p.marker_id, p.state)]),
                             );
                             let _ = stream.log(
-                                format!("world/marker{}/hits", p.marker_id),
+                                format!("{track}/velocity"),
+                                &rerun::Arrows3D::from_vectors([[
+                                    p.velocity[0] * 0.05,
+                                    p.velocity[1] * 0.05,
+                                    p.velocity[2] * 0.05,
+                                ]])
+                                .with_origins([p.position]),
+                            );
+                            let _ = stream.log(
+                                format!("tracks/quality/{}", p.marker_id),
+                                &rerun::Scalars::single(p.quality),
+                            );
+                            let _ = stream.log(
+                                format!("tracks/hits/{}", p.marker_id),
                                 &rerun::Scalars::single(p.hits as f64),
                             );
                             /* Absolute slot for the solved pose, logged as a
@@ -579,7 +629,7 @@ impl FrameRecorder {
                              * to the exact slot that produced it without
                              * reconstructing timeline offsets. */
                             let _ = stream.log(
-                                format!("world/marker{}/tick_us", p.marker_id),
+                                format!("tracks/tick_us/{}", p.marker_id),
                                 &rerun::Scalars::single(p.capture_us as f64),
                             );
                             if let Some(q) = p.quorum_yield {
@@ -591,7 +641,43 @@ impl FrameRecorder {
                                 &rerun::Scalars::single(p.late_observations as f64),
                             );
                         }
-                        Sample::Rays(r) => {
+                        Sample::Rig(cameras) => {
+                            /* Static: the rig does not change within a
+                             * session. Transform3D is camera-to-world
+                             * (R^T, C = -R^T t); Pinhole carries K and the
+                             * resolution of the calibration in use. */
+                            for c in &cameras {
+                                let r = c.r;
+                                let rt = [
+                                    [r[0][0], r[1][0], r[2][0]],
+                                    [r[0][1], r[1][1], r[2][1]],
+                                    [r[0][2], r[1][2], r[2][2]],
+                                ];
+                                let centre = [0, 1, 2].map(|i| {
+                                    -(rt[i][0] * c.t[0] + rt[i][1] * c.t[1] + rt[i][2] * c.t[2])
+                                });
+                                let entity = format!("world/cameras/node{}", c.node_id);
+                                /* Mat3x3 From<[[f32;3];3]> takes COLUMNS; the
+                                 * columns of R^T are the rows of R. */
+                                let _ = stream.log_static(
+                                    entity.as_str(),
+                                    &rerun::Transform3D::from_translation_mat3x3(centre, r),
+                                );
+                                let _ = stream.log_static(
+                                    entity.as_str(),
+                                    &rerun::Pinhole::new([
+                                        [c.fx, 0.0, 0.0],
+                                        [0.0, c.fy, 0.0],
+                                        [c.cx, c.cy, 1.0],
+                                    ])
+                                    .with_resolution([c.width as f32, c.height as f32])
+                                    .with_camera_xyz(rerun::components::ViewCoordinates::RDF)
+                                    .with_image_plane_distance(300.0),
+                                );
+                            }
+                        }
+                        Sample::Rays(mut r) => {
+                            if r.capture_us == 0 { r.capture_us = last_capture_us; }
                             /* Rays as line segments from each camera toward
                              * the solution, so the viewer shows WHY a
                              * triangulation succeeded or missed. Drawn to a
@@ -658,7 +744,8 @@ impl FrameRecorder {
                                 &rerun::Scalars::single(reason),
                             );
                         }
-                        Sample::Track(t) => {
+                        Sample::Track(mut t) => {
+                            if t.capture_us == 0 { t.capture_us = last_capture_us; }
                             let base = *first_tick.get_or_insert(t.capture_us);
                             stream.set_duration_secs(
                                 "tick",
@@ -786,23 +873,29 @@ impl FrameRecorder {
 
         *guard = Some(Inner {
             sender,
+            writer,
             path: path.clone(),
             source: source.to_string(),
         });
         self.recorded.store(0, Ordering::Relaxed);
         self.dropped.store(0, Ordering::Relaxed);
+        self.rig_pending.store(true, Ordering::Relaxed);
         self.active.store(true, Ordering::Relaxed);
         Ok(path)
     }
 
-    /// Stop recording. Dropping the sender ends the writer, which flushes.
+    /// Stop recording. Dropping the sender ends the writer, which flushes;
+    /// joining it means the returned file is complete. Callers open it right
+    /// away (the UI's "open saved .rrd"), so returning early raced the flush.
     pub fn stop(&self) -> Result<PathBuf, String> {
         self.active.store(false, Ordering::Relaxed);
-        let mut guard = self.inner.lock().map_err(|_| "recorder lock poisoned")?;
-        match guard.take() {
-            Some(inner) => Ok(inner.path),
-            None => Err("not recording".into()),
-        }
+        let inner = self.inner.lock().map_err(|_| "recorder lock poisoned")?.take();
+        let Some(Inner { sender, writer, path, .. }) = inner else {
+            return Err("not recording".into());
+        };
+        drop(sender);
+        let _ = writer.join();
+        Ok(path)
     }
 
     /// Hand a frame to the recorder. MUST stay cheap: this runs on the publish
@@ -822,6 +915,16 @@ impl FrameRecorder {
     /// IRP1 loop as centroids, so it carries the same non-blocking contract.
     pub fn record_pose(&self, pose: RecordedPose) {
         self.submit(Sample::Pose(pose));
+    }
+
+    /// True once per recording: the caller should log the rig now.
+    pub fn take_rig_pending(&self) -> bool {
+        self.rig_pending.swap(false, Ordering::Relaxed)
+    }
+
+    /// Record the rig (K, resolution, pose per camera) the session tracks with.
+    pub fn record_rig(&self, cameras: Vec<RecordedCamera>) {
+        self.submit(Sample::Rig(cameras));
     }
 
     /// Record one triangulation attempt: the rays, the intersection, and the
@@ -1049,6 +1152,9 @@ mod tests {
                 capture_us: 1,
                 quorum_yield: Some(0.9),
                 late_observations: 0,
+                velocity: [0.0; 3],
+                state: "confirmed",
+                quality: 1.0,
             }),
             Sample::NodeState(RecordedNodeState {
                 node_id: 0,
@@ -1107,6 +1213,9 @@ mod tests {
             capture_us: 1,
             quorum_yield: None,
             late_observations: 0,
+                velocity: [0.0; 3],
+                state: "confirmed",
+                quality: 1.0,
         });
         recorder.record_node_state(RecordedNodeState {
             node_id: 0,

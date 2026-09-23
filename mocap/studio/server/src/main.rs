@@ -5162,6 +5162,55 @@ fn rays_capture_us() -> u64 {
         .unwrap_or(0)
 }
 
+/// Rig in use -> recorder cameras. `width`/`height` are the session profile
+/// the intrinsics were loaded for.
+fn recorded_rig(rig: &Rig, width: u16, height: u16) -> Vec<frame_recorder::RecordedCamera> {
+    rig.cameras
+        .iter()
+        .map(|(id, k, pose)| frame_recorder::RecordedCamera {
+            node_id: *id,
+            fx: k.fx as f32,
+            fy: k.fy as f32,
+            cx: k.cx as f32,
+            cy: k.cy as f32,
+            width,
+            height,
+            r: [0, 1, 2].map(|i| [0, 1, 2].map(|j| pose.r[(i, j)] as f32)),
+            t: [0, 1, 2].map(|i| pose.t[i] as f32),
+        })
+        .collect()
+}
+
+/// Estimator internals -> recorder. capture_us 0: the writer stamps these
+/// with the capture instant of the packet that triggered the flush, instead
+/// of host wall time on a node-clock timeline.
+fn recorder_sink(recorder: frame_recorder::SharedRecorder) -> mocap_io::tracking::DebugSink {
+    Box::new(move |rays, track| {
+        if !recorder.is_active() {
+            return;
+        }
+        let f = |v: [f64; 3]| v.map(|x| x as f32);
+        recorder.record_rays(frame_recorder::RecordedRays {
+            capture_us: 0,
+            rays: rays.rays.iter().map(|(id, o, d)| (*id, f(*o), f(*d))).collect(),
+            point: rays.point.map(f),
+            max_residual_mm: rays.max_residual_mm,
+            gate_mm: rays.gate_mm,
+            min_cameras: rays.min_cameras,
+            rejected: rays.rejected,
+        });
+        if let Some(t) = track {
+            recorder.record_track(frame_recorder::RecordedTrack {
+                capture_us: 0,
+                measured: f(t.measured),
+                filtered: f(t.filtered),
+                jump_mm: t.jump_mm,
+                reset: t.reset,
+            });
+        }
+    })
+}
+
 fn recordings_root() -> std::path::PathBuf {
     std::env::var_os("MOCAP_RECORDING_DIR")
         .map(std::path::PathBuf::from)
@@ -5266,51 +5315,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                     /* Attach the recorder to the estimator's internals at
                      * session setup, never in the receive loop. The sink only
                      * enqueues, and is a no-op while not recording. */
-                    let recorder = state.recorder.clone();
-                    estimator.set_debug_sink(Box::new(move |rays, track| {
-                        if !recorder.is_active() {
-                            return;
-                        }
-                        let capture_us = rays_capture_us();
-                        recorder.record_rays(frame_recorder::RecordedRays {
-                            capture_us,
-                            rays: rays
-                                .rays
-                                .iter()
-                                .map(|(id, o, d)| {
-                                    (
-                                        *id,
-                                        [o[0] as f32, o[1] as f32, o[2] as f32],
-                                        [d[0] as f32, d[1] as f32, d[2] as f32],
-                                    )
-                                })
-                                .collect(),
-                            point: rays
-                                .point
-                                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
-                            max_residual_mm: rays.max_residual_mm,
-                            gate_mm: rays.gate_mm,
-                            min_cameras: rays.min_cameras,
-                            rejected: rays.rejected,
-                        });
-                        if let Some(t) = track {
-                            recorder.record_track(frame_recorder::RecordedTrack {
-                                capture_us,
-                                measured: [
-                                    t.measured[0] as f32,
-                                    t.measured[1] as f32,
-                                    t.measured[2] as f32,
-                                ],
-                                filtered: [
-                                    t.filtered[0] as f32,
-                                    t.filtered[1] as f32,
-                                    t.filtered[2] as f32,
-                                ],
-                                jump_mm: t.jump_mm,
-                                reset: t.reset,
-                            });
-                        }
-                    }));
+                    estimator.set_debug_sink(recorder_sink(state.recorder.clone()));
                     Some(estimator)
                 }
                 Err(error) => { tracing::info!("3D estimator unavailable: {error}"); None }
@@ -6128,6 +6133,9 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
         let mut guard = state.estimator.lock();
         match guard.as_mut() {
             Some(est) => {
+                if state.recorder.is_active() && state.recorder.take_rig_pending() {
+                    state.recorder.record_rig(recorded_rig(&est.rig, frame_width, frame_height));
+                }
                 let out = est
                     .ingest(capture_s.unwrap_or(host_s), &observations)
                     .last()
@@ -8074,6 +8082,62 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         // ARRIVAL time, closing groups ahead of the peers' capture times, so
         // every peer observation was dropped as late and nothing triangulated.
         let (err, yield_frac, late) = run(&all[1..], &|f| if f == 0 { 0.002 } else { 0.060 });
+    #[test]
+    fn tracking_recording_reads_back_with_rig_tracks_rays_and_centroids() {
+        use mocap_io::tracking::{project, Estimator};
+        let rig = sim_rig();
+        let state = test_state();
+        state.tracking_status.lock().resolution = "vga".into();
+        let dir = std::env::temp_dir().join(format!("trackrec-{}", std::process::id()));
+        let path = state.recorder.start(&dir, "tracking").expect("start");
+        let mut est = Estimator::new(rig.clone());
+        est.set_debug_sink(super::recorder_sink(state.recorder.clone()));
+        *state.estimator.lock() = Some(est);
+        let mut rx = super::CentroidRx::default();
+        let src: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (t0, frames) = (5_000_000u64, 30u32);
+        for frame in 1..=frames {
+            let capture_us = t0 + u64::from(frame) * 33_333;
+            let mut truth = rig.cameras[0].2.center();
+            (truth.x, truth.y, truth.z) = (40.0 + frame as f64, -30.0, -60.0);
+            for (cam, intr, pose) in &rig.cameras {
+                let px = project(intr, pose, &truth).expect("in front");
+                let pkt = mocap_io::irp1::parse(&irp1_bytes(*cam, frame, capture_us, &[px])).unwrap();
+                super::handle_centroid_packet(&state, &mut rx, pkt, src, capture_us as f64 / 1e6 + 0.004);
+            }
+        }
+        assert_eq!(state.recorder.dropped(), 0);
+        assert_eq!(state.recorder.stop().expect("stop"), path);
+        // entity -> (component names, timeline -> times)
+        let mut seen: std::collections::BTreeMap<String, (std::collections::BTreeSet<String>, std::collections::BTreeMap<String, Vec<i64>>)> = Default::default();
+        // stop() joined the writer: the file is complete, read it once.
+        let file = std::fs::File::open(&path).expect("rrd");
+        for msg in re_log_encoding::DecoderApp::decode_lazy(std::io::BufReader::new(file)).flatten() {
+            let re_log_types::LogMsg::ArrowMsg(_, arrow) = msg else { continue };
+            let Ok(chunk) = re_chunk::Chunk::from_arrow_msg(&arrow) else { continue };
+            let e = seen.entry(chunk.entity_path().to_string()).or_default();
+            e.0.extend(chunk.components().keys().map(|c| c.to_string()));
+            for (name, col) in chunk.timelines() { e.1.entry(name.to_string()).or_default().extend(col.times_raw()); }
+        }
+        for (k, v) in &seen { eprintln!("{k} {:?} {:?}", v.0, v.1.keys().collect::<Vec<_>>()); }
+        let has = |entity: &str, comp: &str| seen.get(entity).is_some_and(|e| e.0.iter().any(|c| c.contains(comp)));
+        for (cam, _, _) in &rig.cameras {
+            assert!(has(&format!("/world/cameras/node{cam}"), "Pinhole:image_from_camera"), "pinhole cam {cam}");
+            assert!(has(&format!("/world/cameras/node{cam}"), "Pinhole:resolution"), "resolution cam {cam}");
+            assert!(has(&format!("/world/cameras/node{cam}"), "Transform3D:translation"), "transform cam {cam}");
+            assert!(has(&format!("/world/cameras/node{cam}/centroids"), "Points2D:positions"), "centroids cam {cam}");
+            assert!(has(&format!("/world/rays/camera{cam}"), "LineStrips3D"), "rays cam {cam}");
+        }
+        let tracks: Vec<_> = seen.keys().filter(|k| k.starts_with("/world/tracks/") && k.matches('/').count() == 3).collect();
+        assert!(!tracks.is_empty() && tracks.iter().all(|k| has(k, "Points3D:positions")), "tracks {tracks:?}");
+        // Rays are stamped on the node capture timeline, not host wall time.
+        let capture = t0 as i64..=(t0 + u64::from(frames + 1) * 33_333) as i64;
+        let rays = &seen["/world/rays/camera0"].1["trigger"];
+        assert!(!rays.is_empty() && rays.iter().all(|t| capture.contains(t)), "ray trigger times {rays:?}");
+        assert!(seen["/world/cameras/node0/centroids"].1.contains_key("tick"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn centroids_event_bytes_match_the_json_value_encoding() {
         /* publish() now serializes a typed struct; the UI parses these exact
