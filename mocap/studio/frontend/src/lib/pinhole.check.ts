@@ -4,7 +4,9 @@
  * draws, and back-projecting that pixel must return the point. */
 import assert from "node:assert/strict";
 
-import { backproject, cameraCenter, fovY, project, scaleK, type Vec3 } from "./pinhole.ts";
+import * as THREE from "three";
+
+import { backproject, cameraCenter, fovY, project, scaleK, throughCamera, type Vec3 } from "./pinhole.ts";
 
 const close = (a: number[], b: number[], eps: number, what: string) =>
   a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < eps, `${what}: ${a} vs ${b}`));
@@ -40,4 +42,17 @@ close([fovY(K, 480)], [46.47], 0.01, "fovY");
 // A QVGA packet against VGA intrinsics: half K, half pixel.
 close(project(scaleK(K, 0.5), R, t, X)!, [pixel[0] / 2, pixel[1] / 2], 1e-9, "scaleK");
 
+// "View through camera": a three.js camera built from throughCamera() must put X
+// on the same pixel K[R|t] does (centred principal point, the view's stated ceiling).
+const Kc = [[K[0][0], 0, 320], [0, K[1][1], 240], [0, 0, 1]];
+const view = throughCamera(Kc, R, t, 480);
+const gl = new THREE.PerspectiveCamera(view.fov, 640 / 480, 1, 1e5);
+gl.position.set(...view.position); gl.up.set(...view.up);
+gl.lookAt(new THREE.Vector3(...view.position).add(new THREE.Vector3(...view.forward)));
+gl.updateMatrixWorld();
+const ndc = new THREE.Vector3(...X).project(gl);
+const glPixel = [(ndc.x + 1) / 2 * 640, (1 - ndc.y) / 2 * 480];
+close(glPixel, project(Kc, R, t, X)!, 0.2, "view through camera");
+
+console.log(`view-through-camera OK: three.js (${glPixel.map((v) => v.toFixed(3)).join(", ")}) px == K[R|t]`);
 console.log(`pinhole OK: X=${X} -> (${pixel.map((v) => v.toFixed(3)).join(", ")}) px, round trip < 1e-6 mm`);

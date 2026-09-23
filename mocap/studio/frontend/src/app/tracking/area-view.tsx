@@ -1,0 +1,128 @@
+"use client";
+
+/* Tracking 3D view: pinhole frustums from saved K + [R|t], live centroid rays,
+ * and tracks. Three.js works in metres; the calibration is in millimetres. */
+import { useEffect, useMemo } from "react";
+import { Canvas, useThree } from "@react-three/fiber";
+import { Html, Line, OrbitControls } from "@react-three/drei";
+import * as THREE from "three";
+import type { SavedCalibration } from "@/lib/api";
+import type { Detection } from "@/lib/store";
+import { backproject, cameraCenter, scaleK, throughCamera, type Mat3, type Vec3 } from "@/lib/pinhole";
+import { effectiveIntrinsic } from "@/components/calibration/records";
+import { trackColor, type Track } from "./tracks";
+
+type Extrinsic = NonNullable<SavedCalibration["extrinsics"]>["extrinsics"][number];
+export type RigCamera = { id: number; R: Mat3; t: number[]; center: Vec3; K: Mat3 | null; width: number; height: number };
+
+const m = (v: Vec3) => new THREE.Vector3(v[0] / 1000, v[1] / 1000, v[2] / 1000);
+const FRUSTUM_MM = 250; // display depth of the image-plane rectangle
+const RAY_MM = 1500; // past the board from ~1 m; long enough to show crossings
+const RAY_FADE_MS = 1000;
+
+export function rigCameras(extrinsics: Extrinsic[], calibration: SavedCalibration | undefined, resolution: string): RigCamera[] {
+  return extrinsics.map((ext) => {
+    const intr = effectiveIntrinsic(calibration, ext.camera_id, resolution);
+    return { id: ext.camera_id, R: ext.R, t: ext.t, center: cameraCenter(ext.R, ext.t), K: intr?.K ?? null, width: intr?.width ?? 640, height: intr?.height ?? 480 };
+  });
+}
+
+function CameraFrustum({ cam, self }: { cam: RigCamera; self: boolean }) {
+  const c = m(cam.center);
+  // Corner pixels back-projected through K⁻¹ at the display depth; no K -> just the centre.
+  const corners = cam.K ? ([[0, 0], [cam.width, 0], [cam.width, cam.height], [0, cam.height]] as const).map(([u, v]) => m(backproject(cam.K!, cam.R, cam.t, u, v, FRUSTUM_MM))) : [];
+  // Image "up" (v = 0 edge) is marked so a flipped mount is visible at a glance.
+  return <group>
+    {corners.length > 0 && <>
+      <Line points={[...corners, corners[0]]} color="#22d3ee" lineWidth={1.5} />
+      <Line points={corners.flatMap((corner) => [c, corner])} segments color="#22d3ee" lineWidth={1} transparent opacity={0.6} />
+      <Line points={[corners[0], corners[1]]} color="#f8fafc" lineWidth={2.5} />
+    </>}
+    <mesh position={c}><sphereGeometry args={[0.008, 10, 10]} /><meshBasicMaterial color="#22d3ee" /></mesh>
+    {!self && <Html position={c} style={{ pointerEvents: "none", transform: "translate(-50%, -140%)" }}><span className="whitespace-nowrap rounded bg-black/70 px-1 text-xs text-white">cam {cam.id}</span></Html>}
+  </group>;
+}
+
+function Rays({ cams, detections, now }: { cams: RigCamera[]; detections: Detection[]; now: number }) {
+  return <>{detections.flatMap((det) => {
+    const cam = cams.find((c) => c.id === det.node_id);
+    const age = now - det.received_ms;
+    if (!cam?.K || age > RAY_FADE_MS || !det.width) return [];
+    const K = scaleK(cam.K, det.width / cam.width);
+    return det.markers.map(({ x, y }, i) => <Line key={`${det.node_id}:${i}`} points={[m(cam.center), m(backproject(K, cam.R, cam.t, x, y, RAY_MM))]}
+      color="#fde047" lineWidth={1} transparent opacity={0.8 * (1 - age / RAY_FADE_MS)} />);
+  })}</>;
+}
+
+function TrackGlyph({ track, highlighted, showVelocity }: { track: Track; highlighted: boolean; showVelocity: boolean }) {
+  const color = new THREE.Color(trackColor(track.id));
+  const p = m(track.position);
+  const dim = track.state === "tentative";
+  const tail = color.clone().multiplyScalar(0.2); // oldest trail point: fades toward the dark background
+  const trail = track.trail.map(({ p }) => m(p));
+  return <group>
+    {trail.length > 1 && <Line points={trail} lineWidth={highlighted ? 4 : 3} dashed={track.state === "coasting"} dashSize={0.01} gapSize={0.008}
+      vertexColors={trail.map((_, i) => tail.clone().lerp(color, (i + 1) / trail.length).toArray() as [number, number, number])} transparent opacity={dim ? 0.4 : 1} />}
+    <mesh position={p}>
+      <sphereGeometry args={[highlighted ? 0.03 : 0.02, 16, 16]} />
+      <meshStandardMaterial color={color} wireframe={track.state === "coasting"} transparent opacity={dim ? 0.4 : 1} emissive={highlighted ? color : undefined} emissiveIntensity={0.6} />
+    </mesh>
+    {showVelocity && track.velocity && <Line points={[p, m(track.position.map((v, i) => v + track.velocity![i] * 0.25) as Vec3)]} color={color} lineWidth={2} />}
+    <Html position={p} style={{ pointerEvents: "none", transform: "translate(8px, -50%)" }}>
+      <span className={`whitespace-nowrap rounded bg-black/70 px-1 font-mono text-[11px] ${highlighted ? "ring-1 ring-white" : ""}`} style={{ color: trackColor(track.id), opacity: dim ? 0.6 : 1 }}>#{track.id}</span>
+    </Html>
+  </group>;
+}
+
+type View = { position: THREE.Vector3; up: THREE.Vector3; look: THREE.Vector3; fov: number };
+
+// Orbit view by default; "view through camera N" pins the three.js camera to that camera's pose and fov_y.
+function CameraRig({ view, orbit }: { view: View | null; orbit: View }) {
+  const { camera, controls } = useThree();
+  useEffect(() => {
+    const cam = camera as THREE.PerspectiveCamera;
+    const pose = view ?? orbit;
+    cam.position.copy(pose.position); cam.up.copy(pose.up); cam.fov = pose.fov; cam.lookAt(pose.look); cam.updateProjectionMatrix();
+    const orbitControls = controls as unknown as { enabled: boolean; target: THREE.Vector3; update(): void } | null;
+    if (orbitControls) { orbitControls.enabled = !view; if (!view) { orbitControls.target.copy(orbit.look); orbitControls.update(); } }
+  }, [view, orbit, camera, controls]);
+  return null;
+}
+
+export function AreaView({ cams, tracks, detections, showRays, showVelocity, highlight, viewCam, now }: {
+  cams: RigCamera[]; tracks: Track[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; highlight: number | null; viewCam: number | null; now: number;
+}) {
+  /* Frame the rig: orbit around the centre of the camera centres + world
+   * origin, backed off so every camera fits in the 50° view. Memoised so a
+   * re-render never snaps the orbit back. */
+  const layout = useMemo(() => {
+    const box = new THREE.Box3().setFromPoints([new THREE.Vector3(), ...cams.map((cam) => m(cam.center))]);
+    const target = box.getCenter(new THREE.Vector3());
+    const radius = Math.max(0.3, box.getBoundingSphere(new THREE.Sphere()).radius);
+    const size = box.getSize(new THREE.Vector3());
+    const gridSize = Math.max(0.5, Math.ceil(Math.max(size.x, size.y) * 1.4 * 10) / 10);
+    const eye = target.clone().add(new THREE.Vector3(0, -0.6, 1).normalize().multiplyScalar(radius / Math.sin(THREE.MathUtils.degToRad(22))));
+    return { target, gridSize, orbit: { position: eye, up: new THREE.Vector3(0, 0, 1), look: target, fov: 50 } };
+  }, [cams]);
+  const view = useMemo<View | null>(() => {
+    const cam = cams.find((c) => c.id === viewCam);
+    if (!cam?.K) return null;
+    const pose = throughCamera(cam.K, cam.R, cam.t, cam.height);
+    return { position: m(pose.position), up: new THREE.Vector3(...pose.up), look: m(pose.position).add(new THREE.Vector3(...pose.forward)), fov: pose.fov };
+  }, [cams, viewCam]);
+  if (!cams.length) return <p className="grid h-full place-items-center p-8 text-center text-sm text-muted-foreground">No extrinsic solution saved. Solve extrinsics first.</p>;
+  // R3F's Canvas measures its parent, so a full-height parent is all the resize wiring needed.
+  return <div className="h-full min-h-0" aria-label="Calibrated 3D tracking area">
+    <Canvas camera={{ position: layout.orbit.position.toArray(), fov: 50, up: [0, 0, 1], near: 0.005 }}>
+      <ambientLight intensity={0.7} /><directionalLight position={[2, 3, 2]} />
+      {/* Board frame: the checkerboard is the XY plane. */}
+      <gridHelper args={[layout.gridSize, Math.round(layout.gridSize * 10)]} position={[layout.target.x, layout.target.y, 0]} rotation={[Math.PI / 2, 0, 0]} />
+      <axesHelper args={[0.25]} />
+      {cams.map((cam) => <CameraFrustum key={cam.id} cam={cam} self={cam.id === viewCam && !!view} />)}
+      {showRays && <Rays cams={cams} detections={detections} now={now} />}
+      {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} />)}
+      <OrbitControls makeDefault target={layout.target} />
+      <CameraRig view={view} orbit={layout.orbit} />
+    </Canvas>
+  </div>;
+}

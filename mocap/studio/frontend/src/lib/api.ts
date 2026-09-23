@@ -238,7 +238,7 @@ export interface SavedCalibration {
       node_id: number;
       resolution: string;
       source?: string;
-      solution: { k: number[][]; dist: number[]; rms?: number; reproj_error?: number };
+      solution: { k: number[][]; dist: number[]; rms?: number; reproj_error?: number; image_size?: [number, number] };
     } | null;
   }[];
   extrinsics: {

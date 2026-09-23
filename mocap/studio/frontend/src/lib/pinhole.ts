@@ -33,3 +33,12 @@ export const fovY = (K: Mat3, height: number) => (2 * Math.atan(height / (2 * K[
 
 /** K for the same sensor at another resolution (packets may not match the calibration size). */
 export const scaleK = (K: Mat3, s: number): Mat3 => s === 1 ? K : [[K[0][0] * s, K[0][1] * s, K[0][2] * s], [0, K[1][1] * s, K[1][2] * s], [0, 0, 1]];
+
+/** Pose for a GL camera looking through this one: forward = Rᵀẑ, up = −Rᵀŷ (image y points down).
+ * ponytail: assumes the principal point is centred (GL has no cx/cy); off-centre cx/cy shift the view by (cx − w/2) px. */
+export const throughCamera = (K: Mat3, R: Mat3, t: number[], height: number) => ({
+  position: cameraCenter(R, t),
+  forward: [R[2][0], R[2][1], R[2][2]] as Vec3,
+  up: [-R[1][0], -R[1][1], -R[1][2]] as Vec3,
+  fov: fovY(K, height),
+});

@@ -1,12 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Canvas } from "@react-three/fiber";
-import { Html, Line, OrbitControls } from "@react-three/drei";
-import * as THREE from "three";
-import { api, type NodeState, type SavedCalibration } from "@/lib/api";
+import { Link } from "@tanstack/react-router";
+import { api, type NodeState } from "@/lib/api";
 import { useStore, STUDIO_EVENT, type StudioEvent, type Detection } from "@/lib/store";
+import { effectiveIntrinsic } from "@/components/calibration/records";
 import { RecordToggle } from "@/components/record-toggle";
 import { CadenceSelect } from "@/components/cadence-select";
 import { Card } from "@/components/ui/card";
@@ -15,59 +14,17 @@ import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
 import { SliderField } from "@/components/slider-field";
 import { Stat } from "@/components/stat";
-import { Play, Square } from "lucide-react";
+import { ChevronDown, Play, Square } from "lucide-react";
+import { AreaView, rigCameras } from "./area-view";
+import { ingest, trackColor, visibleTracks, type Tracks } from "./tracks";
 
-type Extrinsic = NonNullable<SavedCalibration["extrinsics"]>["extrinsics"][number];
-type Pose = { id: number; position: [number, number, number]; hits: number };
+/* Placeholder-aware value: one "—" for every missing stat, unit only with a number. */
+const withUnit = (value: number | null | undefined, unit: string, digits = 1) => value == null || !Number.isFinite(value) ? "—" : `${value.toFixed(digits)}${unit}`;
+const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
+// DEV-ONLY: `/tracking?sim=1` feeds synthetic markers through the saved rig (sim.ts, separate chunk).
+const SIM = new URLSearchParams(location.search).has("sim");
+
 type Sample = { time: number; counts: Record<number, number> };
-
-// Solver R/t maps world into camera coordinates; invert it for the world-space camera center (metres) and direction.
-function cameraPose(ext: Extrinsic) {
-  const inverse = new THREE.Matrix3().set(
-    ext.R[0][0], ext.R[0][1], ext.R[0][2],
-    ext.R[1][0], ext.R[1][1], ext.R[1][2],
-    ext.R[2][0], ext.R[2][1], ext.R[2][2],
-  ).transpose();
-  return { inverse, pos: new THREE.Vector3(...(ext.t as [number, number, number])).applyMatrix3(inverse).multiplyScalar(-0.001) };
-}
-
-function CameraFrustum({ ext }: { ext: Extrinsic }) {
-  const { inverse, pos } = cameraPose(ext);
-  const tip = pos.clone().add(new THREE.Vector3(0, 0, 0.2).applyMatrix3(inverse));
-  return <group>
-    <Line points={[pos, tip]} color="#22d3ee" lineWidth={2} />
-    <mesh position={pos}><boxGeometry args={[0.03, 0.03, 0.04]} /><meshStandardMaterial color="#22d3ee" /></mesh>
-    <Html position={pos}><span className="whitespace-nowrap rounded bg-black/70 px-1 text-xs text-white">cam {ext.camera_id}</span></Html>
-  </group>;
-}
-
-function AreaView({ extrinsics, pose }: { extrinsics: Extrinsic[]; pose: Pose | null }) {
-  if (!extrinsics.length) return <p className="grid h-full place-items-center p-8 text-center text-sm text-muted-foreground">No extrinsic solution saved. Solve extrinsics first.</p>;
-  /* Frame the rig: orbit around the centre of the camera centres + world
-   * origin, backed off along +Z (cameras look down -Z at the board) so every
-   * camera fits in the 50° view. */
-  const box = new THREE.Box3().setFromPoints([new THREE.Vector3(), ...extrinsics.map((ext) => cameraPose(ext).pos)]);
-  const target = box.getCenter(new THREE.Vector3());
-  const radius = Math.max(0.3, box.getBoundingSphere(new THREE.Sphere()).radius);
-  // Grid covers the rig footprint (≥0.5 m, 10 cm cells) instead of a fixed 2 m around the origin.
-  const size = box.getSize(new THREE.Vector3());
-  const gridSize = Math.max(0.5, Math.ceil(Math.max(size.x, size.y) * 1.4 * 10) / 10);
-  const eye = target.clone().add(new THREE.Vector3(0, -0.6, 1).normalize().multiplyScalar(radius / Math.sin(THREE.MathUtils.degToRad(22))));
-  // R3F's Canvas measures its parent, so a full-height parent is all the resize wiring needed.
-  return <div className="h-full min-h-0" aria-label="Calibrated 3D tracking area">
-    <Canvas camera={{ position: eye.toArray(), fov: 50, up: [0, 0, 1] }}>
-      <ambientLight intensity={0.7} /><directionalLight position={[2, 3, 2]} />
-      {/* Board frame: the checkerboard is the XY plane, cameras sit at +Z. */}
-      <gridHelper args={[gridSize, Math.round(gridSize * 10)]} position={[target.x, target.y, 0]} rotation={[Math.PI / 2, 0, 0]} />
-      <axesHelper args={[0.25]} />
-      {extrinsics.map((ext) => <CameraFrustum key={ext.camera_id} ext={ext} />)}
-      {pose && <mesh position={pose.position.map((v) => v * 0.001) as [number, number, number]}>
-        <sphereGeometry args={[0.025, 12, 12]} /><meshStandardMaterial color="#f97316" />
-      </mesh>}
-      <OrbitControls makeDefault target={target} />
-    </Canvas>
-  </div>;
-}
 
 function MarkerChart({ samples, nodeIds }: { samples: Sample[]; nodeIds: number[] }) {
   const colors = ["#22d3ee", "#f97316", "#a78bfa", "#34d399", "#fbbf24", "#f472b6"];
@@ -171,7 +128,6 @@ export default function TrackingPage() {
   const [fps, setFps] = useState(0);
   const [exposure, setExposure] = useState<number | null>(null);
   const [gain, setGain] = useState<number | null>(null);
-  const [barCollapsed, setBarCollapsed] = useState(false);
   const [listWidth, setListWidth] = useState(() => clampWidth(Number(localStorage.getItem(LIST_WIDTH_KEY)) || 260));
   const drag = useRef<{ x: number; width: number } | null>(null);
   useEffect(() => { localStorage.setItem(LIST_WIDTH_KEY, String(listWidth)); }, [listWidth]);
@@ -189,16 +145,17 @@ export default function TrackingPage() {
   const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
   const calibration = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration });
   const running = !!status.data?.running;
+  const feeding = running || SIM;
   /* Centroids are pushed per packet over the WS (store.detections); only
    * this generation's packets count, so a stopped run cannot look live. */
   const allDetections = useStore((state) => state.detections);
   const startedAt = useRef(0);
   useEffect(() => { startedAt.current = Date.now(); }, [running, status.data?.generation]);
-  const cameras = running ? Object.values(allDetections).filter((cam) => cam.received_ms >= startedAt.current) : [];
+  const cameras = feeding ? Object.values(allDetections).filter((cam) => cam.received_ms >= startedAt.current) : [];
   const fresh = (cam?: Detection) => !!cam && Date.now() - cam.received_ms <= 1500;
-  /* Staleness needs a clock when packets stop arriving; 2 Hz is enough. */
-  const [, tick] = useState(0);
-  useEffect(() => { if (!running) return; const id = setInterval(() => tick((n) => n + 1), 500); return () => clearInterval(id); }, [running]);
+  /* Staleness, ray fade and track ageing need a clock when packets stop arriving. */
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { if (!feeding) return; const id = setInterval(() => setNow(Date.now()), 100); return () => clearInterval(id); }, [feeding]);
   const mutation = useMutation({
     mutationFn: (action: "start" | "stop") => action === "start" ? api.startTracking({ resolution, fps }) : api.stopTracking(),
     onSuccess: async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ["tracking-status"] }), queryClient.invalidateQueries({ queryKey: ["system-status"] })]); },
@@ -208,7 +165,7 @@ export default function TrackingPage() {
   const [history, setHistory] = useState<Sample[]>([]);
   useEffect(() => {
     setHistory([]);
-    if (!running) return;
+    if (!feeding) return;
     const id = setInterval(() => {
       const now = Date.now();
       const counts = Object.fromEntries(Object.values(useStore.getState().detections)
@@ -217,19 +174,43 @@ export default function TrackingPage() {
       setHistory((previous) => [...previous, { time: now, counts }].slice(-120));
     }, 1000);
     return () => clearInterval(id);
-  }, [running, status.data?.generation]);
-  // Pose events are pushed into the same query cache used for server data; no render-per-centroid local state.
-  const pose = useQuery<Pose | null>({ queryKey: ["tracking-pose"], queryFn: async () => null, enabled: false });
+  }, [feeding, status.data?.generation]);
+  /* pose3d events land in the query cache (setQueryData, no fetch), coalesced
+   * to one write per animation frame like the centroid store. */
+  const trackData = useQuery<Tracks>({ queryKey: ["tracking-tracks"], queryFn: async () => ({}), enabled: false, initialData: {} });
   useEffect(() => {
+    if (!feeding) { queryClient.setQueryData(["tracking-tracks"], {}); return; }
+    let pending: [unknown, number][] = [];
+    let frame: number | undefined;
     const listener = (raw: Event) => {
       const event = (raw as CustomEvent<StudioEvent<unknown>>).detail;
-      if (event.event === "pose3d" && running) queryClient.setQueryData(["tracking-pose"], event.payload as Pose);
+      if (event.event !== "pose3d") return;
+      pending.push([event.payload, Date.now()]); // arrival time: a batch holds several updates per track
+      frame ??= requestAnimationFrame(() => {
+        frame = undefined;
+        const batch = pending; pending = [];
+        queryClient.setQueryData<Tracks>(["tracking-tracks"], (old = {}) => batch.reduce<Tracks>((tracks, [payload, at]) => ingest(tracks, payload, at), old));
+      });
     };
     window.addEventListener(STUDIO_EVENT, listener);
-    return () => window.removeEventListener(STUDIO_EVENT, listener);
-  }, [queryClient, running]);
-  useEffect(() => { if (!running) queryClient.setQueryData(["tracking-pose"], null); }, [running, queryClient]);
+    return () => { window.removeEventListener(STUDIO_EVENT, listener); if (frame !== undefined) cancelAnimationFrame(frame); };
+  }, [queryClient, feeding]);
+  const tracks = visibleTracks(trackData.data, now);
+  const [highlight, setHighlight] = useState<number | null>(null);
+  const [pinned, setPinned] = useState<number | null>(null);
+  const [showRays, setShowRays] = useState(true);
+  const [showVelocity, setShowVelocity] = useState(false);
+  const [viewCam, setViewCam] = useState<number | null>(null);
   const extrinsics = calibration.data?.extrinsics?.extrinsics ?? [];
+  const rig = useMemo(() => rigCameras(calibration.data?.extrinsics?.extrinsics ?? [], calibration.data, resolution), [calibration.data, resolution]);
+  useEffect(() => { if (!SIM || !rig.length) return; let stop: (() => void) | undefined; let dead = false; void import("./sim").then(({ startSim }) => { if (!dead) stop = startSim(rig); }); return () => { dead = true; stop?.(); }; }, [rig]);
+  const simulatedK = rig.length > 0 && extrinsics.some((ext) => effectiveIntrinsic(calibration.data, ext.camera_id, resolution)?.simulated);
+  const missingK = rig.filter((cam) => !cam.K).map((cam) => cam.id);
+  /* Settings fold away while tracking runs (the 3D view needs the height);
+   * an explicit toggle wins until the next start/stop. */
+  const [settingsOverride, setSettingsOverride] = useState<boolean | null>(null);
+  useEffect(() => { setSettingsOverride(null); }, [running]);
+  const settingsOpen = settingsOverride ?? !running;
   const previewSession = !running ? system.data?.preview?.session ?? null : null;
   const recording = status.data?.recording;
   const active = online.filter((node) => status.data?.active_node_ids.includes(node.node_id!));
@@ -255,39 +236,62 @@ export default function TrackingPage() {
   </form>;
     const errors = [status.error ?? system.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`].filter(Boolean);
 
+  const focus = highlight ?? pinned;
+  // Sim with no fleet online: tile the rig's cameras so the centroid view can be checked against the 3D rays.
+  const tiles = online.length || !SIM ? online : rig.map((cam) => ({ node_id: cam.id, port: `sim-${cam.id}`, online: true }) as NodeState);
+  const mcapName = recording?.path ? baseName(recording.path) : null;
+
   // -m-6 + calc height cancels the layout's p-6 so the page owns the viewport and never scrolls.
   return <div className="-m-6 flex h-[calc(100%+3rem)] flex-col gap-2 overflow-hidden p-3">
     <Card className="shrink-0 gap-2 px-3 py-2">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-        <div><h1 className="text-lg font-semibold tracking-tight">Tracking</h1><p className="text-xs text-muted-foreground">{status.data?.phase ?? "loading"}{fps > 0 ? ` · ${fps} FPS requested` : ""}</p></div>
+        <div><h1 className="text-lg font-semibold tracking-tight">Tracking</h1><p className="text-xs text-muted-foreground">{status.data?.phase ?? "loading"}{fps > 0 ? ` · ${fps} FPS requested` : ""}{SIM ? " · simulated source" : ""}</p></div>
         <div className="flex gap-2"><Button disabled={running || mutation.isPending || status.isPending} onClick={() => mutation.mutate("start")}><Play /> Start</Button>
           <Button variant="destructive" disabled={!running || mutation.isPending} onClick={() => mutation.mutate("stop")}><Square /> Stop</Button></div>
+        <RecordToggle source="tracking" />
         <div className="ml-auto flex gap-5" aria-label="Tracking statistics">
           <Stat label="Cameras live" value={`${running ? live.length : 0}/${running ? active.length : online.length}`} />
-          <Stat label="Slowest camera" value={`${slowest ? slowest.toFixed(1) : "—"} FPS`} className={fpsHealth} />
-          <Stat label="3D detect rate" value={<>{`${running ? (status.data?.detect?.pose_hz ?? 0).toFixed(1) : "—"} Hz`}{noPoseReason && <span className="block text-[11px] font-normal text-amber-400">{noPoseReason}</span>}</>} />
-          <Stat label="Quorum yield" value={`${running ? ((status.data?.detect?.quorum_yield ?? 0) * 100).toFixed(1) : "—"}%`} />
-          <Stat label="Late obs." value={running ? (status.data?.detect?.late_observations ?? 0) : "—"} />
+          <Stat label="Slowest camera" value={withUnit(slowest || null, " FPS")} className={fpsHealth} />
+          <Stat label="3D detect rate" value={<>{withUnit(running ? status.data?.detect?.pose_hz ?? 0 : null, " Hz")}{noPoseReason && <span className="block text-[11px] font-normal text-amber-400">{noPoseReason}</span>}</>} />
+          <Stat label="Quorum yield" value={withUnit(running ? (status.data?.detect?.quorum_yield ?? 0) * 100 : null, "%")} />
+          <Stat label="Late obs." value={withUnit(running ? status.data?.detect?.late_observations ?? 0 : null, "", 0)} />
         </div>
-        <Button size="sm" variant="ghost" aria-expanded={!barCollapsed} onClick={() => setBarCollapsed((value) => !value)}>{barCollapsed ? "Show controls" : "Hide controls"}</Button>
+        <Button size="sm" variant="ghost" aria-expanded={settingsOpen} aria-controls="tracking-settings" onClick={() => setSettingsOverride(!settingsOpen)}>
+          Settings <ChevronDown className={`transition-transform duration-200 ${settingsOpen ? "rotate-180" : ""}`} />
+        </Button>
       </div>
-      {!barCollapsed && <div className="flex flex-wrap items-start gap-x-5 gap-y-2 border-t pt-2">
+      {settingsOpen && <div id="tracking-settings" className="flex flex-wrap items-start gap-x-5 gap-y-2 border-t pt-2">
           <label className="space-y-1 text-xs font-medium text-muted-foreground">Resolution<NativeSelect className="block text-foreground" value={resolution} disabled={running || mutation.isPending} onChange={(event) => setResolution(event.target.value)}>
             <option value="qvga">QVGA 320×240</option><option value="vga">VGA 640×480</option><option value="hd">HD 1280×720</option><option value="sxga">SXGA 1280×1024</option><option value="fhd">FHD 1920×1080</option>
           </NativeSelect></label>
           <CadenceSelect value={fps} resolution={resolution} stream="tracking" disabled={running || mutation.isPending} onChange={setFps} autoLabel="Auto · uncapped" />
           {tuneForm}
-          <RecordToggle source="tracking" />
       </div>}
       {errors.map((error, index) => <p key={index} role="alert" className="text-xs text-destructive">{String(error)}</p>)}
-      {recording?.path && <p className="truncate text-xs text-muted-foreground">MCAP {recording.active ? "recording" : "saved"}: {recording.path} · {recording.written} frames</p>}
+      {mcapName && <p className="flex min-w-0 gap-1 text-xs text-muted-foreground">
+        <span className="shrink-0">MCAP {recording!.active ? "recording" : "saved"}:</span>
+        <span className="min-w-0 truncate font-mono" title={recording!.path!}>{mcapName}</span>
+        <span className="shrink-0 tabular-nums">· {recording!.written} frames ·</span>
+        <Link to="/recordings" className="shrink-0 underline-offset-2 hover:text-foreground hover:underline">Recordings</Link>
+      </p>}
     </Card>
     <div className="flex min-h-0 flex-1">
-      <Card className="relative min-w-0 flex-1 gap-0 overflow-hidden p-0">
-        {calibration.isPending ? <p className="p-4 text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="p-4 text-sm text-destructive">Could not load calibration.</p> : <AreaView extrinsics={extrinsics} pose={pose.data ?? null} />}
-        <div className="pointer-events-none absolute left-2 top-2 space-y-1">
-          {extrinsics.length > 0 && calibration.data?.intrinsics.some(({ file }) => file.endsWith("-sim.json")) && <p className="rounded bg-black/70 px-1 text-xs text-amber-400">Some intrinsics are simulated; verify the rig against real calibration before interpreting this view.</p>}
-          {pose.data && <p className="rounded bg-black/70 px-1 font-mono text-xs text-white">Marker #{pose.data.id}: {pose.data.position.map((value) => value.toFixed(1)).join(", ")} mm · {pose.data.hits} estimates</p>}
+      <Card className="relative flex min-w-0 flex-1 flex-col gap-0 overflow-hidden p-0">
+        {(simulatedK || missingK.length > 0) && <p role="status" className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs text-amber-400">
+          {simulatedK ? `Simulated intrinsics in effect at ${resolution.toUpperCase()}; verify against a real calibration before trusting this view.` : ""}
+          {missingK.length > 0 ? ` No ${resolution.toUpperCase()} intrinsics for cam ${missingK.join(", ")}: drawn without a frustum.` : ""}
+        </p>}
+        <div className="relative min-h-0 flex-1">
+          {calibration.isPending ? <p className="p-4 text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="p-4 text-sm text-destructive">Could not load calibration.</p>
+            : <AreaView cams={rig} tracks={tracks} detections={cameras} showRays={showRays} showVelocity={showVelocity} highlight={focus} viewCam={viewCam} now={now} />}
+          {rig.length > 0 && <div className="absolute right-2 top-2 flex items-center gap-3 rounded-lg bg-black/60 px-2 py-1 text-xs text-white" aria-label="3D view options">
+            <label className="flex items-center gap-1.5"><input type="checkbox" checked={showRays} onChange={(event) => setShowRays(event.target.checked)} /> Rays</label>
+            <label className="flex items-center gap-1.5"><input type="checkbox" checked={showVelocity} onChange={(event) => setShowVelocity(event.target.checked)} /> Velocity</label>
+            <NativeSelect aria-label="3D viewpoint" className="h-7 text-xs" value={viewCam ?? ""} onChange={(event) => setViewCam(event.target.value === "" ? null : Number(event.target.value))}>
+              <option value="">Orbit view</option>
+              {rig.map((cam) => <option key={cam.id} value={cam.id} disabled={!cam.K}>Through cam {cam.id}</option>)}
+            </NativeSelect>
+          </div>}
         </div>
       </Card>
       <div role="separator" aria-orientation="vertical" aria-label="Resize camera list" aria-valuenow={listWidth} aria-valuemin={LIST_MIN} aria-valuemax={LIST_MAX} tabIndex={0}
@@ -296,9 +300,25 @@ export default function TrackingPage() {
         onPointerMove={(event) => { if (drag.current) setListWidth(clampWidth(drag.current.width + drag.current.x - event.clientX)); }}
         onPointerUp={() => { drag.current = null; }}
         onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); setListWidth(clampWidth(listWidth + (event.key === "ArrowLeft" ? 20 : -20))); } }} />
-      <aside className="flex min-h-0 shrink-0 flex-col gap-2 overflow-y-auto pr-2 [scrollbar-gutter:stable]" style={{ width: listWidth }} aria-label="Camera views">
+      <aside className="flex min-h-0 shrink-0 flex-col gap-2 overflow-y-auto pr-2 [scrollbar-gutter:stable]" style={{ width: listWidth }} aria-label="Tracks and camera views">
+        <Card className="shrink-0 gap-0 px-2 py-1.5">
+          <p className="text-xs font-semibold">Tracks <span className="font-normal text-muted-foreground">{tracks.length || ""}</span></p>
+          {tracks.length ? <table className="w-full text-[11px] tabular-nums" onMouseLeave={() => setHighlight(null)}>
+            <thead className="text-muted-foreground"><tr className="text-left"><th className="font-normal">ID</th><th className="font-normal">State</th><th className="text-right font-normal">Age</th><th className="text-right font-normal">mm/s</th><th className="text-right font-normal">Q</th></tr></thead>
+            <tbody>{tracks.map((track) => <tr key={track.id} tabIndex={0} aria-selected={pinned === track.id}
+              className={`cursor-pointer ${focus === track.id ? "bg-muted" : "hover:bg-muted/50"} ${track.state === "tentative" ? "opacity-60" : ""}`}
+              onMouseEnter={() => setHighlight(track.id)} onFocus={() => setHighlight(track.id)} onBlur={() => setHighlight(null)}
+              onClick={() => setPinned(pinned === track.id ? null : track.id)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setPinned(pinned === track.id ? null : track.id); } }}>
+              <td className="font-mono" style={{ color: trackColor(track.id) }}>● #{track.id}</td>
+              <td className={track.state === "coasting" ? "italic text-muted-foreground" : ""}>{track.state}</td>
+              <td className="text-right">{withUnit((now - track.firstMs) / 1000, "s")}</td>
+              <td className="text-right">{withUnit(track.velocity && Math.hypot(...track.velocity), "", 0)}</td>
+              <td className="text-right">{withUnit(track.quality, "", 2)}</td>
+            </tr>)}</tbody>
+          </table> : <p className="text-[11px] text-muted-foreground">{feeding ? "No 3D tracks yet." : "Start tracking to see 3D tracks."}</p>}
+        </Card>
         {running && <p className="text-[11px] text-muted-foreground">Tracking transmits centroids, not pixels; live frames need a preview session.</p>}
-        {online.length ? online.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={running} requestedFps={fps} />)
+        {tiles.length ? tiles.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={feeding} requestedFps={fps} />)
           : <p className="rounded border p-3 text-xs text-muted-foreground">No online camera nodes with IDs.</p>}
         <Card className="shrink-0 gap-0 p-2"><details><summary className="cursor-pointer text-sm font-semibold">History</summary><MarkerChart samples={history} nodeIds={online.map((node) => node.node_id!)} />
 </details></Card>
