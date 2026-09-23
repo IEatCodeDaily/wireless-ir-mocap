@@ -5913,7 +5913,14 @@ fn load_estimator(resolution: &str) -> Result<Estimator, String> {
     let solution: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("parse {}: {error}", extrinsics_path.display()))?;
     let rig = Rig::from_json(&intrinsics, &solution)?;
-    Ok(Estimator::new(rig))
+    let mut estimator = Estimator::new(rig);
+    // Optional tracker knobs; absent file = defaults, missing fields = defaults.
+    let knobs = studio.join("tracking.json");
+    if let Ok(bytes) = std::fs::read(&knobs) {
+        estimator.cfg = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("parse {}: {error}", knobs.display()))?;
+    }
+    Ok(estimator)
 }
 
 /// One IRP1 packet -> (hub-clock capture time rebased to the host epoch,
@@ -5931,11 +5938,9 @@ fn estimator_input(
     hub_offset: &mut Option<f64>,
 ) -> (Option<f64>, Vec<Observation>) {
     let capture_s = (pkt.flags & 0x01 != 0).then(|| {
-        let capture = pkt
-            .markers
-            .first()
-            .map_or(pkt.capture_us as f64, |m| pkt.marker_capture_us(m))
-            / 1.0e6;
+        // Group on row 0; each marker's own row offset rides in
+        // Observation::t_offset_s so the EKF applies it per pixel.
+        let capture = pkt.capture_us as f64 / 1.0e6;
         // Rebase the hub clock onto the host's own epoch so both bases share a
         // scale. Differences between nodes - the only thing grouping depends
         // on - survive unchanged. Re-derived when the two bases disagree by
@@ -5951,8 +5956,12 @@ fn estimator_input(
     let observations = pkt
         .markers
         .iter()
-        .filter(|_| pkt.markers.len() == 1 && intrinsic_corrected) // ambiguous/raw pixels cannot define a calibrated ray
-        .map(|m| Observation { camera_id: pkt.camera_id, pixel: (f64::from(m.x()), f64::from(m.y())) })
+        .filter(|_| intrinsic_corrected) // raw pixels cannot define a calibrated ray
+        .map(|m| Observation {
+            camera_id: pkt.camera_id,
+            pixel: (f64::from(m.x()), f64::from(m.y())),
+            t_offset_s: if capture_s.is_some() { (pkt.marker_capture_us(m) - pkt.capture_us as f64) / 1.0e6 } else { 0.0 },
+        })
         .collect();
     (capture_s, observations)
 }
@@ -6129,17 +6138,18 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
     // model is not valid: its capture_us is a raw boot-relative
     // stamp that cannot be compared with any other node's.
         let (capture_s, observations) = estimator_input(&pkt, host_s, &mut rx.hub_offset);
-    let pose3d: Option<TrackedMarker> = {
+    // Every live track, only when a capture-time group actually closed
+    // (ingest otherwise returns a snapshot that was already published).
+    let pose3d: Vec<TrackedMarker> = {
         let mut guard = state.estimator.lock();
         match guard.as_mut() {
             Some(est) => {
                 if state.recorder.is_active() && state.recorder.take_rig_pending() {
                     state.recorder.record_rig(recorded_rig(&est.rig, frame_width, frame_height));
                 }
-                let out = est
-                    .ingest(capture_s.unwrap_or(host_s), &observations)
-                    .last()
-                    .copied();
+                let flushes = est.flushes();
+                let mut out = est.ingest(capture_s.unwrap_or(host_s), &observations);
+                if est.flushes() == flushes { out.clear(); }
                 /* Quorum yield, not per-node fps, is what a
                  * capture cadence has to be tuned against: a
                  * node can report a healthy rate while the
@@ -6159,10 +6169,10 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
                     .store(est.late_observations(), Ordering::Relaxed);
                 out
             }
-            None => None,
+            None => Vec::new(),
         }
     };
-    if let Some(tm) = pose3d {
+    if let Some(tm) = pose3d.first().copied() {
         let now = Instant::now();
         let mut rate = state.pose_rate.lock();
         rate.1 = rate.0.map(|at| pose_rate(rate.1, now.duration_since(at))).unwrap_or(0.0);
@@ -6174,7 +6184,7 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
              * can be scrubbed back to its inputs. quorum_yield
              * and late_observations are already computed above
              * for metrics - this just routes them. */
-            state.recorder.record_pose(frame_recorder::RecordedPose {
+            for tm in &pose3d { state.recorder.record_pose(frame_recorder::RecordedPose {
                 marker_id: tm.id,
                 position: [
                     tm.position[0] as f32,
@@ -6191,15 +6201,24 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
                     .metrics
                     .centroid_late
                     .load(Ordering::Relaxed),
-            });
+                velocity: tm.velocity.map(|v| v as f32),
+                state: tm.state,
+                quality: tm.quality,
+            }); }
         }
         publish(
             &state,
             "pose3d",
             serde_json::json!({
+                // Top level = first track, for pre-batch readers.
                 "id": tm.id,
                 "position": tm.position,
                 "hits": tm.hits,
+                "state": tm.state,
+                "velocity": tm.velocity,
+                "quality": tm.quality,
+                "age_s": tm.age_s,
+                "tracks": &pose3d,
                 "time_basis": if capture_s.is_some() {
                     "node_capture_hub_clock"
                 } else {

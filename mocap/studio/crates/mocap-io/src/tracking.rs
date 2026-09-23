@@ -144,6 +144,65 @@ pub fn intersect_rays(rays: &[Ray]) -> Option<Vector3<f64>> {
     Some(point)
 }
 
+/// Perpendicular distance from `point` to a ray.
+fn ray_distance(point: &Vector3<f64>, r: &Ray) -> f64 {
+    let v = point - r.origin;
+    (v - v.dot(&r.dir) * r.dir).norm()
+}
+
+/// One cross-camera candidate: triangulated point + the (observation index)
+/// rays that agree on it.
+pub struct Cluster {
+    pub point: Vector3<f64>,
+    pub members: Vec<usize>,
+    pub max_residual_mm: f64,
+}
+
+/// Associate rays across cameras for ONE capture-time group.
+///
+/// Every cross-camera ray pair within `pair_gate_mm` of closest approach is a
+/// seed. Each seed grows by the nearest ray from every other camera within the
+/// gate, re-triangulating after each join. Candidates are then accepted
+/// most-rays first, lowest residual next, never sharing a ray. A 2-ray
+/// candidate needs residual <= `two_ray_gate_mm` (two rays always meet
+/// somewhere); ghosts that slip through die as tentative tracks.
+///
+/// ponytail: greedy O(R^3), fine to ~30 rays/camera. Global multi-view
+/// assignment if dense scenes mis-pair.
+pub fn associate(rays: &[(u8, Ray)], cfg: &TrackingConfig) -> Vec<Cluster> {
+    let mut cands = Vec::new();
+    for i in 0..rays.len() {
+        for j in i + 1..rays.len() {
+            if rays[i].0 == rays[j].0 { continue; }
+            let Some(mut point) = intersect_rays(&[rays[i].1, rays[j].1]) else { continue };
+            if ray_distance(&point, &rays[i].1).max(ray_distance(&point, &rays[j].1)) > cfg.pair_gate_mm { continue; }
+            let mut members = vec![i, j];
+            loop {
+                let best = (0..rays.len())
+                    .filter(|&k| !members.iter().any(|&m| rays[m].0 == rays[k].0))
+                    .map(|k| (ray_distance(&point, &rays[k].1), k))
+                    .filter(|(d, _)| *d <= cfg.pair_gate_mm)
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                let Some((_, k)) = best else { break };
+                members.push(k);
+                let group: Vec<Ray> = members.iter().map(|&m| rays[m].1).collect();
+                match intersect_rays(&group) { Some(p) => point = p, None => { members.pop(); break; } }
+            }
+            let residual = members.iter().map(|&m| ray_distance(&point, &rays[m].1)).fold(0.0, f64::max);
+            let ok = residual <= if members.len() > 2 { cfg.pair_gate_mm } else { cfg.two_ray_gate_mm };
+            if ok { members.sort_unstable(); cands.push(Cluster { point, members, max_residual_mm: residual }); }
+        }
+    }
+    cands.sort_by(|a, b| b.members.len().cmp(&a.members.len()).then(a.max_residual_mm.total_cmp(&b.max_residual_mm)));
+    let mut used = vec![false; rays.len()];
+    cands.retain(|c| {
+        if c.members.iter().any(|&m| used[m]) { return false; }
+        for &m in &c.members { used[m] = true; }
+        true
+    });
+    cands
+}
+
 /// Measurement matrix H = [I3 | 0] (observe position only) for a 6-state
 /// constant-velocity model.
 fn h_pos() -> Matrix3x6<f64> {
@@ -156,11 +215,12 @@ fn h_pos() -> Matrix3x6<f64> {
 
 /// Constant-velocity Kalman filter for one 3D marker.
 /// State x = [px py pz vx vy vz].
+#[derive(Clone)]
 pub struct KalmanMarker3D {
     pub x: Vector6<f64>,
     pub p: Matrix6<f64>,
     acceleration_variance: f64,
-    r: Matrix3<f64>,
+    pub r: Matrix3<f64>,
 }
 
 impl KalmanMarker3D {
@@ -210,6 +270,28 @@ impl KalmanMarker3D {
 
     pub fn position(&self) -> Vector3<f64> {
         self.x.fixed_view::<3, 1>(0, 0).into_owned()
+    }
+
+    /// EKF update with one camera's pixel (nonlinear pinhole, 2x6 Jacobian).
+    /// Returns false (no update) if the state projects behind the camera.
+    pub fn update_pixel(&mut self, intr: &Intrinsics, pose: &CameraPose, pixel: (f64, f64), pixel_std: f64) -> bool {
+        let c = pose.r * self.position() + pose.t;
+        if c.z <= 1.0e-6 { return false; }
+        let (iz, x, y) = (1.0 / c.z, c.x / c.z, c.y / c.z);
+        // d(u,v)/d(camera xyz), then chain through R.
+        let jc = nalgebra::Matrix2x3::new(intr.fx * iz, 0.0, -intr.fx * x * iz, 0.0, intr.fy * iz, -intr.fy * y * iz);
+        let jp = jc * pose.r;
+        let mut h = nalgebra::Matrix2x6::zeros();
+        h.fixed_view_mut::<2, 3>(0, 0).copy_from(&jp);
+        let r = nalgebra::Matrix2::identity() * pixel_std.powi(2);
+        let s = h * self.p * h.transpose() + r;
+        let Some(chol) = s.cholesky() else { return false };
+        let k = chol.solve(&(h * self.p)).transpose();
+        let y = nalgebra::Vector2::new(pixel.0 - (intr.fx * x + intr.cx), pixel.1 - (intr.fy * y + intr.cy));
+        self.x += k * y;
+        let ikh = Matrix6::identity() - k * h;
+        self.p = ikh * self.p * ikh.transpose() + k * r * k.transpose();
+        true
     }
 }
 /// The calibrated rig: intrinsics + extrinsics per camera, loaded from the
@@ -317,6 +399,58 @@ use serde::Serialize;
 pub struct Observation {
     pub camera_id: u8,
     pub pixel: (f64, f64),
+    /// Seconds after the packet's group time at which THIS marker was imaged
+    /// (rolling-shutter row offset). The EKF updates each pixel at its own
+    /// instant instead of pretending the whole group was simultaneous.
+    pub t_offset_s: f64,
+}
+
+/// Tracker knobs. Loaded from `studio/tracking.json` by the server; every
+/// field is optional and falls back to the default below.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(default)]
+pub struct TrackingConfig {
+    /// Max closest-approach distance (mm) for two rays, or a ray and a
+    /// point, to count as the same marker. Covers noise plus in-group time
+    /// skew (0.5 m/s x 20 ms window = 10 mm).
+    pub pair_gate_mm: f64,
+    /// Max worst-ray residual (mm) for a TWO-ray point. Two rays always
+    /// "agree" somewhere, so this is the ghost filter.
+    pub two_ray_gate_mm: f64,
+    /// Squared Mahalanobis gate for point-to-track assignment (chi2, 3 dof).
+    pub mahalanobis_gate: f64,
+    /// Process noise: white-acceleration std, mm/s^2 (Q scale).
+    pub accel_std: f64,
+    /// Centroid noise, px (R derives from it).
+    pub pixel_std: f64,
+    /// Tentative -> confirmed after `confirm_hits` of the last `confirm_window` groups.
+    pub confirm_hits: u32,
+    pub confirm_window: u32,
+    /// Delete after this many consecutive missed groups...
+    pub max_misses: u64,
+    /// ...or this long without a measurement.
+    pub max_coast_s: f64,
+    /// EKF measurement model: true = per-camera pixel updates (nonlinear
+    /// pinhole, each at its row-corrected capture time); false = one
+    /// triangulated 3D point per group.
+    pub pixel_updates: bool,
+}
+
+impl Default for TrackingConfig {
+    fn default() -> Self {
+        Self {
+            pair_gate_mm: 20.0,
+            two_ray_gate_mm: 2.0,
+            mahalanobis_gate: 16.27,
+            accel_std: 5000.0,
+            pixel_std: 0.3,
+            confirm_hits: 3,
+            confirm_window: 5,
+            max_misses: 10,
+            max_coast_s: 0.3,
+            pixel_updates: false,
+        }
+    }
 }
 
 /// A published 3D marker estimate.
@@ -326,14 +460,25 @@ pub struct TrackedMarker {
     /// Millimetres, world (board) frame.
     pub position: [f64; 3],
     pub hits: u64,
+    /// mm/s, world frame.
+    pub velocity: [f64; 3],
+    /// "tentative" | "confirmed" | "coasting"
+    pub state: &'static str,
+    /// 0..1: recent hit ratio x positional certainty.
+    pub quality: f64,
+    pub age_s: f64,
 }
 
 struct Track {
     id: u64,
     kalman: KalmanMarker3D,
     last_seen: f64,
+    born: f64,
     hits: u64,
     misses: u64,
+    /// Bit i = hit in the i-th most recent group.
+    history: u32,
+    confirmed: bool,
 }
 
 /// Sync-window 3D estimator for a single-marker wand (thesis baseline).
@@ -351,8 +496,7 @@ pub struct Estimator {
     tracks: Vec<Track>,
     next_id: u64,
     sync_window_s: f64,
-    gate_mm: f64,
-    max_misses: u64,
+    pub cfg: TrackingConfig,
     min_cameras: usize,
     pending: Vec<(f64, Observation)>,
     last_flush: Option<f64>,
@@ -379,8 +523,7 @@ impl Estimator {
             debug_sink: None,
             next_id: 1,
             sync_window_s: 0.02,
-            gate_mm: 100.0,  // worst per-ray miss distance to accept a triangulation
-            max_misses: 5,   // flushes without a hit before the track dies
+            cfg: TrackingConfig::default(),
             min_cameras: 2,
             pending: Vec::new(),
             last_flush: None,
@@ -464,13 +607,14 @@ impl Estimator {
             }
             return if expired.is_empty() { self.snapshot() } else { expired };
         }
+        // Keep the first PACKET per camera in this short group (all its
+        // markers); a fast camera must not shift the deadline or erase the
+        // sample paired with peers.
+        let held: Vec<u8> = self.pending.iter().map(|(_, p)| p.camera_id).collect();
         for o in observations {
-            if self.rig.pose(o.camera_id).is_some() && o.pixel.0.is_finite() && o.pixel.1.is_finite() {
-                // Keep the first sample in this short group; a fast camera must
-                // not shift the deadline or erase the sample paired with peers.
-                if !self.pending.iter().any(|(_, p)| p.camera_id == o.camera_id) {
-                    self.pending.push((t_s, *o));
-                }
+            if self.rig.pose(o.camera_id).is_some() && o.pixel.0.is_finite() && o.pixel.1.is_finite()
+                && !held.contains(&o.camera_id) {
+                self.pending.push((t_s, *o));
             }
         }
         let covered = self.rig.cameras.iter()
@@ -492,141 +636,172 @@ impl Estimator {
 
     fn flush(&mut self, now_s: f64) -> Vec<TrackedMarker> {
         self.last_flush = Some(now_s);
-        // Newest observation per camera, windowed.
-        let mut rays = Vec::new();
-        /* Kept alongside the rays so a recording can say WHICH camera produced
-         * which ray; the ray itself carries no identity. */
-        let mut ray_cameras: Vec<u8> = Vec::new();
-        for (id, intr, pose) in &self.rig.cameras {
-            if let Some((_t, o)) = self
-                .pending
-                .iter()
-                .rev()
-                .find(|(_t, o)| o.camera_id == *id && now_s >= *_t && now_s - _t <= self.sync_window_s)
-            {
-                rays.push(backproject(intr, pose, o.pixel));
-                ray_cameras.push(*id);
-            }
+        let cfg = self.cfg;
+        // (camera, ray) per windowed observation, plus its own capture instant.
+        let mut rays: Vec<(u8, Ray)> = Vec::new();
+        let mut obs: Vec<(f64, Observation)> = Vec::new();
+        for (t, o) in self.pending.drain(..) {
+            if now_s < t || now_s - t > self.sync_window_s { continue; }
+            let (Some(intr), Some(pose)) = (self.rig.intrinsics(o.camera_id), self.rig.pose(o.camera_id)) else { continue };
+            rays.push((o.camera_id, backproject(intr, pose, o.pixel)));
+            obs.push((t + o.t_offset_s, o));
         }
-        self.pending.clear();
-
-        /* rays.len() is the number of cameras that saw this instant, which is
-         * the quantity triangulation actually depends on - not any single
-         * node's frame rate. A cadence that halves one node's rate costs far
-         * more shared instants than its fps suggests, so this is the signal to
-         * tune capture cadence against. */
+        /* Distinct cameras in the group: what triangulation depends on, not
+         * any single node's frame rate. */
+        let mut cams: Vec<u8> = rays.iter().map(|r| r.0).collect();
+        cams.sort_unstable();
+        cams.dedup();
         self.flushes += 1;
-        if rays.len() >= self.min_cameras {
-            self.flushes_with_quorum += 1;
-        }
+        if cams.len() >= self.min_cameras { self.flushes_with_quorum += 1; }
+        let clusters = if cams.len() >= self.min_cameras { associate(&rays, &cfg) } else { Vec::new() };
 
-        let mut out = Vec::new();
-        let mut debug_point: Option<[f64; 3]> = None;
-        let mut debug_residual: Option<f64> = None;
-        let mut rejected: RejectReason = "";
-        if rays.len() < self.min_cameras {
-            rejected = "quorum";
-        } else if let Some(point) = intersect_rays(&rays) {
-            let residual = self.max_ray_residual(&point, &rays);
-            debug_point = Some([point[0], point[1], point[2]]);
-            debug_residual = Some(residual);
-            if residual <= self.gate_mm {
-                out.push(point);
-            } else {
-                rejected = "gate";
+        // Point -> track: Mahalanobis on predicted position, greedy by distance.
+        // ponytail: greedy, not Hungarian; the gate keeps markers >~5 sigma apart
+        // unambiguous. Switch to Hungarian if ID swaps show up on crossings.
+        // 3D sigma of a triangulated point ~ pixel_std x depth / focal.
+        let sigmas: Vec<f64> = clusters.iter().map(|c| {
+            let depth = (c.point - rays[c.members[0]].1.origin).norm();
+            let f = self.rig.intrinsics(rays[c.members[0]].0).map_or(500.0, |i| i.fx);
+            // Floor at the rays' own disagreement: rays in one group were
+            // captured up to a window apart, so a moving marker triangulates
+            // with that much skew error, far above the pixel-noise figure.
+            (cfg.pixel_std * depth / f).max(c.max_residual_mm)
+        }).collect();
+        let mut pairs = Vec::new();
+        for (ti, track) in self.tracks.iter().enumerate() {
+            let mut k = track.kalman.clone();
+            k.predict(now_s - track.last_seen);
+            // The cluster point mixes rays up to one window apart: add that
+            // motion skew, or a fast marker falls out of its own gate.
+            let skew = k.x.fixed_view::<3, 1>(3, 0).norm() * self.sync_window_s;
+            let s0 = k.p.fixed_view::<3, 3>(0, 0).into_owned() + Matrix3::identity() * skew.powi(2);
+            for (ci, c) in clusters.iter().enumerate() {
+                let s = s0 + Matrix3::identity() * sigmas[ci].powi(2);
+                let d = c.point - k.position();
+                let Some(chol) = s.cholesky() else { continue };
+                let m2 = d.dot(&chol.solve(&d));
+                if m2 <= cfg.mahalanobis_gate { pairs.push((m2, ti, ci)); }
             }
-        } else {
-            rejected = "no_intersection";
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut track_of = vec![None; clusters.len()];
+        let mut hit = vec![false; self.tracks.len()];
+        for (_, ti, ci) in pairs {
+            if !hit[ti] && track_of[ci].is_none() { hit[ti] = true; track_of[ci] = Some(ti); }
         }
 
-        // Single-marker: at most one measurement per flush. Track follows it.
-        /* Captured for the debug sink: a reset means the track BROKE, which is
-         * invisible in the smoothed output but is exactly what a jitter or
-         * swap complaint is about. */
-        let mut track_debug: Option<TrackDebug> = None;
-        if let Some(point) = out.first() {
-            if let Some(track) = self.tracks.last_mut() {
-                track.kalman.predict(now_s - track.last_seen);
-                let jump = (point - track.kalman.position()).norm();
-                let reset = !(jump.is_finite() && jump < 500.0);
-                if !reset {
-                    track.kalman.update(point);
-                } else {
-                    track.kalman = KalmanMarker3D::new(*point, 50.0, 3.0);
+        let window = (1u32 << cfg.confirm_window.min(31)) - 1;
+        for (ci, c) in clusters.iter().enumerate() {
+            let sigma = sigmas[ci];
+            let ti = match track_of[ci] {
+                Some(ti) => ti,
+                None => {
+                    let mut kalman = KalmanMarker3D::new(c.point, cfg.accel_std, sigma);
+                    // Position known to triangulation accuracy; velocity unknown (~1 m/s).
+                    let (pv, vv) = (sigma.powi(2), 1.0e6);
+                    kalman.p = Matrix6::from_diagonal(&Vector6::new(pv, pv, pv, vv, vv, vv));
+                    self.tracks.push(Track { id: self.next_id, kalman, last_seen: now_s, born: now_s,
+                        hits: 0, misses: 0, history: 0, confirmed: false });
+                    self.next_id += 1;
+                    hit.push(true);
+                    self.tracks.len() - 1
                 }
-                let filtered = track.kalman.position();
-                track_debug = Some(TrackDebug {
-                    measured: [point[0], point[1], point[2]],
-                    filtered: [filtered[0], filtered[1], filtered[2]],
-                    jump_mm: jump,
-                    reset,
-                });
-                track.last_seen = now_s;
-                track.hits += 1;
-                track.misses = 0;
-            } else {
-                self.tracks.push(Track {
-                    id: self.next_id,
-                    kalman: KalmanMarker3D::new(*point, 50.0, 3.0),
-                    last_seen: now_s,
-                    hits: 1,
-                    misses: 0,
-                });
-                self.next_id += 1;
-            }
-        } else {
-            for track in &mut self.tracks {
-                track.kalman.predict(now_s - track.last_seen);
-                track.last_seen = now_s;
-                track.misses += 1;
+            };
+            let before = self.tracks[ti].kalman.position();
+            let fresh = self.tracks[ti].hits == 0;
+            if !fresh { self.update_track(ti, c, sigma, &obs); }
+            let debug = self.debug_sink.is_some()
+                .then(|| self.ray_debug(c.members.iter().map(|&m| rays[m]).collect(), Some(c.point), Some(c.max_residual_mm), ""));
+            let track = &mut self.tracks[ti];
+            track.hits += 1;
+            track.misses = 0;
+            track.history = (track.history << 1) | 1;
+            track.confirmed |= (track.history & window).count_ones() >= cfg.confirm_hits;
+            let after = track.kalman.position();
+            if let (Some(sink), Some(debug)) = (&self.debug_sink, debug) {
+                sink(debug, Some(TrackDebug { measured: c.point.into(), filtered: after.into(), jump_mm: (c.point - before).norm(), reset: fresh }));
             }
         }
-        if let Some(sink) = &self.debug_sink {
-            sink(
-                RayDebug {
-                    rays: rays
-                        .iter()
-                        .zip(&ray_cameras)
-                        .map(|(r, id)| {
-                            (
-                                *id,
-                                [r.origin[0], r.origin[1], r.origin[2]],
-                                [r.dir[0], r.dir[1], r.dir[2]],
-                            )
-                        })
-                        .collect(),
-                    point: debug_point,
-                    max_residual_mm: debug_residual,
-                    gate_mm: self.gate_mm,
-                    min_cameras: self.min_cameras,
-                    rejected,
-                },
-                track_debug,
-            );
+        if clusters.is_empty() {
+            if let Some(sink) = &self.debug_sink {
+                let reason = if cams.len() < self.min_cameras { "quorum" } else { "gate" };
+                sink(self.ray_debug(rays.clone(), None, None, reason), None);
+            }
         }
-        self.tracks.retain(|t| t.misses < self.max_misses);
+        for (ti, track) in self.tracks.iter_mut().enumerate() {
+            if !hit[ti] { track.misses += 1; track.history <<= 1; }
+        }
+        // Culling: stale confirmed tracks (misses / coast time) and tentative
+        // tracks that can no longer reach M of N (ghosts that don't persist).
+        let tentative_budget = u64::from(cfg.confirm_window.saturating_sub(cfg.confirm_hits));
+        self.tracks.retain(|t| t.misses < cfg.max_misses && now_s - t.last_seen <= cfg.max_coast_s
+            && (t.confirmed || t.misses <= tentative_budget));
         self.snapshot()
     }
 
-    fn snapshot(&self) -> Vec<TrackedMarker> {
-        self.tracks
-            .iter()
-            .map(|t| TrackedMarker {
-                id: t.id,
-                position: *t.kalman.position().as_ref(),
-                hits: t.hits,
-            })
-            .collect()
+    /// EKF update of one track from one cluster. Pixel mode: each member ray's
+    /// pixel is applied at its OWN capture instant (row-corrected), so group
+    /// time skew becomes filter prediction instead of triangulation error.
+    /// Point mode: one 3D update at the group time (the pre-EKF behaviour).
+    fn update_track(&mut self, ti: usize, c: &Cluster, sigma: f64, obs: &[(f64, Observation)]) {
+        let cfg = self.cfg;
+        let rig = &self.rig;
+        let track = &mut self.tracks[ti];
+        if !cfg.pixel_updates {
+            let t = self.last_flush.unwrap_or(track.last_seen);
+            track.kalman.predict(t - track.last_seen);
+            track.last_seen = track.last_seen.max(t);
+            track.kalman.r = Matrix3::identity() * sigma.powi(2);
+            track.kalman.update(&c.point);
+            return;
+        }
+        let mut members: Vec<&(f64, Observation)> = c.members.iter().map(|&m| &obs[m]).collect();
+        members.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (t, o) in members {
+            let (Some(intr), Some(pose)) = (rig.intrinsics(o.camera_id), rig.pose(o.camera_id)) else { continue };
+            // Out-of-order inside the group: update without rewinding (sub-ms).
+            track.kalman.predict(t - track.last_seen);
+            track.last_seen = track.last_seen.max(*t);
+            track.kalman.update_pixel(intr, pose, o.pixel, cfg.pixel_std);
+        }
     }
 
-    fn max_ray_residual(&self, point: &Vector3<f64>, rays: &[Ray]) -> f64 {
-        rays.iter()
-            .map(|r| {
-                let v = point - r.origin;
-                let along = v.dot(&r.dir);
-                (v - along * r.dir).norm()
-            })
-            .fold(0.0, f64::max)
+    fn ray_debug(&self, rays: Vec<(u8, Ray)>, point: Option<Vector3<f64>>, residual: Option<f64>, rejected: RejectReason) -> RayDebug {
+        RayDebug {
+            rays: rays.iter().map(|(id, r)| (*id, r.origin.into(), r.dir.into())).collect(),
+            point: point.map(Into::into),
+            max_residual_mm: residual,
+            gate_mm: self.cfg.pair_gate_mm,
+            min_cameras: self.min_cameras,
+            rejected,
+        }
+    }
+
+    /// Every live track at `now` (coasting ones extrapolated to it).
+    fn snapshot_at(&self, now: f64) -> Vec<TrackedMarker> {
+        let window = (1u32 << self.cfg.confirm_window.min(31)) - 1;
+        self.tracks.iter().map(|t| {
+            let mut k = t.kalman.clone();
+            k.predict(now - t.last_seen);
+            let v = k.x.fixed_view::<3, 1>(3, 0);
+            // Hit ratio over the confirm window x positional certainty
+            // (1 at 0 mm sigma, 0.5 at 5 mm).
+            let sigma = (k.p[(0, 0)] + k.p[(1, 1)] + k.p[(2, 2)]).max(0.0).sqrt();
+            let ratio = f64::from((t.history & window).count_ones()) / f64::from(self.cfg.confirm_window.max(1));
+            TrackedMarker {
+                id: t.id,
+                position: k.position().into(),
+                hits: t.hits,
+                velocity: [v[0], v[1], v[2]],
+                state: if !t.confirmed { "tentative" } else if t.misses > 0 { "coasting" } else { "confirmed" },
+                quality: ratio / (1.0 + sigma / 5.0),
+                age_s: now - t.born,
+            }
+        }).collect()
+    }
+
+    fn snapshot(&self) -> Vec<TrackedMarker> {
+        self.snapshot_at(self.last_flush.unwrap_or(0.0))
     }
 }
 
@@ -651,7 +826,7 @@ mod estimator_tests {
         }));
 
         // Only ONE camera observes: below min_cameras, so quorum must reject.
-        est.ingest(0.0, &[Observation { camera_id: 1, pixel: (160.0, 120.0) }]);
+        est.ingest(0.0, &[Observation { camera_id: 1, pixel: (160.0, 120.0), t_offset_s: 0.0 }]);
         est.ingest(0.2, &[]);
 
         let seen = seen.lock().unwrap();
@@ -696,7 +871,7 @@ mod estimator_tests {
      * A cadence tuner keyed on fps alone would not see this. */
     #[test]
     fn quorum_yield_falls_when_one_camera_halves_its_rate() {
-        let obs = |cam: u8| Observation { camera_id: cam, pixel: (160.0, 120.0) };
+        let obs = |cam: u8| Observation { camera_id: cam, pixel: (160.0, 120.0), t_offset_s: 0.0 };
 
         let mut healthy = Estimator::new(test_rig());
         for i in 0..20 {
@@ -785,7 +960,7 @@ mod estimator_tests {
             .iter()
             .map(|(id, intr, pose)| Observation {
                 camera_id: *id,
-                pixel: project(intr, pose, &world).unwrap(),
+                pixel: project(intr, pose, &world).unwrap(), t_offset_s: 0.0,
             })
             .collect();
 let mut est = Estimator::new(rig.clone());
@@ -809,7 +984,7 @@ let mut est = Estimator::new(rig.clone());
                 .iter()
                 .map(|(id, intr, pose)| Observation {
                     camera_id: *id,
-                    pixel: project(intr, pose, &world).unwrap(),
+                    pixel: project(intr, pose, &world).unwrap(), t_offset_s: 0.0,
                 })
                 .collect();
             let out = est.ingest(t, &obs);
@@ -829,8 +1004,8 @@ let mut est = Estimator::new(rig.clone());
         let mut est = Estimator::new(rig.clone());
         // Camera 2 sees a wildly different pixel -> rays nearly skew -> big residual.
         let obs = vec![
-            Observation { camera_id: 1, pixel: (160.0, 120.0) },
-            Observation { camera_id: 2, pixel: (310.0, 30.0) },
+            Observation { camera_id: 1, pixel: (160.0, 120.0), t_offset_s: 0.0 },
+            Observation { camera_id: 2, pixel: (310.0, 30.0), t_offset_s: 0.0 },
         ];
         let out = est.ingest(0.0, &obs);
         assert!(out.is_empty(), "skew rays must be gated, got {out:?}");
@@ -846,7 +1021,7 @@ let mut est = Estimator::new(rig.clone());
             .iter()
             .map(|(id, intr, pose)| Observation {
                 camera_id: *id,
-                pixel: project(intr, pose, &world).unwrap(),
+                pixel: project(intr, pose, &world).unwrap(), t_offset_s: 0.0,
             })
             .collect();
         assert!(!est.ingest(0.0, &obs).is_empty());
@@ -866,7 +1041,7 @@ let mut est = Estimator::new(rig.clone());
         let rig = test_rig();
         let world = Vector3::new(30.0, -20.0, 50.0);
         let obs: Vec<Observation> = rig.cameras.iter().map(|(id, intr, pose)| Observation {
-            camera_id: *id, pixel: project(intr, pose, &world).unwrap(),
+            camera_id: *id, pixel: project(intr, pose, &world).unwrap(), t_offset_s: 0.0,
         }).collect();
 
         // Camera 2's packet arrives second but was captured 5 ms EARLIER.
@@ -888,11 +1063,11 @@ let mut est = Estimator::new(rig.clone());
         // capture. Expiring on it kept a truly stale sample alive.
         let rig = test_rig();
         let mut est = Estimator::new(rig);
-        let obs = Observation { camera_id: 1, pixel: (160.0, 120.0) };
+        let obs = Observation { camera_id: 1, pixel: (160.0, 120.0), t_offset_s: 0.0 };
         est.ingest(1.000, &[obs]);
         assert_eq!(est.oldest_pending(), Some(1.000));
         // 30 ms later: past the 20 ms window, so the group must expire.
-        est.ingest(1.030, &[Observation { camera_id: 2, pixel: (160.0, 120.0) }]);
+        est.ingest(1.030, &[Observation { camera_id: 2, pixel: (160.0, 120.0), t_offset_s: 0.0 }]);
         assert!(
             est.oldest_pending().is_none_or(|t| t >= 1.030),
             "stale 1.000 s sample must not survive: {:?}", est.oldest_pending()
@@ -901,7 +1076,7 @@ let mut est = Estimator::new(rig.clone());
 
     fn observations(rig: &Rig) -> Vec<Observation> {
         rig.cameras.iter().map(|(id, intr, pose)| Observation {
-            camera_id: *id, pixel: project(intr, pose, &Vector3::zeros()).unwrap(),
+            camera_id: *id, pixel: project(intr, pose, &Vector3::zeros()).unwrap(), t_offset_s: 0.0,
         }).collect()
     }
 
@@ -947,8 +1122,64 @@ let mut est = Estimator::new(rig.clone());
         let mut est = Estimator::new(rig);
         est.ingest(0.0, &obs);
         est.tracks[0].kalman.x[3] = 100.0;
-        est.ingest(0.1, &[]); est.ingest(0.2, &[]);
-        assert!((est.tracks[0].kalman.position().x - 20.0).abs() < 1e-8);
+        est.ingest(0.1, &[]);
+        let out = est.ingest(0.2, &[]);
+        assert!((out[0].position[0] - 20.0).abs() < 1e-8, "{:?}", out[0]);
+        assert_eq!(out[0].velocity[0], 100.0);
     }
 
+    /// Three cameras, two moving markers: both triangulate from all rays
+    /// (no cross-marker ghosts) and each ID stays on its own marker.
+    #[test]
+    fn two_markers_track_with_stable_ids_and_no_ghosts() {
+        let mut rig = test_rig();
+        // Camera 3 above the pair (y = -500), looking at the origin.
+        let eye = Vector3::new(0.0, -500.0, 1000.0);
+        let z = (-eye).normalize();
+        let x = Vector3::new(0.0, 1.0, 0.0).cross(&z).normalize();
+        let r = Matrix3::from_rows(&[x.transpose(), z.cross(&x).transpose(), z.transpose()]);
+        rig.cameras.push((3, rig.cameras[0].1, CameraPose { r, t: -r * eye }));
+        let mut est = Estimator::new(rig.clone());
+        let mut ids: Vec<(u64, usize)> = Vec::new();
+        for k in 0..10 {
+            let t = f64::from(k) / 60.0;
+            // 12 mm apart, inside each other's gate: assignment must pick the nearer track.
+            let markers = [Vector3::new(300.0 * t, 0.0, 0.0), Vector3::new(300.0 * t, 12.0, 0.0)];
+            let obs: Vec<Observation> = rig.cameras.iter().flat_map(|(id, intr, pose)| {
+                markers.iter().map(move |m| Observation { camera_id: *id, pixel: project(intr, pose, m).unwrap(), t_offset_s: 0.0 })
+            }).collect();
+            let out = est.ingest(t, &obs);
+            assert_eq!(out.len(), 2, "frame {k}: {out:?}");
+            // Truth index of each id, by nearest marker.
+            let now: Vec<(u64, usize)> = out.iter().map(|m| {
+                let d: Vec<f64> = markers.iter().map(|g| (Vector3::from(m.position) - g).norm()).collect();
+                assert!(d[0].min(d[1]) < 2.0, "frame {k}: {m:?}");
+                (m.id, usize::from(d[1] < d[0]))
+            }).collect();
+            if !ids.is_empty() { assert_eq!(now, ids, "frame {k}: IDs must not churn"); }
+            ids = now;
+        }
+        assert!(est.tracks.iter().all(|t| t.confirmed));
+    }
+
+    /// A one-off point is a tentative track that dies once it can no longer
+    /// reach M of N; it never reports as confirmed.
+    #[test]
+    fn transient_point_stays_tentative_and_is_culled() {
+        let rig = test_rig();
+        let obs = observations(&rig);
+        let mut est = Estimator::new(rig);
+        assert_eq!(est.ingest(0.0, &obs)[0].state, "tentative");
+        let mut states = Vec::new();
+        for k in 1..6 {
+            let t = f64::from(k) * 0.03;
+            // Only camera 1 now: groups flush, nothing triangulates.
+            states.extend(est.ingest(t, &obs[..1]).iter().map(|m| m.state));
+        }
+        assert!(states.iter().all(|s| *s == "tentative"), "{states:?}");
+        assert!(est.tracks.is_empty(), "ghost must be culled");
+        // Knobs: partial JSON keeps defaults for the rest.
+        let cfg: TrackingConfig = serde_json::from_str(r#"{"confirm_hits": 2}"#).unwrap();
+        assert_eq!((cfg.confirm_hits, cfg.confirm_window), (2, 5));
+    }
 }

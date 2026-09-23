@@ -12,7 +12,7 @@ fn rig(count: usize) -> Rig {
 }
 fn observation(id: u8, behind: bool) -> Observation {
     let offset = if behind { -50.0 } else { 50.0 };
-    Observation { camera_id: id, pixel: (320.0 + if id==0 {offset} else {-offset}, 240.0) }
+    Observation { camera_id: id, pixel: (320.0 + if id==0 {offset} else {-offset}, 240.0), t_offset_s: 0.0 }
 }
 fn pair(delay: f64, behind: bool) -> serde_json::Value {
     let mut e = Estimator::new(rig(2));
