@@ -6,8 +6,14 @@
  * A coarse, recent peer epoch selects the cycle; it does NOT set fine timing. */
 static inline uint64_t strobe_ftm_extend(uint64_t raw_ps, uint64_t anchor_ps)
 {
-    const uint64_t period=1ULL<<48, mask=period-1;
-    uint64_t delta=((raw_ps&mask)-(anchor_ps&mask))&mask;
+    /* FTM picosecond stamps are the 32-bit MAC microsecond counter times 1e6,
+     * so they wrap every 2^32 us (71.6 min), not at 2^48 ps. Measured: raw
+     * t2 = 788084917778125 exceeds 2^48. With a 2^48 period every node past
+     * 71.6 min of uptime was off by (2^32*1e6) mod 2^48 = 72.84 s, which the
+     * staleness guard rejected, so tracking and sync capture went silent on
+     * every non-reference node. */
+    const uint64_t period=(1ULL<<32)*1000000ULL;
+    uint64_t delta=((raw_ps%period)+period-(anchor_ps%period))%period;
     int64_t signed_delta=delta<(period>>1)?(int64_t)delta:(int64_t)delta-(int64_t)period;
     return (uint64_t)((int64_t)anchor_ps+signed_delta);
 }
