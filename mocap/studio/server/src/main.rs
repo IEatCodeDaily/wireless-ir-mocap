@@ -7945,13 +7945,15 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
      * Scored against truth: RMS 3D error, yield, ID switches, latency.
      * `cargo test --release -p studio-server tracking_benchmark -- --nocapture`. */
     struct BenchResult { markers: usize, packets: usize, parse_us: f64, handle_us: f64, ingest_us: f64,
-        rms_mm: f64, yield_frac: f64, id_switches: usize, latency_ms_p50: f64, latency_ms_p95: f64, poses: usize }
+        rms_mm: f64, rms_clear_mm: f64, switches_clear: usize, late: u64, yield_frac: f64, id_switches: usize, latency_ms_p50: f64, latency_ms_p95: f64, poses: usize }
 
-    fn run_tracking_benchmark(n_markers: usize, seconds: f64) -> BenchResult {
+    fn run_tracking_benchmark(n_markers: usize, seconds: f64, cfg: mocap_io::tracking::TrackingConfig) -> BenchResult {
         use mocap_io::tracking::project;
         let rig = sim_rig();
         let state = test_state();
-        *state.estimator.lock() = Some(mocap_io::tracking::Estimator::new(rig.clone()));
+        let mut est = mocap_io::tracking::Estimator::new(rig.clone());
+        est.cfg = cfg;
+        *state.estimator.lock() = Some(est);
         let mut events = state.events.subscribe();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ n_markers as u64;
         let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f64 / (1u64 << 53) as f64 };
@@ -7999,6 +8001,9 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         let mut rx = super::CentroidRx::default();
         let (mut parse_ns, mut handle_ns) = (0u128, 0u128);
         let (mut sq, mut n_err, mut poses) = (0.0, 0usize, 0usize);
+        // Same, restricted to outside the occlusion (+0.3 s recovery).
+        let (mut sq_clear, mut n_clear, mut switches_clear) = (0.0, 0usize, 0usize);
+        let clear = |t: f64| !(1.0..2.3).contains(&t);
         let mut latencies = Vec::new();
         let mut owner = std::collections::HashMap::<u64, usize>::new();
         let mut id_switches = 0;
@@ -8029,9 +8034,10 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
                         .min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
                     poses += 1;
                     let id = m["id"].as_u64().unwrap();
-                    if let Some(prev) = owner.insert(id, k) { if prev != k { id_switches += 1; } }
+                    if let Some(prev) = owner.insert(id, k) { if prev != k { id_switches += 1; switches_clear += usize::from(clear(t)); } }
                     if t > settle && seen.insert((group_s.to_bits(), id)) {
                         sq += d * d; n_err += 1;
+                        if clear(t) { sq_clear += d * d; n_clear += 1; }
                         if d < 50.0 { hit_slots.insert((group_s.to_bits(), k)); }
                     }
                 }
@@ -8050,57 +8056,12 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             handle_us: handle_ns as f64 / packets.len() as f64 / 1e3,
             ingest_us: est.ingest_ns() as f64 / packets.len() as f64 / 1e3,
             rms_mm: if n_err > 0 { (sq / n_err as f64).sqrt() } else { f64::NAN },
+            rms_clear_mm: (sq_clear / n_clear as f64).sqrt(), switches_clear, late: est.late_observations(),
             yield_frac: hit_slots.len() as f64 / (flushes * n_markers as f64),
             id_switches, latency_ms_p50: pct(0.5), latency_ms_p95: pct(0.95), poses,
         }
     }
 
-    #[test]
-    fn tracking_benchmark() {
-        eprintln!("| markers | packets | parse us/pkt | handle us/pkt | ingest us/pkt | RMS mm | yield | ID switches | latency p50/p95 ms | poses |");
-        for n in [1usize, 4, 8] {
-            let r = run_tracking_benchmark(n, 4.0);
-            eprintln!("| {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.3} | {} | {:.1}/{:.1} | {} |", r.markers, r.packets, r.parse_us, r.handle_us, r.ingest_us, r.rms_mm, r.yield_frac, r.id_switches, r.latency_ms_p50, r.latency_ms_p95, r.poses);
-        }
-    }
-
-    #[test]
-    fn simulated_marker_triangulates_through_udp_path() {
-        use mocap_io::tracking::{project, Estimator};
-        let rig = super::load_estimator("vga").map(|e| e.rig).unwrap_or_else(|_| sim_rig());
-        // Vector3 by value from the rig (the server has no direct nalgebra dep).
-        let mut truth = rig.cameras[0].2.center();
-        (truth.x, truth.y, truth.z) = (40.0, -30.0, -60.0);
-        let datagram = |cam: u8, seq: u32, capture_us: u64, marker: Option<(f64, f64)>| {
-            mocap_io::irp1::parse(&irp1_bytes(cam, seq, capture_us, marker.as_slice())).expect("valid IRP1")
-        };
-        // Frames at 30 fps; `latency_s(frame)` is Wi-Fi delay capture->arrival.
-        let run = |seen_by: &[u8], latency_s: &dyn Fn(u32) -> f64| {
-            let mut est = Estimator::new(rig.clone());
-            let (mut hub_offset, mut last) = (None, None);
-            for frame in 0..90u32 {
-                let capture_us = 5_000_000 + u64::from(frame) * 33_333;
-                for (cam, intr, pose) in &rig.cameras {
-                    let px = seen_by.contains(cam).then(|| project(intr, pose, &truth).expect("marker in front"));
-                    if let Some((x, y)) = px { assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y), "cam {cam} off-sensor {x},{y}"); }
-                    let pkt = datagram(*cam, frame, capture_us, px);
-                    let host_s = capture_us as f64 / 1e6 + latency_s(frame);
-                    let (capture_s, obs) = super::estimator_input(&pkt, host_s, &mut hub_offset);
-                    if let Some(tm) = est.ingest(capture_s.unwrap_or(host_s), &obs).last() { last = Some(tm.position); }
-                }
-            }
-            (last.map(|p: [f64; 3]| ((p[0] - truth.x).powi(2) + (p[1] - truth.y).powi(2) + (p[2] - truth.z).powi(2)).sqrt()), est.quorum_yield().unwrap_or(0.0), est.late_observations())
-        };
-        let all: Vec<u8> = rig.cameras.iter().map(|c| c.0).collect();
-        let (err, yield_frac, late) = run(&all, &|_| 0.004);
-        eprintln!("all cameras: error {err:?} mm, yield {yield_frac}, late {late}");
-        assert!(err.is_some_and(|e| e < 1.0), "error {err:?} mm");
-        assert!(yield_frac > 0.99 && late == 0, "yield {yield_frac} late {late}");
-        // Regression: one camera sees nothing while Wi-Fi latency drifts after
-        // the hub offset was pinned. Its empty packets used to be stamped with
-        // ARRIVAL time, closing groups ahead of the peers' capture times, so
-        // every peer observation was dropped as late and nothing triangulated.
-        let (err, yield_frac, late) = run(&all[1..], &|f| if f == 0 { 0.002 } else { 0.060 });
     #[test]
     fn tracking_recording_reads_back_with_rig_tracks_rays_and_centroids() {
         use mocap_io::tracking::{project, Estimator};
@@ -8186,6 +8147,59 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         assert_eq!(got, want);
     }
 
+    #[test]
+    fn tracking_benchmark() {
+        eprintln!("| markers | packets | parse us/pkt | handle us/pkt | ingest us/pkt | RMS mm | RMS clear mm | yield | ID switches (clear) | latency p50/p95 ms | poses | late obs |");
+        for (mode, pixel_updates) in [("pixel", true), ("point", false)] {
+        for n in [1usize, 4, 8] {
+            let cfg = mocap_io::tracking::TrackingConfig { pixel_updates, ..Default::default() };
+            let r = run_tracking_benchmark(n, 4.0, cfg);
+            eprint!("{mode} ");
+            eprintln!("| {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.3} | {} ({}) | {:.1}/{:.1} | {} | {} |", r.markers, r.packets, r.parse_us, r.handle_us, r.ingest_us, r.rms_mm, r.rms_clear_mm, r.yield_frac, r.id_switches, r.switches_clear, r.latency_ms_p50, r.latency_ms_p95, r.poses, r.late);
+            // Regression: every marker reaches the tracker (estimator_input
+            // once dropped any packet with more than one marker: yield 0).
+            assert!(r.yield_frac > 0.9 && r.rms_clear_mm < 10.0, "{mode} n={n}: yield {} rms {}", r.yield_frac, r.rms_clear_mm);
+        }
+        }
+    }
+
+    #[test]
+    fn simulated_marker_triangulates_through_udp_path() {
+        use mocap_io::tracking::{project, Estimator};
+        let rig = super::load_estimator("vga").map(|e| e.rig).unwrap_or_else(|_| sim_rig());
+        // Vector3 by value from the rig (the server has no direct nalgebra dep).
+        let mut truth = rig.cameras[0].2.center();
+        (truth.x, truth.y, truth.z) = (40.0, -30.0, -60.0);
+        let datagram = |cam: u8, seq: u32, capture_us: u64, marker: Option<(f64, f64)>| {
+            mocap_io::irp1::parse(&irp1_bytes(cam, seq, capture_us, marker.as_slice())).expect("valid IRP1")
+        };
+        // Frames at 30 fps; `latency_s(frame)` is Wi-Fi delay capture->arrival.
+        let run = |seen_by: &[u8], latency_s: &dyn Fn(u32) -> f64| {
+            let mut est = Estimator::new(rig.clone());
+            let (mut hub_offset, mut last) = (None, None);
+            for frame in 0..90u32 {
+                let capture_us = 5_000_000 + u64::from(frame) * 33_333;
+                for (cam, intr, pose) in &rig.cameras {
+                    let px = seen_by.contains(cam).then(|| project(intr, pose, &truth).expect("marker in front"));
+                    if let Some((x, y)) = px { assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y), "cam {cam} off-sensor {x},{y}"); }
+                    let pkt = datagram(*cam, frame, capture_us, px);
+                    let host_s = capture_us as f64 / 1e6 + latency_s(frame);
+                    let (capture_s, obs) = super::estimator_input(&pkt, host_s, &mut hub_offset);
+                    if let Some(tm) = est.ingest(capture_s.unwrap_or(host_s), &obs).last() { last = Some(tm.position); }
+                }
+            }
+            (last.map(|p: [f64; 3]| ((p[0] - truth.x).powi(2) + (p[1] - truth.y).powi(2) + (p[2] - truth.z).powi(2)).sqrt()), est.quorum_yield().unwrap_or(0.0), est.late_observations())
+        };
+        let all: Vec<u8> = rig.cameras.iter().map(|c| c.0).collect();
+        let (err, yield_frac, late) = run(&all, &|_| 0.004);
+        eprintln!("all cameras: error {err:?} mm, yield {yield_frac}, late {late}");
+        assert!(err.is_some_and(|e| e < 1.0), "error {err:?} mm");
+        assert!(yield_frac > 0.99 && late == 0, "yield {yield_frac} late {late}");
+        // Regression: one camera sees nothing while Wi-Fi latency drifts after
+        // the hub offset was pinned. Its empty packets used to be stamped with
+        // ARRIVAL time, closing groups ahead of the peers' capture times, so
+        // every peer observation was dropped as late and nothing triangulated.
+        let (err, yield_frac, late) = run(&all[1..], &|f| if f == 0 { 0.002 } else { 0.060 });
         eprintln!("one blind camera: error {err:?} mm, yield {yield_frac}, late {late}");
         assert!(err.is_some_and(|e| e < 1.0), "error {err:?} mm");
         assert!(yield_frac > 0.9 && late == 0, "yield {yield_frac} late {late}");
