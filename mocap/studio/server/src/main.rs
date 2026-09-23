@@ -132,6 +132,8 @@ struct TrackingDetect {
     pose_hz: f64,
     quorum_yield: f64,
     late_observations: u64,
+    /// False when the rig failed to load (e.g. no intrinsics at this resolution): 0 Hz is then not about markers.
+    rig_ready: bool,
 }
 
 impl Default for TrackingStatus {
@@ -5484,6 +5486,7 @@ fn tracking_status_value(state: &AppState) -> TrackingStatus {
             pose_hz: if last.is_some_and(|at| at.elapsed().as_secs_f64() <= 2.0) { hz } else { 0.0 },
             quorum_yield: state.metrics.quorum_yield_ppm.load(Ordering::Relaxed) as f64 / 1e6,
             late_observations: state.metrics.centroid_late.load(Ordering::Relaxed),
+            rig_ready: state.estimator.lock().is_some(),
         };
     }
     status
@@ -5892,6 +5895,47 @@ fn load_estimator(resolution: &str) -> Result<Estimator, String> {
     Ok(Estimator::new(rig))
 }
 
+/// One IRP1 packet -> (hub-clock capture time rebased to the host epoch,
+/// estimator observations). Shared by the UDP loop and its tests.
+///
+/// Arrival time stays the fallback for a node whose clock model is not
+/// valid: its capture_us is a raw boot-relative stamp that cannot be compared
+/// with any other node's. A clock-valid packet with NO markers still carries
+/// its frame instant; stamping it with arrival instead mixed two time bases,
+/// so a marker-less camera's packet closed groups early and every later
+/// capture from the cameras that DID see the marker was dropped as late.
+fn estimator_input(
+    pkt: &mocap_io::irp1::Irp1Packet,
+    host_s: f64,
+    hub_offset: &mut Option<f64>,
+) -> (Option<f64>, Vec<Observation>) {
+    let capture_s = (pkt.flags & 0x01 != 0).then(|| {
+        let capture = pkt
+            .markers
+            .first()
+            .map_or(pkt.capture_us as f64, |m| pkt.marker_capture_us(m))
+            / 1.0e6;
+        // Rebase the hub clock onto the host's own epoch so both bases share a
+        // scale. Differences between nodes - the only thing grouping depends
+        // on - survive unchanged. Re-derived when the two bases disagree by
+        // more than a second (reference-node reboot = new hub epoch).
+        let offset = *hub_offset.get_or_insert(host_s - capture);
+        if (capture + offset - host_s).abs() > 1.0 {
+            *hub_offset = Some(host_s - capture);
+            tracing::warn!(camera_id = pkt.camera_id, "hub clock epoch jumped; rebasing capture timestamps");
+        }
+        capture + hub_offset.unwrap_or(0.0)
+    });
+    let intrinsic_corrected = !pkt.markers.is_empty() && pkt.markers.iter().all(|m| m.flags & 0x02 != 0);
+    let observations = pkt
+        .markers
+        .iter()
+        .filter(|_| pkt.markers.len() == 1 && intrinsic_corrected) // ambiguous/raw pixels cannot define a calibrated ray
+        .map(|m| Observation { camera_id: pkt.camera_id, pixel: (f64::from(m.x()), f64::from(m.y())) })
+        .collect();
+    (capture_s, observations)
+}
+
 fn start_background(state: AppState) {
     lan_coord::start_relay(state.registry.clone());
     let discovery = state.clone();
@@ -6123,41 +6167,7 @@ fn start_background(state: AppState) {
                     // model is not valid: its capture_us is a raw boot-relative
                     // stamp that cannot be compared with any other node's.
                     let host_s = receive_epoch.elapsed().as_secs_f64();
-                    let clock_valid = pkt.flags & 0x01 != 0;
-                    let capture_s = pkt
-                        .markers
-                        .first()
-                        .filter(|_| clock_valid)
-                        .map(|m| pkt.marker_capture_us(m) / 1.0e6)
-                        .map(|capture| {
-                            // Rebase the hub clock onto the host's own epoch so
-                            // both bases share a scale and the fallback below
-                            // cannot jump the estimator's timeline by decades.
-                            // Differences between nodes - the only thing
-                            // grouping depends on - survive unchanged.
-                            //
-                            // Re-derived when the two bases disagree by more
-                            // than a second, which is what a reference-node
-                            // reboot (new hub epoch) looks like.
-                            let offset = *hub_offset.get_or_insert(host_s - capture);
-                            if (capture + offset - host_s).abs() > 1.0 {
-                                hub_offset = Some(host_s - capture);
-                                tracing::warn!(
-                                    camera_id = pkt.camera_id,
-                                    "hub clock epoch jumped; rebasing capture timestamps"
-                                );
-                            }
-                            capture + hub_offset.unwrap_or(0.0)
-                        });
-                    let observations: Vec<Observation> = pkt
-                        .markers
-                        .iter()
-                        .filter(|_| pkt.markers.len() == 1 && intrinsic_corrected) // ambiguous/raw pixels cannot define a calibrated ray
-                        .map(|m| Observation {
-                            camera_id: pkt.camera_id,
-                            pixel: (f64::from(m.x()), f64::from(m.y())),
-                        })
-                        .collect();
+                    let (capture_s, observations) = estimator_input(&pkt, host_s, &mut hub_offset);
                     let pose3d: Option<TrackedMarker> = {
                         let mut guard = state.estimator.lock();
                         match guard.as_mut() {
@@ -7814,6 +7824,71 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         assert_eq!(recording_source("tracking.rrd"), "tracking");
         // a label containing hyphens must not widen the source
         assert_eq!(recording_source("extrinsic-vga-e300-g8.rrd"), "extrinsic");
+    }
+
+    /* Simulated rig check through the live UDP path: IRP1 datagram -> parse ->
+     * estimator_input -> Estimator::ingest, with the marker projected through
+     * the CURRENT saved calibration (falls back to the tracked extrinsic
+     * solution + the blender-sim K when studio/calibrations is absent, e.g. CI). */
+    #[test]
+    fn simulated_marker_triangulates_through_udp_path() {
+        use mocap_io::tracking::{project, Estimator, Rig};
+        let rig = super::load_estimator("vga").map(|e| e.rig).unwrap_or_else(|_| {
+            let k = serde_json::json!({"k": [[1066.6666949236842, 0.0, 320.0], [0.0, 1066.6666949236842, 240.0], [0.0, 0.0, 1.0]]});
+            let intr = serde_json::json!({"0": k, "1": k, "2": k, "3": k});
+            let sol: serde_json::Value = serde_json::from_str(include_str!("../../extrinsic-frames/last-solution.json")).unwrap();
+            Rig::from_json(&intr, &sol).unwrap()
+        });
+        // Vector3 by value from the rig (the server has no direct nalgebra dep).
+        let mut truth = rig.cameras[0].2.center();
+        (truth.x, truth.y, truth.z) = (40.0, -30.0, -60.0);
+        let datagram = |cam: u8, seq: u32, capture_us: u64, marker: Option<(f64, f64)>| {
+            let mut b = vec![0u8; mocap_io::irp1::IRP1_HEADER_LEN];
+            b[0..4].copy_from_slice(&mocap_io::irp1::IRP1_MAGIC.to_le_bytes());
+            b[4] = mocap_io::irp1::IRP1_VERSION;
+            b[5] = cam;
+            b[6] = 0x01; // clock model valid
+            b[8..12].copy_from_slice(&seq.to_le_bytes());
+            b[12..20].copy_from_slice(&capture_us.to_le_bytes());
+            b[34..38].copy_from_slice(&25_750u32.to_le_bytes()); // VGA row period
+            if let Some((x, y)) = marker {
+                b[7] = 1;
+                b.extend_from_slice(&((x * 16.0).round() as u16).to_le_bytes());
+                b.extend_from_slice(&((y * 16.0).round() as u16).to_le_bytes());
+                b.extend_from_slice(&[9, 0, 255, 0x02]); // area 9, peak 255, intrinsic-corrected
+            }
+            mocap_io::irp1::parse(&b).expect("valid IRP1")
+        };
+        // Frames at 30 fps; `latency_s(frame)` is Wi-Fi delay capture->arrival.
+        let run = |seen_by: &[u8], latency_s: &dyn Fn(u32) -> f64| {
+            let mut est = Estimator::new(rig.clone());
+            let (mut hub_offset, mut last) = (None, None);
+            for frame in 0..90u32 {
+                let capture_us = 5_000_000 + u64::from(frame) * 33_333;
+                for (cam, intr, pose) in &rig.cameras {
+                    let px = seen_by.contains(cam).then(|| project(intr, pose, &truth).expect("marker in front"));
+                    if let Some((x, y)) = px { assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y), "cam {cam} off-sensor {x},{y}"); }
+                    let pkt = datagram(*cam, frame, capture_us, px);
+                    let host_s = capture_us as f64 / 1e6 + latency_s(frame);
+                    let (capture_s, obs) = super::estimator_input(&pkt, host_s, &mut hub_offset);
+                    if let Some(tm) = est.ingest(capture_s.unwrap_or(host_s), &obs).last() { last = Some(tm.position); }
+                }
+            }
+            (last.map(|p: [f64; 3]| ((p[0] - truth.x).powi(2) + (p[1] - truth.y).powi(2) + (p[2] - truth.z).powi(2)).sqrt()), est.quorum_yield().unwrap_or(0.0), est.late_observations())
+        };
+        let all: Vec<u8> = rig.cameras.iter().map(|c| c.0).collect();
+        let (err, yield_frac, late) = run(&all, &|_| 0.004);
+        eprintln!("all cameras: error {err:?} mm, yield {yield_frac}, late {late}");
+        assert!(err.is_some_and(|e| e < 1.0), "error {err:?} mm");
+        assert!(yield_frac > 0.99 && late == 0, "yield {yield_frac} late {late}");
+        // Regression: one camera sees nothing while Wi-Fi latency drifts after
+        // the hub offset was pinned. Its empty packets used to be stamped with
+        // ARRIVAL time, closing groups ahead of the peers' capture times, so
+        // every peer observation was dropped as late and nothing triangulated.
+        let (err, yield_frac, late) = run(&all[1..], &|f| if f == 0 { 0.002 } else { 0.060 });
+        eprintln!("one blind camera: error {err:?} mm, yield {yield_frac}, late {late}");
+        assert!(err.is_some_and(|e| e < 1.0), "error {err:?} mm");
+        assert!(yield_frac > 0.9 && late == 0, "yield {yield_frac} late {late}");
     }
 
 }

@@ -126,7 +126,7 @@ export interface TrackingStatus {
   phase: "stopped" | "starting" | "running" | "stopping" | "degraded";
   generation: number;
   active_node_ids: number[];
-  detect: { pose_hz: number; quorum_yield: number; late_observations: number };
+  detect: { pose_hz: number; quorum_yield: number; late_observations: number; rig_ready: boolean };
   last_error: string | null;
   recording: {
     active: boolean;

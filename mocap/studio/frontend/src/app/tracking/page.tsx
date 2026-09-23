@@ -236,6 +236,13 @@ export default function TrackingPage() {
   const live = active.filter((node) => {
     return fresh(cameras.find((cam) => cam.node_id === node.node_id));
   });
+  /* Why the 3D rate is 0: the estimator only triangulates a camera packet with exactly ONE marker (single-marker baseline), seen by >=2 cameras. */
+  const seeing = cameras.filter((cam) => fresh(cam) && cam.marker_count > 0);
+  const noPoseReason = !running || (status.data?.detect?.pose_hz ?? 0) > 0 ? null
+    : !status.data?.detect?.rig_ready ? `no calibrated rig at ${resolution.toUpperCase()}`
+    : !seeing.length ? "no markers in view"
+    : seeing.filter((cam) => cam.marker_count === 1).length < 2 ? (seeing.length < 2 ? "need ≥2 cameras seeing a marker" : "need ≥2 cameras with exactly 1 marker")
+    : null;
   const slowest = running && active.length === live.length && live.length
     ? Math.min(...live.map((node) => cameras.find((cam) => cam.node_id === node.node_id)!.fps)) : 0;
   const fpsHealth = !running || !slowest ? "text-muted-foreground" : fps > 0 && slowest < fps * 0.9 ? "text-destructive" : "text-emerald-500";
@@ -258,7 +265,7 @@ export default function TrackingPage() {
         <div className="ml-auto flex gap-5" aria-label="Tracking statistics">
           <Stat label="Cameras live" value={`${running ? live.length : 0}/${running ? active.length : online.length}`} />
           <Stat label="Slowest camera" value={`${slowest ? slowest.toFixed(1) : "—"} FPS`} className={fpsHealth} />
-          <Stat label="3D detect rate" value={`${running ? (status.data?.detect?.pose_hz ?? 0).toFixed(1) : "—"} Hz`} />
+          <Stat label="3D detect rate" value={<>{`${running ? (status.data?.detect?.pose_hz ?? 0).toFixed(1) : "—"} Hz`}{noPoseReason && <span className="block text-[11px] font-normal text-amber-400">{noPoseReason}</span>}</>} />
           <Stat label="Quorum yield" value={`${running ? ((status.data?.detect?.quorum_yield ?? 0) * 100).toFixed(1) : "—"}%`} />
           <Stat label="Late obs." value={running ? (status.data?.detect?.late_observations ?? 0) : "—"} />
         </div>
