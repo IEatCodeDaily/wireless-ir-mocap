@@ -37,7 +37,7 @@ function CameraFrustum({ ext }: { ext: Extrinsic }) {
   return <group>
     <Line points={[pos, tip]} color="#22d3ee" lineWidth={2} />
     <mesh position={pos}><boxGeometry args={[0.03, 0.03, 0.04]} /><meshStandardMaterial color="#22d3ee" /></mesh>
-    <Html position={pos} occlude><span className="whitespace-nowrap rounded bg-black/70 px-1 text-xs text-white">cam {ext.camera_id}</span></Html>
+    <Html position={pos}><span className="whitespace-nowrap rounded bg-black/70 px-1 text-xs text-white">cam {ext.camera_id}</span></Html>
   </group>;
 }
 
@@ -141,7 +141,7 @@ function CameraTile({ node, detection, previewSession, running, requestedFps }: 
     <div className="flex items-center justify-between gap-2 whitespace-nowrap px-2 py-1 text-xs">
       <strong>Node {node.node_id}</strong>
       <span className="flex min-w-0 items-center gap-2 tabular-nums">
-        <span className="truncate text-muted-foreground">{detection?.marker_count ?? "—"} mk · {detection ? `${Math.max(0, age)} ms` : "no data"}</span>
+        <span className="text-muted-foreground" title={detection ? `${Math.max(0, age)} ms since last packet` : "No packet yet"}>{detection?.marker_count ?? "—"} mk</span>
         <span className={`font-semibold ${quiet || !detection?.fps ? "text-muted-foreground" : requestedFps > 0 && detection.fps < requestedFps * 0.9 ? "text-destructive" : "text-emerald-500"}`}>{running && !quiet && detection?.fps ? `${detection.fps.toFixed(1)} FPS` : "— FPS"}</span>
         <Badge variant={quiet ? "destructive" : running ? "default" : "secondary"}>{quiet ? "Stale" : running ? "Live" : "Idle"}</Badge>
       </span>

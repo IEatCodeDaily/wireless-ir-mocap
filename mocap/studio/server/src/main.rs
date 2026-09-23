@@ -2607,7 +2607,9 @@ async fn start_full_calibration(State(state): State<AppState>, Json(mut body): J
             }
             let mut frames = Vec::new();
             while let Some(result) = tasks.join_next().await {
-                if let Ok((id, Ok((_, tick, image)))) = result { frames.push((id, tick, image)); }
+                /* Pairing needs the shared FREX tick; a free-running frame
+                 * (tick 0) still counts toward intrinsics, just not pairing. */
+                if let Ok((id, Ok((_, tick, image)))) = result { if tick != 0 { frames.push((id, tick, image)); } }
             }
             if worker.preview_epoch.load(Ordering::SeqCst) != session || !worker.full_calibration.lock().as_ref().is_some_and(|v| v["phase"] == "capturing") { break; }
             let ids: Vec<_> = started.iter().map(|(id, _, _)| *id).collect();
@@ -3349,10 +3351,11 @@ async fn start_intrinsic_calibration(
         prefer_jpeg: true,
         resolution: resolution.into(),
         transport: request.transport.clone(),
-        /* Calibration must use the same global-shutter emulation as tracking.
-         * FREX starts every exposure from a shared tick; a free-running board
-         * view would bake rolling-shutter pose error into the lens model. */
-        synchronized: true,
+        /* Intrinsics are per camera: no shared tick needed, so free-run and
+         * allow auto exposure/gain. Only the All flow (start_full_calibration)
+         * synchronizes, because it pairs views across cameras. Hold the board
+         * still; auto-capture already rejects partial/blurred detections. */
+        synchronized: false,
         /* Calibration values quality and geometry over advertised peak FPS. */
         /* Raw Y8 has a transport-defined cadence. A zero request means
          * "native" and preview_usb_profile resolves that to the descriptor's
@@ -3481,7 +3484,7 @@ async fn start_intrinsic_calibration(
         "capture": {
             "transport": recording_config.transport,
             "capture_fps": recording_config.capture_fps,
-            "synchronized": true,
+            "synchronized": false,
             "resolution": recording_config.resolution,
             "width": width,
             "height": height,
@@ -3598,11 +3601,6 @@ async fn capture_intrinsic_candidate(state: &AppState, key: &str, calibration_id
     }
     let tick_us = u64::from_le_bytes(payload[9..17].try_into().expect("frame header"));
     let capture_us = u64::from_le_bytes(payload[17..25].try_into().expect("frame header"));
-    if tick_us == 0 {
-        return Err(ApiError(
-            "intrinsic calibration requires FREX-synchronized frames; camera returned a free-running frame".into(),
-        ));
-    }
     let is_jpeg = matches!(payload[0], b'T' | b't' | b'U');
     let recorded = {
         let mut calibrations = state.calibrations.lock();
