@@ -51,9 +51,33 @@ def camera_views():
     return views
 
 
+def tracking_views():
+    """World 3D (rig frustums, tracks, rays) + each camera's image plane.
+
+    frame_recorder.rs logs the rig as Pinhole + Transform3D at
+    world/cameras/nodeN with centroids beneath it, so a 2D view rooted there
+    shows that camera's centroids in its own pixel frame.
+    """
+    views = [rrb.Spatial3DView(origin="/world", name="world")]
+    views += [
+        rrb.Spatial2DView(origin=f"/world/cameras/node{n}", name=f"node{n}")
+        for n in range(4)
+    ]
+    views += [
+        rrb.TimeSeriesView(origin=f"/tracks/{metric}", name=metric)
+        for metric in ("quality", "hits")
+    ]
+    views += [
+        rrb.TimeSeriesView(origin="/estimator", name="estimator"),
+        rrb.TimeSeriesView(origin="/camera/marker_count", name="marker_count"),
+    ]
+    return views
+
+
 def build(source: str) -> rrb.Blueprint:
+    views = tracking_views() if source == "tracking" else camera_views()
     return rrb.Blueprint(
-        rrb.Grid(*camera_views()),
+        rrb.Grid(*views),
         # The operator picks the recording in the Studio list, so the viewer's
         # own selection panel is noise; the time panel is the scrub control and
         # stays.
