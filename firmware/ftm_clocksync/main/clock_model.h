@@ -58,9 +58,16 @@ typedef struct {
     double   rtt_p95_ns;       /* 95th percentile RTT over inliers, ns */
     uint32_t n_inlier;         /* inliers used for this fit */
     uint32_t n_total;          /* total samples currently in the window */
-    /* Reference epoch used for centring (so callers can map absolute times). */
+    /* Reference epoch used for centring (so callers can map absolute times).
+     * This is the OLDEST inlier in the window, not the time of the fit: with
+     * a 64-sample window it is routinely 60-90 s old on a healthy node. Use
+     * fit_local_ps to judge recency; using ref_local_ps rejected good
+     * models as stale and stalled tracking. */
     uint64_t ref_local_ps;
     uint64_t ref_remote_ps;
+    /* Local epoch of the NEWEST sample in the fit: how recent this clock
+     * domain actually is. */
+    uint64_t fit_local_ps;
 } clock_model_t;
 
 /* Initialise the model with a circular window of capacity `window` samples.

@@ -60,7 +60,7 @@ const char *ftm_clock_diag_classify(bool startup_ready, bool reference,
     uint64_t anchor = (uint64_t)timer_us;
     *extended_us = strobe_mac_extend(raw, anchor);
     *reference_age_us = reference ? 0
-        : *extended_us - (int64_t)(model->ref_local_ps / 1000000ULL);
+        : *extended_us - (int64_t)(model->fit_local_ps / 1000000ULL);
     if (!reference && !model->valid) return "invalid_model";
     if (*extended_us < 0) return "negative_epoch";
     if (span_us > 10 || span_us < 0) return "wide_read_span";

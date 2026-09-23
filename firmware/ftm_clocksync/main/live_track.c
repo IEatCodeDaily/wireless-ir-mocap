@@ -104,7 +104,7 @@ static bool sample_tracking_clock(const clock_model_t *model, bool reference,
     if (extended < 0 || best_span > 10) return false;
     if (!reference) {
         int64_t model_age_us =
-            extended - (int64_t)(model->ref_local_ps / 1000000ULL);
+            extended - (int64_t)(model->fit_local_ps / 1000000ULL);
         if (model_age_us < 0 || model_age_us > 30000000) return false;
     }
     pair->mac_us = extended;

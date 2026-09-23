@@ -257,6 +257,10 @@ static void refit_locked(void)
     m.n_total = n;
     m.ref_local_ps = ref_local;
     m.ref_remote_ps = ref_remote;
+    /* Newest sample in the ring = how recent this fit is. s_head points at
+     * the next write slot, so the last written entry is one before it. */
+    m.fit_local_ps = s_len ? s_buf[(s_head + s_cap - 1) % s_cap].local_ps
+                           : ref_local;
 
     free(rtts); free(lx); free(ly); free(rtts_sorted);
     s_model = m;

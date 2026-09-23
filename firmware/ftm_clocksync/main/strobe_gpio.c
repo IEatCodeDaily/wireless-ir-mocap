@@ -79,7 +79,7 @@ static bool sample_mac_clock(const clock_model_t *m, bool reference,
     int64_t extended = strobe_mac_extend(best_mac, anchor);
     if (extended < 0 || best_span > 10) return false;
     if (!reference) {
-        int64_t model_age_us = extended - (int64_t)(m->ref_local_ps / 1000000ULL);
+        int64_t model_age_us = extended - (int64_t)(m->fit_local_ps / 1000000ULL);
         if (model_age_us < 0 || model_age_us > 30000000) return false;
     }
     *mac_us = extended; *timer_us = best_timer; *span_us = best_span;

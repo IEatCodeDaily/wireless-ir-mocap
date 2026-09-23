@@ -70,6 +70,11 @@ Task/core/priority table above; stage budget from prior reports.
 - 3-min soak node 0 (precedent: capture_fail=0, truncated=0, heap flat, PSRAM 8 MB intact).
 - Fleet A/B via `py -3.11 tools/ota_fleet.py --build-id <elf-sha16>` (build_id gate via /health). Responder node included — radio duty cycle cost ~30% on streaming throughput; must re-measure under tracking. Accept: all healthy nodes ≥32 fps sustained, phase error ≤ paced baseline.
 
+### P5 — global-latch (FREX) reliability session (cheap, high value)
+- `shutter_mode: "frex"` (main.rs) = OV5640 frame-exposure mode: atomic row reset + global latch — the user's "expose all → close all → read" sequence. Flaked once ("dropped a camera").
+- Diagnose the drop on the bench: reproduce with `mode frame` capture + solve loop, log per-node FREX trigger ack (0x3B08 readback) and strobe GPIO edges; suspect mode-transition ordering or per-node I2C timing.
+- If it holds: exposure via `camera_set_tracking_exposure` (rows × 25.75 µs) as short as light allows; `capture_us` becomes the latch instant for ALL markers (row correction collapses to identity — keep the no-op and the negative-control test).
+
 ## Transport preference for the experiment sessions
 
 **USB OTG (native CDC)** — `usb_cdc_console` is already in main/. USB CDC (~12 Mbps) absorbs the per-frame telemetry bursts at 35+ fps that 115200 UART (~11.5 KB/s) chokes on, and it leaves the UART bridge free for flash/OTA fallback. Flash stays on the existing COM map (node1=COM7, node2=COM13, node3=COM69); node 3 flash chip is dead for writes — OTA only. WSL cannot reach 192.168.137.x: all OTA and host-side harness runs come from Windows Python.
