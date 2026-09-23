@@ -134,6 +134,7 @@ pub fn load_saved_intrinsics_at_resolution(
 fn load_intrinsics(studio: &Path, resolution: Option<&str>) -> Result<serde_json::Value, String> {
     let directory = studio.join("calibrations");
     let mut per_node: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let mut real_nodes = std::collections::HashSet::new();
     // A missing directory means "no intrinsics calibrated yet", not a failure
     // to read the disk. Treating it as an IO error surfaced as an opaque
     // "cannot find the path specified" on a clean install; let the empty-result
@@ -165,14 +166,14 @@ fn load_intrinsics(studio: &Path, resolution: Option<&str>) -> Result<serde_json
             Some(id) if id <= 15 => id,
             _ => continue,
         };
-        let solution = record
-            .get("solution")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        if per_node.insert(node_id.to_string(), solution).is_some() {
-            return Err(format!(
-                "ambiguous intrinsics for node {node_id}; select one matching resolution"
-            ));
+        let solution = record.get("solution").cloned().unwrap_or(serde_json::Value::Null);
+        let simulated = name.ends_with("-sim.json") || record.get("source").and_then(|v| v.as_str()) == Some("blender-sim");
+        if simulated && real_nodes.contains(&node_id) { continue; }
+        if !simulated && !real_nodes.insert(node_id) {
+            return Err(format!("ambiguous intrinsics for node {node_id}; select one matching resolution"));
+        }
+        if per_node.insert(node_id.to_string(), solution).is_some() && simulated {
+            return Err(format!("ambiguous intrinsics for node {node_id}; select one matching resolution"));
         }
     }
     if per_node.is_empty() {
@@ -244,6 +245,11 @@ fn decode_jpeg(frame: &ExtrinsicFrame) -> Result<image::DynamicImage, String> {
     }
     image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
         .map_err(|error| format!("camera {}: decode JPEG: {error}", frame.camera_id))
+}
+
+pub fn candidate_has_board_and_marker(jpeg: &[u8], cols: i32, rows: i32) -> bool {
+    image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()
+        .is_some_and(|image| magenta_centroid(&image).is_some() && detect_exact_board(&image.to_luma8(), cols, rows).is_ok())
 }
 
 fn magenta_centroid(image: &image::DynamicImage) -> Option<Pt2> {
@@ -589,13 +595,6 @@ pub fn solve(request: &ExtrinsicRequest) -> Result<ExtrinsicSolution, String> {
         n_images: extrinsics.len(),
         extrinsics,
     };
-    let work = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extrinsic-frames");
-    fs::create_dir_all(&work).map_err(|error| format!("create work directory: {error}"))?;
-    fs::write(
-        work.join("last-solution.json"),
-        serde_json::to_vec_pretty(&solution).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("save extrinsic solution: {error}"))?;
     Ok(solution)
 }
 

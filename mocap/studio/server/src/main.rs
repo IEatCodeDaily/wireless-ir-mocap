@@ -73,6 +73,7 @@ struct AppState {
      * readout. Bounded by node count, overwritten per datagram: a debug view
      * of the newest frame, never a history buffer. */
     tracking_detections: Arc<Mutex<HashMap<u8, CameraDetection>>>,
+    pose_rate: Arc<Mutex<(Option<Instant>, f64)>>,
     metrics: Arc<ServerMetrics>,
     preview_epoch: Arc<AtomicU64>,
     preview_config: Arc<Mutex<Option<(u64, PreviewConfigSpec)>>>,
@@ -85,6 +86,7 @@ struct AppState {
     operations: Arc<Mutex<HashMap<String, OperationStatus>>>,
     operation_aborts: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     full_calibration: Arc<Mutex<Option<serde_json::Value>>>,
+    full_candidates: Arc<Mutex<Vec<Vec<extrinsic::ExtrinsicFrame>>>>,
     control_mode: Arc<Mutex<ControlMode>>,
     sync_probe: Arc<sync_probe::SyncProbe>,
 }
@@ -122,6 +124,14 @@ struct TrackingStatus {
     active_node_ids: Vec<u8>,
     last_error: Option<String>,
     recording: mocap_io::recording::RecordingStatus,
+    detect: TrackingDetect,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct TrackingDetect {
+    pose_hz: f64,
+    quorum_yield: f64,
+    late_observations: u64,
 }
 
 impl Default for TrackingStatus {
@@ -134,6 +144,7 @@ impl Default for TrackingStatus {
             active_node_ids: Vec::new(),
             last_error: None,
             recording: mocap_io::recording::RecordingStatus::default(),
+            detect: TrackingDetect::default(),
         }
     }
 }
@@ -1046,6 +1057,10 @@ struct PreviewConfigSpec {
      * and absent fields fall back to the fleet-wide values above. */
     #[serde(default)]
     node_tuning: std::collections::HashMap<String, NodeTuning>,
+    /* Live tune only: send just exposure/gain and keep each node's stored
+     * quality, white balance and image adjustments (read from `cam tune`). */
+    #[serde(default)]
+    keep_other: bool,
 }
 
 fn preview_stop_needs_firmware_off(config: &PreviewConfigSpec) -> bool {
@@ -1138,6 +1153,18 @@ struct NodeTuning {
 }
 
 /* The tuning command a specific node should receive. */
+/* `cam tune set q,exp,gain,wb,bri,con,sat,sha` with q/wb/bri/con/sat/sha
+ * taken from the node's `tune: quality=.. exposure=.. ..` store line. */
+fn keep_stored_tuning(command: &str, reply: &str) -> Option<String> {
+    let line = reply.lines().find(|line| line.trim_start().starts_with("tune:"))?;
+    let field = |name: &str| line.split_whitespace().find_map(|token| token.strip_prefix(&format!("{name}="))).map(str::to_string);
+    let wanted: Vec<&str> = command.strip_prefix("cam tune set ")?.split(',').collect();
+    if wanted.len() != 8 { return None; }
+    Some(format!("cam tune set {},{},{},{},{},{},{},{}",
+        field("quality")?, wanted[1], wanted[2], field("wb")?, field("brightness")?,
+        field("contrast")?, field("saturation")?, field("sharpness")?))
+}
+
 fn tuning_command_for_node(config: &PreviewConfigSpec, node_id: u8) -> String {
     let over = config.node_tuning.get(&node_id.to_string()).copied().unwrap_or_default();
     format!(
@@ -2037,7 +2064,7 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
                 /* Sweeps measure capture timing, not shutter behaviour; leave
                  * whatever mode the operator selected in place. */
                 shutter_mode: None,
-                node_tuning: Default::default(),
+                node_tuning: Default::default(), keep_other: false,
             };
             let start = if stream == "tracking" {
                 /* Tracking does not use the preview pipeline at all; the nodes
@@ -2468,6 +2495,185 @@ async fn system_status(State(state): State<AppState>) -> Json<serde_json::Value>
     }))
 }
 
+#[derive(Deserialize)]
+struct RigCalibrationStart {
+    node_ids: Vec<u8>,
+    #[serde(flatten)]
+    calibration: StartCalibration,
+}
+
+// Each node contributes at most one full-board, magenta-marked JPEG from the
+// same FREX period. Reject old/stale ticks rather than pairing arrival times.
+fn paired_candidate(mut frames: Vec<(u8, u64, Option<Vec<u8>>)>, ids: &[u8], period_us: u64) -> Option<Vec<extrinsic::ExtrinsicFrame>> {
+    use base64::Engine as _;
+    if frames.len() != ids.len() || frames.iter().any(|(id, tick, image)| !ids.contains(id) || *tick == 0 || image.is_none()) { return None; }
+    frames.sort_by_key(|(id, _, _)| *id);
+    if frames.windows(2).any(|pair| pair[0].0 == pair[1].0) { return None; }
+    let min = frames.iter().map(|f| f.1).min()?;
+    let max = frames.iter().map(|f| f.1).max()?;
+    if max - min > period_us { return None; }
+    Some(frames.into_iter().map(|(camera_id, _, image)| extrinsic::ExtrinsicFrame {
+        camera_id, jpeg_base64: base64::engine::general_purpose::STANDARD.encode(image.unwrap()),
+    }).collect())
+}
+
+async fn start_full_calibration(State(state): State<AppState>, Json(mut body): Json<RigCalibrationStart>) -> ApiResult<Json<serde_json::Value>> {
+    reject_if_camera_busy(&state, CameraActivity::FullCalibration)?;
+    body.calibration.validate().map_err(ApiError)?;
+    let ids = &body.node_ids;
+    if ids.len() < 2 || ids.len() > 16 || ids.iter().any(|id| ids.iter().filter(|other| *other == id).count() != 1) {
+        return Err(ApiError("select 2..16 distinct cameras".into()));
+    }
+    let (resolution, width, height) = geometry(&body.calibration.resolution)?;
+    let mut nodes = Vec::new();
+    for &id in ids {
+        let (usb, ip, _) = node_channels_by_id(&state, id)?;
+        nodes.push((id, usb, ip));
+    }
+    let request = &body.calibration;
+    let config = PreviewConfigSpec {
+        target_node_ids: ids.clone(), prefer_jpeg: true, resolution: resolution.into(), transport: request.transport.clone(),
+        synchronized: true, capture_fps: if request.capture_fps == 0 { calibration_capture_fps(resolution) } else { request.capture_fps },
+        jpeg_quality: request.jpeg_quality, exposure_lines: request.exposure_lines, gain: request.gain,
+        white_balance: 1, brightness: 0, contrast: 0, saturation: 0, sharpness: 0,
+        shutter_mode: Some("frex".into()), node_tuning: Default::default(), keep_other: false,
+    };
+    validate_preview_config(&config)?;
+    let gate = state.discovery.clone();
+    let orientation = format!("cam orient {} {}", u8::from(request.hmirror), u8::from(request.vflip));
+    let setup = nodes.clone();
+    let pids = tokio::task::spawn_blocking(move || {
+        let _control = gate.lock();
+        setup.into_iter().map(|(id, usb, ip)| {
+            send_cmd_lockfree(&usb, &ip, "mode off --nomesh")?;
+            let detected = send_cmd_lockfree(&usb, &ip, "cam detect")?;
+            let marker = detected.find("pid=0x").ok_or_else(|| format!("node {id}: sensor PID missing: {detected}"))?;
+            let hex = detected[marker+6..].split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or("");
+            let pid = u16::from_str_radix(hex, 16).map_err(|_| format!("node {id}: bad sensor PID"))?;
+            if pid == 0 { return Err(format!("node {id}: sensor PID zero")); }
+            send_cmd_lockfree(&usb, &ip, &orientation)?;
+            Ok((id, pid))
+        }).collect::<Result<Vec<_>, String>>()
+    }).await.map_err(|e| ApiError(e.to_string()))?.map_err(ApiError)?;
+    let fps = config.capture_fps.max(1);
+    let session = configure_previews(State(state.clone()), Json(config)).await?.0.session;
+    let mut started = Vec::new();
+    {
+        let mut manager = state.calibrations.lock();
+        for (id, pid) in pids {
+            let key = format!("id:{id}");
+            let result = manager.start(key.clone(), id, pid, session, body.calibration.clone(), width, height).map_err(ApiError)?;
+            started.push((id, key, result.calibration_id));
+        }
+    }
+    state.full_candidates.lock().clear();
+    *state.full_calibration.lock() = Some(serde_json::json!({"phase":"capturing", "selected_node_ids":ids, "preview_session":session, "extrinsic_candidates":0}));
+    if state.recorder.is_active() { let _ = state.recorder.stop(); }
+    let _ = state.recorder.start(&recordings_root().join("rerun"), "full-calibration");
+    state.recorder.record_calibration_metadata(serde_json::json!({"kind":"full-calibration", "node_ids":ids, "preview_session":session, "pattern":{"cols":request.cols,"rows":request.rows,"square_size_mm":request.square_size_mm}}));
+    let worker = state.clone();
+    tokio::spawn(async move {
+        let mut last_candidate_tick = 0u64;
+        while worker.preview_epoch.load(Ordering::SeqCst) == session && worker.full_calibration.lock().as_ref().is_some_and(|v| v["phase"] == "capturing") {
+            let mut tasks = tokio::task::JoinSet::new();
+            for (id, key, calibration_id) in &started {
+                let (id, key, calibration_id, state) = (*id, key.clone(), *calibration_id, worker.clone());
+                tasks.spawn(async move { (id, capture_intrinsic_candidate(&state, &key, calibration_id, None).await) });
+            }
+            let mut frames = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                if let Ok((id, Ok((_, tick, image)))) = result { frames.push((id, tick, image)); }
+            }
+            if worker.preview_epoch.load(Ordering::SeqCst) != session || !worker.full_calibration.lock().as_ref().is_some_and(|v| v["phase"] == "capturing") { break; }
+            let ids: Vec<_> = started.iter().map(|(id, _, _)| *id).collect();
+            let tick = frames.iter().map(|f| f.1).max().unwrap_or(0);
+            if tick > last_candidate_tick {
+                if let Some(candidate) = paired_candidate(frames, &ids, 1_000_000 / u64::from(fps)) {
+                    let mut candidates = worker.full_candidates.lock();
+                    if candidates.len() == 20 { candidates.remove(0); }
+                    candidates.push(candidate);
+                    last_candidate_tick = tick;
+                }
+            }
+            let count = worker.full_candidates.lock().len();
+            let progress: Vec<_> = worker.calibrations.lock().statuses().into_iter().filter(|s| ids.contains(&s.node_id)).collect();
+            *worker.full_calibration.lock() = Some(serde_json::json!({"phase":"capturing", "selected_node_ids":ids, "preview_session":session, "extrinsic_candidates":count, "cameras":progress}));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    });
+    Ok(Json(serde_json::json!({"phase":"capturing", "preview_session":session, "selected_node_ids":ids})))
+}
+
+async fn solve_full_calibration(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let snapshot = state.full_calibration.lock().clone().ok_or_else(|| ApiError("no full calibration session".into()))?;
+    if snapshot["phase"] != "capturing" { return Err(ApiError("full calibration is not capturing".into())); }
+    let ids: Vec<u8> = serde_json::from_value(snapshot["selected_node_ids"].clone()).map_err(|e| ApiError(e.to_string()))?;
+    let statuses = state.calibrations.lock().statuses();
+    if ids.iter().any(|id| !statuses.iter().any(|s| s.node_id == *id && s.recorded >= s.target_frames)) {
+        return Err(ApiError("every selected camera needs its target views".into()));
+    }
+    // End capture before solving; preserve the stored candidate JPEGs.
+    *state.full_calibration.lock() = Some(serde_json::json!({"phase":"solving", "selected_node_ids":ids}));
+    let mut results = Vec::new();
+    for id in &ids {
+        let status = statuses.iter().find(|s| s.node_id == *id).unwrap();
+        let key = status.key.clone(); let calibration_id = status.calibration_id;
+        let pattern = { let manager = state.calibrations.lock(); let cfg = &manager.session(calibration_id, &key).map_err(ApiError)?.config;
+            SolveIntrinsicBody { cols: cfg.cols, rows: cfg.rows, square_size_mm: cfg.square_size_mm } };
+        let result = async {
+            solve_intrinsic_calibration(State(state.clone()), Path((key.clone(), calibration_id)), Json(pattern)).await?;
+            save_intrinsic_calibration(State(state.clone()), Path((key.clone(), calibration_id))).await
+        }.await;
+        results.push(match result { Ok(Json(solution)) => serde_json::json!({"node_id":id,"saved":true,"rms":solution.rms,"views_kept":solution.n_images}),
+            Err(e) => serde_json::json!({"node_id":id,"saved":false,"reason":e.0}) });
+    }
+    let saved: Vec<_> = results.iter().filter(|r| r["saved"] == true).filter_map(|r| r["node_id"].as_u64()).collect();
+    let pattern = statuses.iter().find(|s| s.node_id == ids[0]).and_then(|s| state.calibrations.lock().session(s.calibration_id, &s.key).ok().map(|x| (x.config.cols,x.config.rows,x.config.square_size_mm)));
+    let candidates = state.full_candidates.lock().clone();
+    let mut best: Option<(f64, Vec<extrinsic::ExtrinsicFrame>)> = None;
+    let mut reason = if candidates.is_empty() { "no synchronized views with a complete board and magenta marker".to_string() } else { "extrinsic solver failed".to_string() };
+    if saved.len() == ids.len() {
+        if let Some((cols,rows,square_size_mm)) = pattern {
+            for frames in candidates {
+                let request = extrinsic::ExtrinsicRequest { target: extrinsic::ExtrinsicTarget::CheckerboardMagenta, cols, rows, square_size_mm, constellation_points_mm: Vec::new(), frames: frames.clone() };
+                match tokio::task::spawn_blocking(move || extrinsic::solve(&request)).await {
+                    Ok(Ok(solution)) => {
+                        let mean = solution.extrinsics.iter().map(|e| e.reproj_error).sum::<f64>() / solution.extrinsics.len() as f64;
+                        if best.as_ref().is_none_or(|(score,_)| mean < *score) { best = Some((mean, frames)); }
+                    }
+                    Ok(Err(error)) => reason = error,
+                    Err(error) => reason = error.to_string(),
+                }
+            }
+        }
+    } else { reason = "one or more camera intrinsics could not be saved".into(); }
+    let extrinsic = if let Some((_, frames)) = best {
+        let (cols,rows,square_size_mm) = pattern.unwrap();
+        match solve_extrinsics(State(state.clone()), Json(SolveExtrinsicsBody { target: extrinsic::ExtrinsicTarget::CheckerboardMagenta, cols, rows, square_size_mm, constellation_points_mm: Vec::new(), frames })).await {
+            Ok(Json(solution)) => serde_json::json!({"solved":true,"solution":solution}),
+            Err(error) => serde_json::json!({"solved":false,"reason":error.0}),
+        }
+    } else { serde_json::json!({"solved":false,"reason":reason}) };
+    let summary = format!("Intrinsics solved and saved for nodes {}; extrinsics could not be solved ({}). Run extrinsic calibration separately (Extrinsic tab / calibration wand).",
+        saved.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "), extrinsic["reason"].as_str().unwrap_or("unknown"));
+    let result = serde_json::json!({"phase":"complete", "selected_node_ids":ids, "intrinsics":results, "extrinsic":extrinsic, "result": if extrinsic["solved"] == true { "Intrinsics and extrinsics solved and saved" } else { &summary }});
+    *state.full_calibration.lock() = Some(result.clone());
+    let _ = stop_previews(State(state.clone())).await;
+    full_mode_off(&state, ids).await;
+    if state.recorder.current_source().is_some_and(|source| source.starts_with("full")) { let _ = state.recorder.stop(); }
+    Ok(Json(result))
+}
+
+#[cfg(test)]
+#[test]
+fn one_pass_candidate_requires_all_nodes_and_matching_ticks() {
+    let ids = [1,2];
+    assert!(paired_candidate(vec![(1,100,Some(vec![1])),(2,120,Some(vec![2]))], &ids, 20).is_some());
+    assert!(paired_candidate(vec![(1,100,Some(vec![1])),(2,121,Some(vec![2]))], &ids, 20).is_none());
+    assert!(paired_candidate(vec![(1,100,Some(vec![1])),(2,100,None)], &ids, 20).is_none());
+    assert!(paired_candidate(vec![(1,100,Some(vec![1])),(1,100,Some(vec![2]))], &ids, 20).is_none());
+}
+
 async fn full_calibration_status(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(state.full_calibration.lock().clone().unwrap_or(serde_json::Value::Null))
 }
@@ -2485,6 +2691,104 @@ async fn update_full_calibration(
     Ok(Json(snapshot))
 }
 
+/* What a new camera activity would collide with. Derived from the live state
+ * every time, so it cannot go stale the way a separately-held lock flag can
+ * when a flow dies half-way. The cameras are one shared resource: tracking,
+ * a camera session, an intrinsic session and a sync sweep each reprogram the
+ * sensors, so any two of them silently fight.
+ * `starting` is the activity being requested; restarting the same kind is
+ * allowed (the Camera page reconfigures its own session, re-running tracking
+ * replaces tracking), except intrinsic on a different node.
+ * ponytail: check-then-act, not atomic - two simultaneous starts can both
+ * pass. Hold control_mode across the start if that ever happens in practice. */
+#[derive(Clone, Copy, PartialEq)]
+enum CameraActivity { Tracking, Preview, Intrinsic(u8), SyncSweep, FullCalibration }
+
+fn camera_busy_reason(state: &AppState, starting: CameraActivity) -> Option<String> {
+    const HOW: &str = "stop it from the activity bar first";
+    if !matches!(*state.control_mode.lock(), ControlMode::Idle) {
+        return Some(format!("camera nodes are busy: a sync sweep is running; {HOW}"));
+    }
+    if state.full_calibration.lock().as_ref().is_some_and(|v| v.get("phase").and_then(|p| p.as_str()) == Some("capturing")) {
+        return Some(format!("camera nodes are busy: full calibration is running; {HOW}"));
+    }
+    let tracking = state.tracking_status.lock();
+    if starting != CameraActivity::Tracking && (tracking.running || tracking.phase == "starting") {
+        return Some(format!("camera nodes are busy: tracking is running; {HOW}"));
+    }
+    drop(tracking);
+    let sessions = state.calibrations.lock().statuses();
+    let current_preview = state.preview_config.lock().as_ref().map(|(epoch, _)| *epoch);
+    let open: Vec<_> = sessions.iter().filter(|s| s.phase != "solved" || current_preview == Some(s.preview_session)).collect();
+    if let Some(session) = open.iter().find(|s| starting != CameraActivity::Intrinsic(s.node_id)) {
+        return Some(format!(
+            "camera node {} is busy: intrinsic calibration is {}; {HOW}",
+            session.node_id, session.phase
+        ));
+    }
+    /* An intrinsic session opens its own camera session; that one is not a
+     * separate owner. */
+    let preview = state.preview_config.lock().as_ref().map(|(session, _)| *session);
+    if let Some(preview) = preview {
+        let owned_by_intrinsic = sessions.iter().any(|s| s.preview_session == preview);
+        if !owned_by_intrinsic && !matches!(starting, CameraActivity::Preview) {
+            return Some(format!("camera nodes are busy: camera capture session {preview} is open; {HOW}"));
+        }
+    }
+    None
+}
+
+fn reject_if_camera_busy(state: &AppState, starting: CameraActivity) -> ApiResult<()> {
+    match camera_busy_reason(state, starting) {
+        Some(reason) => Err(ApiError(reason)),
+        None => Ok(()),
+    }
+}
+
+async fn start_tracking_route(State(state): State<AppState>, body: Option<Json<TrackingStartSpec>>) -> ApiResult<String> {
+    reject_if_camera_busy(&state, CameraActivity::Tracking)?;
+    start_tracking(State(state), body).await
+}
+
+async fn autotune_cadence_route(State(state): State<AppState>, body: Json<CadenceAutoTuneSpec>) -> ApiResult<Json<CadenceAutoTuneReport>> {
+    reject_if_camera_busy(&state, CameraActivity::Tracking)?;
+    autotune_cadence(State(state), body).await
+}
+
+async fn configure_previews_route(State(state): State<AppState>, body: Json<PreviewConfigSpec>) -> ApiResult<Json<PreviewSession>> {
+    reject_if_camera_busy(&state, CameraActivity::Preview)?;
+    configure_previews(State(state), body).await
+}
+
+async fn start_intrinsic_calibration_route(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    body: Json<StartCalibration>,
+) -> ApiResult<Json<calibration::StartCalibrationResult>> {
+    let (_, _, node_id) = node_channels(&state, &key).map_err(ApiError)?;
+    let node_id = node_id.ok_or_else(|| ApiError("calibration target has no node ID".into()))?;
+    reject_if_camera_busy(&state, CameraActivity::Intrinsic(node_id))?;
+    start_intrinsic_calibration(State(state), Path(key), body).await
+}
+
+async fn start_sync_qualification_route(State(state): State<AppState>, body: Json<SyncSweepSpec>) -> ApiResult<Json<OperationStatus>> {
+    reject_if_camera_busy(&state, CameraActivity::SyncSweep)?;
+    start_sync_qualification(State(state), body).await
+}
+
+async fn full_mode_off(state: &AppState, ids: Vec<u8>) {
+    let nodes: Vec<_> = ids.into_iter().filter_map(|id| node_channels_by_id(state, id).ok()).collect();
+    let gate = state.discovery.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _control = gate.lock();
+        for (usb, ip, _) in nodes {
+            if let Err(error) = send_idempotent_cmd_with_retry(&usb, &ip, "mode off --nomesh") {
+                tracing::warn!("full calibration teardown: {error}");
+            }
+        }
+    }).await;
+}
+
 async fn stop_activity(State(state): State<AppState>, Path(kind): Path<String>) -> ApiResult<String> {
     match kind.as_str() {
         "preview" => stop_previews(State(state)).await,
@@ -2495,13 +2799,20 @@ async fn stop_activity(State(state): State<AppState>, Path(kind): Path<String>) 
         }
         "intrinsic" => {
             let sessions = state.calibrations.lock().cancel_all();
+            let ids: Vec<u8> = sessions.iter().map(|(id, _)| *id).collect();
             for (node_id, _) in sessions { state.usb_cameras.lock().stop_node(node_id); }
+            let _ = stop_previews(State(state.clone())).await;
+            full_mode_off(&state, ids).await;
             if state.recorder.current_source().as_deref() == Some("intrinsic") { let _ = state.recorder.stop(); }
             Ok("intrinsic calibration stopped".into())
         }
         "full-calibration" => {
+            let ids: Vec<u8> = state.calibrations.lock().statuses().iter().map(|s| s.node_id).collect();
             state.calibrations.lock().cancel_all();
             *state.full_calibration.lock() = None;
+            state.full_candidates.lock().clear();
+            let _ = stop_previews(State(state.clone())).await;
+            full_mode_off(&state, ids).await;
             if state.recorder.current_source().is_some_and(|source| source.starts_with("full")) { let _ = state.recorder.stop(); }
             Ok("full calibration stopped".into())
         }
@@ -2766,6 +3077,7 @@ async fn tune_cameras(
     if channels.is_empty() {
         return Err(ApiError("no camera nodes are currently available".into()));
     }
+    let keep_other = config.keep_other;
     let control_gate = state.discovery.clone();
     tokio::task::spawn_blocking(move || {
         let _control = control_gate.lock();
@@ -2773,8 +3085,14 @@ async fn tune_cameras(
             let handles: Vec<_> = channels
                 .iter()
                 .map(|(usb, ip, id, tuning)| {
-                    let tuning = tuning.clone();
+                    let mut tuning = tuning.clone();
                     scope.spawn(move || {
+                        if keep_other {
+                            let stored = send_idempotent_cmd_with_retry(usb, ip, "cam tune")
+                                .map_err(|error| format!("node {id} tuning readback failed: {error}"))?;
+                            tuning = keep_stored_tuning(&tuning, &stored)
+                                .ok_or_else(|| format!("node {id} returned no tune store: {stored}"))?;
+                        }
                         send_idempotent_cmd_with_retry(usb, ip, &tuning)
                             .map(|_| ())
                             .map_err(|error| format!("node {id} rejected camera tuning: {error}"))
@@ -3022,7 +3340,7 @@ async fn start_intrinsic_calibration(
         shutter_mode: None,
         /* Calibration drives one node with explicit values; per-node overrides
          * are a capture-time concern. */
-        node_tuning: Default::default(),
+        node_tuning: Default::default(), keep_other: false,
     };
     validate_preview_config(&config)?;
     let orientation = format!(
@@ -3161,13 +3479,16 @@ async fn start_intrinsic_calibration(
             "total": started.target_frames,
         }),
     );
+    let (_, generation, spawn) = state.calibrations.lock().set_auto(started.calibration_id, &key, true).map_err(ApiError)?;
+    if spawn { spawn_auto_intrinsic(state.clone(), key, started.calibration_id, session, generation); }
     Ok(Json(started))
 }
 
-async fn record_intrinsic_frame(
-    State(state): State<AppState>,
-    Path((key, calibration_id)): Path<(String, u64)>,
-) -> ApiResult<Json<calibration::RecordResult>> {
+async fn capture_intrinsic_frame(state: &AppState, key: &str, calibration_id: u64, auto_generation: Option<u64>) -> ApiResult<calibration::RecordResult> {
+    capture_intrinsic_candidate(state, key, calibration_id, auto_generation).await.map(|(result, _, _)| result)
+}
+
+async fn capture_intrinsic_candidate(state: &AppState, key: &str, calibration_id: u64, auto_generation: Option<u64>) -> ApiResult<(calibration::RecordResult, u64, Option<Vec<u8>>)> {
     let (preview_session, expected_node_id, prefer_jpeg, capture_fps, resolution, transport, width, height) = {
         let calibrations = state
             .calibrations
@@ -3254,14 +3575,19 @@ async fn record_intrinsic_frame(
     let is_jpeg = matches!(payload[0], b'T' | b't' | b'U');
     let recorded = {
         let mut calibrations = state.calibrations.lock();
-        match payload[0] {
-            b'T' | b't' | b'U' => calibrations.record_jpeg(calibration_id, &key, &payload[25..]),
-            b'G' | b'g' | b'V' => calibrations.record_gray(calibration_id, &key, &payload[25..]),
-            marker => Err(format!(
-                "unsupported calibration frame marker 0x{marker:02x}"
-            )),
+        if state.preview_epoch.load(Ordering::SeqCst) != preview_session {
+            return Err(ApiError("calibration preview was superseded".into()));
         }
-        .map_err(ApiError)?
+        if let Some(generation) = auto_generation {
+            if !calibrations.auto_ready(calibration_id, key, preview_session, generation)
+                || state.preview_epoch.load(Ordering::SeqCst) != preview_session {
+                return Err(ApiError("automatic capture was stopped".into()));
+            }
+        }
+        match payload[0] {
+            b'T' | b't' | b'U' | b'G' | b'g' | b'V' => calibrations.record_checked(calibration_id, key, &payload[25..], is_jpeg),
+            marker => Err(format!("unsupported calibration frame marker 0x{marker:02x}")),
+        }.map_err(ApiError)?
     };
     /* Record the exact accepted source frame, not a concurrent preview sample.
      * This binds solve input to Rerun replay by node, shared FREX tick and
@@ -3282,8 +3608,8 @@ async fn record_intrinsic_frame(
             jpeg: payload[25..].to_vec(),
         });
     }
-    publish(
-        &state,
+    if !recorded.duplicate { publish(
+        state,
         "calibration",
         serde_json::json!({
             "port": key,
@@ -3291,10 +3617,71 @@ async fn record_intrinsic_frame(
             "phase": "recording",
             "done": recorded.recorded,
             "total": recorded.target_frames,
-            "message": if recorded.duplicate { "exact duplicate ignored" } else { "view recorded" },
+            "message": "view recorded",
         }),
-    );
+    ); }
+    /* One lock, released before the detector runs: two lock() temporaries in
+     * one expression deadlocked this non-reentrant mutex. */
+    let (cols, rows) = {
+        let calibrations = state.calibrations.lock();
+        let config = &calibrations.session(calibration_id, key).map_err(ApiError)?.config;
+        (config.cols, config.rows)
+    };
+    let candidate = if is_jpeg && extrinsic::candidate_has_board_and_marker(&payload[25..], cols, rows) {
+        Some(payload[25..].to_vec())
+    } else { None };
+    Ok((recorded, tick_us, candidate))
+}
+
+async fn record_intrinsic_frame(
+    State(state): State<AppState>,
+    Path((key, calibration_id)): Path<(String, u64)>,
+) -> ApiResult<Json<calibration::RecordResult>> {
+    let recorded = capture_intrinsic_frame(&state, &key, calibration_id, None).await?;
+    if recorded.duplicate {
+        let reason = recorded.reject_reason.unwrap_or_else(|| "duplicate view".into());
+        return Err(ApiError(reason));
+    }
     Ok(Json(recorded))
+}
+
+#[derive(Deserialize)]
+struct AutoIntrinsicBody { enabled: bool }
+
+async fn auto_intrinsic_calibration(
+    State(state): State<AppState>,
+    Path((key, calibration_id)): Path<(String, u64)>,
+    Json(body): Json<AutoIntrinsicBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (epoch, generation, spawn) = state.calibrations.lock().set_auto(calibration_id, &key, body.enabled).map_err(ApiError)?;
+    if spawn { spawn_auto_intrinsic(state, key, calibration_id, epoch, generation); }
+    Ok(Json(serde_json::json!({ "enabled": body.enabled })))
+}
+
+fn spawn_auto_intrinsic(state: AppState, key: String, calibration_id: u64, epoch: u64, generation: u64) {
+    tokio::spawn(async move {
+        /* One dropped UDP frame or slow grab must not end the session's auto
+         * capture; only a run of failures means the camera is really gone. */
+        let mut failures = 0u32;
+        loop {
+            if state.preview_epoch.load(Ordering::SeqCst) != epoch || !state.calibrations.lock().auto_ready(calibration_id, &key, epoch, generation) { break; }
+            match capture_intrinsic_frame(&state, &key, calibration_id, Some(generation)).await {
+                Ok(_) => failures = 0,
+                Err(error) => {
+                    failures += 1;
+                    tracing::warn!("auto intrinsic capture attempt failed ({failures}/10): {}", error.0);
+                    let mut calibrations = state.calibrations.lock();
+                    if !calibrations.auto_ready(calibration_id, &key, epoch, generation) { break; }
+                    calibrations.note_capture_error(calibration_id, &key, &error.0);
+                    if failures >= 10 {
+                        calibrations.set_auto(calibration_id, &key, false).ok();
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(if failures == 0 { 300 } else { 1000 })).await;
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -3482,6 +3869,10 @@ async fn save_intrinsic_calibration(
         &saved,
     )
     .map_err(ApiError)?;
+    if !state.full_calibration.lock().as_ref().is_some_and(|v| matches!(v.get("phase").and_then(|p| p.as_str()), Some("capturing" | "solving"))) {
+        let _ = stop_previews(State(state.clone())).await;
+        full_mode_off(&state, vec![expected_node_id]).await;
+    }
     publish(
         &state,
         "calibration",
@@ -5012,6 +5403,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         .tracking_status
         .lock();
     status.generation = status.generation.wrapping_add(1);
+    *status_state.pose_rate.lock() = (None, 0.0);
     status.recording = recording;
     match outcome {
         Ok((active, total, warnings)) => {
@@ -5052,11 +5444,24 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
 }
 
 async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<TrackingStatus>> {
-    let status = state
-        .tracking_status
-        .lock()
-        .clone();
+    let mut status = state.tracking_status.lock().clone();
+    if status.running {
+        let (last, hz) = *state.pose_rate.lock();
+        status.detect = TrackingDetect {
+            pose_hz: if last.is_some_and(|at| at.elapsed().as_secs_f64() <= 2.0) { hz } else { 0.0 },
+            quorum_yield: state.metrics.quorum_yield_ppm.load(Ordering::Relaxed) as f64 / 1e6,
+            late_observations: state.metrics.centroid_late.load(Ordering::Relaxed),
+        };
+    }
     Ok(Json(status))
+}
+
+/* Smoothed pose solve rate from consecutive publications, not centroid packet rate. */
+fn pose_rate(previous: f64, elapsed: std::time::Duration) -> f64 {
+    let seconds = elapsed.as_secs_f64();
+    if seconds <= 0.0 || seconds > 2.0 { return 0.0; }
+    let instant = 1.0 / seconds;
+    if previous <= 0.0 { instant } else { previous * 0.9 + instant * 0.1 }
 }
 
 /* One camera's most recent marker detections.
@@ -5072,10 +5477,34 @@ struct CameraDetection {
     width: u16,
     height: u16,
     row_period_ns: u32,
-    /* (x, y) in pixels, plus the marker's own capture instant in microseconds
-     * -- the rolling-shutter corrected time from marker_capture_us(). */
-    markers: Vec<(f32, f32, f64)>,
+    /* (x, y) in pixels, the marker's own capture instant in microseconds
+     * (rolling-shutter corrected, from marker_capture_us()), blob area in
+     * pixels and peak brightness. Area and peak are only for drawing the blob
+     * at its detected size; the estimator never uses them. */
+    markers: Vec<(f32, f32, f64, u16, u8)>,
     received_unix_ms: u64,
+    /* Capture rate from consecutive capture_us stamps. capture_us is on the
+     * synced hub clock, so this is the camera's real frame rate, not the
+     * Wi-Fi arrival rate. Exponentially smoothed; 0 until two frames. */
+    fps: f64,
+}
+
+/* Smoothed frame rate from the previous detection of the same camera.
+ * Resets on a sequence restart or a gap over 2 s so a restarted stream does
+ * not average against the old one. */
+fn detection_fps(previous: Option<&CameraDetection>, sequence: u32, capture_us: u64) -> f64 {
+    let Some(previous) = previous else { return 0.0 };
+    if sequence <= previous.sequence || capture_us <= previous.capture_us {
+        return 0.0;
+    }
+    let dt_us = (capture_us - previous.capture_us) as f64;
+    if dt_us > 2_000_000.0 {
+        return 0.0;
+    }
+    /* Divide by the frame count between the two packets: frames the node
+     * captured but the network dropped still happened at the camera. */
+    let instant = (sequence - previous.sequence) as f64 * 1e6 / dt_us;
+    if previous.fps <= 0.0 { instant } else { previous.fps * 0.9 + instant * 0.1 }
 }
 
 #[derive(Serialize)]
@@ -5522,7 +5951,9 @@ fn start_background(state: AppState) {
                      * Markers carry marker_capture_us(), the rolling-shutter
                      * corrected instant, so the panel shows the same time the
                      * estimator groups on rather than the frame timestamp. */
-                    state.tracking_detections.lock().insert(
+                    let mut detections = state.tracking_detections.lock();
+                    let fps = detection_fps(detections.get(&pkt.camera_id), pkt.sequence, pkt.capture_us);
+                    detections.insert(
                         pkt.camera_id,
                         CameraDetection {
                             node_id: pkt.camera_id,
@@ -5535,15 +5966,17 @@ fn start_background(state: AppState) {
                                 .markers
                                 .iter()
                                 .map(|m| {
-                                    (m.x() as f32, m.y() as f32, pkt.marker_capture_us(m))
+                                    (m.x() as f32, m.y() as f32, pkt.marker_capture_us(m), m.area, m.peak)
                                 })
                                 .collect(),
                             received_unix_ms: SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .map(|d| d.as_millis() as u64)
                                 .unwrap_or(0),
+                            fps,
                         },
                     );
+                    drop(detections);
                     if mocap_io::recording::is_recording() {
                         mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
                             host_time_ns: mocap_io::recording::CentroidRecord::now_ns(),
@@ -5672,6 +6105,11 @@ fn start_background(state: AppState) {
                         }
                     };
                     if let Some(tm) = pose3d {
+                        let now = Instant::now();
+                        let mut rate = state.pose_rate.lock();
+                        rate.1 = rate.0.map(|at| pose_rate(rate.1, now.duration_since(at))).unwrap_or(0.0);
+                        rate.0 = Some(now);
+                        drop(rate);
                         if state.recorder.is_active() {
                             /* The pipeline's OUTPUT, on the same timeline as
                              * the centroids and frames behind it, so a bad pose
@@ -5791,6 +6229,7 @@ async fn main() {
         tracking_transition: Arc::new(tokio::sync::Mutex::new(())),
         tracking_status: Arc::new(Mutex::new(TrackingStatus::default())),
         tracking_detections: Arc::new(Mutex::new(HashMap::new())),
+        pose_rate: Arc::new(Mutex::new((None, 0.0))),
         metrics: Arc::new(ServerMetrics::default()),
         preview_epoch: Arc::new(AtomicU64::new(0)),
         preview_config: Arc::new(Mutex::new(None)),
@@ -5803,6 +6242,7 @@ async fn main() {
         operations: Arc::new(Mutex::new(HashMap::new())),
         operation_aborts: Arc::new(Mutex::new(HashMap::new())),
         full_calibration: Arc::new(Mutex::new(None)),
+        full_candidates: Arc::new(Mutex::new(Vec::new())),
         control_mode: Arc::new(Mutex::new(ControlMode::Idle)),
         sync_probe: sync_probe.clone(),
     };
@@ -5851,7 +6291,11 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/nodes/{key}/frame", get(frame))
         .route(
             "/api/nodes/{key}/calibration/start",
-            post(start_intrinsic_calibration),
+            post(start_intrinsic_calibration_route),
+        )
+        .route(
+            "/api/nodes/{key}/calibration/{calibration_id}/auto",
+            post(auto_intrinsic_calibration),
         )
         .route(
             "/api/nodes/{key}/calibration/{calibration_id}/record",
@@ -5872,7 +6316,7 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/camera/udp-metrics", get(|State(state): State<AppState>| async move {
             Json(state.udp_camera.metrics())
         }))
-        .route("/api/camera/configure", post(configure_previews))
+        .route("/api/camera/configure", post(configure_previews_route))
         .route("/api/diagnostics", get(diagnostics_backlog))
         .route("/api/camera/tune", post(tune_cameras))
         .route("/api/camera/tuning-state", get(camera_tuning_state))
@@ -5884,18 +6328,20 @@ fn studio_router(state: AppState) -> Router {
         /* The .rrd files themselves, so the embedded Rerun viewer can fetch
          * one by URL instead of the operator hunting for it on disk. */
         .nest_service("/recordings/rerun", ServeDir::new(recordings_root().join("rerun")))
-        .route("/api/camera/sync-sweep", post(start_sync_qualification))
+        .route("/api/camera/sync-sweep", post(start_sync_qualification_route))
         .route("/api/camera/sync-sweep/history", get(sync_sweep_history))
         .route("/api/operations", get(operation_list))
         .route("/api/operations/{kind}", get(operation_status))
         .route("/api/system/status", get(system_status))
         .route("/api/full-calibration/status", get(full_calibration_status).post(update_full_calibration))
+        .route("/api/full-calibration/start", post(start_full_calibration))
+        .route("/api/full-calibration/solve", post(solve_full_calibration))
         .route("/api/system/activities/{kind}/stop", post(stop_activity))
-        .route("/api/tracking/autotune", post(autotune_cadence))
+        .route("/api/tracking/autotune", post(autotune_cadence_route))
         .route("/api/camera/snapshot", get(sync_snapshot))
         .route("/api/camera/stop", post(stop_previews))
         .route("/api/server/shutdown", post(shutdown_server))
-        .route("/api/tracking/start", post(start_tracking))
+        .route("/api/tracking/start", post(start_tracking_route))
         .route("/api/tracking/stop", post(stop_tracking))
         .route("/api/tracking/status", get(tracking_status))
         .route("/api/tracking/detections", get(tracking_detections))
@@ -5934,7 +6380,15 @@ mod response_tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode as TestStatus};
     use tower::ServiceExt;
-    use super::{TrackingStatus};
+    use super::{detection_fps, pose_rate, CameraDetection, TrackingStatus};
+
+    #[test]
+    fn pose_rate_ema_and_gap_reset() {
+        use std::time::Duration;
+        assert_eq!(pose_rate(0.0, Duration::from_millis(50)), 20.0);
+        assert!((pose_rate(20.0, Duration::from_millis(100)) - 19.0).abs() < 1e-9);
+        assert_eq!(pose_rate(20.0, Duration::from_secs(3)), 0.0);
+    }
     use crate::calibration::CalibrationManager;
 
     #[test]
@@ -6031,6 +6485,20 @@ mod response_tests {
         // not increase with frame size. A regression here shows up in the
         // field as skipped slots and a subharmonic frame rate, not an error.
         assert!(paced_tracking_fps("qvga") >= paced_tracking_fps("vga"));
+        let at = |sequence, capture_us, fps| CameraDetection {
+            node_id: 0, sequence, capture_us, width: 640, height: 480, row_period_ns: 0,
+            markers: Vec::new(), received_unix_ms: 0, fps,
+        };
+        assert_eq!(detection_fps(None, 5, 1_000), 0.0);
+        // 20 fps: 50 ms per frame on the hub clock.
+        assert!((detection_fps(Some(&at(10, 1_000_000, 0.0)), 11, 1_050_000) - 20.0).abs() < 1e-9);
+        // A dropped packet still counts the frame the camera captured.
+        assert!((detection_fps(Some(&at(10, 1_000_000, 0.0)), 12, 1_100_000) - 20.0).abs() < 1e-9);
+        // Smoothing moves 10% toward the new rate.
+        assert!((detection_fps(Some(&at(10, 1_000_000, 20.0)), 11, 1_025_000) - 22.0).abs() < 1e-9);
+        // Stream restart resets instead of averaging.
+        assert_eq!(detection_fps(Some(&at(10, 1_000_000, 20.0)), 3, 1_050_000), 0.0);
+        assert_eq!(detection_fps(Some(&at(10, 1_000_000, 20.0)), 11, 4_000_000), 0.0);
         assert!(paced_tracking_fps("vga") >= paced_tracking_fps("hd"));
         // An unknown resolution must fall back to the slowest rate rather than
         // optimistically pacing a mode that was never measured.
@@ -6110,7 +6578,7 @@ mod response_tests {
             saturation: 0,
             sharpness: 0,
             shutter_mode: None,
-            node_tuning: Default::default(),
+            node_tuning: Default::default(), keep_other: false,
         };
 
         assert_eq!(config.capture_fps, 0);
@@ -6176,7 +6644,7 @@ mod response_tests {
             saturation: 0,
             sharpness: 0,
             shutter_mode: None,
-            node_tuning: Default::default(),
+            node_tuning: Default::default(), keep_other: false,
         };
         assert!(validate_preview_config(&config).is_err());
         config.exposure_lines = 64;
@@ -6207,7 +6675,7 @@ mod response_tests {
             saturation: 0,
             sharpness: 0,
             shutter_mode: None,
-            node_tuning: Default::default(),
+            node_tuning: Default::default(), keep_other: false,
         };
         let usb = PreviewConfigSpec {
             transport: "usb".into(),
@@ -6239,7 +6707,7 @@ mod response_tests {
             saturation: 0,
             sharpness: 0,
             shutter_mode: None,
-            node_tuning: Default::default(),
+            node_tuning: Default::default(), keep_other: false,
         };
 
         assert_eq!(preview_usb_profile(&wifi).unwrap(), None);
@@ -6263,7 +6731,7 @@ mod response_tests {
             saturation: 0,
             sharpness: 0,
             shutter_mode: None,
-            node_tuning: Default::default(),
+            node_tuning: Default::default(), keep_other: false,
         };
 
         assert_eq!(
@@ -6379,7 +6847,7 @@ mod response_tests {
             saturation: 0,
             sharpness: 0,
             shutter_mode: None,
-            node_tuning: Default::default(),
+            node_tuning: Default::default(), keep_other: false,
         }
     }
 
@@ -6925,6 +7393,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             tracking_transition: Arc::new(tokio::sync::Mutex::new(())),
             tracking_status: Arc::new(parking_lot::Mutex::new(TrackingStatus::default())),
             tracking_detections: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            pose_rate: Arc::new(parking_lot::Mutex::new((None, 0.0))),
             metrics: Arc::new(ServerMetrics::default()),
             preview_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             preview_config: Arc::new(parking_lot::Mutex::new(None)),
@@ -6937,6 +7406,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             operations: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             operation_aborts: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             full_calibration: Arc::new(parking_lot::Mutex::new(None)),
+            full_candidates: Arc::new(parking_lot::Mutex::new(Vec::new())),
             control_mode: Arc::new(parking_lot::Mutex::new(ControlMode::Idle)),
             sync_probe: Arc::new(crate::sync_probe::SyncProbe::default()),
         }
@@ -7091,6 +7561,55 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn live_tune_keeps_stored_non_exposure_fields() {
+        let reply = "tune: quality=12 exposure=300 gain=8 wb=1 brightness=-1 contrast=2 saturation=0 sharpness=3\nlive: exposure_rows=300";
+        assert_eq!(super::keep_stored_tuning("cam tune set 20,150,4,0,0,0,0,0", reply).as_deref(), Some("cam tune set 12,150,4,1,-1,2,0,3"));
+        assert!(super::keep_stored_tuning("cam tune set 20,150,4,0,0,0,0,0", "live: only").is_none());
+    }
+
+    /* The busy guard is what stops two activities reprogramming the same
+     * sensors. Exercised on real state, not a model of it. */
+    #[test]
+    fn camera_busy_guard_rejects_conflicting_starts() {
+        use super::{camera_busy_reason, CameraActivity};
+        let state = test_state();
+        assert!(camera_busy_reason(&state, CameraActivity::Tracking).is_none(), "idle rig accepts anything");
+
+        // An open intrinsic session on node 0 owns camera session 7.
+        state.calibrations.lock().start(
+            "net@test".into(), 0, 0x5640, 7,
+            serde_json::from_value(serde_json::json!({
+                "cols": 7, "rows": 5, "square_size_mm": 30.0, "resolution": "vga",
+                "target_frames": 12, "hmirror": true, "vflip": true
+            })).unwrap(),
+            640, 480,
+        ).unwrap();
+        *state.preview_config.lock() = Some((7, serde_json::from_value(serde_json::json!({
+            "resolution": "vga", "transport": "udp", "synchronized": true
+        })).unwrap()));
+        for starting in [CameraActivity::Tracking, CameraActivity::Preview, CameraActivity::SyncSweep, CameraActivity::Intrinsic(1)] {
+            let reason = camera_busy_reason(&state, starting).expect("open intrinsic session must block");
+            assert!(reason.contains("node 0 is busy"), "{reason}");
+        }
+        assert!(camera_busy_reason(&state, CameraActivity::Intrinsic(0)).is_none(), "restarting the same node is allowed");
+        let (id, key) = { let s = state.calibrations.lock().statuses().pop().unwrap(); (s.calibration_id, s.key) };
+        state.calibrations.lock().session(id, &key).unwrap();
+        // A solved session still owns its live preview until save retires it.
+        state.calibrations.lock().cancel_all();
+        assert!(camera_busy_reason(&state, CameraActivity::Intrinsic(0)).unwrap().contains("camera capture session"), "unowned Camera-page preview must not be hijacked");
+        assert!(camera_busy_reason(&state, CameraActivity::Tracking).unwrap().contains("camera capture session"), "Stop must retire the preview too");
+        *state.preview_config.lock() = None;
+        *state.full_calibration.lock() = Some(serde_json::json!({"phase":"capturing"}));
+        assert!(camera_busy_reason(&state, CameraActivity::Tracking).unwrap().contains("full calibration is running"));
+        *state.full_calibration.lock() = None;
+
+        // Tracking blocks everything but a tracking restart.
+        state.tracking_status.lock().running = true;
+        assert!(camera_busy_reason(&state, CameraActivity::Preview).unwrap().contains("tracking is running"));
+        assert!(camera_busy_reason(&state, CameraActivity::Tracking).is_none());
     }
 
     /* F5: the report must carry ONE recommendation source. Two independent

@@ -126,6 +126,7 @@ export interface TrackingStatus {
   phase: "stopped" | "starting" | "running" | "stopping" | "degraded";
   generation: number;
   active_node_ids: number[];
+  detect: { pose_hz: number; quorum_yield: number; late_observations: number };
   last_error: string | null;
   recording: {
     active: boolean;
@@ -253,7 +254,7 @@ export interface SystemStatus {
   preview: { session: number; config: { resolution: string; transport: string; target_node_ids: number[]; synchronized: boolean; shutter_mode?: "rolling" | "frex" | null; prefer_jpeg: boolean; capture_fps: number; jpeg_quality: number; exposure_lines: number; gain: number; white_balance: number; brightness: number; contrast: number; saturation: number; sharpness: number } } | null;
   full_calibration: Record<string, unknown> | null;
   tracking: TrackingStatus & { resolution: string };
-  intrinsic: { calibration_id: number; key: string; node_id: number; preview_session: number; recorded: number; target_frames: number; phase: string }[];
+  intrinsic: { calibration_id: number; key: string; node_id: number; preview_session: number; recorded: number; target_frames: number; phase: string; attempts: number; board_seen_rate: number; coverage: boolean[]; auto_enabled: boolean; last_reject_reason: string | null }[];
   recording: { active: boolean; source: string | null; path: string | null; recorded: number; dropped: number };
   operations: OperationStatus[];
 }
@@ -507,7 +508,8 @@ export const api = {
         width: number;
         height: number;
         row_period_ns: number;
-        markers: [number, number, number][];
+        markers: [number, number, number, number, number][];
+        fps: number;
         marker_count: number;
         age_ms: number;
       }[];
@@ -628,6 +630,7 @@ export const api = {
     contrast: number;
     saturation: number;
     sharpness: number;
+    keep_other?: boolean;
   }) => {
     const response = await fetch("/api/camera/tune", {
       method: "POST",
@@ -683,6 +686,8 @@ export const api = {
   systemStatus: () => getJson<SystemStatus>("/api/system/status"),
   savedCalibration: () => getJson<SavedCalibration>("/api/calibration"),
   updateFullCalibration: (snapshot: Record<string, unknown>) => postJson<Record<string, unknown>>("/api/full-calibration/status", snapshot),
+  startFullCalibration: (request: Record<string, unknown>) => postJson<Record<string, unknown>>("/api/full-calibration/start", request),
+  solveFullCalibration: () => postJson<Record<string, unknown>>("/api/full-calibration/solve", {}),
   stopActivity: (kind: string) => postText(`/api/system/activities/${encodeURIComponent(kind)}/stop`),
   startSyncQualification: (request: {
     resolutions: string[];
@@ -717,6 +722,7 @@ export const api = {
     preview_session: number;
     target_frames: number;
   }>(`${nodePath(port)}/calibration/start`, opts),
+  setIntrinsicAuto: (port: string, calibrationId: number, enabled: boolean) => postJson<{ enabled: boolean }>(`${nodePath(port)}/calibration/${calibrationId}/auto`, { enabled }),
   recordIntrinsicFrame: (port: string, calibrationId: number) => postJson<{
     calibration_id: number;
     recorded: number;

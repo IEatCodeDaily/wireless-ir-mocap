@@ -25,6 +25,10 @@ struct SolverManifest {
     rows: i32,
     square_size_mm: f64,
     min_views: usize,
+    #[serde(default)]
+    corners: Vec<Vec<[f64; 2]>>,
+    #[serde(default)]
+    selected_indices: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -105,6 +109,7 @@ pub struct RecordResult {
     pub recorded: usize,
     pub target_frames: usize,
     pub duplicate: bool,
+    pub reject_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +152,12 @@ pub struct CalibrationSession {
     pub height: usize,
     pub directory: PathBuf,
     pub frames: Vec<PathBuf>,
+    corners: Vec<Vec<Pt2>>,
+    pub attempts: usize,
+    pub board_seen: usize,
+    pub auto_enabled: bool,
+    auto_generation: u64,
+    pub last_reject_reason: Option<String>,
     hashes: Vec<u64>,
     bytes_stored: usize,
     generation: u64,
@@ -169,6 +180,11 @@ pub struct CalibrationSessionStatus {
     pub recorded: usize,
     pub target_frames: usize,
     pub phase: &'static str,
+    pub attempts: usize,
+    pub board_seen_rate: f64,
+    pub coverage: Vec<bool>,
+    pub auto_enabled: bool,
+    pub last_reject_reason: Option<String>,
 }
 
 #[derive(Default)]
@@ -187,6 +203,11 @@ impl CalibrationManager {
             recorded: session.frames.len(),
             target_frames: session.config.target_frames,
             phase: if session.solving { "solving" } else if session.solution.is_some() { "solved" } else { "capturing" },
+            attempts: session.attempts,
+            board_seen_rate: if session.attempts == 0 { 0.0 } else { session.board_seen as f64 / session.attempts as f64 },
+            coverage: coverage_grid(&session.corners, session.width, session.height).to_vec(),
+            auto_enabled: session.auto_enabled,
+            last_reject_reason: session.last_reject_reason.clone(),
         }).collect()
     }
 
@@ -206,7 +227,7 @@ impl CalibrationManager {
         width: usize,
         height: usize,
     ) -> Result<StartCalibrationResult, String> {
-        self.sessions.retain(|_, existing| existing.key != key);
+        self.sessions.retain(|_, existing| existing.key != key && existing.node_id != node_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
         let nonce = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -228,6 +249,12 @@ impl CalibrationManager {
                 height,
                 directory,
                 frames: Vec::new(),
+                corners: Vec::new(),
+                attempts: 0,
+                board_seen: 0,
+                auto_enabled: false,
+                auto_generation: 0,
+                last_reject_reason: None,
                 hashes: Vec::new(),
                 bytes_stored: 0,
                 generation: 0,
@@ -258,6 +285,75 @@ impl CalibrationManager {
         let identity = (session.node_id, session.preview_session);
         self.sessions.remove(&id);
         Ok(identity)
+    }
+
+    pub fn set_auto(&mut self, id: u64, key: &str, enabled: bool) -> Result<(u64, u64, bool), String> {
+        let session = self.sessions.get_mut(&id).ok_or_else(|| format!("calibration session {id} does not exist"))?;
+        if session.key != key { return Err("calibration session belongs to another node".into()); }
+        if enabled && (session.solving || session.solution.is_some() || session.frames.len() >= MAX_SESSION_FRAMES || session.bytes_stored >= MAX_SESSION_BYTES) {
+            return Err("calibration is not capturing or has reached its limit".into());
+        }
+        let spawn = enabled && !session.auto_enabled;
+        session.auto_enabled = enabled;
+        if spawn || !enabled { session.auto_generation = session.auto_generation.wrapping_add(1); }
+        Ok((session.preview_session, session.auto_generation, spawn))
+    }
+
+    /* Surfaced in the status like a reject reason, so a failing camera is
+     * visible on the page rather than only in the server log. */
+    pub fn note_capture_error(&mut self, id: u64, key: &str, error: &str) {
+        if let Some(session) = self.sessions.get_mut(&id).filter(|s| s.key == key) {
+            session.last_reject_reason = Some(format!("capture failed: {error}"));
+        }
+    }
+
+    pub fn auto_ready(&self, id: u64, key: &str, epoch: u64, generation: u64) -> bool {
+        self.session(id, key).is_ok_and(|s| s.auto_enabled && !s.solving && s.solution.is_none()
+            && s.preview_session == epoch && s.auto_generation == generation && s.frames.len() < MAX_SESSION_FRAMES && s.bytes_stored < MAX_SESSION_BYTES)
+    }
+
+    pub fn record_checked(&mut self, id: u64, key: &str, pixels: &[u8], jpeg: bool) -> Result<RecordResult, String> {
+        let (width, height, cols, rows) = {
+            let s = self.session(id, key)?;
+            if s.solving || s.solution.is_some() { return Err("calibration is not capturing".into()); }
+            (s.width, s.height, s.config.cols, s.config.rows)
+        };
+        let gray = if jpeg {
+            if !pixels.starts_with(&[0xff, 0xd8]) || !pixels.ends_with(&[0xff, 0xd9]) { return Err("camera returned an incomplete JPEG".into()); }
+            image::load_from_memory_with_format(pixels, image::ImageFormat::Jpeg)
+                .map_err(|e| format!("decode calibration JPEG: {e}"))?.to_luma8()
+        } else {
+            image::GrayImage::from_raw(width as u32, height as u32, pixels.to_vec())
+                .ok_or_else(|| "gray frame size does not match calibration session".to_string())?
+        };
+        if gray.width() as usize != width || gray.height() as usize != height { return Err("calibration frame dimensions changed".into()); }
+        let detection = detect_exact_board(&gray, cols, rows);
+        let corners = detection.as_ref().ok();
+        {
+            let s = self.sessions.get_mut(&id).unwrap();
+            if s.solving || s.solution.is_some() { return Err("calibration is not capturing".into()); }
+            if s.frames.len() >= MAX_SESSION_FRAMES || s.bytes_stored.saturating_add(pixels.len()) > MAX_SESSION_BYTES {
+                s.auto_enabled = false;
+                return Err("calibration recording limit reached".into());
+            }
+            s.attempts += 1;
+            if corners.is_some() { s.board_seen += 1; }
+            s.last_reject_reason = if corners.is_none() { Some(format!("board not fully detected: {} — keep the whole board in view with a margin", detection.as_ref().unwrap_err())) }
+                else if s.corners.iter().any(|old| near_duplicate(old, corners.as_ref().unwrap(), width, height)) { Some("too similar".into()) }
+                else if s.hashes.contains(&fnv1a64(pixels)) { Some("exact duplicate".into()) }
+                else { None };
+            if s.last_reject_reason.is_some() {
+                return Ok(RecordResult { calibration_id: id, recorded: s.frames.len(), target_frames: s.config.target_frames, duplicate: true, reject_reason: s.last_reject_reason.clone() });
+            }
+        }
+        let result = if jpeg { self.record_jpeg(id, key, pixels)? } else { self.record_gray(id, key, pixels)? };
+        if !result.duplicate {
+            let s = self.sessions.get_mut(&id).unwrap();
+            s.corners.push(detection.unwrap());
+            s.last_reject_reason = None;
+            if s.frames.len() >= MAX_SESSION_FRAMES || s.bytes_stored >= MAX_SESSION_BYTES { s.auto_enabled = false; }
+        }
+        Ok(result)
     }
 
     pub fn record_jpeg(&mut self, id: u64, key: &str, jpeg: &[u8]) -> Result<RecordResult, String> {
@@ -330,6 +426,7 @@ impl CalibrationManager {
             recorded: session.frames.len(),
             target_frames: session.config.target_frames,
             duplicate,
+            reject_reason: if duplicate { Some("exact duplicate".into()) } else { None },
         })
     }
 
@@ -351,6 +448,9 @@ impl CalibrationManager {
         config.rows = rows;
         config.square_size_mm = square_size_mm;
         config.validate()?;
+        if session.config.cols != config.cols || session.config.rows != config.rows {
+            return Err("checkerboard dimensions cannot change after capture; restart the session".into());
+        }
         session.config = config;
         session.solution = None;
         Ok(())
@@ -374,13 +474,21 @@ impl CalibrationManager {
                 session.config.target_frames
             ));
         }
+        session.auto_enabled = false;
+        session.auto_generation = session.auto_generation.wrapping_add(1);
         let manifest_path = session.directory.join("manifest.json");
+        let selected_indices = if session.corners.len() == session.frames.len() {
+            select_views(&session.corners, session.width, session.height, session.config.target_frames.max(30).min(session.frames.len()))
+        } else { (0..session.frames.len()).collect() };
+        let corners: Vec<Vec<[f64; 2]>> = session.corners.iter().map(|view| view.iter().map(|p| [p.x, p.y]).collect()).collect();
         let manifest = serde_json::json!({
             "images": session.frames,
             "cols": session.config.cols,
             "rows": session.config.rows,
             "square_size_mm": session.config.square_size_mm,
             "min_views": session.config.target_frames,
+            "corners": corners,
+            "selected_indices": selected_indices,
         });
         fs::write(
             &manifest_path,
@@ -490,7 +598,8 @@ fn exact_board_corners(
     let transpose = detected_cols == rows && detected_rows == cols;
     if !(detected_cols == cols && detected_rows == rows) && !transpose {
         return Err(format!(
-            "detected {detected_cols}x{detected_rows} inner corners, requested {cols}x{rows}"
+            "found {} of {} requested inner corners (detected {detected_cols}x{detected_rows})",
+            detection.corners.len(), cols * rows
         ));
     }
 
@@ -550,16 +659,61 @@ fn board_points(cols: i32, rows: i32, square_size_mm: f64) -> Vec<Pt3> {
         .collect()
 }
 
-fn coverage_metrics(points: &[Vec<Pt2>], width: usize, height: usize) -> (usize, f64) {
+fn coverage_grid(points: &[Vec<Pt2>], width: usize, height: usize) -> [bool; 16] {
     let mut bins = [false; 16];
+    for view in points { for p in view {
+        let x = ((p.x / width as f64) * 4.0).floor().clamp(0.0, 3.0) as usize;
+        let y = ((p.y / height as f64) * 4.0).floor().clamp(0.0, 3.0) as usize;
+        bins[y * 4 + x] = true;
+    }}
+    bins
+}
+
+fn near_duplicate(a: &[Pt2], b: &[Pt2], width: usize, height: usize) -> bool {
+    a.len() == b.len() && !a.is_empty() &&
+        a.iter().zip(b).map(|(x,y)| (x-y).norm()).sum::<f64>() / (a.len() as f64)
+            < 0.02 * ((width*width + height*height) as f64).sqrt()
+}
+
+fn select_views(points: &[Vec<Pt2>], width: usize, height: usize, count: usize) -> Vec<usize> {
+    if points.len() <= count { return (0..points.len()).collect(); }
+    let bins: Vec<_> = points.iter().map(|p| coverage_grid(std::slice::from_ref(p), width, height)).collect();
+    let feature = |p: &[Pt2]| {
+        let cx = p.iter().map(|v| v.x).sum::<f64>() / p.len() as f64 / width as f64;
+        let cy = p.iter().map(|v| v.y).sum::<f64>() / p.len() as f64 / height as f64;
+        let a = p.first().unwrap(); let b = p.last().unwrap();
+        let scale = (b-a).norm() / ((width*width + height*height) as f64).sqrt();
+        // Perspective foreshortening proxy; in-plane angle alone is not board tilt.
+        let edge = if p.len() >= 4 { (p[1]-p[0]).norm() / (p[p.len()-1]-p[p.len()-2]).norm().max(1.0) } else { 1.0 };
+        let tilt = edge.ln().clamp(-2.0, 2.0);
+        [cx, cy, scale, tilt]
+    };
+    let features: Vec<_> = points.iter().map(|p| feature(p)).collect();
+    let mut chosen = Vec::with_capacity(count);
+    let mut covered = [false; 16];
+    while chosen.len() < count {
+        let next = (0..points.len()).filter(|i| !chosen.contains(i)).max_by(|&a, &b| {
+            let score = |i: usize| {
+                let gain = (0..16).filter(|&j| bins[i][j] && !covered[j]).count() as f64;
+                let distance = if chosen.is_empty() { 0.0 } else { chosen.iter().map(|&j| {
+                    features[i].iter().zip(features[j]).map(|(x,y)| (x-y).powi(2)).sum::<f64>()
+                }).fold(f64::INFINITY, f64::min).sqrt() };
+                gain + distance
+            };
+            score(a).total_cmp(&score(b)).then_with(|| b.cmp(&a))
+        }).unwrap();
+        chosen.push(next);
+        for j in 0..16 { covered[j] |= bins[next][j]; }
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
+fn coverage_metrics(points: &[Vec<Pt2>], width: usize, height: usize) -> (usize, f64) {
+    let bins = coverage_grid(points, width, height);
     let mut min_spacing = f64::INFINITY;
     let mut max_spacing: f64 = 0.0;
     for view in points {
-        for point in view {
-            let x = ((point.x / width as f64) * 4.0).floor().clamp(0.0, 3.0) as usize;
-            let y = ((point.y / height as f64) * 4.0).floor().clamp(0.0, 3.0) as usize;
-            bins[y * 4 + x] = true;
-        }
         for pair in view.windows(2) {
             let spacing = (pair[1] - pair[0]).norm();
             if spacing.is_finite() && spacing > 0.0 {
@@ -635,7 +789,10 @@ pub fn run_solver(manifest: &Path, _script: &Path) -> Result<CalibrationSolution
     let mut accepted_indices = Vec::new();
     let mut rejected_indices = Vec::new();
 
-    for (index, path) in manifest.images.iter().enumerate() {
+    let indices: Vec<usize> = if manifest.selected_indices.is_empty() { (0..manifest.images.len()).collect() } else { manifest.selected_indices.clone() };
+    if indices.iter().any(|&i| i >= manifest.images.len()) { return Err("invalid selected calibration index".into()); }
+    for &index in &indices {
+        let path = &manifest.images[index];
         let image = decode_luma(path)?;
         let size = [image.width() as usize, image.height() as usize];
         match image_size {
@@ -652,12 +809,15 @@ pub fn run_solver(manifest: &Path, _script: &Path) -> Result<CalibrationSolution
             None => image_size = Some(size),
             _ => {}
         }
-        match detect_exact_board(&image, manifest.cols, manifest.rows) {
-            Ok(points) => {
+        let detected = if manifest.corners.len() == manifest.images.len() {
+            Some(manifest.corners[index].iter().map(|p| Pt2::new(p[0], p[1])).collect())
+        } else { detect_exact_board(&image, manifest.cols, manifest.rows).ok() };
+        match detected {
+            Some(points) => {
                 accepted_indices.push(index);
                 detected_points.push(points);
             }
-            Err(_) => rejected_indices.push(index),
+            None => rejected_indices.push(index),
         }
     }
 
@@ -671,6 +831,8 @@ pub fn run_solver(manifest: &Path, _script: &Path) -> Result<CalibrationSolution
         ));
     }
 
+    rejected_indices.extend((0..manifest.images.len()).filter(|i| !indices.contains(i)));
+    rejected_indices.sort_unstable();
     let correspondences = detected_points
         .iter()
         .map(|points| {
@@ -731,12 +893,12 @@ pub fn run_solver(manifest: &Path, _script: &Path) -> Result<CalibrationSolution
         rejected_indices: rejected_indices.clone(),
         quality: CalibrationQuality {
             recorded: manifest.images.len(),
-            detected: detected_points.len(),
+            detected: if manifest.corners.len() == manifest.images.len() { manifest.images.len() } else { detected_points.len() },
             diverse: detected_points.len(),
             coverage_bins,
             scale_ratio,
-            angle_span_deg: 0.0,
-            outliers_rejected: rejected_indices.len(),
+            angle_span_deg: 0.0, // In-plane rotation is not physical board tilt; do not mislabel it.
+            outliers_rejected: 0, // Unselected views are not solver outliers.
         },
         fov_x_deg: 2.0
             * (image_size[0] as f64 / (2.0 * intrinsics.fx))
@@ -959,6 +1121,25 @@ mod tests {
             (2, 9)
         );
         assert!(manager.session(started.calibration_id, "node-2").is_err());
+    }
+
+    #[test]
+    fn near_duplicate_uses_corner_displacement() {
+        let a = vec![Pt2::new(100.0, 100.0), Pt2::new(200.0, 200.0)];
+        let close = vec![Pt2::new(102.0, 101.0), Pt2::new(201.0, 202.0)];
+        let far = vec![Pt2::new(130.0, 100.0), Pt2::new(230.0, 200.0)];
+        assert!(near_duplicate(&a, &close, 640, 480));
+        assert!(!near_duplicate(&a, &far, 640, 480));
+    }
+
+    #[test]
+    fn selection_prefers_spread_views() {
+        let view = |x: f64, y: f64| vec![Pt2::new(x, y), Pt2::new(x + 30.0, y + 30.0)];
+        let points = vec![view(10.0, 10.0), view(12.0, 12.0), view(14.0, 14.0), view(500.0, 350.0), view(300.0, 180.0)];
+        let selected = select_views(&points, 640, 480, 3);
+        assert_eq!(selected.len(), 3);
+        assert!(selected.contains(&3));
+        assert!(selected.contains(&4));
     }
 
     fn synthetic_view(
