@@ -6,6 +6,19 @@ import { useEffect } from "react";
 import { create } from "zustand";
 import { api, type NodeState, type CalibrationResult } from "./api";
 
+/* One camera's newest centroid packet, from the per-packet `centroids` WS
+ * event. received_ms is local arrival time; staleness is judged against it. */
+export interface Detection {
+  node_id: number;
+  sequence: number;
+  width: number;
+  height: number;
+  fps: number;
+  markers: { x: number; y: number; area: number; peak: number }[];
+  marker_count: number;
+  received_ms: number;
+}
+
 export const STUDIO_EVENT = "mocap-studio-event";
 
 export interface StudioEvent<T = unknown> {
@@ -52,6 +65,7 @@ interface AppState {
   calibration: CalibrationProgress | null;
   wsConnected: boolean;
   wsEverConnected: boolean;
+  detections: Record<number, Detection>;
   setNodes: (nodes: NodeState[]) => void;
   setTelemetry: (t: TelemetryUpdate) => void;
   setCalibration: (c: CalibrationProgress | null) => void;
@@ -64,6 +78,7 @@ export const useStore = create<AppState>((set) => ({
   calibration: null,
   wsConnected: false,
   wsEverConnected: false,
+  detections: {},
   setNodes: (nodes) => set({ nodes }),
   setTelemetry: (t) => set((s) => ({ telemetry: { ...s.telemetry, [t.port]: t } })),
   setCalibration: (calibration) => set({ calibration }),
@@ -81,6 +96,8 @@ export function useWebSocket() {
     let socket: WebSocket | undefined;
     let reconnect: number | undefined;
     let retryMs = 250;
+    let pendingDetections: Record<number, Detection> = {};
+    let flush: number | undefined;
 
     // Seed the store eagerly: the Rust poll thread may have already emitted the
     // first `nodes` event before our listen() registration lands, so pull the
@@ -109,6 +126,17 @@ export function useWebSocket() {
           setNodes(payload.nodes);
         } else if (event.event === "calibration") {
           setCalibration(event.payload as CalibrationProgress);
+        } else if (event.event === "centroids") {
+          /* ~cameras x fps events/s: coalesce into one store write per
+           * animation frame so React renders at display rate, not packet rate. */
+          const packet = event.payload as { camera_id: number; sequence: number; width: number; height: number; fps: number; markers: Detection["markers"] };
+          pendingDetections[packet.camera_id] = { node_id: packet.camera_id, sequence: packet.sequence, width: packet.width, height: packet.height, fps: packet.fps, markers: packet.markers, marker_count: packet.markers.length, received_ms: Date.now() };
+          flush ??= requestAnimationFrame(() => {
+            flush = undefined;
+            const batch = pendingDetections;
+            pendingDetections = {};
+            useStore.setState((state) => ({ detections: { ...state.detections, ...batch } }));
+          });
         }
         window.dispatchEvent(new CustomEvent(STUDIO_EVENT, { detail: event }));
       };

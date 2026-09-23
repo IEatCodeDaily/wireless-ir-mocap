@@ -5960,9 +5960,7 @@ fn start_background(state: AppState) {
                      * estimator groups on rather than the frame timestamp. */
                     let mut detections = state.tracking_detections.lock();
                     let fps = detection_fps(detections.get(&pkt.camera_id), pkt.sequence, pkt.capture_us);
-                    detections.insert(
-                        pkt.camera_id,
-                        CameraDetection {
+                    detections.insert(pkt.camera_id, CameraDetection {
                             node_id: pkt.camera_id,
                             sequence: pkt.sequence,
                             capture_us: pkt.capture_us,
@@ -5981,8 +5979,7 @@ fn start_background(state: AppState) {
                                 .map(|d| d.as_millis() as u64)
                                 .unwrap_or(0),
                             fps,
-                        },
-                    );
+                        });
                     drop(detections);
                     if mocap_io::recording::is_recording() {
                         mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
@@ -6186,6 +6183,9 @@ fn start_background(state: AppState) {
                             "host_sequence_gaps": stream.gaps,
                             "host_reordered": stream.reordered,
                             "intrinsic_corrected": intrinsic_corrected,
+                            /* Capture rate for the live UI, which draws from
+                             * this push stream rather than polling. */
+                            "fps": fps,
                             "markers": markers,
                         }),
                     );
@@ -6216,7 +6216,8 @@ async fn main() {
                 .add_directive("studio_server=info".parse().unwrap()),
         )
         .init();
-    let (events, _) = broadcast::channel(256);
+    /* Sized for per-packet detection events (cameras x fps) plus pose3d. */
+    let (events, _) = broadcast::channel(4096);
     /* Publish the event channel to the diagnostics tap so node commands and
      * replies stream to the UI from send_cmd_lockfree. */
     let _ = DIAGNOSTICS.set(events.clone());

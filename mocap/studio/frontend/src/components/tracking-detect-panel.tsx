@@ -4,14 +4,14 @@
  *
  * The preview image cannot answer this: each node runs blob detection onboard
  * and sends only centroids over UDP, so a camera can show a bright LED in the
- * preview while its detector finds nothing. This polls the centroids the
- * server actually received.
+ * preview while its detector finds nothing. This shows the centroids the
+ * server actually received, pushed over the WebSocket.
  *
  * age_ms is shown alongside the count because "0 markers" and "node stopped
  * sending" look identical if you only report a count. */
 
-import { useQuery } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { useStore } from "@/lib/store";
 
 /* A frame older than this means the node went quiet rather than found nothing.
  * Generous vs the ~25-40 fps the nodes sustain, so a brief hiccup is not
@@ -19,14 +19,11 @@ import { api } from "@/lib/api";
 const STALE_MS = 1500;
 
 export function TrackingDetectPanel({ enabled }: { enabled: boolean }) {
-  const { data, error } = useQuery({
-    queryKey: ["tracking-detections"],
-    queryFn: api.trackingDetections,
-    /* Only poll while the caller says tracking is live; otherwise this is a
-     * request every 250ms for data that cannot change. */
-    enabled,
-    refetchInterval: 250,
-  });
+  /* Pushed per packet over the WS; the tick only ages entries when packets stop. */
+  const detections = useStore((state) => state.detections);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { if (!enabled) return; const id = setInterval(() => setNow(Date.now()), 500); return () => clearInterval(id); }, [enabled]);
+  const cameras = Object.values(detections).map((cam) => ({ ...cam, age_ms: Math.max(0, now - cam.received_ms) })).sort((a, b) => a.node_id - b.node_id);
 
   if (!enabled) {
     return (
@@ -35,16 +32,6 @@ export function TrackingDetectPanel({ enabled }: { enabled: boolean }) {
       </p>
     );
   }
-
-  if (error) {
-    return (
-      <p className="text-xs text-destructive">
-        Detection feed unavailable: {String(error)}
-      </p>
-    );
-  }
-
-  const cameras = data?.cameras ?? [];
 
   if (cameras.length === 0) {
     return (
@@ -91,7 +78,7 @@ export function TrackingDetectPanel({ enabled }: { enabled: boolean }) {
               </div>
               {/* Show the first few centroids: enough to confirm the blob sits
                 * where the LED is, without turning this into a data dump. */}
-              {cam.markers.slice(0, 3).map(([x, y], index) => (
+              {cam.markers.slice(0, 3).map(({ x, y }, index) => (
                 <div key={index} className="font-mono text-[11px]">
                   ({x.toFixed(1)}, {y.toFixed(1)})
                 </div>

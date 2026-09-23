@@ -6,7 +6,7 @@ import { Canvas } from "@react-three/fiber";
 import { Html, Line, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
 import { api, type NodeState, type SavedCalibration } from "@/lib/api";
-import { useStore, STUDIO_EVENT, type StudioEvent } from "@/lib/store";
+import { useStore, STUDIO_EVENT, type StudioEvent, type Detection } from "@/lib/store";
 import { RecordToggle } from "@/components/record-toggle";
 import { CadenceSelect } from "@/components/cadence-select";
 import { Card } from "@/components/ui/card";
@@ -14,7 +14,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Play, Square } from "lucide-react";
 
-type Detection = Awaited<ReturnType<typeof api.trackingDetections>>["cameras"][number];
 type Extrinsic = NonNullable<SavedCalibration["extrinsics"]>["extrinsics"][number];
 type Pose = { id: number; position: [number, number, number]; hits: number };
 type Sample = { time: number; counts: Record<number, number> };
@@ -119,7 +118,8 @@ function FramePreview({ node, session }: { node: NodeState; session: number | nu
 }
 
 function CameraTile({ node, detection, previewSession, running, requestedFps }: { node: NodeState; detection?: Detection; previewSession: number | null; running: boolean; requestedFps: number }) {
-  const quiet = running && (!detection || detection.age_ms > 1500);
+  const age = detection ? Date.now() - detection.received_ms : Infinity;
+  const quiet = running && age > 1500;
   return <Card className="overflow-hidden gap-0 py-0">
     <div className="flex items-center justify-between gap-2 border-b px-2 py-1 text-xs">
       <strong>Node {node.node_id}</strong><div className="flex items-center gap-2"><Badge className="h-4 px-1 text-[10px]" variant={quiet ? "destructive" : "secondary"}>{quiet ? "Stale" : running ? "Live" : "Idle"}</Badge>
@@ -129,12 +129,12 @@ function CameraTile({ node, detection, previewSession, running, requestedFps }: 
       <div className="relative aspect-[4/3] bg-black">
         {detection && detection.width > 0 && detection.height > 0 ?
           <svg className="h-full w-full" viewBox={`0 0 ${detection.width} ${detection.height}`} role="img" aria-label={`Node ${node.node_id} centroid positions`}>
-            {detection.markers.map(([x, y, , area, peak], index) => <circle key={index} cx={x} cy={y}
+            {detection.markers.map(({ x, y, area, peak }, index) => <circle key={index} cx={x} cy={y}
               r={Math.max(3, Math.min(12, Math.sqrt(area)))} fill="#f8fafc" fillOpacity={Math.max(0.45, peak / 255)} stroke="#22d3ee" strokeWidth={1.5} />)}
           </svg> : <p className="absolute inset-0 grid place-items-center text-xs text-white/70">Waiting for centroid packets</p>}
         <span className="absolute bottom-0.5 left-0.5 bg-black/75 px-1 text-[10px] text-white">Centroids only · no pixels</span>
       </div>}
-    <div className="flex justify-between px-2 py-1 text-[11px] tabular-nums"><span>{detection?.marker_count ?? "—"} markers</span><span>{detection ? `${detection.age_ms} ms old` : "No detection yet"}</span></div>
+    <div className="flex justify-between px-2 py-1 text-[11px] tabular-nums"><span>{detection?.marker_count ?? "—"} markers</span><span>{detection ? `${Math.max(0, age)} ms old` : "No detection yet"}</span></div>
   </Card>;
 }
 
@@ -167,21 +167,36 @@ export default function TrackingPage() {
   const status = useQuery({ queryKey: ["tracking-status"], queryFn: api.trackingStatus, refetchInterval: 1000 });
   const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
   const calibration = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration, refetchInterval: 5000 });
-  const detections = useQuery({ queryKey: ["tracking-detections"], queryFn: api.trackingDetections, enabled: !!status.data?.running, refetchInterval: 33 }); // ~tracking rate; 250 ms looked choppy at 35 FPS
   const running = !!status.data?.running;
+  /* Centroids are pushed per packet over the WS (store.detections); only
+   * this generation's packets count, so a stopped run cannot look live. */
+  const allDetections = useStore((state) => state.detections);
+  const startedAt = useRef(0);
+  useEffect(() => { startedAt.current = Date.now(); }, [running, status.data?.generation]);
+  const cameras = running ? Object.values(allDetections).filter((cam) => cam.received_ms >= startedAt.current) : [];
+  const fresh = (cam?: Detection) => !!cam && Date.now() - cam.received_ms <= 1500;
+  /* Staleness needs a clock when packets stop arriving; 2 Hz is enough. */
+  const [, tick] = useState(0);
+  useEffect(() => { if (!running) return; const id = setInterval(() => tick((n) => n + 1), 500); return () => clearInterval(id); }, [running]);
   const mutation = useMutation({
     mutationFn: (action: "start" | "stop") => action === "start" ? api.startTracking({ resolution, fps }) : api.stopTracking(),
     onSuccess: async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ["tracking-status"] }), queryClient.invalidateQueries({ queryKey: ["system-status"] })]); },
   });
-  // The detections endpoint returns only the newest frame per node, so retain bounded poll samples in Query's cache, not a fictional server history.
-  const history = useQuery({
-    queryKey: ["tracking-count-history", status.data?.generation], enabled: running, refetchInterval: 1000,
-    queryFn: async () => {
-      const snapshot = await api.trackingDetections();
-      const previous = queryClient.getQueryData<Sample[]>(["tracking-count-history", status.data?.generation]) ?? [];
-      return [...previous, { time: Date.now(), counts: Object.fromEntries(snapshot.cameras.filter((cam) => cam.age_ms <= 1500).map((cam) => [cam.node_id, cam.marker_count])) }].slice(-120);
-    },
-  });
+  /* Marker-count history: sampled once a second from the pushed detections
+   * (no fetch). Bounded to 2 minutes; reset per tracking generation. */
+  const [history, setHistory] = useState<Sample[]>([]);
+  useEffect(() => {
+    setHistory([]);
+    if (!running) return;
+    const id = setInterval(() => {
+      const now = Date.now();
+      const counts = Object.fromEntries(Object.values(useStore.getState().detections)
+        .filter((cam) => cam.received_ms >= startedAt.current && now - cam.received_ms <= 1500)
+        .map((cam) => [cam.node_id, cam.marker_count]));
+      setHistory((previous) => [...previous, { time: now, counts }].slice(-120));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [running, status.data?.generation]);
   // Pose events are pushed into the same query cache used for server data; no render-per-centroid local state.
   const pose = useQuery<Pose | null>({ queryKey: ["tracking-pose"], queryFn: async () => null, enabled: false });
   useEffect(() => {
@@ -198,11 +213,10 @@ export default function TrackingPage() {
   const recording = status.data?.recording;
   const active = online.filter((node) => status.data?.active_node_ids.includes(node.node_id!));
   const live = active.filter((node) => {
-    const camera = detections.data?.cameras.find((cam) => cam.node_id === node.node_id);
-    return camera && camera.age_ms <= 1500;
+    return fresh(cameras.find((cam) => cam.node_id === node.node_id));
   });
   const slowest = running && active.length === live.length && live.length
-    ? Math.min(...live.map((node) => detections.data!.cameras.find((cam) => cam.node_id === node.node_id)!.fps)) : 0;
+    ? Math.min(...live.map((node) => cameras.find((cam) => cam.node_id === node.node_id)!.fps)) : 0;
   const fpsHealth = !running || !slowest ? "text-muted-foreground" : fps > 0 && slowest < fps * 0.9 ? "text-destructive" : "text-emerald-500";
 
   const tuneForm = <form className="flex flex-wrap items-end gap-3" aria-label="Fleet sensor tuning" onSubmit={(event) => { event.preventDefault(); tune.mutate({ exposure: shownExposure, gain: shownGain }); }}
@@ -212,7 +226,7 @@ export default function TrackingPage() {
     <Button size="sm" type="submit" disabled={tune.isPending || !online.length || (exposure === null && gain === null)}>Apply to all cameras</Button>
   </form>;
   const stat = (label: string, value: React.ReactNode, className = "") => <div className="text-xs leading-tight">{label}<strong className={`block text-base tabular-nums ${className}`}>{value}</strong></div>;
-  const errors = [status.error ?? system.error ?? detections.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`].filter(Boolean);
+  const errors = [status.error ?? system.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`].filter(Boolean);
 
   // -m-6 + calc height cancels the layout's p-6 so the page owns the viewport and never scrolls.
   return <div className="-m-6 flex h-[calc(100%+3rem)] flex-col gap-2 overflow-hidden p-3">
@@ -257,10 +271,10 @@ export default function TrackingPage() {
         onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); setListWidth(clampWidth(listWidth + (event.key === "ArrowLeft" ? 20 : -20))); } }} />
       <aside className="min-h-0 shrink-0 space-y-2 overflow-y-auto pr-1" style={{ width: listWidth }} aria-label="Camera views">
         {running && <p className="text-[11px] text-muted-foreground">Tracking transmits centroids, not pixels; live frames need a preview session.</p>}
-        {online.length ? online.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={detections.data?.cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={running} requestedFps={fps} />)
+        {online.length ? online.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={running} requestedFps={fps} />)
           : <p className="rounded border p-3 text-xs text-muted-foreground">No online camera nodes with IDs.</p>}
-        <Card className="gap-0 p-2"><details><summary className="cursor-pointer text-sm font-semibold">History</summary><MarkerChart samples={history.data ?? []} nodeIds={online.map((node) => node.node_id!)} />
-          {history.error && <p className="text-xs text-destructive">History sampling failed: {String(history.error)}</p>}</details></Card>
+        <Card className="gap-0 p-2"><details><summary className="cursor-pointer text-sm font-semibold">History</summary><MarkerChart samples={history} nodeIds={online.map((node) => node.node_id!)} />
+</details></Card>
       <Card className="gap-0 p-2"><details><summary className="cursor-pointer text-sm font-semibold">Calibration parameters</summary>
       {calibration.isPending ? <p className="text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p role="alert" className="text-sm text-destructive">Calibration unavailable: {String(calibration.error)}</p> : <>
         <p className="text-xs text-muted-foreground">Extrinsic solution: {calibration.data?.extrinsics_solved_unix_ms ? new Date(calibration.data.extrinsics_solved_unix_ms).toLocaleString() : "not saved"} · {calibration.data?.extrinsics?.world ?? "no"} world frame</p>
