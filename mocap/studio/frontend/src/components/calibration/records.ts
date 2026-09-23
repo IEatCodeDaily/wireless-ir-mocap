@@ -9,8 +9,9 @@ export function cameraRecords(calibration: SavedCalibration | undefined, id: num
 }
 
 export function readyIntrinsic(calibration: SavedCalibration | undefined, id: number, resolution: string) {
-  const records = cameraRecords(calibration, id);
-  // The current solver rejects multiple host records for one node, even when one is simulated.
-  if (records.length !== 1) return undefined;
-  return records.find((entry) => entry.record?.resolution === resolution && !simulated(entry) && Array.isArray(entry.record.solution?.k) && Array.isArray(entry.record.solution?.dist));
+  // Mirrors extrinsic.rs load_intrinsics: a real record overrides a simulated one;
+  // only two real records at the same resolution are ambiguous.
+  const real = cameraRecords(calibration, id).filter((entry) => entry.record?.resolution === resolution && !simulated(entry));
+  if (real.length !== 1) return undefined;
+  return Array.isArray(real[0].record?.solution?.k) && Array.isArray(real[0].record?.solution?.dist) ? real[0] : undefined;
 }
