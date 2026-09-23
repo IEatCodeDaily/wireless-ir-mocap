@@ -68,12 +68,20 @@ static bool sample_mac_clock(const clock_model_t *m, bool reference,
             best_mac = raw;
         }
     }
-    uint64_t anchor = reference ? (uint64_t)best_timer : m->ref_local_ps / 1000000ULL;
+    /* Anchor the 32-bit MAC wrap to NOW, not to the model's fit epoch.
+     * ref_local_ps is the epoch of the last FTM fit and can sit in this node's
+     * future (measured: -122.8 s on node 0), which made the guard below reject
+     * every sample forever: live_track spun in wait_next_slot() and published
+     * zero centroids while reporting running=1. esp_timer shares the MAC
+     * clock's domain, so the local reading is always a valid wrap anchor.
+     * The staleness check still uses the model epoch - that is its real job. */
+    uint64_t anchor = (uint64_t)best_timer;
     int64_t extended = strobe_mac_extend(best_mac, anchor);
     if (extended < 0 || best_span > 10) return false;
-    /* An initiator fit should have a recent MAC epoch. Never apply a stale or
-     * mismatched clock domain just to produce plausible-looking pulses. */
-    if (!reference && (extended < (int64_t)anchor || extended - (int64_t)anchor > 30000000)) return false;
+    if (!reference) {
+        int64_t model_age_us = extended - (int64_t)(m->ref_local_ps / 1000000ULL);
+        if (model_age_us < 0 || model_age_us > 30000000) return false;
+    }
     *mac_us = extended; *timer_us = best_timer; *span_us = best_span;
     return true;
 }

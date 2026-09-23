@@ -54,9 +54,13 @@ const char *ftm_clock_diag_classify(bool startup_ready, bool reference,
 {
     *extended_us = 0; *reference_age_us = 0;
     if (!startup_ready) return "wifi_not_ready";
-    uint64_t anchor = reference ? (uint64_t)timer_us : model->ref_local_ps / 1000000ULL;
+    /* Wrap anchor is always the local timer; see sample_mac_clock(). The
+     * reported age is measured against the model epoch, which is what the
+     * stale/future classification below is actually about. */
+    uint64_t anchor = (uint64_t)timer_us;
     *extended_us = strobe_mac_extend(raw, anchor);
-    *reference_age_us = *extended_us - (int64_t)anchor;
+    *reference_age_us = reference ? 0
+        : *extended_us - (int64_t)(model->ref_local_ps / 1000000ULL);
     if (!reference && !model->valid) return "invalid_model";
     if (*extended_us < 0) return "negative_epoch";
     if (span_us > 10 || span_us < 0) return "wide_read_span";
