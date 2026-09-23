@@ -46,6 +46,46 @@ static bool write_sensor_reg(uint16_t reg, uint8_t value)
     return true;
 }
 
+/* FREX owns the shutter, so the operator's tuned exposure must land in the
+ * FREX exposure registers or the exposure control does nothing while
+ * synchronized. Must stay BELOW the frame's row count (VTS) or the shutter is
+ * still open when the next readout starts: VTS is 500 at QVGA and 744+ at
+ * VGA/720p, so cap at 80% of the smaller.
+ * ponytail: single clamp, not per-resolution - split it only if a mode appears
+ * whose VTS drops below 500. */
+#define FREX_MAX_EXPOSURE_LINES 400U
+
+uint16_t frex_sync_tuned_exposure_lines(void)
+{
+    camera_tuning_t tuning;
+    camera_get_tuning(&tuning);
+    /* Automatic (-1) has no meaning once FREX owns the shutter: there is no
+     * AEC loop driving it. Use the cap, a correct mid-scale exposure for this
+     * rig rather than the sensor's 1024-line reset default. */
+    if (tuning.exposure_lines < 1) return FREX_MAX_EXPOSURE_LINES;
+    if ((uint32_t)tuning.exposure_lines > FREX_MAX_EXPOSURE_LINES) {
+        return FREX_MAX_EXPOSURE_LINES;
+    }
+    return (uint16_t)tuning.exposure_lines;
+}
+
+static bool frex_write_exposure(uint32_t exp)
+{
+    return write_sensor_reg(REG_FREX_EXP_HH, (exp >> 16) & 0xFF) &&
+           write_sensor_reg(REG_FREX_EXP_H,  (exp >> 8)  & 0xFF) &&
+           write_sensor_reg(REG_FREX_EXP_L,   exp        & 0xFF);
+}
+
+/* Caller already holds the sensor mutation lock (camera_apply_tuning). */
+bool frex_sync_reapply_exposure_ordinary_owned(void)
+{
+    if (!s_enabled) return true;
+    uint16_t lines = frex_sync_tuned_exposure_lines();
+    if (!frex_write_exposure(lines)) return false;
+    ESP_LOGI(TAG, "FREX exposure = %u Tlines (re-tuned)", lines);
+    return true;
+}
+
 static bool frex_sync_enable_ordinary_owned(uint16_t exposure_lines)
 {
     sensor_t *s = esp_camera_sensor_get();
@@ -93,13 +133,9 @@ static bool frex_sync_enable_ordinary_owned(uint16_t exposure_lines)
     /* 3. Exposure time in Tline (row periods). A fixed short exposure is
      * required for 60 Hz: the sensor default is 0x0400 (1024 lines), already
      * longer than a 16.667 ms cadence with our QVGA timing. */
-    if (exposure_lines > 0) {
-        uint32_t exp = exposure_lines;
-        if (!write_sensor_reg(REG_FREX_EXP_HH, (exp >> 16) & 0xFF)) return false;
-        if (!write_sensor_reg(REG_FREX_EXP_H,  (exp >> 8)  & 0xFF)) return false;
-        if (!write_sensor_reg(REG_FREX_EXP_L,   exp        & 0xFF)) return false;
-        ESP_LOGI(TAG, "FREX exposure = %u Tlines", exposure_lines);
-    }
+    if (exposure_lines == 0) exposure_lines = frex_sync_tuned_exposure_lines();
+    if (!frex_write_exposure(exposure_lines)) return false;
+    ESP_LOGI(TAG, "FREX exposure = %u Tlines", exposure_lines);
 
     /* No additional frame delay: begin exposure at this request. Keep the
      * documented four-line strobe width. */

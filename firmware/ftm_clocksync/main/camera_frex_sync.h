@@ -30,9 +30,18 @@ extern "C" {
 /* Configure the OV5640 for FREX Mode 2 (software-triggered exposure).
  * Call after camera_init / camera_start, before the sync loop begins.
  * The exposure_lines parameter sets the integration time in row periods
- * (Tline). 0 = use the sensor's current AE setting (auto-exposure stays on).
- * Returns true on success. */
+ * (Tline). 0 = the persisted tuning exposure, clamped for FREX
+ * (frex_sync_tuned_exposure_lines). Returns true on success. */
 bool frex_sync_enable(uint16_t exposure_lines);
+
+/* Tuned exposure mapped to FREX Tlines: -1 (auto) and values above the cap
+ * both give the cap. */
+uint16_t frex_sync_tuned_exposure_lines(void);
+
+/* Rewrite the FREX exposure from the current tuning while FREX is active, so
+ * a re-tune takes effect on the next trigger. No-op when FREX is off. Caller
+ * must hold the sensor mutation lock. */
+bool frex_sync_reapply_exposure_ordinary_owned(void);
 
 /* Trigger one frame exposure via I2C (write 0x3B08 = 0x01).
  * Call at each scheduled sync tick. The OV5640 starts a fresh exposure

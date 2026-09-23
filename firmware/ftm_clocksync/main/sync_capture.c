@@ -141,35 +141,6 @@ bool sync_capture_set_frex_enabled(bool enable)
 
 bool sync_capture_frex_enabled(void) { return s_frex_enabled; }
 
-/* Exposure handed to FREX, in sensor row periods (Tlines).
- *
- * FREX takes over the shutter in synchronized mode, so this - not the sensor's
- * AEC/exposure registers - is what actually determines image brightness. It
- * must stay BELOW the frame's total row count (VTS) or the shutter is still
- * open when the next readout starts.
- *
- * VTS is 500 at QVGA and 744 at VGA/720p. Cap at 80% of the smaller value so
- * one number is safe at every resolution and still leaves vertical blanking.
- * ponytail: single clamp, not per-resolution, because the operator's tuning
- * value is already resolution-aware - split it only if a mode appears whose
- * VTS drops below 500.
- */
-#define FREX_MAX_EXPOSURE_LINES 400U
-
-static uint16_t frex_exposure_lines(void)
-{
-    camera_tuning_t tuning;
-    camera_get_tuning(&tuning);
-    /* Automatic (-1) has no meaning once FREX owns the shutter: there is no
-     * AEC loop driving it. Use the cap, which is a correct mid-scale exposure
-     * for this rig rather than the sensor's 1024-line reset default. */
-    if (tuning.exposure_lines < 1) return FREX_MAX_EXPOSURE_LINES;
-    if ((uint32_t)tuning.exposure_lines > FREX_MAX_EXPOSURE_LINES) {
-        return FREX_MAX_EXPOSURE_LINES;
-    }
-    return (uint16_t)tuning.exposure_lines;
-}
-
 static bool configure_udp_sensor(cam_res_t res, uint32_t cadence_fps)
 {
     if (!camera_start(res) || !camera_config_sync_mode()) return false;
@@ -437,7 +408,7 @@ static void scheduler_task(void *arg)
      * phase offset to sub-ms. */
     bool frex_ok = false;
     if (s_frex_enabled) {
-        frex_ok = frex_sync_active() || frex_sync_enable(frex_exposure_lines());
+        frex_ok = frex_sync_active() || frex_sync_enable(0);
         if (!frex_ok) {
             /* FREX was asked for and the sensor refused. Never label
              * free-running images as synchronized: fail closed. */
@@ -622,7 +593,7 @@ static void scheduler_task(void *arg)
             bool recovered = s_udp
                 ? configure_udp_sensor(s_res, cadence_fps)
                 : (camera_start_grayscale(s_res) && camera_config_sync_mode());
-            frex_ok = recovered && frex_sync_enable(frex_exposure_lines());
+            frex_ok = recovered && frex_sync_enable(0);
             s_stats_frex = frex_ok;
             if (!frex_ok) {
                 s_stats_recovery_failures++;
@@ -701,7 +672,7 @@ bool sync_capture_start(uint32_t period_ms, cam_res_t res)
      * scheduler-produced frames and never grabs independently. */
     if (!camera_start_grayscale(res) || !camera_config_sync_mode() ||
         !camera_server_start_sync(res) ||
-        (s_frex_enabled && !frex_sync_enable(frex_exposure_lines()))) {
+        (s_frex_enabled && !frex_sync_enable(0))) {
         ESP_LOGE(TAG, "sync camera configuration failed");
         frex_sync_disable();
         if (camera_server_running()) (void)camera_server_stop();
@@ -762,7 +733,7 @@ bool sync_capture_start_udp(uint32_t fps, cam_res_t res)
      *
      * Hand FREX the operator's requested exposure so the two agree. */
     if (!configure_udp_sensor(res, fps) ||
-        (s_frex_enabled && !frex_sync_enable(frex_exposure_lines()))) {
+        (s_frex_enabled && !frex_sync_enable(0))) {
         ESP_LOGE(TAG, "synchronized UDP camera configuration failed");
         frex_sync_disable();
         camera_stop();

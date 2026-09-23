@@ -1317,6 +1317,9 @@ static bool camera_apply_tuning_ordinary_owned(void)
     if (s->set_contrast) ret |= s->set_contrast(s, s_tuning.contrast);
     if (s->set_saturation) ret |= s->set_saturation(s, s_tuning.saturation);
     if (s->set_sharpness) ret |= s->set_sharpness(s, s_tuning.sharpness);
+    /* Under FREX the rolling-shutter exposure above is ignored; the FREX
+     * registers set the integration time. */
+    if (!frex_sync_reapply_exposure_ordinary_owned()) ret |= 1;
     ESP_LOGI(TAG,
              "tuning: q=%u exp=%d gain=%d wb=%u bri=%d con=%d sat=%d sharp=%d (%s)",
              s_tuning.jpeg_quality, s_tuning.exposure_lines, s_tuning.gain,
