@@ -389,10 +389,19 @@ fn snapshot(state: &AppState) -> Vec<NodeDto> {
         .collect()
 }
 
+/* Serialize straight to the wire string. `json!({.., "payload": payload})`
+ * ran payload through to_value first, so every event was built as a Value
+ * tree, deep-copied into a second tree, then printed: the whole cost of the
+ * per-packet `centroids` broadcast. Same bytes (serde_json has
+ * preserve_order on in this workspace, so Value keys kept insertion order). */
+#[derive(Serialize)]
+struct Event<'a, T> {
+    event: &'a str,
+    payload: &'a T,
+}
+
 fn publish<T: Serialize>(state: &AppState, event: &str, payload: T) {
-    if let Ok(message) =
-        serde_json::to_string(&serde_json::json!({ "event": event, "payload": payload }))
-    {
+    if let Ok(message) = serde_json::to_string(&Event { event, payload: &payload }) {
         let _ = state.events.send(message);
     }
 }
@@ -6097,20 +6106,6 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
                 .collect(),
         });
     }
-    let markers: Vec<_> = pkt
-        .markers
-        .iter()
-        .map(|marker| {
-            serde_json::json!({
-                "x": marker.x(),
-                "y": marker.y(),
-                "area": marker.area,
-                "peak": marker.peak,
-                "flags": marker.flags,
-                "intrinsic_corrected": marker.flags & 0x02 != 0,
-            })
-        })
-        .collect();
     let intrinsic_corrected = !pkt.markers.is_empty()
         && pkt.markers.iter().all(|marker| marker.flags & 0x02 != 0);
 
@@ -6212,33 +6207,68 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
     publish(
         &state,
         "centroids",
-        serde_json::json!({
-            "camera_id": pkt.camera_id,
-            "source_ip": source.ip().to_string(),
-            "sequence": pkt.sequence,
-            "capture_us": pkt.capture_us,
-            "width": frame_width,
-            "height": frame_height,
-            "geometry_source": "studio_session",
-            "frame_ready_us": pkt.frame_ready_us,
-            "detection_us": pkt.detection_us,
-            "preprocess_us": pkt.preprocess_us,
-            "flags": pkt.flags,
-            "clock_rev": pkt.clock_rev,
-            "clock_uncertainty_us": pkt.clock_uncertainty_us,
-            "boot_nonce": pkt.boot_nonce,
-            "host_stream_generation": stream.generation,
-            "host_restarts": stream.restarts,
-            "host_stale_boot_packets": stream.stale_boot_packets,
-            "host_received": stream.received,
-            "host_sequence_gaps": stream.gaps,
-            "host_reordered": stream.reordered,
-            "intrinsic_corrected": intrinsic_corrected,
-            /* Capture rate for the live UI, which draws from
-             * this push stream rather than polling. */
-            "fps": fps,
-            "markers": markers,
-        }),
+        Centroids {
+            camera_id: pkt.camera_id,
+            source_ip: source.ip(),
+            sequence: pkt.sequence,
+            capture_us: pkt.capture_us,
+            width: frame_width,
+            height: frame_height,
+            geometry_source: "studio_session",
+    /* Borrowed, typed payload serialized once by publish(). Field order is
+     * the wire order the UI and recordings have always seen. */
+    #[derive(Serialize)]
+    struct Marker { x: f32, y: f32, area: u16, peak: u8, flags: u8, intrinsic_corrected: bool }
+    #[derive(Serialize)]
+    struct Centroids<'a> {
+        camera_id: u8,
+        source_ip: IpAddr,
+        sequence: u32,
+        capture_us: u64,
+        width: u16,
+        height: u16,
+        geometry_source: &'static str,
+        frame_ready_us: u16,
+        detection_us: u16,
+        preprocess_us: u16,
+        flags: u8,
+        clock_rev: u16,
+        clock_uncertainty_us: u16,
+        boot_nonce: u32,
+        host_stream_generation: u64,
+        host_restarts: u64,
+        host_stale_boot_packets: u64,
+        host_received: u64,
+        host_sequence_gaps: u64,
+        host_reordered: u64,
+        intrinsic_corrected: bool,
+        /* Capture rate for the live UI, which draws from this push stream
+         * rather than polling. */
+        fps: f64,
+        markers: &'a [Marker],
+    }
+    let markers: Vec<Marker> = pkt
+        .markers
+        .iter()
+        .map(|m| Marker { x: m.x(), y: m.y(), area: m.area, peak: m.peak, flags: m.flags, intrinsic_corrected: m.flags & 0x02 != 0 })
+        .collect();
+            frame_ready_us: pkt.frame_ready_us,
+            detection_us: pkt.detection_us,
+            preprocess_us: pkt.preprocess_us,
+            flags: pkt.flags,
+            clock_rev: pkt.clock_rev,
+            clock_uncertainty_us: pkt.clock_uncertainty_us,
+            boot_nonce: pkt.boot_nonce,
+            host_stream_generation: stream.generation,
+            host_restarts: stream.restarts,
+            host_stale_boot_packets: stream.stale_boot_packets,
+            host_received: stream.received,
+            host_sequence_gaps: stream.gaps,
+            host_reordered: stream.reordered,
+            intrinsic_corrected,
+            fps,
+            markers: &markers,
+        },
     );
 }
 
@@ -8044,6 +8074,35 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         // ARRIVAL time, closing groups ahead of the peers' capture times, so
         // every peer observation was dropped as late and nothing triangulated.
         let (err, yield_frac, late) = run(&all[1..], &|f| if f == 0 { 0.002 } else { 0.060 });
+    #[test]
+    fn centroids_event_bytes_match_the_json_value_encoding() {
+        /* publish() now serializes a typed struct; the UI parses these exact
+         * bytes, so they must equal what the old json!-built Value printed. */
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let mut rx = super::CentroidRx::default();
+        let src: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for seq in 1..=2u32 {
+            let pkt = mocap_io::irp1::parse(&irp1_bytes(1, seq, 5_000_000 + u64::from(seq) * 20_000, &[(100.5, 200.25), (7.0, 8.0)])).unwrap();
+            super::handle_centroid_packet(&state, &mut rx, pkt, src, seq as f64 * 0.02);
+        }
+        let got = std::iter::from_fn(|| events.try_recv().ok()).filter(|m| m.contains("\"centroids\"")).last().unwrap();
+        let pkt = mocap_io::irp1::parse(&irp1_bytes(1, 2, 5_040_000, &[(100.5, 200.25), (7.0, 8.0)])).unwrap();
+        let s = &rx.streams[&(1, src.ip())];
+        let markers: Vec<_> = pkt.markers.iter().map(|m| serde_json::json!({"x": m.x(), "y": m.y(), "area": m.area, "peak": m.peak, "flags": m.flags, "intrinsic_corrected": m.flags & 0x02 != 0})).collect();
+        let payload = serde_json::json!({
+            "camera_id": 1, "source_ip": "127.0.0.1", "sequence": 2, "capture_us": 5_040_000u64,
+            "width": 320, "height": 240, "geometry_source": "studio_session",
+            "frame_ready_us": pkt.frame_ready_us, "detection_us": pkt.detection_us, "preprocess_us": pkt.preprocess_us,
+            "flags": pkt.flags, "clock_rev": pkt.clock_rev, "clock_uncertainty_us": pkt.clock_uncertainty_us, "boot_nonce": pkt.boot_nonce,
+            "host_stream_generation": s.generation, "host_restarts": s.restarts, "host_stale_boot_packets": s.stale_boot_packets,
+            "host_received": s.received, "host_sequence_gaps": s.gaps, "host_reordered": s.reordered,
+            "intrinsic_corrected": true, "fps": 50.0, "markers": markers,
+        });
+        let want = serde_json::to_string(&serde_json::json!({"event": "centroids", "payload": payload})).unwrap();
+        assert_eq!(got, want);
+    }
+
         eprintln!("one blind camera: error {err:?} mm, yield {yield_frac}, late {late}");
         assert!(err.is_some_and(|e| e < 1.0), "error {err:?} mm");
         assert!(yield_frac > 0.9 && late == 0, "yield {yield_frac} late {late}");
