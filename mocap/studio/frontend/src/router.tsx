@@ -32,7 +32,7 @@ const routes = [
   createRoute({ getParentRoute: () => rootRoute, path: "/extrinsic", component: () => <Navigate to="/calibration" search={{ tab: "extrinsic" }} replace /> }),
   createRoute({ getParentRoute: () => rootRoute, path: "/sync-sweep", component: SyncSweepPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/tracking", component: TrackingPage }),
-  createRoute({ getParentRoute: () => rootRoute, path: "/recordings", component: RecordingsPage }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/recordings", validateSearch: (search: Record<string, unknown>): { open?: string } => (typeof search.open === "string" ? { open: search.open } : {}), component: RecordingsPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/stopwatch", component: StopwatchPage }),
 ];
 

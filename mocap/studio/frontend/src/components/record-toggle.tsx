@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -58,25 +59,34 @@ export function RecordToggle({ source }: { source: "preview" | "intrinsic" | "ex
   };
 
   const active = status?.recording ?? false;
+  /* Elapsed is local: the recorder reports no start time. Started from the
+   * first active snapshot this page saw, so a reload mid-recording under-counts. */
+  const [since, setSince] = useState<number | null>(null);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!active) { setSince(null); return; }
+    setSince((previous) => previous ?? Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  const elapsed = since === null ? 0 : Math.max(0, Math.floor((now - since) / 1000));
+  const savedName = status?.path?.split(/[\\/]/).pop();
   /* Another surface may hold the recorder: only one recording runs at a time,
    * so show that rather than offering a button that will fail. */
   const heldByOther = active && status?.source != null && !status.source.startsWith(source);
 
   return (
-    <div className="flex flex-col gap-1.5 rounded-md border border-border/60 p-2">
+    <div className="flex min-w-0 flex-col gap-1">
       <div className="flex items-center gap-2">
         <Button
-          size="sm"
-          variant={active ? "destructive" : "secondary"}
+          variant={active ? "destructive" : "outline"}
           onClick={() => void toggle()}
           disabled={busy || heldByOther}
           aria-label={active ? "Stop Rerun recording" : "Start Rerun recording"}
         >
           <span
             aria-hidden
-            className={`mr-2 inline-block h-2 w-2 rounded-full ${
-              active ? "bg-red-500 animate-pulse" : "bg-muted-foreground/50"
-            }`}
+            className={`inline-block size-2 rounded-full ${active ? "bg-white motion-safe:animate-pulse" : "bg-red-500"}`}
           />
           {active ? "Stop recording" : "Record to Rerun"}
         </Button>
@@ -86,12 +96,12 @@ export function RecordToggle({ source }: { source: "preview" | "intrinsic" | "ex
             onChange={(e) => setLabel(e.target.value)}
             placeholder="label (optional)"
             aria-label="Recording label"
-            className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+            className="h-8 w-32 rounded-md border border-input bg-background px-2 text-xs"
           />
         )}
         {active && (
-          <span className="text-xs tabular-nums text-muted-foreground">
-            {status?.recorded ?? 0} frames
+          <span className="text-xs tabular-nums text-muted-foreground" aria-live="off">
+            <span className="font-semibold text-foreground">{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")}</span> · {status?.recorded ?? 0} frames
             {(status?.dropped ?? 0) > 0 && (
               <span className="ml-1 text-amber-500">· {status?.dropped} dropped</span>
             )}
@@ -103,9 +113,11 @@ export function RecordToggle({ source }: { source: "preview" | "intrinsic" | "ex
           recording held by “{status?.source}” — stop it there first
         </p>
       )}
-      {status?.path && !active && (
-        <p className="truncate text-xs text-muted-foreground" title={status.path}>
-          saved: {status.path}
+      {savedName && !active && (
+        <p className="flex min-w-0 max-w-80 gap-1 text-xs text-muted-foreground">
+          <span className="shrink-0">saved</span>
+          <span className="min-w-0 truncate font-mono" title={status!.path!}>{savedName}</span>
+          <Link to="/recordings" search={{ open: savedName }} className="shrink-0 text-foreground underline-offset-2 hover:underline">Open</Link>
         </p>
       )}
       {error && <p className="text-xs text-red-400">{error}</p>}

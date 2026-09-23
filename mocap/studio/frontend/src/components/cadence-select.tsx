@@ -69,9 +69,12 @@ export function CadenceSelect({
           type="number"
           min={CADENCE_MIN}
           max={maximum}
-          disabled={disabled}
+          /* Auto sends no cadence, so a custom number would be ignored: lock
+           * the field until a preset is picked, then it edits that value. */
+          disabled={disabled || (!!autoLabel && value === 0)}
+          title={autoLabel && value === 0 ? "Pick a preset to enter a custom cadence" : undefined}
           value={value > 0 ? value : ""}
-          placeholder="custom"
+          placeholder={autoLabel && value === 0 ? "auto" : "custom"}
           onChange={(event) => onChange(clampCadence(Number(event.target.value), maximum))}
         />
       </div>

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { WebViewer } from "@rerun-io/web-viewer";
+import { useSearch } from "@tanstack/react-router";
 
 import { blueprintFor } from "./blueprint-select";
 import { Button } from "@/components/ui/button";
@@ -61,6 +62,13 @@ export default function RecordingsPage() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  /* `?open=<name>` (the record toggle's link) opens that file once it is listed. */
+  const { open } = useSearch({ from: "/recordings" });
+  useEffect(() => {
+    const match = open && items.find((item) => item.name === open);
+    if (match) setSelected((current) => current ?? match);
+  }, [open, items]);
 
   const remove = useCallback(
     async (item: Recording) => {
