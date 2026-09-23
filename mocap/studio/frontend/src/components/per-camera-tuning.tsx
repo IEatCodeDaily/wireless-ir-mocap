@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 
@@ -62,22 +63,11 @@ export function PerCameraTuning({
   value: Record<string, NodeTuning>;
   onChange: (next: Record<string, NodeTuning>) => void;
 }) {
-  const [state, setState] = useState<TuningState[]>([]);
+  /* Fetched once; the server pushes camera_tuning_state after every tune.
+   * A readback failure keeps the last data, never wipes the draft. */
+  const tuning = useQuery({ queryKey: ["camera-tuning-state"], queryFn: api.cameraTuningState, staleTime: Infinity });
+  const state: TuningState[] = tuning.data ?? [];
   const [busy, setBusy] = useState(false);
-
-  const refresh = useCallback(async () => {
-    try {
-      setState(await api.cameraTuningState());
-    } catch {
-      /* A readback failure must not wipe the editable draft. */
-    }
-  }, []);
-
-  useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => void refresh(), 3000);
-    return () => clearInterval(timer);
-  }, [refresh]);
 
   const set = (node: number, field: keyof NodeTuning, raw: string) => {
     const next = { ...value };
@@ -92,7 +82,6 @@ export function PerCameraTuning({
     setBusy(true);
     try {
       await api.tuneCamerasPerNode(value);
-      await refresh();
     } finally {
       setBusy(false);
     }

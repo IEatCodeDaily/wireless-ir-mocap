@@ -155,18 +155,19 @@ export default function TrackingPage() {
   const [listWidth, setListWidth] = useState(() => clampWidth(Number(localStorage.getItem(LIST_WIDTH_KEY)) || 260));
   const drag = useRef<{ x: number; width: number } | null>(null);
   useEffect(() => { localStorage.setItem(LIST_WIDTH_KEY, String(listWidth)); }, [listWidth]);
-  const tuning = useQuery({ queryKey: ["camera-tuning-state"], queryFn: api.cameraTuningState, refetchInterval: 5000 });
+  const tuning = useQuery({ queryKey: ["camera-tuning-state"], queryFn: api.cameraTuningState, staleTime: Infinity });
   const tune = useMutation({
     mutationFn: ({ exposure, gain }: { exposure: number; gain: number }) => api.tuneCameras({ jpeg_quality: 20, exposure_lines: exposure, gain, white_balance: 0, brightness: 0, contrast: 0, saturation: 0, sharpness: 0, keep_other: true }),
-    onSuccess: () => { setExposure(null); setGain(null); return queryClient.invalidateQueries({ queryKey: ["camera-tuning-state"] }); },
+    /* The server pushes the readback (camera_tuning_state) after every tune. */
+    onSuccess: () => { setExposure(null); setGain(null); },
   });
   const readback = tuning.data?.filter((node) => node.online && node.exposure_rows !== null && node.gain !== null) ?? [];
   const shownExposure = exposure ?? Math.min(400, Math.max(1, readback[0]?.exposure_rows ?? 120));
   const shownGain = gain ?? Math.min(64, Math.max(0, readback[0]?.gain ?? 8));
   const mixed = readback.some((node) => node.exposure_rows !== readback[0]?.exposure_rows || node.gain !== readback[0]?.gain);
-  const status = useQuery({ queryKey: ["tracking-status"], queryFn: api.trackingStatus, refetchInterval: 1000 });
-  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
-  const calibration = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration, refetchInterval: 5000 });
+  const status = useQuery({ queryKey: ["tracking-status"], queryFn: api.trackingStatus });
+  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
+  const calibration = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration });
   const running = !!status.data?.running;
   /* Centroids are pushed per packet over the WS (store.detections); only
    * this generation's packets count, so a stopped run cannot look live. */

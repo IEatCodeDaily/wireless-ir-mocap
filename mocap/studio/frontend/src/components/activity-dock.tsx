@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 
 export function ActivityDock() {
   const queryClient = useQueryClient();
-  const status = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
+  const status = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
   const stop = useMutation({
     mutationFn: api.stopActivity,
     onSettled: () => void queryClient.invalidateQueries({ queryKey: ["system-status"] }),

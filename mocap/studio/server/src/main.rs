@@ -1473,6 +1473,21 @@ fn sanitize_label(label: &str) -> String {
 }
 
 async fn camera_tuning_state(State(state): State<AppState>) -> ApiResult<Json<Vec<NodeTuningState>>> {
+    read_tuning_state(&state).await.map(Json)
+}
+
+/* Push the sensor readback after a tune so clients never poll `cam tune`
+ * (a control-channel round trip to every node). */
+fn publish_tuning_state(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Ok(states) = read_tuning_state(&state).await {
+            publish(&state, "camera_tuning_state", states);
+        }
+    });
+}
+
+async fn read_tuning_state(state: &AppState) -> ApiResult<Vec<NodeTuningState>> {
     let channels: Vec<(Option<String>, Option<String>, u8)> = state
         .registry
         .lock()
@@ -1515,7 +1530,7 @@ async fn camera_tuning_state(State(state): State<AppState>) -> ApiResult<Json<Ve
     .map_err(|error| ApiError(format!("camera tuning read-back failed: {error}")))?;
 
     states.sort_by_key(|entry| entry.node_id);
-    Ok(Json(states))
+    Ok(states)
 }
 
 /* Which resolution/fps combinations actually hold frame sync.
@@ -2470,6 +2485,10 @@ async fn operation_list(State(state): State<AppState>) -> Json<Vec<OperationStat
 }
 
 async fn system_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(system_status_value(&state))
+}
+
+fn system_status_value(state: &AppState) -> serde_json::Value {
     let preview = state.preview_config.lock().as_ref().map(|(session, config)| serde_json::json!({
         "session": session, "config": config,
     }));
@@ -2478,7 +2497,7 @@ async fn system_status(State(state): State<AppState>) -> Json<serde_json::Value>
     let operations: Vec<_> = state.operations.lock().values().cloned().collect();
     let full_calibration = state.full_calibration.lock().clone();
     let control = state.control_mode.lock().clone();
-    Json(serde_json::json!({
+    serde_json::json!({
         "control": control,
         "preview": preview,
         "full_calibration": full_calibration,
@@ -2492,7 +2511,7 @@ async fn system_status(State(state): State<AppState>) -> Json<serde_json::Value>
             "dropped": state.recorder.dropped(),
         },
         "operations": operations,
-    }))
+    })
 }
 
 #[derive(Deserialize)]
@@ -2763,7 +2782,11 @@ async fn autotune_cadence_route(State(state): State<AppState>, body: Json<Cadenc
 
 async fn configure_previews_route(State(state): State<AppState>, body: Json<PreviewConfigSpec>) -> ApiResult<Json<PreviewSession>> {
     reject_if_camera_busy(&state, CameraActivity::Preview)?;
-    configure_previews(State(state), body).await
+    /* Operator-driven configure only: sweeps/calibration call
+     * configure_previews directly and must not get extra control traffic. */
+    let session = configure_previews(State(state.clone()), body).await?;
+    publish_tuning_state(&state);
+    Ok(session)
 }
 
 async fn start_intrinsic_calibration_route(
@@ -3136,6 +3159,7 @@ async fn tune_cameras(
             stored.node_tuning = config.node_tuning.clone();
         }
     }
+    publish_tuning_state(&state);
     Ok(Json(PreviewSession { session }))
 }
 
@@ -5451,6 +5475,10 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
 }
 
 async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<TrackingStatus>> {
+    Ok(Json(tracking_status_value(&state)))
+}
+
+fn tracking_status_value(state: &AppState) -> TrackingStatus {
     let mut status = state.tracking_status.lock().clone();
     if status.running {
         let (last, hz) = *state.pose_rate.lock();
@@ -5460,7 +5488,7 @@ async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<Tracki
             late_observations: state.metrics.centroid_late.load(Ordering::Relaxed),
         };
     }
-    Ok(Json(status))
+    status
 }
 
 /* Smoothed pose solve rate from consecutive publications, not centroid packet rate. */
@@ -5532,9 +5560,13 @@ struct CameraDetectionView {
 /// returned whole (with file name and resolution) because the UI must show
 /// which resolution each camera was solved at, which the solver loader drops.
 async fn saved_calibration() -> ApiResult<Json<serde_json::Value>> {
+    saved_calibration_value().map(Json).map_err(ApiError)
+}
+
+fn saved_calibration_value() -> Result<serde_json::Value, String> {
     let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .ok_or_else(|| ApiError("Studio directory is unavailable".to_string()))?
+        .ok_or_else(|| "Studio directory is unavailable".to_string())?
         .to_path_buf();
     let mut intrinsics = Vec::new();
     if let Ok(entries) = std::fs::read_dir(studio.join("calibrations")) {
@@ -5559,11 +5591,58 @@ async fn saved_calibration() -> ApiResult<Json<serde_json::Value>> {
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64);
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "intrinsics": intrinsics,
         "extrinsics": extrinsics,
         "extrinsics_solved_unix_ms": solved_unix_ms,
-    })))
+    }))
+}
+
+/* The single publisher for status snapshots. Each event body is exactly the
+ * matching GET route's body (same function), sent only when it changed, so a
+ * client that fetched once and then listens can never diverge from a poller.
+ * Saved calibration is file-backed and written from several solve paths;
+ * diffing it here at 1 Hz covers every writer without a publish per path. */
+async fn status_publisher(state: AppState) {
+    let mut last: HashMap<&'static str, String> = HashMap::new();
+    let mut tick = 0u64;
+    let mut interval = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        interval.tick().await;
+        let mut snapshots = vec![
+            ("system_status", serde_json::to_value(system_status_value(&state)).ok()),
+            ("tracking_status", serde_json::to_value(tracking_status_value(&state)).ok()),
+        ];
+        if tick % 5 == 0 {
+            snapshots.push(("saved_calibration", saved_calibration_value().ok()));
+        }
+        tick += 1;
+        for (event, value) in snapshots {
+            let Some(value) = value else { continue };
+            let text = value.to_string();
+            if last.get(event) != Some(&text) {
+                publish(&state, event, value);
+                last.insert(event, text);
+            }
+        }
+    }
+}
+
+/* Current snapshots for one newly subscribed client, so a (re)connect never
+ * waits for the next change. Tuning is excluded: reading it costs a node
+ * round trip, and it is pushed after every tune instead. */
+fn status_snapshots(state: &AppState) -> Vec<String> {
+    let mut events = vec![
+        ("system_status", system_status_value(state)),
+        ("tracking_status", serde_json::to_value(tracking_status_value(state)).unwrap_or_default()),
+    ];
+    if let Ok(saved) = saved_calibration_value() {
+        events.push(("saved_calibration", saved));
+    }
+    events
+        .into_iter()
+        .map(|(event, payload)| serde_json::json!({ "event": event, "payload": payload }).to_string())
+        .collect()
 }
 
 async fn tracking_detections(State(state): State<AppState>) -> ApiResult<Json<DetectionSnapshot>> {
@@ -5767,10 +5846,13 @@ async fn ws_client(mut socket: WebSocket, state: AppState) {
         &serde_json::json!({"event":"nodes","payload":{"nodes":snapshot(&state)}}),
     )
     .unwrap();
-    if socket.send(Message::Text(initial.into())).await.is_err() {
-        return;
-    }
+    /* Subscribe before sending snapshots so no change can fall in between. */
     let mut rx = state.events.subscribe();
+    for message in std::iter::once(initial).chain(status_snapshots(&state)) {
+        if socket.send(Message::Text(message.into())).await.is_err() {
+            return;
+        }
+    }
     loop {
         match rx.recv().await {
             Ok(message) => {
@@ -6256,6 +6338,7 @@ async fn main() {
     };
     let shutdown = state.shutdown.clone();
     start_background(state.clone());
+    tokio::spawn(status_publisher(state.clone()));
     let app = studio_router(state);
     let listener = tokio::net::TcpListener::bind(SERVER_ADDR)
         .await
@@ -7418,6 +7501,34 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             control_mode: Arc::new(parking_lot::Mutex::new(ControlMode::Idle)),
             sync_probe: Arc::new(crate::sync_probe::SyncProbe::default()),
         }
+    }
+
+    /* Status snapshots are pushed once, then only on change. */
+    #[tokio::test]
+    async fn status_publisher_sends_only_changes() {
+        let state = test_state();
+        let mut rx = state.events.subscribe();
+        let task = tokio::spawn(crate::status_publisher(state.clone()));
+        let events = |rx: &mut tokio::sync::broadcast::Receiver<String>| {
+            let mut names = Vec::new();
+            while let Ok(message) = rx.try_recv() {
+                let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+                names.push(value["event"].as_str().unwrap().to_string());
+            }
+            names
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let first = events(&mut rx);
+        assert_eq!(first.iter().filter(|e| e.as_str() == "system_status").count(), 1, "{first:?}");
+        assert_eq!(first.iter().filter(|e| e.as_str() == "tracking_status").count(), 1, "{first:?}");
+        state.tracking_status.lock().phase = "starting".into();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let changed = events(&mut rx);
+        assert!(changed.contains(&"tracking_status".to_string()), "{changed:?}");
+        assert!(changed.contains(&"system_status".to_string()), "{changed:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(events(&mut rx).is_empty());
+        task.abort();
     }
 
     /* F1: every mutation POST must carry the Studio token, centrally

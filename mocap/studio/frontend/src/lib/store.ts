@@ -3,6 +3,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import { api, type NodeState, type CalibrationResult } from "./api";
 
@@ -85,11 +86,22 @@ export const useStore = create<AppState>((set) => ({
   setWsConnected: (v) => set({ wsConnected: v, ...(v ? { wsEverConnected: true } : {}) }),
 }));
 
+/* Server-pushed snapshots (pub-sub): each event body is the matching GET
+ * route's body, written straight into that query's cache. Pages fetch once
+ * and never poll. */
+const PUSHED_QUERIES: Record<string, string[]> = {
+  system_status: ["system-status"],
+  tracking_status: ["tracking-status"],
+  saved_calibration: ["saved-calibration"],
+  camera_tuning_state: ["camera-tuning-state"],
+};
+
 // Mounted once via the layout's <WebSocketProvider>.
 export function useWebSocket() {
   const setNodes = useStore((s) => s.setNodes);
   const setCalibration = useStore((s) => s.setCalibration);
   const setWsConnected = useStore((s) => s.setWsConnected);
+  const queryClient = useQueryClient();
 
   useEffect(() => {
     let mounted = true;
@@ -98,6 +110,7 @@ export function useWebSocket() {
     let retryMs = 250;
     let pendingDetections: Record<number, Detection> = {};
     let flush: number | undefined;
+    let opened = false;
 
     // Seed the store eagerly: the Rust poll thread may have already emitted the
     // first `nodes` event before our listen() registration lands, so pull the
@@ -113,6 +126,10 @@ export function useWebSocket() {
       socket.onopen = () => {
         retryMs = 250;
         setWsConnected(true);
+        /* Events missed while disconnected are gone; the server re-sends
+         * status snapshots on connect, and anything else refetches once. */
+        if (opened) void queryClient.invalidateQueries();
+        opened = true;
       };
       socket.onmessage = (message) => {
         let event: StudioEvent;
@@ -124,6 +141,8 @@ export function useWebSocket() {
         if (event.event === "nodes") {
           const payload = event.payload as { nodes: NodeState[] };
           setNodes(payload.nodes);
+        } else if (event.event in PUSHED_QUERIES) {
+          queryClient.setQueryData(PUSHED_QUERIES[event.event], event.payload);
         } else if (event.event === "calibration") {
           setCalibration(event.payload as CalibrationProgress);
         } else if (event.event === "centroids") {
@@ -155,5 +174,5 @@ export function useWebSocket() {
       if (reconnect !== undefined) window.clearTimeout(reconnect);
       socket?.close();
     };
-  }, [setCalibration, setNodes, setWsConnected]);
+  }, [queryClient, setCalibration, setNodes, setWsConnected]);
 }

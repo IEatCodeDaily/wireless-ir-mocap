@@ -56,7 +56,7 @@ export default function FullCalibrationPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const queryClient = useQueryClient();
-  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
+  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
   const sweepHistory = useQuery({ queryKey: ["sync-sweep-history"], queryFn: api.syncSweepHistory });
   const snapshot = system.data?.full_calibration as Result | null | undefined;
   const latestProfile = [...(sweepHistory.data ?? [])].reverse().flatMap((entry) => entry.report.profiles).find((profile) => profile.resolution === resolution);

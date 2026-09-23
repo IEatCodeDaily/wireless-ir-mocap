@@ -20,8 +20,8 @@ export default function CalibrationPage() {
   const wsConnected = useStore((s) => s.wsConnected);
   const [selectedId, setSelectedId] = useState<number>();
   const [guided, setGuided] = useState(false);
-  const status = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, staleTime: 500, refetchInterval: 1000 });
-  const saved = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration, refetchInterval: 5000 });
+  const status = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
+  const saved = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration });
   const client = useQueryClient();
   const cancel = useMutation({ mutationFn: api.stopActivity, onSettled: () => client.invalidateQueries({ queryKey: ["system-status"] }) });
   const running = status.data?.operations.find((op) => op.phase === "running");

@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 
@@ -25,27 +26,18 @@ type Status = {
  * the data is being analysed.
  */
 export function RecordToggle({ source }: { source: "preview" | "intrinsic" | "extrinsic" | "tracking" }) {
-  const [status, setStatus] = useState<Status | null>(null);
+  /* Recorder state rides in the pushed system_status snapshot. */
+  const queryClient = useQueryClient();
+  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
+  const recorder = system.data?.recording;
+  const [stoppedPath, setStoppedPath] = useState<string | null>(null);
+  const status: Status | null = recorder
+    ? { recording: recorder.active, source: recorder.source, path: recorder.path ?? stoppedPath, recorded: recorder.recorded, dropped: recorder.dropped }
+    : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [label, setLabel] = useState("");
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const refresh = useCallback(async () => {
-    try {
-      setStatus(await api.recordingStatus());
-    } catch {
-      /* Polling failure must not clear a live recording indicator. */
-    }
-  }, []);
-
-  useEffect(() => {
-    void refresh();
-    timer.current = setInterval(() => void refresh(), 1000);
-    return () => {
-      if (timer.current) clearInterval(timer.current);
-    };
-  }, [refresh]);
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ["system-status"] });
 
   const toggle = async () => {
     setBusy(true);
@@ -53,7 +45,7 @@ export function RecordToggle({ source }: { source: "preview" | "intrinsic" | "ex
     try {
       if (status?.recording) {
         const done = await api.stopRecording();
-        setStatus({ ...(status as Status), recording: false, path: done.path });
+        setStoppedPath(done.path);
       } else {
         await api.startRecording(source, label.trim() || undefined);
       }

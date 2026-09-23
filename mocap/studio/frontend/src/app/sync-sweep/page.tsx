@@ -7,7 +7,7 @@
  * different trigger slots from everyone else's. What matters is the capture
  * spread within one slot, and how often every camera lands in a slot together.
  */
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Loader2, Play } from "lucide-react";
 
@@ -54,20 +54,25 @@ export default function SyncSweepPage() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const operation = useQuery({
-    queryKey: ["sync-sweep-operation"],
-    queryFn: async () => (await api.operations()).find((item) => item.kind === "sync-qualification") ?? null,
-    refetchInterval: 1000,
+    /* Operations ride in the pushed system_status snapshot. */
+    queryKey: ["system-status"],
+    queryFn: api.systemStatus,
+    select: (status) => status.operations.find((item) => item.kind === "sync-qualification") ?? null,
   });
   const history = useQuery({
     queryKey: ["sync-sweep-history"],
     queryFn: api.syncSweepHistory,
-    /* Poll while a sweep is in flight so the finished run appears without a
-     * manual reload; idle pages do not need to keep asking. */
-    refetchInterval: () => (operation.data?.phase === "running" ? 3000 : false),
   });
+  /* Fetch history once when a pushed operation finishes, not on a timer. */
+  const phase = operation.data?.phase;
+  const lastPhase = useRef(phase);
+  useEffect(() => {
+    if (lastPhase.current === "running" && phase !== "running") void queryClient.invalidateQueries({ queryKey: ["sync-sweep-history"] });
+    lastPhase.current = phase;
+  }, [phase, queryClient]);
   const start = useMutation({
     mutationFn: api.startSyncQualification,
-    onSuccess: (value) => queryClient.setQueryData(["sync-sweep-operation"], value),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["system-status"] }),
   });
   const current = operation.data;
   const running = current?.phase === "running" || start.isPending;

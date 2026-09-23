@@ -36,7 +36,7 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
   const history = useQuery({ queryKey: ["sync-sweep-history"], queryFn: api.syncSweepHistory });
   const [board, setBoard] = useState<Board>(initialBoard);
   const [capture, setCapture] = useState<Capture>(initialCapture);
-  const saved = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration, refetchInterval: 5000 });
+  const saved = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration });
   const [poses, setPoses] = useState<Pose[]>([]);
   const [frames, setFrames] = useState<Record<number, string>>({});
   const urls = useRef<Record<number, string>>({});

@@ -730,7 +730,7 @@ export default function CameraPage() {
   const [draft, setDraft] = useState<PreviewConfig>(DEFAULT_CAMERA_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [localApplied, setApplied] = useState<AppliedPreviewConfig | null>(null);
-  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
+  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
   const serverPreview = system.data?.preview;
   /* Reuse the existing system-status poll rather than adding a second one;
    * it already carries tracking state at 1s, fast enough to gate a panel. */
