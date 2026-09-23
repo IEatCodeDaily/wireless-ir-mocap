@@ -359,6 +359,7 @@ pub struct Estimator {
     flushes: u64,
     flushes_with_quorum: u64,
     late_observations: u64,
+    ingest_ns: u64,
     /// Optional observer of triangulation internals. None by default, so the
     /// estimator costs nothing when nobody is recording.
     debug_sink: Option<DebugSink>,
@@ -386,6 +387,7 @@ impl Estimator {
             flushes: 0,
             flushes_with_quorum: 0,
             late_observations: 0,
+            ingest_ns: 0,
         }
     }
 
@@ -394,6 +396,21 @@ impl Estimator {
     /// reordering, not that a camera is failing.
     pub fn late_observations(&self) -> u64 {
         self.late_observations
+    }
+
+    /// Capture time of the newest closed group (the instant the published
+    /// state describes).
+    pub fn last_flush(&self) -> Option<f64> {
+        self.last_flush
+    }
+
+    pub fn flushes(&self) -> u64 {
+        self.flushes
+    }
+
+    /// Cumulative wall time spent inside `ingest`, for benchmarking.
+    pub fn ingest_ns(&self) -> u64 {
+        self.ingest_ns
     }
 
     /// Add one camera packet's observations at host time `t_s`. Returns
@@ -411,6 +428,13 @@ impl Estimator {
     }
 
     pub fn ingest(&mut self, t_s: f64, observations: &[Observation]) -> Vec<TrackedMarker> {
+        let started = std::time::Instant::now();
+        let out = self.ingest_inner(t_s, observations);
+        self.ingest_ns += started.elapsed().as_nanos() as u64;
+        out
+    }
+
+    fn ingest_inner(&mut self, t_s: f64, observations: &[Observation]) -> Vec<TrackedMarker> {
         if !t_s.is_finite() {
             return Vec::new();
         }

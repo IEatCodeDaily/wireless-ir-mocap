@@ -7850,34 +7850,172 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
      * estimator_input -> Estimator::ingest, with the marker projected through
      * the CURRENT saved calibration (falls back to the tracked extrinsic
      * solution + the blender-sim K when studio/calibrations is absent, e.g. CI). */
+    /// The tracked extrinsic solve + blender-sim K: deterministic on every
+    /// machine, unlike the saved studio/calibrations.
+    fn sim_rig() -> mocap_io::tracking::Rig {
+        let k = serde_json::json!({"k": [[1066.6666949236842, 0.0, 320.0], [0.0, 1066.6666949236842, 240.0], [0.0, 0.0, 1.0]]});
+        let intr = serde_json::json!({"0": k, "1": k, "2": k, "3": k});
+        let sol: serde_json::Value = serde_json::from_str(include_str!("../../extrinsic-frames/last-solution.json")).unwrap();
+        mocap_io::tracking::Rig::from_json(&intr, &sol).unwrap()
+    }
+
+    /// Real IRP1 v2 datagram bytes: clock-valid, VGA row period, markers at
+    /// the given pixels (area 9, peak 255, intrinsic-corrected).
+    fn irp1_bytes(cam: u8, seq: u32, capture_us: u64, markers: &[(f64, f64)]) -> Vec<u8> {
+        let mut b = vec![0u8; mocap_io::irp1::IRP1_HEADER_LEN];
+        b[0..4].copy_from_slice(&mocap_io::irp1::IRP1_MAGIC.to_le_bytes());
+        b[4] = mocap_io::irp1::IRP1_VERSION;
+        b[5] = cam;
+        b[6] = 0x01; // clock model valid
+        b[7] = markers.len() as u8;
+        b[8..12].copy_from_slice(&seq.to_le_bytes());
+        b[12..20].copy_from_slice(&capture_us.to_le_bytes());
+        b[34..38].copy_from_slice(&25_750u32.to_le_bytes()); // VGA row period
+        for (x, y) in markers {
+            b.extend_from_slice(&((x * 16.0).round() as u16).to_le_bytes());
+            b.extend_from_slice(&((y * 16.0).round() as u16).to_le_bytes());
+            b.extend_from_slice(&[9, 0, 255, 0x02]);
+        }
+        b
+    }
+
+
+    /* End-to-end synthetic benchmark through the REAL per-packet path
+     * (irp1::parse -> handle_centroid_packet: locks, recorder check,
+     * detections, estimator, JSON, broadcast). N markers on known circular
+     * trajectories, 4 cameras at 35/45/55/60 fps, 0.3 px noise, 2-15 ms
+     * per-packet latency jitter, 3% drops, camera 2 occluded 1.0-2.0 s.
+     * Scored against truth: RMS 3D error, yield, ID switches, latency.
+     * `cargo test --release -p studio-server tracking_benchmark -- --nocapture`. */
+    struct BenchResult { markers: usize, packets: usize, parse_us: f64, handle_us: f64, ingest_us: f64,
+        rms_mm: f64, yield_frac: f64, id_switches: usize, latency_ms_p50: f64, latency_ms_p95: f64, poses: usize }
+
+    fn run_tracking_benchmark(n_markers: usize, seconds: f64) -> BenchResult {
+        use mocap_io::tracking::project;
+        let rig = sim_rig();
+        let state = test_state();
+        *state.estimator.lock() = Some(mocap_io::tracking::Estimator::new(rig.clone()));
+        let mut events = state.events.subscribe();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ n_markers as u64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f64 / (1u64 << 53) as f64 };
+        let mut gseed = 0x2545_f491_4f6c_dd1du64 ^ n_markers as u64;
+        let mut gauss = move || { let mut r = || { gseed ^= gseed << 13; gseed ^= gseed >> 7; gseed ^= gseed << 17; (gseed >> 11) as f64 / (1u64 << 53) as f64 }; (-2.0 * r().max(1e-12).ln()).sqrt() * (std::f64::consts::TAU * r()).cos() };
+        // Marker k: 120 mm circle at ~0.5 m/s around its own centre on a 3x3 grid.
+        let truth = |k: usize, t: f64| {
+            let (cx, cy) = (-60.0 + 60.0 * (k % 3) as f64, -60.0 + 60.0 * (k / 3) as f64);
+            let w = 4.0 + 0.3 * k as f64;
+            let ph = k as f64;
+            let mut v = rig.cameras[0].2.center();
+            (v.x, v.y, v.z) = (40.0 + cx + 120.0 * (w * t + ph).cos(), -30.0 + cy + 120.0 * (w * t + ph).sin(), -60.0 + 40.0 * (2.0 * t + ph).sin());
+            v
+        };
+        let fps = [35.0, 45.0, 55.0, 60.0];
+        // (arrival_s, datagram)
+        let mut packets: Vec<(f64, Vec<u8>)> = Vec::new();
+        let t0_us = 5_000_000u64;
+        for (ci, (cam, intr, pose)) in rig.cameras.iter().enumerate() {
+            let period = 1.0 / fps[ci % 4];
+            let mut seq = 0u32;
+            let mut t = rnd() * period;
+            while t < seconds {
+                seq += 1;
+                let occluded = ci == 2 && (1.0..2.0).contains(&t);
+                let mut px = Vec::new();
+                if !occluded {
+                    for k in 0..n_markers {
+                        let Some((_, y0)) = project(intr, pose, &truth(k, t)) else { continue };
+                        // Rolling shutter: the marker is imaged when its row is read.
+                        let tr = t + y0.max(0.0) * 25.75e-6;
+                        if let Some((x, y)) = project(intr, pose, &truth(k, tr)) {
+                            if (0.0..640.0).contains(&x) && (0.0..480.0).contains(&y) { px.push((x + 0.3 * gauss(), y + 0.3 * gauss())); }
+                        }
+                    }
+                }
+                if rnd() >= 0.03 {
+                    packets.push((t + 0.002 + 0.013 * rnd(), irp1_bytes(*cam, seq, t0_us + (t * 1e6) as u64, &px)));
+                }
+                t += period;
+            }
+        }
+        packets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let src: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut rx = super::CentroidRx::default();
+        let (mut parse_ns, mut handle_ns) = (0u128, 0u128);
+        let (mut sq, mut n_err, mut poses) = (0.0, 0usize, 0usize);
+        let mut latencies = Vec::new();
+        let mut owner = std::collections::HashMap::<u64, usize>::new();
+        let mut id_switches = 0;
+        let settle = 0.3; // filter warm-up excluded from error and yield
+        let (mut seen, mut hit_slots) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for (arrival, bytes) in &packets {
+            let a = Instant::now();
+            let pkt = mocap_io::irp1::parse(bytes).expect("valid");
+            parse_ns += a.elapsed().as_nanos();
+            let b = Instant::now();
+            super::handle_centroid_packet(&state, &mut rx, pkt, src, *arrival);
+            let wall = b.elapsed().as_secs_f64();
+            handle_ns += b.elapsed().as_nanos();
+            let offset = rx.hub_offset.unwrap_or(0.0) + t0_us as f64 / 1e6;
+            while let Ok(msg) = events.try_recv() {
+                let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+                if v["event"] != "pose3d" { continue; }
+                let group_s = state.estimator.lock().as_ref().and_then(|e| e.last_flush()).unwrap_or(*arrival);
+                let t = group_s - offset;
+                latencies.push((arrival - t + wall) * 1e3);
+                let list: Vec<serde_json::Value> = match v["payload"]["tracks"].as_array() {
+                    Some(tracks) => tracks.iter().filter(|m| m["state"] != "tentative").cloned().collect(),
+                    None => vec![v["payload"].clone()],
+                };
+                for m in list {
+                    let p: Vec<f64> = m["position"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+                    let (k, d) = (0..n_markers).map(|k| { let g = truth(k, t); (k, ((p[0]-g.x).powi(2)+(p[1]-g.y).powi(2)+(p[2]-g.z).powi(2)).sqrt()) })
+                        .min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                    poses += 1;
+                    let id = m["id"].as_u64().unwrap();
+                    if let Some(prev) = owner.insert(id, k) { if prev != k { id_switches += 1; } }
+                    if t > settle && seen.insert((group_s.to_bits(), id)) {
+                        sq += d * d; n_err += 1;
+                        if d < 50.0 { hit_slots.insert((group_s.to_bits(), k)); }
+                    }
+                }
+            }
+        }
+        let est = state.estimator.lock();
+        let est = est.as_ref().unwrap();
+        latencies.sort_by(f64::total_cmp);
+        let pct = |q: f64| latencies.get(((latencies.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(f64::NAN);
+        // Yield: (flush, truth marker) slots after warm-up with a published
+        // non-tentative estimate within 50 mm. RMS counts each (flush, id) once.
+        let flushes = (est.flushes() as f64 * (seconds - settle) / seconds).max(1.0);
+        BenchResult {
+            markers: n_markers, packets: packets.len(),
+            parse_us: parse_ns as f64 / packets.len() as f64 / 1e3,
+            handle_us: handle_ns as f64 / packets.len() as f64 / 1e3,
+            ingest_us: est.ingest_ns() as f64 / packets.len() as f64 / 1e3,
+            rms_mm: if n_err > 0 { (sq / n_err as f64).sqrt() } else { f64::NAN },
+            yield_frac: hit_slots.len() as f64 / (flushes * n_markers as f64),
+            id_switches, latency_ms_p50: pct(0.5), latency_ms_p95: pct(0.95), poses,
+        }
+    }
+
+    #[test]
+    fn tracking_benchmark() {
+        eprintln!("| markers | packets | parse us/pkt | handle us/pkt | ingest us/pkt | RMS mm | yield | ID switches | latency p50/p95 ms | poses |");
+        for n in [1usize, 4, 8] {
+            let r = run_tracking_benchmark(n, 4.0);
+            eprintln!("| {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.3} | {} | {:.1}/{:.1} | {} |", r.markers, r.packets, r.parse_us, r.handle_us, r.ingest_us, r.rms_mm, r.yield_frac, r.id_switches, r.latency_ms_p50, r.latency_ms_p95, r.poses);
+        }
+    }
+
     #[test]
     fn simulated_marker_triangulates_through_udp_path() {
-        use mocap_io::tracking::{project, Estimator, Rig};
-        let rig = super::load_estimator("vga").map(|e| e.rig).unwrap_or_else(|_| {
-            let k = serde_json::json!({"k": [[1066.6666949236842, 0.0, 320.0], [0.0, 1066.6666949236842, 240.0], [0.0, 0.0, 1.0]]});
-            let intr = serde_json::json!({"0": k, "1": k, "2": k, "3": k});
-            let sol: serde_json::Value = serde_json::from_str(include_str!("../../extrinsic-frames/last-solution.json")).unwrap();
-            Rig::from_json(&intr, &sol).unwrap()
-        });
+        use mocap_io::tracking::{project, Estimator};
+        let rig = super::load_estimator("vga").map(|e| e.rig).unwrap_or_else(|_| sim_rig());
         // Vector3 by value from the rig (the server has no direct nalgebra dep).
         let mut truth = rig.cameras[0].2.center();
         (truth.x, truth.y, truth.z) = (40.0, -30.0, -60.0);
         let datagram = |cam: u8, seq: u32, capture_us: u64, marker: Option<(f64, f64)>| {
-            let mut b = vec![0u8; mocap_io::irp1::IRP1_HEADER_LEN];
-            b[0..4].copy_from_slice(&mocap_io::irp1::IRP1_MAGIC.to_le_bytes());
-            b[4] = mocap_io::irp1::IRP1_VERSION;
-            b[5] = cam;
-            b[6] = 0x01; // clock model valid
-            b[8..12].copy_from_slice(&seq.to_le_bytes());
-            b[12..20].copy_from_slice(&capture_us.to_le_bytes());
-            b[34..38].copy_from_slice(&25_750u32.to_le_bytes()); // VGA row period
-            if let Some((x, y)) = marker {
-                b[7] = 1;
-                b.extend_from_slice(&((x * 16.0).round() as u16).to_le_bytes());
-                b.extend_from_slice(&((y * 16.0).round() as u16).to_le_bytes());
-                b.extend_from_slice(&[9, 0, 255, 0x02]); // area 9, peak 255, intrinsic-corrected
-            }
-            mocap_io::irp1::parse(&b).expect("valid IRP1")
+            mocap_io::irp1::parse(&irp1_bytes(cam, seq, capture_us, marker.as_slice())).expect("valid IRP1")
         };
         // Frames at 30 fps; `latency_s(frame)` is Wi-Fi delay capture->arrival.
         let run = |seen_by: &[u8], latency_s: &dyn Fn(u32) -> f64| {
