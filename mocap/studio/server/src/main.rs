@@ -6231,17 +6231,6 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
         );
     }
 
-    publish(
-        &state,
-        "centroids",
-        Centroids {
-            camera_id: pkt.camera_id,
-            source_ip: source.ip(),
-            sequence: pkt.sequence,
-            capture_us: pkt.capture_us,
-            width: frame_width,
-            height: frame_height,
-            geometry_source: "studio_session",
     /* Borrowed, typed payload serialized once by publish(). Field order is
      * the wire order the UI and recordings have always seen. */
     #[derive(Serialize)]
@@ -6279,6 +6268,17 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
         .iter()
         .map(|m| Marker { x: m.x(), y: m.y(), area: m.area, peak: m.peak, flags: m.flags, intrinsic_corrected: m.flags & 0x02 != 0 })
         .collect();
+    publish(
+        &state,
+        "centroids",
+        Centroids {
+            camera_id: pkt.camera_id,
+            source_ip: source.ip(),
+            sequence: pkt.sequence,
+            capture_us: pkt.capture_us,
+            width: frame_width,
+            height: frame_height,
+            geometry_source: "studio_session",
             frame_ready_us: pkt.frame_ready_us,
             detection_us: pkt.detection_us,
             preprocess_us: pkt.preprocess_us,
