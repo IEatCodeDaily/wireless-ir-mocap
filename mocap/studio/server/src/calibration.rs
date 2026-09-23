@@ -1028,6 +1028,25 @@ mod tests {
     }
 
     #[test]
+    fn board_misses_are_rejections_not_errors_and_keep_auto_on() {
+        // spawn_auto_intrinsic only counts Err toward disabling auto; a
+        // no-board frame must stay an Ok rejection or auto dies in seconds.
+        let mut manager = CalibrationManager::default();
+        let config = StartCalibration {
+            cols: 7, rows: 5, square_size_mm: 25.0, resolution: "vga".into(), transport: "udp".into(),
+            capture_fps: 15, target_frames: 20, hmirror: true, vflip: true, jpeg_quality: 12, exposure_lines: -1, gain: -1,
+        };
+        let started = manager.start("node-0".into(), 0, 0x5640, 3, config, 64, 48).unwrap();
+        let (epoch, generation, _) = manager.set_auto(started.calibration_id, "node-0", true).unwrap();
+        for i in 0..20u8 {
+            let blank = vec![i; 64 * 48];
+            let result = manager.record_checked(started.calibration_id, "node-0", &blank, false).unwrap();
+            assert!(result.duplicate && result.reject_reason.unwrap().starts_with("board not fully detected"));
+        }
+        assert!(manager.auto_ready(started.calibration_id, "node-0", epoch, generation));
+    }
+
+    #[test]
     fn minimum_view_target_is_not_the_recording_cap() {
         let mut manager = CalibrationManager::default();
         let config = StartCalibration {

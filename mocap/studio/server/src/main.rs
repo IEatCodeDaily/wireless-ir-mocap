@@ -2608,10 +2608,11 @@ async fn start_full_calibration(State(state): State<AppState>, Json(mut body): J
                 tasks.spawn(async move { (id, capture_intrinsic_candidate(&state, &key, calibration_id, None).await) });
             }
             let mut frames = Vec::new();
+            let mut captured = false;
             while let Some(result) = tasks.join_next().await {
                 /* Pairing needs the shared FREX tick; a free-running frame
                  * (tick 0) still counts toward intrinsics, just not pairing. */
-                if let Ok((id, Ok((_, tick, image)))) = result { if tick != 0 { frames.push((id, tick, image)); } }
+                if let Ok((id, Ok((_, tick, image)))) = result { captured = true; if tick != 0 { frames.push((id, tick, image)); } }
             }
             if worker.preview_epoch.load(Ordering::SeqCst) != session || !worker.full_calibration.lock().as_ref().is_some_and(|v| v["phase"] == "capturing") { break; }
             let ids: Vec<_> = started.iter().map(|(id, _, _)| *id).collect();
@@ -2627,7 +2628,8 @@ async fn start_full_calibration(State(state): State<AppState>, Json(mut body): J
             let count = worker.full_candidates.lock().len();
             let progress: Vec<_> = worker.calibrations.lock().statuses().into_iter().filter(|s| ids.contains(&s.node_id)).collect();
             *worker.full_calibration.lock() = Some(serde_json::json!({"phase":"capturing", "selected_node_ids":ids, "preview_session":session, "extrinsic_candidates":count, "cameras":progress}));
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Frame waits pace the loop; back off only when every camera failed.
+            if !captured { tokio::time::sleep(Duration::from_millis(1000)).await; }
         }
     });
     Ok(Json(serde_json::json!({"phase":"capturing", "preview_session":session, "selected_node_ids":ids})))
@@ -3710,7 +3712,12 @@ fn spawn_auto_intrinsic(state: AppState, key: String, calibration_id: u64, epoch
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(if failures == 0 { 300 } else { 1000 })).await;
+            /* A board miss is Ok (reject reason), not an error. Pacing comes
+             * from frame_blocking waiting for the next frame; a fixed 300 ms
+             * nap here was ~80% of every attempt (2.6 attempts/s at 15 fps).
+             * Near-duplicate rejection still keeps back-to-back views distinct.
+             * Only real capture errors back off. */
+            if failures > 0 { tokio::time::sleep(std::time::Duration::from_millis(1000)).await; }
         }
     });
 }
