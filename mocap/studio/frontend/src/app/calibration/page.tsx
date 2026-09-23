@@ -15,6 +15,12 @@ import GuidedPanel from "@/components/calibration/guided";
 import { PageHeader } from "@/components/page-header";
 import { Stat } from "@/components/stat";
 
+// "just now" / "5 min ago" / "3 h ago" / "4 d ago"
+function ago(unixMs: number) {
+  const min = Math.max(0, Math.floor((Date.now() - unixMs) / 60000));
+  return min < 1 ? "just now" : min < 60 ? `${min} min ago` : min < 1440 ? `${Math.floor(min / 60)} h ago` : `${Math.floor(min / 1440)} d ago`;
+}
+
 export default function CalibrationPage() {
   const { tab = "all" } = useSearch({ from: "/calibration" });
   const navigate = useNavigate({ from: "/calibration" });
@@ -32,7 +38,7 @@ export default function CalibrationPage() {
   const errors = nodes.flatMap((n) => cameraRecords(saved.data, n.node_id!).filter((entry) => !simulated(entry)).map((entry) => entry.record?.solution.rms).filter((rms): rms is number => typeof rms === "number"));
   const worst = errors.length ? Math.max(...errors) : null;
   const solvedAt = saved.data?.extrinsics_solved_unix_ms;
-  const solvedLabel = !solution ? "Never solved" : solvedAt == null ? "Solved (time unavailable)" : `Solved ${Math.max(0, Math.floor((Date.now() - solvedAt) / 60000))} min ago`;
+  const solvedLabel = !solution ? "Never solved" : solvedAt == null ? "Solved (time unavailable)" : `Solved ${ago(solvedAt)}`;
   const switchTab = (next: "all" | "intrinsic" | "extrinsic") => void navigate({ search: { tab: next } });
   return <div className="max-w-[1600px] space-y-6">
     <PageHeader title="Calibration" description={`Calibrate each lens, then solve the rig geometry. ${calibrated}/${nodes.length} online cameras have real saved intrinsics.`} />
@@ -46,7 +52,7 @@ export default function CalibrationPage() {
           const records = cameraRecords(saved.data, n.node_id!);
           const real = records.filter((entry) => !simulated(entry));
           const posed = solution?.extrinsics.find((pose) => pose.camera_id === n.node_id);
-          return <TableRow key={n.node_id}><TableCell className="font-mono">Node {n.node_id}<span className="block text-xs text-muted-foreground">{n.port} · {n.ip_address ?? "No Wi-Fi IP"}</span></TableCell><TableCell>{real.length ? <Badge className="bg-emerald-600/20 text-emerald-400">Calibrated · {real.map((entry) => typeof entry.record?.solution.rms === "number" ? `${entry.record.solution.rms.toFixed(2)} px` : "error unknown").join(", ")}</Badge> : records.length ? <Badge className="bg-amber-500/15 text-amber-400">Simulated only</Badge> : <Badge variant="secondary">Not calibrated</Badge>}</TableCell><TableCell className="font-mono">{records.map((entry) => `${entry.record?.resolution?.toUpperCase() ?? "Unknown"}${simulated(entry) ? " (simulated)" : ""}`).join(", ") || "—"}</TableCell><TableCell>{posed ? <Badge className="bg-emerald-600/20 text-emerald-400 tabular-nums">Posed · {posed.reproj_error.toFixed(2)} px</Badge> : <Badge variant="secondary">Not in solution</Badge>}</TableCell><TableCell><Button size="sm" variant="outline" onClick={() => { setSelectedId(n.node_id!); switchTab("intrinsic"); }}>Calibrate</Button></TableCell></TableRow>;
+          return <TableRow key={n.node_id}><TableCell className="font-mono">Node {n.node_id}<span className="block text-xs text-muted-foreground">{n.port}{n.port === `net@${n.ip_address}` ? "" : ` · ${n.ip_address ?? "No Wi-Fi IP"}`}</span></TableCell><TableCell>{real.length ? <Badge className="bg-emerald-600/20 text-emerald-400">Calibrated · {real.map((entry) => typeof entry.record?.solution.rms === "number" ? `${entry.record.solution.rms.toFixed(2)} px` : "error unknown").join(", ")}</Badge> : records.length ? <Badge className="bg-amber-500/15 text-amber-400">Simulated only</Badge> : <Badge variant="secondary">Not calibrated</Badge>}</TableCell><TableCell className="font-mono">{records.map((entry) => `${entry.record?.resolution?.toUpperCase() ?? "Unknown"}${simulated(entry) ? " (simulated)" : ""}`).join(", ") || "—"}</TableCell><TableCell>{posed ? <Badge className="bg-emerald-600/20 text-emerald-400 tabular-nums">Posed · {posed.reproj_error.toFixed(2)} px</Badge> : <Badge variant="secondary">Not in solution</Badge>}</TableCell><TableCell><Button size="sm" variant="outline" onClick={() => { setSelectedId(n.node_id!); switchTab("intrinsic"); }}>Calibrate</Button></TableCell></TableRow>;
         })}</TableBody></Table> : <p className="text-sm text-muted-foreground">No cameras online. Power the nodes and join the studio Wi-Fi.</p>}</CardContent></Card>
       </TabsContent>
       <TabsContent value="intrinsic" keepMounted className="pt-5"><IntrinsicPanel system={status.data} selectedId={selectedId} onSaved={() => client.invalidateQueries({ queryKey: ["saved-calibration"] })} /></TabsContent>

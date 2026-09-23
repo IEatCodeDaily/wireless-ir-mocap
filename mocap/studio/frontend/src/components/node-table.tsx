@@ -168,7 +168,6 @@ export function NodeTable() {
               <TableHead>Role</TableHead>
               <TableHead className="w-36">Connection</TableHead>
               <TableHead>Sync</TableHead>
-              <TableHead>IP Address</TableHead>
               <TableHead className="w-32">Camera</TableHead>
               <TableHead>Actions</TableHead>
             </TableRow>
@@ -176,7 +175,7 @@ export function NodeTable() {
           <TableBody>
             {nodes.length === 0 && (
               <TableRow>
-                <TableCell colSpan={8} className="text-center text-muted-foreground py-8">
+                <TableCell colSpan={7} className="text-center text-muted-foreground py-8">
                   Scanning USB for ESP32-S3 nodes…
                 </TableCell>
               </TableRow>
@@ -186,7 +185,13 @@ export function NodeTable() {
                 key={node.port}
                 className={cn(!node.online && "opacity-50")}
               >
-                <TableCell className="font-mono font-medium">{node.port}</TableCell>
+                <TableCell className="font-mono font-medium">
+                  {node.port}
+                  {/* Wi-Fi ports already are net@<ip>; show the IP only when it adds information. */}
+                  {node.ip_address && node.port !== `net@${node.ip_address}` && (
+                    <div className="text-xs font-normal text-muted-foreground">{node.ip_address}</div>
+                  )}
+                </TableCell>
                 <TableCell className="font-mono">
                   {node.node_id ?? "—"}
                 </TableCell>
@@ -208,15 +213,6 @@ export function NodeTable() {
                   <ConnectionBadge node={node} />
                 </TableCell>
                 <TableCell>{syncBadge(node)}</TableCell>
-                <TableCell>
-                  {node.ip_address ? (
-                    <span className="font-mono text-xs text-muted-foreground">
-                      {node.ip_address}
-                    </span>
-                  ) : (
-                    <span className="text-xs text-muted-foreground/50">—</span>
-                  )}
-                </TableCell>
                 <TableCell>
                   {node.camera_running ? (
                     <span className="flex items-center gap-1 text-xs text-green-400">
