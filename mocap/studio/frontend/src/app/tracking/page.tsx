@@ -37,8 +37,9 @@ function CameraFrustum({ ext }: { ext: Extrinsic }) {
 }
 
 function AreaView({ extrinsics, pose }: { extrinsics: Extrinsic[]; pose: Pose | null }) {
-  if (!extrinsics.length) return <p className="p-8 text-center text-sm text-muted-foreground">No extrinsic solution saved. Solve extrinsics first.</p>;
-  return <div className="h-80" aria-label="Calibrated 3D tracking area">
+  if (!extrinsics.length) return <p className="grid h-full place-items-center p-8 text-center text-sm text-muted-foreground">No extrinsic solution saved. Solve extrinsics first.</p>;
+  // R3F's Canvas measures its parent, so a full-height parent is all the resize wiring needed.
+  return <div className="h-full min-h-0" aria-label="Calibrated 3D tracking area">
     <Canvas camera={{ position: [0, 1.5, 2.5], fov: 50 }}>
       <ambientLight intensity={0.7} /><directionalLight position={[2, 3, 2]} />
       <gridHelper args={[2, 20]} rotation={[0, 0, 0]} />
@@ -120,8 +121,8 @@ function FramePreview({ node, session }: { node: NodeState; session: number | nu
 function CameraTile({ node, detection, previewSession, running, requestedFps }: { node: NodeState; detection?: Detection; previewSession: number | null; running: boolean; requestedFps: number }) {
   const quiet = running && (!detection || detection.age_ms > 1500);
   return <Card className="overflow-hidden gap-0 py-0">
-    <div className="flex items-center justify-between gap-2 border-b px-3 py-2 text-sm">
-      <strong>Node {node.node_id}</strong><div className="flex items-center gap-2"><Badge variant={quiet ? "destructive" : "secondary"}>{quiet ? "Stale" : running ? "Live" : "Idle"}</Badge>
+    <div className="flex items-center justify-between gap-2 border-b px-2 py-1 text-xs">
+      <strong>Node {node.node_id}</strong><div className="flex items-center gap-2"><Badge className="h-4 px-1 text-[10px]" variant={quiet ? "destructive" : "secondary"}>{quiet ? "Stale" : running ? "Live" : "Idle"}</Badge>
         <span className={`font-semibold tabular-nums ${quiet || !detection?.fps ? "text-muted-foreground" : requestedFps > 0 && detection.fps < requestedFps * 0.9 ? "text-destructive" : "text-emerald-500"}`}>{running && !quiet && detection?.fps ? `${detection.fps.toFixed(1)} FPS` : "— FPS"}</span></div>
     </div>
     {previewSession !== null ? <FramePreview node={node} session={previewSession} /> :
@@ -131,11 +132,16 @@ function CameraTile({ node, detection, previewSession, running, requestedFps }: 
             {detection.markers.map(([x, y, , area, peak], index) => <circle key={index} cx={x} cy={y}
               r={Math.max(3, Math.min(12, Math.sqrt(area)))} fill="#f8fafc" fillOpacity={Math.max(0.45, peak / 255)} stroke="#22d3ee" strokeWidth={1.5} />)}
           </svg> : <p className="absolute inset-0 grid place-items-center text-xs text-white/70">Waiting for centroid packets</p>}
-        <span className="absolute bottom-1 left-1 bg-black/75 p-1 text-xs text-white">Centroids only · tracking does not stream pixels</span>
+        <span className="absolute bottom-0.5 left-0.5 bg-black/75 px-1 text-[10px] text-white">Centroids only · no pixels</span>
       </div>}
-    <div className="flex justify-between px-3 py-2 text-xs tabular-nums"><span>{detection?.marker_count ?? "—"} markers</span><span>{detection ? `${detection.age_ms} ms old` : "No detection yet"}</span></div>
+    <div className="flex justify-between px-2 py-1 text-[11px] tabular-nums"><span>{detection?.marker_count ?? "—"} markers</span><span>{detection ? `${detection.age_ms} ms old` : "No detection yet"}</span></div>
   </Card>;
 }
+
+const LIST_WIDTH_KEY = "mocap.trackingCameraListWidth";
+const LIST_MIN = 180;
+const LIST_MAX = 640;
+const clampWidth = (width: number) => Math.min(LIST_MAX, Math.max(LIST_MIN, width));
 
 export default function TrackingPage() {
   const nodes = useStore((state) => state.nodes);
@@ -145,6 +151,10 @@ export default function TrackingPage() {
   const [fps, setFps] = useState(0);
   const [exposure, setExposure] = useState<number | null>(null);
   const [gain, setGain] = useState<number | null>(null);
+  const [barCollapsed, setBarCollapsed] = useState(false);
+  const [listWidth, setListWidth] = useState(() => clampWidth(Number(localStorage.getItem(LIST_WIDTH_KEY)) || 260));
+  const drag = useRef<{ x: number; width: number } | null>(null);
+  useEffect(() => { localStorage.setItem(LIST_WIDTH_KEY, String(listWidth)); }, [listWidth]);
   const tuning = useQuery({ queryKey: ["camera-tuning-state"], queryFn: api.cameraTuningState, refetchInterval: 5000 });
   const tune = useMutation({
     mutationFn: ({ exposure, gain }: { exposure: number; gain: number }) => api.tuneCameras({ jpeg_quality: 20, exposure_lines: exposure, gain, white_balance: 0, brightness: 0, contrast: 0, saturation: 0, sharpness: 0, keep_other: true }),
@@ -157,7 +167,7 @@ export default function TrackingPage() {
   const status = useQuery({ queryKey: ["tracking-status"], queryFn: api.trackingStatus, refetchInterval: 1000 });
   const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
   const calibration = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration, refetchInterval: 5000 });
-  const detections = useQuery({ queryKey: ["tracking-detections"], queryFn: api.trackingDetections, enabled: !!status.data?.running, refetchInterval: 250 });
+  const detections = useQuery({ queryKey: ["tracking-detections"], queryFn: api.trackingDetections, enabled: !!status.data?.running, refetchInterval: 33 }); // ~tracking rate; 250 ms looked choppy at 35 FPS
   const running = !!status.data?.running;
   const mutation = useMutation({
     mutationFn: (action: "start" | "stop") => action === "start" ? api.startTracking({ resolution, fps }) : api.stopTracking(),
@@ -195,57 +205,66 @@ export default function TrackingPage() {
     ? Math.min(...live.map((node) => detections.data!.cameras.find((cam) => cam.node_id === node.node_id)!.fps)) : 0;
   const fpsHealth = !running || !slowest ? "text-muted-foreground" : fps > 0 && slowest < fps * 0.9 ? "text-destructive" : "text-emerald-500";
 
-  return <div className="space-y-4">
-    <Card className="gap-3 p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div><h1 className="text-2xl font-bold">Tracking</h1><p className="text-sm text-muted-foreground">{status.data?.phase ?? "loading"} · slowest <span className={fpsHealth}>{slowest ? `${slowest.toFixed(1)} FPS` : "— FPS"}</span>{fps > 0 ? ` / ${fps} requested` : ""}</p></div>
-        <div className="flex gap-2"><Button disabled={running || mutation.isPending || status.isPending} onClick={() => mutation.mutate("start")}><Play /> Start</Button>
-          <Button variant="destructive" disabled={!running || mutation.isPending} onClick={() => mutation.mutate("stop")}><Square /> Stop</Button></div>
+  const tuneForm = <form className="flex flex-wrap items-end gap-3" aria-label="Fleet sensor tuning" onSubmit={(event) => { event.preventDefault(); tune.mutate({ exposure: shownExposure, gain: shownGain }); }}
+    title={`Current sensor values: ${readback.length ? readback.map((node) => `node ${node.node_id}: ${node.exposure_rows} rows, gain ${node.gain}`).join(" · ") : "unavailable"}`}>
+    <label className="text-xs">Exposure · {shownExposure} rows{mixed && <span className="text-amber-400"> · cameras differ</span>}<input className="block w-36 accent-primary" type="range" min="1" max="400" value={shownExposure} onChange={(event) => setExposure(Number(event.target.value))} /></label>
+    <label className="text-xs">Gain · {shownGain}<input className="block w-28 accent-primary" type="range" min="0" max="64" value={shownGain} onChange={(event) => setGain(Number(event.target.value))} /></label>
+    <Button size="sm" type="submit" disabled={tune.isPending || !online.length || (exposure === null && gain === null)}>Apply to all cameras</Button>
+  </form>;
+  const stat = (label: string, value: React.ReactNode, className = "") => <div className="text-xs leading-tight">{label}<strong className={`block text-base tabular-nums ${className}`}>{value}</strong></div>;
+  const errors = [status.error ?? system.error ?? detections.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`].filter(Boolean);
+
+  // -m-6 + calc height cancels the layout's p-6 so the page owns the viewport and never scrolls.
+  return <div className="-m-6 flex h-[calc(100%+3rem)] flex-col gap-2 overflow-hidden p-3">
+    <Card className="gap-2 px-3 py-2">
+      <div className="flex flex-wrap items-end gap-x-5 gap-y-2">
+        <div className="mr-auto"><h1 className="text-lg font-bold leading-tight">Tracking</h1><p className="text-xs text-muted-foreground">{status.data?.phase ?? "loading"}{fps > 0 ? ` · ${fps} FPS requested` : ""}</p></div>
+        <div className="flex gap-2"><Button size="sm" disabled={running || mutation.isPending || status.isPending} onClick={() => mutation.mutate("start")}><Play /> Start</Button>
+          <Button size="sm" variant="destructive" disabled={!running || mutation.isPending} onClick={() => mutation.mutate("stop")}><Square /> Stop</Button></div>
+        {!barCollapsed && <>
+          <label className="text-xs">Resolution<select className="block rounded border bg-background p-1 text-sm" value={resolution} disabled={running || mutation.isPending} onChange={(event) => setResolution(event.target.value)}>
+            <option value="qvga">QVGA 320×240</option><option value="vga">VGA 640×480</option><option value="hd">HD 1280×720</option><option value="sxga">SXGA 1280×1024</option><option value="fhd">FHD 1920×1080</option>
+          </select></label>
+          <CadenceSelect value={fps} resolution={resolution} stream="tracking" disabled={running || mutation.isPending} onChange={setFps} autoLabel="Auto · uncapped" />
+          <RecordToggle source="tracking" />
+          {tuneForm}
+        </>}
+        <div className="flex gap-4" aria-label="Tracking statistics">
+          {stat("Cameras live", `${running ? live.length : 0}/${running ? active.length : online.length}`)}
+          {stat("Slowest camera", `${slowest ? slowest.toFixed(1) : "—"} FPS`, fpsHealth)}
+          {stat("3D detect rate", `${running ? (status.data?.detect?.pose_hz ?? 0).toFixed(1) : "—"} Hz`)}
+          {stat("Quorum yield", `${running ? ((status.data?.detect?.quorum_yield ?? 0) * 100).toFixed(1) : "—"}%`)}
+          {stat("Late obs.", running ? (status.data?.detect?.late_observations ?? 0) : "—")}
+        </div>
+        <Button size="sm" variant="ghost" aria-expanded={!barCollapsed} onClick={() => setBarCollapsed((value) => !value)}>{barCollapsed ? "Show controls" : "Hide controls"}</Button>
       </div>
-      <div className="flex flex-wrap items-end gap-4">
-      <label className="text-xs">Resolution<select className="block rounded border bg-background p-2 text-sm" value={resolution} disabled={running || mutation.isPending} onChange={(event) => setResolution(event.target.value)}>
-        <option value="qvga">QVGA 320×240</option><option value="vga">VGA 640×480</option><option value="hd">HD 1280×720</option><option value="sxga">SXGA 1280×1024</option><option value="fhd">FHD 1920×1080</option>
-      </select></label>
-      <CadenceSelect value={fps} resolution={resolution} stream="tracking" disabled={running || mutation.isPending} onChange={setFps} autoLabel="Auto · uncapped" />
-      <div className="ml-auto"><RecordToggle source="tracking" /></div>
-      </div>
+      {errors.map((error, index) => <p key={index} role="alert" className="text-xs text-destructive">{String(error)}</p>)}
+      {recording?.path && <p className="truncate text-xs text-muted-foreground">MCAP {recording.active ? "recording" : "saved"}: {recording.path} · {recording.written} frames</p>}
     </Card>
-    <Card className="grid grid-cols-2 gap-3 p-4 text-sm sm:grid-cols-3 lg:grid-cols-5" aria-label="Tracking statistics">
-      <div>Cameras live <strong className="block text-xl tabular-nums">{running ? live.length : 0}/{running ? active.length : online.length}</strong></div>
-      <div>Slowest camera <strong className={`block text-xl tabular-nums ${fpsHealth}`}>{slowest ? slowest.toFixed(1) : "—"} FPS</strong></div>
-      <div>3D detect rate <strong className="block text-xl tabular-nums">{running ? (status.data?.detect?.pose_hz ?? 0).toFixed(1) : "—"} Hz</strong></div>
-      <div>Quorum yield <strong className="block text-xl tabular-nums">{running ? ((status.data?.detect?.quorum_yield ?? 0) * 100).toFixed(1) : "—"}%</strong></div>
-      <div>Late observations <strong className="block text-xl tabular-nums">{running ? (status.data?.detect?.late_observations ?? 0) : "—"}</strong></div>
-    </Card>
-    {(status.error || system.error || detections.error || calibration.error || mutation.error) && <p role="alert" className="text-sm text-destructive">{String(status.error ?? system.error ?? detections.error ?? calibration.error ?? mutation.error)}</p>}
-    {status.data?.last_error && <p role="alert" className="text-sm text-destructive">{status.data.last_error}</p>}
-    {recording?.path && <p className="truncate text-xs text-muted-foreground">MCAP {recording.active ? "recording" : "saved"}: {recording.path} · {recording.written} frames</p>}
-    <section className="space-y-2"><h2 className="text-lg font-semibold">Camera views</h2>
-      {running && <p className="text-xs text-muted-foreground">Tracking transmits centroids, not JPEG pixels. Live pixel frames require a separate preview session; the two modes cannot run together.</p>}
-      {online.length ? <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{online.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={detections.data?.cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={running} requestedFps={fps} />)}</div>
-        : <p className="rounded border p-6 text-sm text-muted-foreground">No online camera nodes with IDs.</p>}
-    </section>
-    <Card className="p-4"><h2 className="font-semibold">Fleet sensor tuning</h2>
-      <p className="text-xs text-muted-foreground">Applies to all cameras on Apply. Current sensor values: {readback.length ? readback.map((node) => `node ${node.node_id}: ${node.exposure_rows} rows, gain ${node.gain}`).join(" · ") : "unavailable"}{mixed ? " · cameras differ" : ""}</p>
-      <form className="mt-3 flex flex-wrap items-end gap-4" onSubmit={(event) => { event.preventDefault(); tune.mutate({ exposure: shownExposure, gain: shownGain }); }}>
-        <label className="text-sm">Exposure · {shownExposure} rows<input className="block w-44 accent-primary" type="range" min="1" max="400" value={shownExposure} onChange={(event) => setExposure(Number(event.target.value))} /></label>
-        <label className="text-sm">Gain · {shownGain}<input className="block w-44 accent-primary" type="range" min="0" max="64" value={shownGain} onChange={(event) => setGain(Number(event.target.value))} /></label>
-        <Button type="submit" disabled={tune.isPending || !online.length || (exposure === null && gain === null)}>Apply to all cameras</Button>
-      </form>
-      {tuning.error && <p role="alert" className="text-sm text-destructive">Tuning readback unavailable: {String(tuning.error)}</p>}
-      {tune.error && <p role="alert" className="text-sm text-destructive">Tuning failed: {String(tune.error)}</p>}
-    </Card>
-    <Card className="p-4"><h2 className="mb-2 font-semibold">3D area</h2>
-      {calibration.isPending ? <p className="text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="text-sm text-destructive">Could not load calibration.</p> : <AreaView extrinsics={extrinsics} pose={pose.data ?? null} />}
-      {extrinsics.length > 0 && calibration.data?.intrinsics.some(({ file }) => file.endsWith("-sim.json")) && <p className="text-xs text-amber-400">Some intrinsics are simulated; verify the rig against real calibration before interpreting this view.</p>}
-      {pose.data && <p className="font-mono text-xs">Marker #{pose.data.id}: {pose.data.position.map((value) => value.toFixed(1)).join(", ")} mm · {pose.data.hits} estimates</p>}</Card>
-    <Card className="p-4"><h2 className="mb-2 font-semibold">History</h2><MarkerChart samples={history.data ?? []} nodeIds={online.map((node) => node.node_id!)} />
-      {history.error && <p className="text-xs text-destructive">History sampling failed: {String(history.error)}</p>}
-</Card>
-    <Card className="p-4"><details><summary className="cursor-pointer font-semibold">Calibration parameters</summary>
+    <div className="flex min-h-0 flex-1">
+      <Card className="relative min-w-0 flex-1 gap-0 overflow-hidden p-0">
+        {calibration.isPending ? <p className="p-4 text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="p-4 text-sm text-destructive">Could not load calibration.</p> : <AreaView extrinsics={extrinsics} pose={pose.data ?? null} />}
+        <div className="pointer-events-none absolute left-2 top-2 space-y-1">
+          {extrinsics.length > 0 && calibration.data?.intrinsics.some(({ file }) => file.endsWith("-sim.json")) && <p className="rounded bg-black/70 px-1 text-xs text-amber-400">Some intrinsics are simulated; verify the rig against real calibration before interpreting this view.</p>}
+          {pose.data && <p className="rounded bg-black/70 px-1 font-mono text-xs text-white">Marker #{pose.data.id}: {pose.data.position.map((value) => value.toFixed(1)).join(", ")} mm · {pose.data.hits} estimates</p>}
+        </div>
+      </Card>
+      <div role="separator" aria-orientation="vertical" aria-label="Resize camera list" aria-valuenow={listWidth} aria-valuemin={LIST_MIN} aria-valuemax={LIST_MAX} tabIndex={0}
+        className="w-2 shrink-0 cursor-col-resize touch-none rounded hover:bg-primary/30 focus-visible:bg-primary/40"
+        onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); drag.current = { x: event.clientX, width: listWidth }; }}
+        onPointerMove={(event) => { if (drag.current) setListWidth(clampWidth(drag.current.width + drag.current.x - event.clientX)); }}
+        onPointerUp={() => { drag.current = null; }}
+        onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); setListWidth(clampWidth(listWidth + (event.key === "ArrowLeft" ? 20 : -20))); } }} />
+      <aside className="min-h-0 shrink-0 space-y-2 overflow-y-auto pr-1" style={{ width: listWidth }} aria-label="Camera views">
+        {running && <p className="text-[11px] text-muted-foreground">Tracking transmits centroids, not pixels; live frames need a preview session.</p>}
+        {online.length ? online.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={detections.data?.cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={running} requestedFps={fps} />)
+          : <p className="rounded border p-3 text-xs text-muted-foreground">No online camera nodes with IDs.</p>}
+        <Card className="gap-0 p-2"><details><summary className="cursor-pointer text-sm font-semibold">History</summary><MarkerChart samples={history.data ?? []} nodeIds={online.map((node) => node.node_id!)} />
+          {history.error && <p className="text-xs text-destructive">History sampling failed: {String(history.error)}</p>}</details></Card>
+      <Card className="gap-0 p-2"><details><summary className="cursor-pointer text-sm font-semibold">Calibration parameters</summary>
       {calibration.isPending ? <p className="text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p role="alert" className="text-sm text-destructive">Calibration unavailable: {String(calibration.error)}</p> : <>
         <p className="text-xs text-muted-foreground">Extrinsic solution: {calibration.data?.extrinsics_solved_unix_ms ? new Date(calibration.data.extrinsics_solved_unix_ms).toLocaleString() : "not saved"} · {calibration.data?.extrinsics?.world ?? "no"} world frame</p>
-        <div className="mt-3 grid gap-3 md:grid-cols-2">
+        <div className="mt-3 grid gap-3 ">
           {online.map((node) => {
             const id = node.node_id!;
             const entries = calibration.data?.intrinsics.filter((entry) => entry.record?.node_id === id) ?? [];
@@ -275,5 +294,7 @@ export default function TrackingPage() {
         </div>
       </>}</details>
     </Card>
+      </aside>
+    </div>
   </div>;
 }

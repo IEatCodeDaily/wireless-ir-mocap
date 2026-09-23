@@ -631,6 +631,7 @@ export const api = {
     saturation: number;
     sharpness: number;
     keep_other?: boolean;
+    target_node_ids?: number[];
   }) => {
     const response = await fetch("/api/camera/tune", {
       method: "POST",

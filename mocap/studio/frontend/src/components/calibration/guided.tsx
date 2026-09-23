@@ -48,6 +48,11 @@ export default function FullCalibrationPage() {
   const [resolution, setResolution] = useState("vga");
   const [transport, setTransport] = useState<"udp" | "usb">("udp");
   const [captureFps, setCaptureFps] = useState(0);
+  /* FREX caps exposure at 400 rows (must stay below VTS); gain is the other
+   * brightness knob. Both apply at start and live while capturing. */
+  const [exposure, setExposure] = useState(400);
+  const [gain, setGain] = useState(16);
+  const [tuneError, setTuneError] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const queryClient = useQueryClient();
@@ -66,8 +71,19 @@ export default function FullCalibrationPage() {
   const begin = () => run(async () => {
     if (selected.length < 2) throw new Error("Select at least two cameras.");
     if (!fps) throw new Error("Set a synchronized capture cadence first.");
-    await api.startFullCalibration({ node_ids: selected, cols, rows, square_size_mm: squareMm, resolution, transport, capture_fps: fps, target_frames: views, hmirror: true, vflip: true, jpeg_quality: 12, exposure_lines: 300, gain: 8 });
+    await api.startFullCalibration({ node_ids: selected, cols, rows, square_size_mm: squareMm, resolution, transport, capture_fps: fps, target_frames: views, hmirror: true, vflip: true, jpeg_quality: 12, exposure_lines: exposure, gain });
   });
+  const liveTune = async (nextExposure: number, nextGain: number) => {
+    setTuneError("");
+    try { await api.tuneCameras({ jpeg_quality: 12, exposure_lines: nextExposure, gain: nextGain, white_balance: 1, brightness: 0, contrast: 0, saturation: 0, sharpness: 0, keep_other: true, target_node_ids: ids }); }
+    catch (reason) { setTuneError(reason instanceof Error ? reason.message : String(reason)); }
+  };
+  const tuning = <div className="flex flex-wrap items-end gap-6">
+    <label className="text-xs">Exposure · {exposure} rows<input className="block w-48 accent-primary" type="range" min={1} max={400} value={exposure} onChange={(e) => setExposure(Number(e.target.value))} onPointerUp={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} onKeyUp={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} /></label>
+    <label className="text-xs">Gain · {gain}<input className="block w-48 accent-primary" type="range" min={0} max={64} value={gain} onChange={(e) => setGain(Number(e.target.value))} onPointerUp={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} onKeyUp={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} /></label>
+    <p className="text-xs text-muted-foreground">{snapshot?.phase === "capturing" ? "Applied live to the selected cameras when you release the slider." : "Too dark? Raise gain first; exposure tops out at 400 rows while synchronized."}</p>
+    {tuneError && <p role="alert" className="text-xs text-destructive">Tuning failed: {tuneError}</p>}
+  </div>;
   const solve = () => run(async () => { await api.solveFullCalibration(); await queryClient.invalidateQueries({ queryKey: ["saved-calibration"] }); });
   const toggle = (id: number) => setSelected((ids) => ids.includes(id) ? ids.filter((value) => value !== id) : [...ids, id]);
   return <div className="space-y-6">
@@ -85,11 +101,13 @@ export default function FullCalibrationPage() {
         <label className="text-xs">Transport<select className="ml-2 rounded border bg-background px-2 py-1" value={transport} disabled={!!snapshot} onChange={(e) => { setTransport(e.target.value as "udp" | "usb"); setCaptureFps(0); }}><option value="udp">Wi-Fi UDP</option><option value="usb">USB UVC</option></select></label>
         <label className="text-xs">Capture cadence (FPS)<Input className="mt-1 w-28" type="number" min={1} max={120} value={fps || ""} disabled={!!snapshot} placeholder="required" onChange={(e) => setCaptureFps(Number(e.target.value))} /></label>
       </div>
+      {tuning}
       <div className="flex flex-wrap gap-2">{online.map((node) => <Button key={node.node_id} type="button" variant={ids.includes(node.node_id!) ? "default" : "outline"} onClick={() => toggle(node.node_id!)} disabled={!!snapshot}>Node {node.node_id} · {node.connection}</Button>)}</div>
       {!snapshot && <Button onClick={begin} disabled={busy || selected.length < 2 || !fps}>{busy && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}Start all cameras</Button>}
     </CardContent></Card>
     {snapshot?.phase === "capturing" && <Card><CardHeader><CardTitle>Automatic capture</CardTitle></CardHeader><CardContent className="space-y-4">
       <p className="text-sm">Move and tilt the whole board through the cameras’ views. Synchronized views: {snapshot.extrinsic_candidates ?? 0}</p>
+      {tuning}
       <div className="grid gap-4 md:grid-cols-2">{ids.map((id) => { const item = cameraSessions.find((s) => s.node_id === id); return <div key={id} className="space-y-2"><h3 className="font-medium">Node {id} · {item?.recorded ?? 0}/{item?.target_frames ?? views} views</h3>{item && <><CalibrationPreview routeKey={item.key} session={item.preview_session} resolution={resolution} /><AutoCaptureStatus session={item} /></>}</div>; })}</div>
       <Button onClick={solve} disabled={busy || ids.some((id) => !cameraSessions.some((s) => s.node_id === id && s.recorded >= s.target_frames))}>{busy && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}Solve and save</Button>
     </CardContent></Card>}

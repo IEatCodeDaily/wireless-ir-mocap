@@ -2552,6 +2552,12 @@ async fn start_full_calibration(State(state): State<AppState>, Json(mut body): J
             let pid = u16::from_str_radix(hex, 16).map_err(|_| format!("node {id}: bad sensor PID"))?;
             if pid == 0 { return Err(format!("node {id}: sensor PID zero")); }
             send_cmd_lockfree(&usb, &ip, &orientation)?;
+            /* The high-rate sensor envelope makes synchronized JPEG frames
+             * intermittently flat black (luma 5, any exposure/gain) on most
+             * nodes; stock timing is stable and 15 fps needs no headroom.
+             * Must precede capture start: firmware gates it on STROBE_OFF.
+             * full_mode_off restores it. */
+            send_cmd_lockfree(&usb, &ip, "cam hirate off")?;
             Ok((id, pid))
         }).collect::<Result<Vec<_>, String>>()
     }).await.map_err(|e| ApiError(e.to_string()))?.map_err(ApiError)?;
@@ -2782,7 +2788,8 @@ async fn full_mode_off(state: &AppState, ids: Vec<u8>) {
     let _ = tokio::task::spawn_blocking(move || {
         let _control = gate.lock();
         for (usb, ip, _) in nodes {
-            if let Err(error) = send_idempotent_cmd_with_retry(&usb, &ip, "mode off --nomesh") {
+            if let Err(error) = send_idempotent_cmd_with_retry(&usb, &ip, "mode off --nomesh")
+                .and_then(|_| send_idempotent_cmd_with_retry(&usb, &ip, "cam hirate on")) {
                 tracing::warn!("full calibration teardown: {error}");
             }
         }
