@@ -78,12 +78,10 @@ export default function ExtrinsicPage() {
   // Raw JPEG bytes of the latest captured frame per node id, for the solver.
   const jpegRef = useRef<Record<number, Uint8Array>>({});
 
-  // Current firmware emits role NODE fleet-wide (every node is a plain STA +
-  // FTM initiator since e46027f); INITIATOR is the legacy string older
-  // images reported. Accept both so the page works across fleet builds.
-  const initiators = nodes.filter(
-    (n) => n.online && (n.role === "NODE" || n.role === "INITIATOR"),
-  );
+  /* Every online node with an id is a camera. Filtering on role excluded the
+   * FTM reference node, whose role is RESPONDER, so the rig silently solved
+   * without one camera -- measured: node 2 is RESPONDER on this fleet. */
+  const initiators = nodes.filter((n) => n.online && n.node_id !== null && n.node_id !== undefined);
   const netCount = initiators.filter((n) => n.ip_address).length;
 
   // Keep a ref of current frame URLs so we can revoke them on unmount / re-capture.
