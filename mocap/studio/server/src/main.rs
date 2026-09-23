@@ -5943,6 +5943,305 @@ fn estimator_input(
     (capture_s, observations)
 }
 
+/// Receive-loop state that outlives one datagram.
+#[derive(Default)]
+struct CentroidRx {
+    streams: HashMap<(u8, IpAddr), TrackingRxStream>,
+    // Offset from the nodes' shared hub clock to this receiver's epoch.
+    // One offset for every node: they are already on one hub timeline, and
+    // a per-node offset would cancel exactly the inter-camera differences
+    // that grouping exists to measure.
+    hub_offset: Option<f64>,
+}
+
+/// Everything the IRP1 loop does with one accepted-source packet: stream
+/// bookkeeping, recording, detections, estimator, and WS publish. Split out
+/// of the socket loop so tests and the benchmark drive the real code.
+fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::irp1::Irp1Packet, source: std::net::SocketAddr, host_s: f64) {
+    let stream = rx.streams.entry((pkt.camera_id, source.ip())).or_default();
+    let gaps_before = stream.gaps;
+    if !stream.accept(pkt.boot_nonce, pkt.sequence) {
+        state
+            .metrics
+            .centroid_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(counter) = state
+            .metrics
+            .centroid_rejected_by_node
+            .get(usize::from(pkt.camera_id))
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    let sequence_gaps = stream.gaps.saturating_sub(gaps_before);
+    state
+        .metrics
+        .centroid_received
+        .fetch_add(1, Ordering::Relaxed);
+    state
+        .metrics
+        .centroid_sequence_gaps
+        .fetch_add(sequence_gaps, Ordering::Relaxed);
+    if let Some(counter) = state
+        .metrics
+        .centroid_received_by_node
+        .get(usize::from(pkt.camera_id))
+    {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(counter) = state
+        .metrics
+        .centroid_sequence_gaps_by_node
+        .get(usize::from(pkt.camera_id))
+    {
+        counter.fetch_add(sequence_gaps, Ordering::Relaxed);
+    }
+    // IRP1 v1 carries no geometry: this is the Studio-commanded
+    // session profile, not independent sensor readback.
+    let (frame_width, frame_height) = {
+        let status = state.tracking_status.lock();
+        let (_, w, h) = geometry(&status.resolution).expect("validated tracking resolution");
+        (w as u16, h as u16)
+    };
+    /* Tracking-stream sync measurement. Separate from the camera
+     * stream on purpose: this path is compute-bound (detect on
+     * node, centroids on the wire) while JPEG preview is
+     * network-bound, so their cadences must be qualified apart. */
+    state.sync_probe.observe(sync_probe::Observation {
+        node_id: pkt.camera_id,
+        tick_us: 0,
+        capture_us: pkt.capture_us,
+        bytes: 0,
+        width: frame_width,
+        height: frame_height,
+    });
+    if state.recorder.is_active() {
+        /* Same instant as the MCAP record below, but on the
+         * Rerun timeline so markers overlay the frame that
+         * produced them. Clone-and-enqueue only: this is the
+         * IRP1 receive loop and a stall here delays every
+         * subsequent datagram. */
+        state.recorder.record_centroids(frame_recorder::RecordedCentroids {
+            node_id: pkt.camera_id,
+            capture_us: pkt.capture_us,
+            /* IRP1 carries no trigger instant, only the node's
+             * own capture time, so the recorder falls back to
+             * capture_us for the timeline. Centroids therefore
+             * align to frames only as well as the clock sync
+             * allows - which is the honest representation. */
+            tick_us: 0,
+            arrival_unix_us: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0),
+            width: frame_width,
+            height: frame_height,
+            points: pkt.markers.iter().map(|m| (m.x(), m.y())).collect(),
+        });
+    }
+    /* Publish the newest detection for the live UI readout.
+     * Markers carry marker_capture_us(), the rolling-shutter
+     * corrected instant, so the panel shows the same time the
+     * estimator groups on rather than the frame timestamp. */
+    let mut detections = state.tracking_detections.lock();
+    let fps = detection_fps(detections.get(&pkt.camera_id), pkt.sequence, pkt.capture_us);
+    detections.insert(pkt.camera_id, CameraDetection {
+            node_id: pkt.camera_id,
+            sequence: pkt.sequence,
+            capture_us: pkt.capture_us,
+            width: frame_width,
+            height: frame_height,
+            row_period_ns: pkt.row_period_ns,
+            markers: pkt
+                .markers
+                .iter()
+                .map(|m| {
+                    (m.x() as f32, m.y() as f32, pkt.marker_capture_us(m), m.area, m.peak)
+                })
+                .collect(),
+            received_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            fps,
+        });
+    drop(detections);
+    if mocap_io::recording::is_recording() {
+        mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
+            host_time_ns: mocap_io::recording::CentroidRecord::now_ns(),
+            camera_id: pkt.camera_id,
+            source_ip: source.ip().to_string(),
+            sequence: pkt.sequence,
+            boot_nonce: pkt.boot_nonce,
+            capture_us: pkt.capture_us,
+            row_period_ns: pkt.row_period_ns,
+            width: frame_width,
+            height: frame_height,
+            frame_ready_us: pkt.frame_ready_us,
+            detection_us: pkt.detection_us,
+            preprocess_us: pkt.preprocess_us,
+            flags: pkt.flags,
+            clock_rev: pkt.clock_rev,
+            clock_uncertainty_us: pkt.clock_uncertainty_us,
+            markers: pkt
+                .markers
+                .iter()
+                .map(|marker| mocap_io::recording::RecordedMarker {
+                    x: marker.x(),
+                    y: marker.y(),
+                    area: marker.area,
+                    peak: marker.peak,
+                    flags: marker.flags,
+                })
+                .collect(),
+        });
+    }
+    let markers: Vec<_> = pkt
+        .markers
+        .iter()
+        .map(|marker| {
+            serde_json::json!({
+                "x": marker.x(),
+                "y": marker.y(),
+                "area": marker.area,
+                "peak": marker.peak,
+                "flags": marker.flags,
+                "intrinsic_corrected": marker.flags & 0x02 != 0,
+            })
+        })
+        .collect();
+    let intrinsic_corrected = !pkt.markers.is_empty()
+        && pkt.markers.iter().all(|marker| marker.flags & 0x02 != 0);
+
+    // 3D estimator: feed this camera's markers, publish pose3d
+    // on a synchronized-window flush.
+    //
+    // Group on the node's own capture instant, not on arrival:
+    // arrival time measures Wi-Fi queuing, so the 20 ms sync
+    // window was grouping by network jitter rather than by
+    // when the cameras actually saw the marker. capture_us is
+    // in the shared hub clock (live_track maps it through the
+    // FTM model), and marker_capture_us adds the marker's own
+    // rolling-shutter row offset on top.
+    //
+    // Arrival time stays the fallback for a node whose clock
+    // model is not valid: its capture_us is a raw boot-relative
+    // stamp that cannot be compared with any other node's.
+        let (capture_s, observations) = estimator_input(&pkt, host_s, &mut rx.hub_offset);
+    let pose3d: Option<TrackedMarker> = {
+        let mut guard = state.estimator.lock();
+        match guard.as_mut() {
+            Some(est) => {
+                let out = est
+                    .ingest(capture_s.unwrap_or(host_s), &observations)
+                    .last()
+                    .copied();
+                /* Quorum yield, not per-node fps, is what a
+                 * capture cadence has to be tuned against: a
+                 * node can report a healthy rate while the
+                 * cameras disagree about which instants they
+                 * captured, and only the shared instants can
+                 * be triangulated. Exported so the cadence can
+                 * be judged on measurements. */
+                if let Some(yield_frac) = est.quorum_yield() {
+                    state
+                        .metrics
+                        .quorum_yield_ppm
+                        .store((yield_frac * 1.0e6) as u64, Ordering::Relaxed);
+                }
+                state
+                    .metrics
+                    .centroid_late
+                    .store(est.late_observations(), Ordering::Relaxed);
+                out
+            }
+            None => None,
+        }
+    };
+    if let Some(tm) = pose3d {
+        let now = Instant::now();
+        let mut rate = state.pose_rate.lock();
+        rate.1 = rate.0.map(|at| pose_rate(rate.1, now.duration_since(at))).unwrap_or(0.0);
+        rate.0 = Some(now);
+        drop(rate);
+        if state.recorder.is_active() {
+            /* The pipeline's OUTPUT, on the same timeline as
+             * the centroids and frames behind it, so a bad pose
+             * can be scrubbed back to its inputs. quorum_yield
+             * and late_observations are already computed above
+             * for metrics - this just routes them. */
+            state.recorder.record_pose(frame_recorder::RecordedPose {
+                marker_id: tm.id,
+                position: [
+                    tm.position[0] as f32,
+                    tm.position[1] as f32,
+                    tm.position[2] as f32,
+                ],
+                hits: tm.hits as u32,
+                capture_us: pkt.capture_us,
+                quorum_yield: Some(
+                    state.metrics.quorum_yield_ppm.load(Ordering::Relaxed) as f64
+                        / 1e6,
+                ),
+                late_observations: state
+                    .metrics
+                    .centroid_late
+                    .load(Ordering::Relaxed),
+            });
+        }
+        publish(
+            &state,
+            "pose3d",
+            serde_json::json!({
+                "id": tm.id,
+                "position": tm.position,
+                "hits": tm.hits,
+                "time_basis": if capture_s.is_some() {
+                    "node_capture_hub_clock"
+                } else {
+                    "host_monotonic_arrival"
+                },
+                // Row-corrected capture time, still not a
+                // measured optical exposure midpoint.
+                "synchronized_exposure": false,
+            }),
+        );
+    }
+
+    publish(
+        &state,
+        "centroids",
+        serde_json::json!({
+            "camera_id": pkt.camera_id,
+            "source_ip": source.ip().to_string(),
+            "sequence": pkt.sequence,
+            "capture_us": pkt.capture_us,
+            "width": frame_width,
+            "height": frame_height,
+            "geometry_source": "studio_session",
+            "frame_ready_us": pkt.frame_ready_us,
+            "detection_us": pkt.detection_us,
+            "preprocess_us": pkt.preprocess_us,
+            "flags": pkt.flags,
+            "clock_rev": pkt.clock_rev,
+            "clock_uncertainty_us": pkt.clock_uncertainty_us,
+            "boot_nonce": pkt.boot_nonce,
+            "host_stream_generation": stream.generation,
+            "host_restarts": stream.restarts,
+            "host_stale_boot_packets": stream.stale_boot_packets,
+            "host_received": stream.received,
+            "host_sequence_gaps": stream.gaps,
+            "host_reordered": stream.reordered,
+            "intrinsic_corrected": intrinsic_corrected,
+            /* Capture rate for the live UI, which draws from
+             * this push stream rather than polling. */
+            "fps": fps,
+            "markers": markers,
+        }),
+    );
+}
+
 fn start_background(state: AppState) {
     lan_coord::start_relay(state.registry.clone());
     let discovery = state.clone();
@@ -5962,12 +6261,7 @@ fn start_background(state: AppState) {
         let mut buf = [0u8; 1024];
         let mut expected_sources = HashMap::<u8, IpAddr>::new();
         let mut sources_refreshed = Instant::now() - Duration::from_secs(2);
-        let mut streams = HashMap::<(u8, IpAddr), TrackingRxStream>::new();
-        // Offset from the nodes' shared hub clock to this receiver's epoch.
-        // One offset for every node: they are already on one hub timeline, and
-        // a per-node offset would cancel exactly the inter-camera differences
-        // that grouping exists to measure.
-        let mut hub_offset: Option<f64> = None;
+        let mut rx = CentroidRx::default();
         let mut invalid_packets = 0u64;
         let mut wrong_sources = 0u64;
         loop {
@@ -6003,289 +6297,8 @@ fn start_background(state: AppState) {
                         }
                         continue;
                     }
-                    let stream = streams.entry((pkt.camera_id, source.ip())).or_default();
-                    let gaps_before = stream.gaps;
-                    if !stream.accept(pkt.boot_nonce, pkt.sequence) {
-                        state
-                            .metrics
-                            .centroid_rejected
-                            .fetch_add(1, Ordering::Relaxed);
-                        if let Some(counter) = state
-                            .metrics
-                            .centroid_rejected_by_node
-                            .get(usize::from(pkt.camera_id))
-                        {
-                            counter.fetch_add(1, Ordering::Relaxed);
-                        }
-                        continue;
-                    }
-                    let sequence_gaps = stream.gaps.saturating_sub(gaps_before);
-                    state
-                        .metrics
-                        .centroid_received
-                        .fetch_add(1, Ordering::Relaxed);
-                    state
-                        .metrics
-                        .centroid_sequence_gaps
-                        .fetch_add(sequence_gaps, Ordering::Relaxed);
-                    if let Some(counter) = state
-                        .metrics
-                        .centroid_received_by_node
-                        .get(usize::from(pkt.camera_id))
-                    {
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if let Some(counter) = state
-                        .metrics
-                        .centroid_sequence_gaps_by_node
-                        .get(usize::from(pkt.camera_id))
-                    {
-                        counter.fetch_add(sequence_gaps, Ordering::Relaxed);
-                    }
-                    // IRP1 v1 carries no geometry: this is the Studio-commanded
-                    // session profile, not independent sensor readback.
-                    let (frame_width, frame_height) = {
-                        let status = state.tracking_status.lock();
-                        let (_, w, h) = geometry(&status.resolution).expect("validated tracking resolution");
-                        (w as u16, h as u16)
-                    };
-                    /* Tracking-stream sync measurement. Separate from the camera
-                     * stream on purpose: this path is compute-bound (detect on
-                     * node, centroids on the wire) while JPEG preview is
-                     * network-bound, so their cadences must be qualified apart. */
-                    state.sync_probe.observe(sync_probe::Observation {
-                        node_id: pkt.camera_id,
-                        tick_us: 0,
-                        capture_us: pkt.capture_us,
-                        bytes: 0,
-                        width: frame_width,
-                        height: frame_height,
-                    });
-                    if state.recorder.is_active() {
-                        /* Same instant as the MCAP record below, but on the
-                         * Rerun timeline so markers overlay the frame that
-                         * produced them. Clone-and-enqueue only: this is the
-                         * IRP1 receive loop and a stall here delays every
-                         * subsequent datagram. */
-                        state.recorder.record_centroids(frame_recorder::RecordedCentroids {
-                            node_id: pkt.camera_id,
-                            capture_us: pkt.capture_us,
-                            /* IRP1 carries no trigger instant, only the node's
-                             * own capture time, so the recorder falls back to
-                             * capture_us for the timeline. Centroids therefore
-                             * align to frames only as well as the clock sync
-                             * allows - which is the honest representation. */
-                            tick_us: 0,
-                            arrival_unix_us: SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_micros() as u64)
-                                .unwrap_or(0),
-                            width: frame_width,
-                            height: frame_height,
-                            points: pkt.markers.iter().map(|m| (m.x(), m.y())).collect(),
-                        });
-                    }
-                    /* Publish the newest detection for the live UI readout.
-                     * Markers carry marker_capture_us(), the rolling-shutter
-                     * corrected instant, so the panel shows the same time the
-                     * estimator groups on rather than the frame timestamp. */
-                    let mut detections = state.tracking_detections.lock();
-                    let fps = detection_fps(detections.get(&pkt.camera_id), pkt.sequence, pkt.capture_us);
-                    detections.insert(pkt.camera_id, CameraDetection {
-                            node_id: pkt.camera_id,
-                            sequence: pkt.sequence,
-                            capture_us: pkt.capture_us,
-                            width: frame_width,
-                            height: frame_height,
-                            row_period_ns: pkt.row_period_ns,
-                            markers: pkt
-                                .markers
-                                .iter()
-                                .map(|m| {
-                                    (m.x() as f32, m.y() as f32, pkt.marker_capture_us(m), m.area, m.peak)
-                                })
-                                .collect(),
-                            received_unix_ms: SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or(0),
-                            fps,
-                        });
-                    drop(detections);
-                    if mocap_io::recording::is_recording() {
-                        mocap_io::recording::log_centroids(mocap_io::recording::CentroidRecord {
-                            host_time_ns: mocap_io::recording::CentroidRecord::now_ns(),
-                            camera_id: pkt.camera_id,
-                            source_ip: source.ip().to_string(),
-                            sequence: pkt.sequence,
-                            boot_nonce: pkt.boot_nonce,
-                            capture_us: pkt.capture_us,
-                            row_period_ns: pkt.row_period_ns,
-                            width: frame_width,
-                            height: frame_height,
-                            frame_ready_us: pkt.frame_ready_us,
-                            detection_us: pkt.detection_us,
-                            preprocess_us: pkt.preprocess_us,
-                            flags: pkt.flags,
-                            clock_rev: pkt.clock_rev,
-                            clock_uncertainty_us: pkt.clock_uncertainty_us,
-                            markers: pkt
-                                .markers
-                                .iter()
-                                .map(|marker| mocap_io::recording::RecordedMarker {
-                                    x: marker.x(),
-                                    y: marker.y(),
-                                    area: marker.area,
-                                    peak: marker.peak,
-                                    flags: marker.flags,
-                                })
-                                .collect(),
-                        });
-                    }
-                    let markers: Vec<_> = pkt
-                        .markers
-                        .iter()
-                        .map(|marker| {
-                            serde_json::json!({
-                                "x": marker.x(),
-                                "y": marker.y(),
-                                "area": marker.area,
-                                "peak": marker.peak,
-                                "flags": marker.flags,
-                                "intrinsic_corrected": marker.flags & 0x02 != 0,
-                            })
-                        })
-                        .collect();
-                    let intrinsic_corrected = !pkt.markers.is_empty()
-                        && pkt.markers.iter().all(|marker| marker.flags & 0x02 != 0);
-
-                    // 3D estimator: feed this camera's markers, publish pose3d
-                    // on a synchronized-window flush.
-                    //
-                    // Group on the node's own capture instant, not on arrival:
-                    // arrival time measures Wi-Fi queuing, so the 20 ms sync
-                    // window was grouping by network jitter rather than by
-                    // when the cameras actually saw the marker. capture_us is
-                    // in the shared hub clock (live_track maps it through the
-                    // FTM model), and marker_capture_us adds the marker's own
-                    // rolling-shutter row offset on top.
-                    //
-                    // Arrival time stays the fallback for a node whose clock
-                    // model is not valid: its capture_us is a raw boot-relative
-                    // stamp that cannot be compared with any other node's.
                     let host_s = receive_epoch.elapsed().as_secs_f64();
-                    let (capture_s, observations) = estimator_input(&pkt, host_s, &mut hub_offset);
-                    let pose3d: Option<TrackedMarker> = {
-                        let mut guard = state.estimator.lock();
-                        match guard.as_mut() {
-                            Some(est) => {
-                                let out = est
-                                    .ingest(capture_s.unwrap_or(host_s), &observations)
-                                    .last()
-                                    .copied();
-                                /* Quorum yield, not per-node fps, is what a
-                                 * capture cadence has to be tuned against: a
-                                 * node can report a healthy rate while the
-                                 * cameras disagree about which instants they
-                                 * captured, and only the shared instants can
-                                 * be triangulated. Exported so the cadence can
-                                 * be judged on measurements. */
-                                if let Some(yield_frac) = est.quorum_yield() {
-                                    state
-                                        .metrics
-                                        .quorum_yield_ppm
-                                        .store((yield_frac * 1.0e6) as u64, Ordering::Relaxed);
-                                }
-                                state
-                                    .metrics
-                                    .centroid_late
-                                    .store(est.late_observations(), Ordering::Relaxed);
-                                out
-                            }
-                            None => None,
-                        }
-                    };
-                    if let Some(tm) = pose3d {
-                        let now = Instant::now();
-                        let mut rate = state.pose_rate.lock();
-                        rate.1 = rate.0.map(|at| pose_rate(rate.1, now.duration_since(at))).unwrap_or(0.0);
-                        rate.0 = Some(now);
-                        drop(rate);
-                        if state.recorder.is_active() {
-                            /* The pipeline's OUTPUT, on the same timeline as
-                             * the centroids and frames behind it, so a bad pose
-                             * can be scrubbed back to its inputs. quorum_yield
-                             * and late_observations are already computed above
-                             * for metrics - this just routes them. */
-                            state.recorder.record_pose(frame_recorder::RecordedPose {
-                                marker_id: tm.id,
-                                position: [
-                                    tm.position[0] as f32,
-                                    tm.position[1] as f32,
-                                    tm.position[2] as f32,
-                                ],
-                                hits: tm.hits as u32,
-                                capture_us: pkt.capture_us,
-                                quorum_yield: Some(
-                                    state.metrics.quorum_yield_ppm.load(Ordering::Relaxed) as f64
-                                        / 1e6,
-                                ),
-                                late_observations: state
-                                    .metrics
-                                    .centroid_late
-                                    .load(Ordering::Relaxed),
-                            });
-                        }
-                        publish(
-                            &state,
-                            "pose3d",
-                            serde_json::json!({
-                                "id": tm.id,
-                                "position": tm.position,
-                                "hits": tm.hits,
-                                "time_basis": if capture_s.is_some() {
-                                    "node_capture_hub_clock"
-                                } else {
-                                    "host_monotonic_arrival"
-                                },
-                                // Row-corrected capture time, still not a
-                                // measured optical exposure midpoint.
-                                "synchronized_exposure": false,
-                            }),
-                        );
-                    }
-
-                    publish(
-                        &state,
-                        "centroids",
-                        serde_json::json!({
-                            "camera_id": pkt.camera_id,
-                            "source_ip": source.ip().to_string(),
-                            "sequence": pkt.sequence,
-                            "capture_us": pkt.capture_us,
-                            "width": frame_width,
-                            "height": frame_height,
-                            "geometry_source": "studio_session",
-                            "frame_ready_us": pkt.frame_ready_us,
-                            "detection_us": pkt.detection_us,
-                            "preprocess_us": pkt.preprocess_us,
-                            "flags": pkt.flags,
-                            "clock_rev": pkt.clock_rev,
-                            "clock_uncertainty_us": pkt.clock_uncertainty_us,
-                            "boot_nonce": pkt.boot_nonce,
-                            "host_stream_generation": stream.generation,
-                            "host_restarts": stream.restarts,
-                            "host_stale_boot_packets": stream.stale_boot_packets,
-                            "host_received": stream.received,
-                            "host_sequence_gaps": stream.gaps,
-                            "host_reordered": stream.reordered,
-                            "intrinsic_corrected": intrinsic_corrected,
-                            /* Capture rate for the live UI, which draws from
-                             * this push stream rather than polling. */
-                            "fps": fps,
-                            "markers": markers,
-                        }),
-                    );
+                    handle_centroid_packet(&state, &mut rx, pkt, source, host_s);
                 } else {
                     state
                         .metrics
