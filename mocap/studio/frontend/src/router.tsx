@@ -1,4 +1,4 @@
-import { createRootRoute, createRoute, createRouter, Outlet } from "@tanstack/react-router";
+import { createRootRoute, createRoute, createRouter, Outlet, Navigate } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
 import RootLayout from "@/app/layout";
 
@@ -6,9 +6,7 @@ const NodesPage = lazy(() => import("@/app/page"));
 const CameraPage = lazy(() => import("@/app/camera/page"));
 const FirmwarePage = lazy(() => import("@/app/firmware/page"));
 const PatternPage = lazy(() => import("@/app/pattern/page"));
-const FullCalibrationPage = lazy(() => import("@/app/calibration/page"));
-const IntrinsicPage = lazy(() => import("@/app/intrinsic/page"));
-const ExtrinsicPage = lazy(() => import("@/app/extrinsic/page"));
+const CalibrationPage = lazy(() => import("@/app/calibration/page"));
 const TrackingPage = lazy(() => import("@/app/tracking/page"));
 const SyncSweepPage = lazy(() => import("@/app/sync-sweep/page"));
 const RecordingsPage = lazy(() => import("@/app/recordings/page"));
@@ -29,9 +27,9 @@ const routes = [
   createRoute({ getParentRoute: () => rootRoute, path: "/camera", component: CameraPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/firmware", component: FirmwarePage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/pattern", component: PatternPage }),
-  createRoute({ getParentRoute: () => rootRoute, path: "/calibration", component: FullCalibrationPage }),
-  createRoute({ getParentRoute: () => rootRoute, path: "/intrinsic", component: IntrinsicPage }),
-  createRoute({ getParentRoute: () => rootRoute, path: "/extrinsic", component: ExtrinsicPage }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/calibration", validateSearch: (search: Record<string, unknown>) => ({ tab: search.tab === "intrinsic" || search.tab === "extrinsic" ? search.tab : "all" as "all" | "intrinsic" | "extrinsic" }), component: CalibrationPage }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/intrinsic", component: () => <Navigate to="/calibration" search={{ tab: "intrinsic" }} replace /> }),
+  createRoute({ getParentRoute: () => rootRoute, path: "/extrinsic", component: () => <Navigate to="/calibration" search={{ tab: "extrinsic" }} replace /> }),
   createRoute({ getParentRoute: () => rootRoute, path: "/sync-sweep", component: SyncSweepPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/tracking", component: TrackingPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/recordings", component: RecordingsPage }),

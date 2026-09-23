@@ -230,6 +230,24 @@ export interface SyncSweepHistoryEntry {
   };
 }
 
+export interface SavedCalibration {
+  intrinsics: {
+    file: string;
+    record: {
+      node_id: number;
+      resolution: string;
+      source?: string;
+      solution: { k: number[][]; dist: number[]; rms?: number; reproj_error?: number };
+    } | null;
+  }[];
+  extrinsics: {
+    world: string;
+    n_images: number;
+    extrinsics: { camera_id: number; R: number[][]; t: number[]; reproj_error: number }[];
+  } | null;
+  extrinsics_solved_unix_ms: number | null;
+}
+
 export interface SystemStatus {
   control: { mode: "idle" | "preview" | "sync-sweep" | "tracking" | "full-calibration" | "intrinsic" | "extrinsic"; [key: string]: unknown };
   preview: { session: number; config: { resolution: string; transport: string; target_node_ids: number[]; synchronized: boolean; shutter_mode?: "rolling" | "frex" | null; prefer_jpeg: boolean; capture_fps: number; jpeg_quality: number; exposure_lines: number; gain: number; white_balance: number; brightness: number; contrast: number; saturation: number; sharpness: number } } | null;
@@ -517,6 +535,7 @@ export const api = {
     return getCameraFrame(port, session, signal, after);
   },
   startCameraSession: async (config: {
+    target_node_ids?: number[];
     prefer_jpeg: boolean;
     resolution: string;
     transport: CameraTransport;
@@ -662,6 +681,7 @@ export const api = {
   },
   operations: () => getJson<OperationStatus[]>("/api/operations"),
   systemStatus: () => getJson<SystemStatus>("/api/system/status"),
+  savedCalibration: () => getJson<SavedCalibration>("/api/calibration"),
   updateFullCalibration: (snapshot: Record<string, unknown>) => postJson<Record<string, unknown>>("/api/full-calibration/status", snapshot),
   stopActivity: (kind: string) => postText(`/api/system/activities/${encodeURIComponent(kind)}/stop`),
   startSyncQualification: (request: {

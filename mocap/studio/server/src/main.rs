@@ -5091,6 +5091,45 @@ struct CameraDetectionView {
     age_ms: u64,
 }
 
+/// Saved calibration as the estimator will load it: every intrinsic record in
+/// studio/calibrations plus the last extrinsic solve. Read-only. Records are
+/// returned whole (with file name and resolution) because the UI must show
+/// which resolution each camera was solved at, which the solver loader drops.
+async fn saved_calibration() -> ApiResult<Json<serde_json::Value>> {
+    let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| ApiError("Studio directory is unavailable".to_string()))?
+        .to_path_buf();
+    let mut intrinsics = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(studio.join("calibrations")) {
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            if !name.starts_with("node-") || !name.ends_with(".json") {
+                continue;
+            }
+            let record = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            intrinsics.push(serde_json::json!({ "file": name, "record": record }));
+        }
+    }
+    intrinsics.sort_by(|a, b| a["file"].as_str().cmp(&b["file"].as_str()));
+    let solution_path = studio.join("extrinsic-frames").join("last-solution.json");
+    let extrinsics = std::fs::read(&solution_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let solved_unix_ms = std::fs::metadata(&solution_path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    Ok(Json(serde_json::json!({
+        "intrinsics": intrinsics,
+        "extrinsics": extrinsics,
+        "extrinsics_solved_unix_ms": solved_unix_ms,
+    })))
+}
+
 async fn tracking_detections(State(state): State<AppState>) -> ApiResult<Json<DetectionSnapshot>> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5861,6 +5900,7 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/tracking/status", get(tracking_status))
         .route("/api/tracking/detections", get(tracking_detections))
         .route("/api/extrinsics/solve", post(solve_extrinsics))
+        .route("/api/calibration", get(saved_calibration))
         .route("/api/firmware/uart", post(flash_uart))
         .route("/api/firmware/ota", post(flash_ota))
         .route("/ws", get(ws_upgrade))

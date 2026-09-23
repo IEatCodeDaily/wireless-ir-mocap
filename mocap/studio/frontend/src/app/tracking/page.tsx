@@ -1,459 +1,241 @@
 "use client";
 
-import { RecordToggle } from "@/components/record-toggle";
-import { CadenceSelect, cadenceShortfall, latestProfileFor } from "@/components/cadence-select";
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { STUDIO_EVENT, useStore, type StudioEvent } from "@/lib/store";
-import { api } from "@/lib/api";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Canvas } from "@react-three/fiber";
+import { Html, Line, OrbitControls } from "@react-three/drei";
+import * as THREE from "three";
+import { api, type NodeState, type SavedCalibration } from "@/lib/api";
+import { useStore, STUDIO_EVENT, type StudioEvent } from "@/lib/store";
+import { TrackingDetectPanel } from "@/components/tracking-detect-panel";
+import { RecordToggle } from "@/components/record-toggle";
+import { CadenceSelect } from "@/components/cadence-select";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Play, Square } from "lucide-react";
 
-interface MarkerData {
-  x: number;
-  y: number;
-  area: number;
-  peak: number;
+type Detection = Awaited<ReturnType<typeof api.trackingDetections>>["cameras"][number];
+type Extrinsic = NonNullable<SavedCalibration["extrinsics"]>["extrinsics"][number];
+type Pose = { id: number; position: [number, number, number]; hits: number };
+type Sample = { time: number; counts: Record<number, number> };
+
+function CameraFrustum({ ext }: { ext: Extrinsic }) {
+  const R = new THREE.Matrix3().set(
+    ext.R[0][0], ext.R[0][1], ext.R[0][2],
+    ext.R[1][0], ext.R[1][1], ext.R[1][2],
+    ext.R[2][0], ext.R[2][1], ext.R[2][2],
+  );
+  // Solver R/t maps world into camera coordinates; invert it for the world-space camera center and direction.
+  const inverse = R.clone().transpose();
+  const pos = new THREE.Vector3(...(ext.t as [number, number, number])).applyMatrix3(inverse).multiplyScalar(-0.001);
+  const tip = pos.clone().add(new THREE.Vector3(0, 0, 0.2).applyMatrix3(inverse));
+  return <group>
+    <Line points={[pos, tip]} color="#22d3ee" lineWidth={2} />
+    <mesh position={pos}><boxGeometry args={[0.03, 0.03, 0.04]} /><meshStandardMaterial color="#22d3ee" /></mesh>
+    <Html position={pos} distanceFactor={8} occlude><span className="rounded bg-black/70 px-1 text-xs text-white">cam {ext.camera_id}</span></Html>
+  </group>;
 }
 
-interface CentroidEvent {
-  camera_id: number;
-  source_ip: string;
-  boot_nonce: number;
-  sequence: number;
-  capture_us: number;
-  width: number;
-  height: number;
-  frame_ready_us: number;
-  detection_us: number;
-  preprocess_us: number;
-  flags: number;
-  clock_rev: number;
-  clock_uncertainty_us: number;
-  host_stream_generation: number;
-  markers: MarkerData[];
+function AreaView({ extrinsics, pose }: { extrinsics: Extrinsic[]; pose: Pose | null }) {
+  if (!extrinsics.length) return <p className="p-8 text-center text-sm text-muted-foreground">No extrinsic solution saved. Solve extrinsics first.</p>;
+  return <div className="h-80" aria-label="Calibrated 3D tracking area">
+    <Canvas camera={{ position: [0, 1.5, 2.5], fov: 50 }}>
+      <ambientLight intensity={0.7} /><directionalLight position={[2, 3, 2]} />
+      <gridHelper args={[2, 20]} rotation={[0, 0, 0]} />
+      <axesHelper args={[0.25]} />
+      {extrinsics.map((ext) => <CameraFrustum key={ext.camera_id} ext={ext} />)}
+      {pose && <mesh position={pose.position.map((v) => v * 0.001) as [number, number, number]}>
+        <sphereGeometry args={[0.025, 12, 12]} /><meshStandardMaterial color="#f97316" />
+      </mesh>}
+      <OrbitControls makeDefault />
+    </Canvas>
+  </div>;
 }
 
-interface CamState {
-  camera_id: number;
-  sequence: number;
-  count: number;
-  markers: MarkerData[];
-  last_update: number;
-  width: number;
-  height: number;
-  fps: number;
-  dropped: number;
-  frame_ready_us: number;
-  preprocess_us: number;
-  detection_us: number;
-  clock_valid: boolean;
-  clock_rev: number;
-  clock_uncertainty_us: number;
+function MarkerChart({ samples, nodeIds }: { samples: Sample[]; nodeIds: number[] }) {
+  const colors = ["#22d3ee", "#f97316", "#a78bfa", "#34d399", "#fbbf24", "#f472b6"];
+  const max = Math.max(1, ...samples.flatMap((sample) => nodeIds.map((id) => sample.counts[id] ?? 0)));
+  return <div>
+    <div className="flex flex-wrap gap-3 text-xs">{nodeIds.map((id, i) => <span key={id} style={{ color: colors[i % colors.length] }}>● Node {id}</span>)}</div>
+    <svg className="mt-2 h-40 w-full rounded bg-muted/20" viewBox="0 0 400 140" role="img" aria-label="Rolling marker count per camera">
+      <path d="M 12 10 V 122 H 390" fill="none" stroke="currentColor" opacity="0.3" />
+      <text x="14" y="20" fill="currentColor" fontSize="10">{max}</text>
+      {nodeIds.map((id, i) => <polyline key={id} fill="none" stroke={colors[i % colors.length]} strokeWidth="2"
+        points={samples.map((sample, index) => `${12 + index * 378 / Math.max(1, samples.length - 1)},${122 - (sample.counts[id] ?? 0) * 105 / max}`).join(" ")} />)}
+    </svg>
+    <p className="text-xs text-muted-foreground">Last {samples.length} seconds in this browser tab · newest-frame samples, not every captured frame.</p>
+  </div>;
 }
 
-interface Pose3D {
-  id: number;
-  position: [number, number, number];
-  hits: number;
+function FramePreview({ node, session }: { node: NodeState; session: number | null }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (session === null) return;
+    let mounted = true;
+    const controller = new AbortController();
+    let after: Awaited<ReturnType<typeof api.frame>> | undefined;
+    async function loop() {
+      while (mounted) {
+        try {
+          // The camera page uses this same session-bound, newer-than-last-frame path.
+          const frame = await api.frame(node.ip_address ?? node.port, node.ip_address ?? "", session!, true, "vga", "udp", false, 0, controller.signal, after);
+          if (!mounted) break;
+          after = frame;
+          const element = canvas.current;
+          if (frame.format === "jpeg") {
+            const bitmap = await createImageBitmap(new Blob([frame.data.slice().buffer as ArrayBuffer], { type: "image/jpeg" }));
+            if (!mounted) { bitmap.close(); break; }
+            if (element) {
+              if (element.width !== frame.width || element.height !== frame.height) { element.width = frame.width; element.height = frame.height; }
+              element.getContext("2d", { alpha: false })?.drawImage(bitmap, 0, 0);
+            }
+            bitmap.close();
+          } else if (element) {
+            if (element.width !== frame.width || element.height !== frame.height) { element.width = frame.width; element.height = frame.height; }
+            const pixels = new Uint8ClampedArray(frame.width * frame.height * 4);
+            for (let i = 0; i < frame.data.length; i++) {
+              pixels[4 * i] = pixels[4 * i + 1] = pixels[4 * i + 2] = frame.data[i];
+              pixels[4 * i + 3] = 255;
+            }
+            element.getContext("2d", { alpha: false })?.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0);
+          }
+          setError((previous) => previous ? "" : previous);
+        } catch (reason) {
+          if (!mounted) break;
+          setError(reason instanceof Error ? reason.message : String(reason));
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      }
+    }
+    void loop();
+    return () => { mounted = false; controller.abort(); };
+  }, [node.ip_address, node.port, session]);
+  if (session === null) return null;
+  return <div className="relative aspect-[4/3] bg-black"><canvas ref={canvas} className="h-full w-full object-contain" aria-label={`Node ${node.node_id} live JPEG frame`} />
+    {error && <span className="absolute bottom-1 left-1 right-1 bg-black/80 p-1 text-xs text-red-300">Preview unavailable: {error}</span>}
+  </div>;
+}
+
+function CameraTile({ node, detection, previewSession, running }: { node: NodeState; detection?: Detection; previewSession: number | null; running: boolean }) {
+  const quiet = running && (!detection || detection.age_ms > 1500);
+  return <Card className="overflow-hidden gap-0 py-0">
+    <div className="flex items-center justify-between gap-2 border-b px-3 py-2 text-sm">
+      <strong>Node {node.node_id}</strong><Badge variant={quiet ? "destructive" : "secondary"}>{quiet ? "Quiet / no recent packets" : running ? "Live" : "Idle"}</Badge>
+    </div>
+    {previewSession !== null ? <FramePreview node={node} session={previewSession} /> :
+      <div className="relative aspect-[4/3] bg-black">
+        {detection && detection.width > 0 && detection.height > 0 ?
+          <svg className="h-full w-full" viewBox={`0 0 ${detection.width} ${detection.height}`} role="img" aria-label={`Node ${node.node_id} centroid positions`}>
+            {detection.markers.map(([x, y], index) => <circle key={index} cx={x} cy={y} r={4} fill="#22d3ee" />)}
+          </svg> : <p className="absolute inset-0 grid place-items-center text-xs text-white/70">Waiting for centroid packets</p>}
+        <span className="absolute bottom-1 left-1 bg-black/75 p-1 text-xs text-white">Centroids only · tracking does not stream pixels</span>
+      </div>}
+    <div className="flex justify-between px-3 py-2 text-xs tabular-nums"><span>{detection?.marker_count ?? "—"} markers</span><span>{detection ? `${detection.age_ms} ms old` : "No detection yet"}</span></div>
+  </Card>;
 }
 
 export default function TrackingPage() {
-  const nodes = useStore((s) => s.nodes);
-  const [pose, setPose] = useState<Pose3D | null>(null);
-  /* Cadence and resolution are unsaved form input until Start sends them. */
-  const [resolution, setResolution] = useState("qvga");
-  const [cadence, setCadence] = useState(0);
-  const sweepHistory = useQuery({ queryKey: ["sync-sweep-history"], queryFn: api.syncSweepHistory, staleTime: 15_000 });
-  const [running, setRunning] = useState(false);
-  const [phase, setPhase] = useState("stopped");
-  const [busy, setBusy] = useState(true);
-  const [controlError, setControlError] = useState<string | null>(null);
-  const [cams, setCams] = useState<Record<number, CamState>>({});
-  const [totalFrames, setTotalFrames] = useState(0);
-  const [streamWarning, setStreamWarning] = useState<string | null>(null);
-  const [recording, setRecording] = useState<Awaited<ReturnType<typeof api.trackingStatus>>["recording"] | null>(null);
-  const arrivalsRef = useRef<Record<number, number[]>>({});
-  const sequenceRef = useRef<Record<number, number>>({});
-  const streamIdentityRef = useRef<Record<number, string>>({});
-  const latestRef = useRef<Record<number, CamState>>({});
-  const pendingRef = useRef<Record<number, CamState>>({});
-  const pendingFramesRef = useRef(0);
-  const renderFrameRef = useRef<number | null>(null);
-  const runningRef = useRef(false);
-  const runGenerationRef = useRef(0);
-
+  const nodes = useStore((state) => state.nodes);
+  const online = nodes.filter((node) => node.online && node.node_id !== null && node.node_id !== undefined).sort((a, b) => a.node_id! - b.node_id!);
+  const queryClient = useQueryClient();
+  const [resolution, setResolution] = useState("vga");
+  const [fps, setFps] = useState(0);
+  const status = useQuery({ queryKey: ["tracking-status"], queryFn: api.trackingStatus, refetchInterval: 1000 });
+  const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus, refetchInterval: 1000 });
+  const calibration = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration, refetchInterval: 5000 });
+  const detections = useQuery({ queryKey: ["tracking-detections"], queryFn: api.trackingDetections, enabled: !!status.data?.running, refetchInterval: 250 });
+  const running = !!status.data?.running;
+  const mutation = useMutation({
+    mutationFn: (action: "start" | "stop") => action === "start" ? api.startTracking({ resolution, fps }) : api.stopTracking(),
+    onSuccess: async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ["tracking-status"] }), queryClient.invalidateQueries({ queryKey: ["system-status"] })]); },
+  });
+  // The detections endpoint returns only the newest frame per node, so retain bounded poll samples in Query's cache, not a fictional server history.
+  const history = useQuery({
+    queryKey: ["tracking-count-history", status.data?.generation], enabled: running, refetchInterval: 1000,
+    queryFn: async () => {
+      const snapshot = await api.trackingDetections();
+      const previous = queryClient.getQueryData<Sample[]>(["tracking-count-history", status.data?.generation]) ?? [];
+      return [...previous, { time: Date.now(), counts: Object.fromEntries(snapshot.cameras.filter((cam) => cam.age_ms <= 1500).map((cam) => [cam.node_id, cam.marker_count])) }].slice(-120);
+    },
+  });
+  // Pose events are pushed into the same query cache used for server data; no render-per-centroid local state.
+  const pose = useQuery<Pose | null>({ queryKey: ["tracking-pose"], queryFn: async () => null, enabled: false });
   useEffect(() => {
-    const handleEvent = (raw: Event) => {
-      const event = (raw as CustomEvent<StudioEvent<CentroidEvent>>).detail;
-      if (event.event === "ws_lag") {
-        const skipped = Number((event.payload as unknown as { skipped?: number }).skipped ?? 0);
-        setStreamWarning(`Studio dropped ${skipped} WebSocket events; measurements may be incomplete.`);
-        return;
-      }
-      if (event.event === "pose3d") {
-        const p = event.payload as unknown as Pose3D;
-        if (!runningRef.current) return;
-        setPose({ id: p.id, position: p.position, hits: p.hits });
-        return;
-      }
-      if (event.event !== "centroids") return;
-      if (!runningRef.current) return;
-      const p = event.payload;
-      const streamIdentity = `${p.source_ip}:${p.boot_nonce}`;
-      if (streamIdentityRef.current[p.camera_id] !== streamIdentity) {
-        streamIdentityRef.current[p.camera_id] = streamIdentity;
-        delete sequenceRef.current[p.camera_id];
-        delete arrivalsRef.current[p.camera_id];
-        delete latestRef.current[p.camera_id];
-      }
-      const priorSequence = sequenceRef.current[p.camera_id];
-      if (priorSequence !== undefined) {
-        const delta = (p.sequence - priorSequence) >>> 0;
-        if (delta === 0 || delta >= 0x80000000) return;
-      }
-      sequenceRef.current[p.camera_id] = p.sequence;
-      const now = performance.now();
-      const arrivals = arrivalsRef.current[p.camera_id] ?? [];
-      arrivals.push(now);
-      while (arrivals.length > 1 && arrivals[0] < now - 1000) arrivals.shift();
-      arrivalsRef.current[p.camera_id] = arrivals;
-      const fps = arrivals.length > 1
-        ? ((arrivals.length - 1) * 1000) / (arrivals[arrivals.length - 1] - arrivals[0])
-        : 0;
-      const previous = latestRef.current[p.camera_id];
-      const sequenceDelta = previous ? (p.sequence - previous.sequence) >>> 0 : 1;
-      const skipped = sequenceDelta > 0 && sequenceDelta < 0x80000000
-        ? sequenceDelta - 1
-        : 0;
-      const next: CamState = {
-        camera_id: p.camera_id,
-        sequence: p.sequence,
-        count: p.markers.length,
-        markers: p.markers,
-        last_update: Date.now(),
-        width: p.width,
-        height: p.height,
-        fps,
-        dropped: (previous?.dropped ?? 0) + skipped,
-        frame_ready_us: p.frame_ready_us,
-        preprocess_us: p.preprocess_us,
-        detection_us: p.detection_us,
-        clock_valid: (p.flags & 0x01) !== 0,
-        clock_rev: p.clock_rev,
-        clock_uncertainty_us: p.clock_uncertainty_us,
-      };
-      latestRef.current[p.camera_id] = next;
-      pendingRef.current[p.camera_id] = next;
-      pendingFramesRef.current++;
-
-      /* Telemetry can arrive at hundreds of packets/s across the nodes. Keep
-       * every ingress/sequence count, but publish only the latest marker set
-       * once per display frame so React rendering cannot backpressure the WS. */
-      if (renderFrameRef.current === null) {
-        const renderGeneration = runGenerationRef.current;
-        renderFrameRef.current = window.requestAnimationFrame(() => {
-          if (!runningRef.current || renderGeneration !== runGenerationRef.current) {
-            renderFrameRef.current = null;
-            return;
-          }
-          const updates = pendingRef.current;
-          const received = pendingFramesRef.current;
-          pendingRef.current = {};
-          pendingFramesRef.current = 0;
-          renderFrameRef.current = null;
-          setCams((current) => ({ ...current, ...updates }));
-          setTotalFrames((count) => count + received);
-        });
-      }
+    const listener = (raw: Event) => {
+      const event = (raw as CustomEvent<StudioEvent<unknown>>).detail;
+      if (event.event === "pose3d" && running) queryClient.setQueryData(["tracking-pose"], event.payload as Pose);
     };
-    window.addEventListener(STUDIO_EVENT, handleEvent);
-    return () => {
-      window.removeEventListener(STUDIO_EVENT, handleEvent);
-      if (renderFrameRef.current !== null) {
-        window.cancelAnimationFrame(renderFrameRef.current);
-        renderFrameRef.current = null;
-      }
-      runningRef.current = false;
-      runGenerationRef.current++;
-      pendingRef.current = {};
-      pendingFramesRef.current = 0;
-    };
-  }, []);
+    window.addEventListener(STUDIO_EVENT, listener);
+    return () => window.removeEventListener(STUDIO_EVENT, listener);
+  }, [queryClient, running]);
+  useEffect(() => { if (!running) queryClient.setQueryData(["tracking-pose"], null); }, [running, queryClient]);
+  const extrinsics = calibration.data?.extrinsics?.extrinsics ?? [];
+  const previewSession = !running ? system.data?.preview?.session ?? null : null;
+  const recording = status.data?.recording;
 
-  useEffect(() => {
-    let cancelled = false;
-    api.trackingStatus()
-      .then((status) => {
-        if (cancelled) return;
-        runningRef.current = status.running;
-        setRunning(status.running);
-        setPhase(status.phase);
-        setControlError(status.last_error);
-        setRecording(status.recording);
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setControlError(error instanceof Error ? error.message : String(error));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setBusy(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    const watchdog = window.setInterval(() => {
-      const now = Date.now();
-      setCams((current) => {
-        let changed = false;
-        const next = { ...current };
-        for (const [id, camera] of Object.entries(current)) {
-          if (now - camera.last_update > 1500 && (camera.fps !== 0 || camera.clock_valid)) {
-            next[Number(id)] = { ...camera, fps: 0, clock_valid: false };
-            latestRef.current[Number(id)] = next[Number(id)];
-            changed = true;
-          }
-        }
-        return changed ? next : current;
-      });
-    }, 500);
-    return () => window.clearInterval(watchdog);
-  }, []);
-
-  async function start() {
-    if (busy) return;
-    setBusy(true);
-    setPhase("starting");
-    setControlError(null);
-    try {
-      const msg = await api.startTracking({ resolution, fps: cadence > 0 ? cadence : undefined });
-      arrivalsRef.current = {};
-      sequenceRef.current = {};
-      latestRef.current = {};
-      streamIdentityRef.current = {};
-      pendingRef.current = {};
-      pendingFramesRef.current = 0;
-      runGenerationRef.current++;
-      runningRef.current = true;
-      setStreamWarning(null);
-      setCams({});
-      setTotalFrames(0);
-      setPose(null);
-      setRunning(true);
-      setPhase("running");
-      setRecording((await api.trackingStatus()).recording);
-      console.log(msg);
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      setControlError(message);
-      try {
-        const status = await api.trackingStatus();
-        runningRef.current = status.running;
-        setRunning(status.running);
-        setPhase(status.phase);
-      } catch {
-        setPhase("stopped");
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function stop() {
-    if (busy) return;
-    setBusy(true);
-    setPhase("stopping");
-    setControlError(null);
-    try {
-      const msg = await api.stopTracking();
-      runningRef.current = false;
-      runGenerationRef.current++;
-      if (renderFrameRef.current !== null) {
-        window.cancelAnimationFrame(renderFrameRef.current);
-        renderFrameRef.current = null;
-      }
-      pendingRef.current = {};
-      pendingFramesRef.current = 0;
-      setPose(null);
-      setRunning(false);
-      setPhase("stopped");
-      setRecording((await api.trackingStatus()).recording);
-      console.log(msg);
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      setControlError(message);
-      try {
-        const status = await api.trackingStatus();
-        runningRef.current = status.running;
-        setRunning(status.running);
-        setPhase(status.phase);
-      } catch {
-        runningRef.current = true;
-        setRunning(true);
-        setPhase("degraded");
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const cameraNodes = nodes.filter((n) => n.node_id !== null);
-  const camList = Object.values(cams).sort((a, b) => a.camera_id - b.camera_id);
-  /* Judge the run by the slowest camera: tracking needs every camera on the
-   * same slot, so one node lagging is the failure the operator must see. */
-  const slowestFps = camList.length ? Math.min(...camList.map((camera) => camera.fps)) : 0;
-  const verifiedFps = latestProfileFor(sweepHistory.data, resolution, "tracking")?.profile.fps ?? null;
-  const sweepShortfall = running ? cadenceShortfall(cadence > 0 ? cadence : verifiedFps ?? 0, slowestFps, verifiedFps) : null;
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Tracking</h1>
-          <p className="text-sm text-muted-foreground">
-            {cameraNodes.length} camera nodes · {totalFrames} telemetry frames ·{" "}
-            {busy ? phase : running ? "LIVE" : phase}
-          </p>
-          {recording?.path && (
-            <p className="max-w-3xl truncate font-mono text-xs text-muted-foreground" title={recording.path}>
-              MCAP {recording.active ? "recording" : "saved"}: {recording.path} · {recording.written} frames
-              {recording.dropped > 0 ? ` · ${recording.dropped} recorder drops` : ""}
-            </p>
-          )}
-        </div>
-        <div className="flex gap-2">
-          <Button onClick={start} disabled={running || busy}>
-            <Play className="mr-2 h-4 w-4" /> {phase === "starting" ? "Starting…" : "Start"}
-          </Button>
-          <Button onClick={stop} disabled={!running || busy} variant="destructive">
-            <Square className="mr-2 h-4 w-4" /> {phase === "stopping" ? "Stopping…" : "Stop"}
-          </Button>
-        </div>
-      </div>
-
-      <Card className="flex flex-wrap items-end gap-4 p-4">
-        <label className="space-y-1.5 text-xs font-medium text-muted-foreground">
-          Resolution
-          <select
-            className="ml-0 block rounded border bg-background px-2 py-1.5 text-sm text-foreground"
-            value={resolution}
-            disabled={running || busy}
-            onChange={(event) => setResolution(event.target.value)}
-          >
-            <option value="qvga">320×240 (QVGA)</option>
-            <option value="vga">640×480 (VGA)</option>
-            <option value="hd">1280×720 (HD)</option>
-          </select>
-        </label>
-        <CadenceSelect
-          value={cadence}
-          resolution={resolution}
-          stream="tracking"
-          disabled={running || busy}
-          autoLabel="Auto · uncapped"
-          onChange={setCadence}
-        />
-        <div className="ml-auto">
-          <RecordToggle source="tracking" />
-        </div>
-      </Card>
-
-      {sweepShortfall && (
-        <div className="rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
-          {sweepShortfall}
-        </div>
-      )}
-
-      {streamWarning && (
-        <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          {streamWarning}
-        </div>
-      )}
-
-      {controlError && (
-        <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          {controlError}
-        </div>
-      )}
-
-      {pose && (
-        <Card className="px-4 py-3">
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
-            <Badge>3D marker #{pose.id}</Badge>
-            <span className="font-mono text-sm tabular-nums">
-              X {pose.position[0].toFixed(1)} · Y {pose.position[1].toFixed(1)} · Z{" "}
-              {pose.position[2].toFixed(1)} mm
-            </span>
-            <span className="text-xs text-muted-foreground">{pose.hits} estimates</span>
-          </div>
-        </Card>
-      )}
-
-      {!running && camList.length === 0 ? (
-        <div className="rounded-lg border border-border p-8 text-center text-muted-foreground">
-          Press <strong>Start</strong> to put every camera node into uncapped centroid mode.
-          Only marker telemetry is transferred; no preview pixels use USB or Wi-Fi bandwidth.
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {camList.map((cam) => (
-            <Card key={cam.camera_id} className="overflow-hidden">
-              <div className="flex items-center justify-between border-b border-border px-3 py-2">
-                <div className="flex items-center gap-2">
-                  <Badge variant="secondary">cam {cam.camera_id}</Badge>
-                  <span className="text-xs text-muted-foreground">
-                    seq {cam.sequence}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Badge variant="outline" className="tabular-nums">
-                    {cam.fps.toFixed(1)} FPS
-                  </Badge>
-                  <Badge variant={cam.clock_valid ? "secondary" : "destructive"}>
-                    {cam.clock_valid
-                      ? `clock ±${cam.clock_uncertainty_us} µs`
-                      : "clock invalid"}
-                  </Badge>
-                  <span className="text-sm font-bold text-primary">{cam.count} dots</span>
-                </div>
-              </div>
-              <div className="aspect-[4/3] bg-black">
-                <svg
-                  viewBox={`0 0 ${cam.width} ${cam.height}`}
-                  role="img"
-                  aria-label={`Camera ${cam.camera_id} centroid preview`}
-                  className="h-full w-full"
-                >
-                  {cam.markers.map((marker, index) => (
-                    <circle
-                      key={`${cam.sequence}:${index}`}
-                      cx={marker.x}
-                      cy={marker.y}
-                      r={Math.max(3, Math.min(12, Math.sqrt(marker.area)))}
-                      fill="rgb(248 250 252)"
-                      fillOpacity={Math.max(0.45, marker.peak / 255)}
-                      stroke="rgb(34 211 238)"
-                      strokeWidth="1.5"
-                    />
-                  ))}
-                </svg>
-              </div>
-              <div className="grid grid-cols-2 gap-x-3 border-t border-border px-3 py-2 font-mono text-[10px] text-muted-foreground">
-                <span>capture→ready {cam.frame_ready_us} µs</span>
-                <span>undistort {cam.preprocess_us} µs</span>
-                <span>detect {cam.detection_us} µs</span>
-                <span>dropped {cam.dropped}</span>
-              </div>
-            </Card>
-          ))}
-        </div>
-      )}
+  return <div className="space-y-4">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div><h1 className="text-2xl font-bold">Tracking</h1><p className="text-sm text-muted-foreground">{online.length} online cameras · {status.data?.phase ?? "loading"}</p></div>
+      <div className="flex gap-2"><Button disabled={running || mutation.isPending || status.isPending} onClick={() => mutation.mutate("start")}><Play /> Start</Button>
+        <Button variant="destructive" disabled={!running || mutation.isPending} onClick={() => mutation.mutate("stop")}><Square /> Stop</Button></div>
     </div>
-  );
+    <Card className="flex flex-wrap items-end gap-4 p-4">
+      <label className="text-xs">Resolution<select className="block rounded border bg-background p-2 text-sm" value={resolution} disabled={running || mutation.isPending} onChange={(event) => setResolution(event.target.value)}>
+        <option value="qvga">QVGA 320×240</option><option value="vga">VGA 640×480</option><option value="hd">HD 1280×720</option><option value="sxga">SXGA 1280×1024</option><option value="fhd">FHD 1920×1080</option>
+      </select></label>
+      <CadenceSelect value={fps} resolution={resolution} stream="tracking" disabled={running || mutation.isPending} onChange={setFps} autoLabel="Auto · uncapped" />
+      <div className="ml-auto"><RecordToggle source="tracking" /></div>
+    </Card>
+    {(status.error || system.error || detections.error || calibration.error || mutation.error) && <p role="alert" className="text-sm text-destructive">{String(status.error ?? system.error ?? detections.error ?? calibration.error ?? mutation.error)}</p>}
+    {status.data?.last_error && <p role="alert" className="text-sm text-destructive">{status.data.last_error}</p>}
+    {recording?.path && <p className="truncate text-xs text-muted-foreground">MCAP {recording.active ? "recording" : "saved"}: {recording.path} · {recording.written} frames</p>}
+    <section className="space-y-2"><h2 className="text-lg font-semibold">Camera views</h2>
+      {running && <p className="text-xs text-muted-foreground">Tracking transmits centroids, not JPEG pixels. Live pixel frames require a separate preview session; the two modes cannot run together.</p>}
+      {online.length ? <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{online.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={detections.data?.cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={running} />)}</div>
+        : <p className="rounded border p-6 text-sm text-muted-foreground">No online camera nodes with IDs.</p>}
+    </section>
+    <Card className="p-4"><h2 className="mb-2 font-semibold">Onboard detection</h2><TrackingDetectPanel enabled={running} /></Card>
+    <Card className="p-4"><h2 className="mb-2 font-semibold">3D area</h2>
+      {calibration.isPending ? <p className="text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="text-sm text-destructive">Could not load calibration.</p> : <AreaView extrinsics={extrinsics} pose={pose.data ?? null} />}
+      {extrinsics.length > 0 && calibration.data?.intrinsics.some(({ file }) => file.endsWith("-sim.json")) && <p className="text-xs text-amber-400">Some intrinsics are simulated; verify the rig against real calibration before interpreting this view.</p>}
+      {pose.data && <p className="font-mono text-xs">Marker #{pose.data.id}: {pose.data.position.map((value) => value.toFixed(1)).join(", ")} mm · {pose.data.hits} estimates</p>}</Card>
+    <Card className="p-4"><h2 className="mb-2 font-semibold">History</h2><MarkerChart samples={history.data ?? []} nodeIds={online.map((node) => node.node_id!)} />
+      {history.error && <p className="text-xs text-destructive">History sampling failed: {String(history.error)}</p>}
+      <p className="mt-3 text-xs text-muted-foreground">Live full-slot yield history unavailable: tracking/status and detections do not expose grouped-slot totals. Sync sweep has measured full-slot yield for completed trials, not this run.</p></Card>
+    <Card className="p-4"><h2 className="mb-2 font-semibold">Calibration parameters</h2>
+      {calibration.isPending ? <p className="text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p role="alert" className="text-sm text-destructive">Calibration unavailable: {String(calibration.error)}</p> : <>
+        <p className="text-xs text-muted-foreground">Extrinsic solution: {calibration.data?.extrinsics_solved_unix_ms ? new Date(calibration.data.extrinsics_solved_unix_ms).toLocaleString() : "not saved"} · {calibration.data?.extrinsics?.world ?? "no"} world frame</p>
+        <div className="mt-3 grid gap-3 md:grid-cols-2">
+          {online.map((node) => {
+            const id = node.node_id!;
+            const entries = calibration.data?.intrinsics.filter((entry) => entry.record?.node_id === id) ?? [];
+            const ext = extrinsics.find((entry) => entry.camera_id === id);
+            return <div key={id} className="min-w-0 space-y-2 rounded border p-3 text-xs">
+              <h3 className="font-semibold">Node {id}</h3>
+              {entries.length ? entries.map(({ file, record }) => {
+                const solution = record?.solution;
+                const k = solution?.k;
+                const simulated = file.endsWith("-sim.json") || record?.source?.includes("sim");
+                return <div key={file} className="space-y-1 font-mono tabular-nums">
+                  <p className="break-all text-muted-foreground">{file} · {record?.resolution ?? "unknown resolution"} {simulated && <Badge variant="destructive">simulated</Badge>}</p>
+                  {k && k.length >= 2 ? <><p>focal fx {k[0]?.[0]?.toFixed(2) ?? "—"}, fy {k[1]?.[1]?.toFixed(2) ?? "—"} px</p>
+                    <p>principal cx {k[0]?.[2]?.toFixed(2) ?? "—"}, cy {k[1]?.[2]?.toFixed(2) ?? "—"} px</p></> : <p>Intrinsic matrix unavailable</p>}
+                  <p>distortion [{solution?.dist?.map((value) => value.toFixed(4)).join(", ") ?? "—"}]</p>
+                  <p>intrinsic reprojection RMS {solution?.rms?.toFixed(3) ?? solution?.reproj_error?.toFixed(3) ?? "—"} px</p>
+                </div>;
+              }) : <p className="text-muted-foreground">No saved intrinsics</p>}
+              {ext ? <div className="space-y-1 border-t pt-2 font-mono tabular-nums">
+                <p>Extrinsic reprojection {ext.reproj_error.toFixed(3)} px</p>
+                <p>R (world → camera)</p>
+                {ext.R.map((row, index) => <p key={index}>[{row.map((value) => value.toFixed(4)).join(", ")}]</p>)}
+                <p>t [{ext.t.map((value) => value.toFixed(2)).join(", ")}] mm</p>
+              </div> : <p className="border-t pt-2 text-muted-foreground">No saved extrinsic pose</p>}
+            </div>;
+          })}
+        </div>
+      </>}
+    </Card>
+  </div>;
 }
