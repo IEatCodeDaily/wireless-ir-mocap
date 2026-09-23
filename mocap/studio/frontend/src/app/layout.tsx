@@ -15,9 +15,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         * content so its own overflow-auto still works for long pages. */}
       <div className="flex h-screen bg-background text-foreground">
         <Sidebar />
-        <main className="min-h-0 flex-1 overflow-auto p-6">{children}</main>
+        {/* The activity dock is in flow under <main>, so it takes space
+          * instead of covering the bottom of the page. */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <main className="min-h-0 flex-1 overflow-auto p-6">{children}</main>
+          <ActivityDock />
+        </div>
         <MetricsDrawer />
-        <ActivityDock />
       </div>
     </WebSocketProvider>
   );

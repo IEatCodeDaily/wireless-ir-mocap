@@ -25,6 +25,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { PageHeader } from "@/components/page-header";
 
 type FlashState = { kind: "working" | "success" | "error"; message: string };
 
@@ -129,12 +130,7 @@ export default function FirmwarePage() {
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">Firmware Update</h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Deploy one ESP32-S3 application image over Wi-Fi OTA or recover/bootstrap a node over UART.
-        </p>
-      </div>
+      <PageHeader title="Firmware Update" description="Deploy one ESP32-S3 application image over Wi-Fi OTA or recover/bootstrap a node over UART." />
 
       <Card>
         <CardHeader>

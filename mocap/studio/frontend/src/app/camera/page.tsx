@@ -35,7 +35,9 @@ import { RecordToggle } from "@/components/record-toggle";
 import { CadenceSelect, cadenceShortfall, latestProfileFor } from "@/components/cadence-select";
 import { shouldReportOutage } from "./preview-outage";
 import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning";
+import { SliderField } from "@/components/slider-field";
 import { TrackingDetectPanel } from "@/components/tracking-detect-panel";
+import { PageHeader } from "@/components/page-header";
 
 
 interface AppliedPreviewConfig extends PreviewConfig {
@@ -682,37 +684,6 @@ const CameraTile = memo(function CameraTile({
   );
 });
 
-function TuningRange({
-  label,
-  value,
-  min,
-  max,
-  onChange,
-}: {
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  onChange: (value: number) => void;
-}) {
-  return (
-    <label className="min-w-36 space-y-1.5">
-      <span className="flex justify-between gap-3 text-xs font-medium text-muted-foreground">
-        <span>{label}</span><span className="tabular-nums text-foreground">{value}</span>
-      </span>
-      <input
-        className="h-2 w-full cursor-pointer accent-primary"
-        type="range"
-        min={min}
-        max={max}
-        step={1}
-        value={value}
-        onChange={(event) => onChange(Number(event.target.value))}
-      />
-    </label>
-  );
-}
-
 export default function CameraPage() {
   const nodes = useStore((s) => s.nodes);
   /* Per-camera overrides, keyed by node id as a string to match the server's
@@ -927,15 +898,7 @@ export default function CameraPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Camera</h1>
-          <p className="text-sm text-muted-foreground">
-            Configure the capture path here, then start all previews together. Opening this
-            page no longer changes firmware modes. Each camera badge shows the actual delivered FPS.
-          </p>
-        </div>
-      </div>
+      <PageHeader title="Camera" description="Configure the capture path, then start all previews together. Each camera badge shows the delivered FPS." />
       <Card className="p-4">
         <div className="flex flex-wrap items-end gap-3">
           <label className="space-y-1.5">
@@ -1030,12 +993,9 @@ export default function CameraPage() {
               </SelectContent>
             </Select>
           </label>
-          <div className="space-y-1.5">
-            <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              Capture FPS
-              <TrackingLimitTooltip />
-            </span>
+          <div>
             <CadenceSelect
+              labelExtra={<TrackingLimitTooltip />}
               value={draft.fpsCap}
               resolution={draft.resolution}
               maximum={selectableMaxFps}
@@ -1045,14 +1005,17 @@ export default function CameraPage() {
               onChange={(fps) => setDraft((current) => normalizePreviewConfig({ ...current, fpsCap: fps }))}
             />
           </div>
-          <Button size="lg" disabled={applying || (running && !dirty)} onClick={() => void applyPreview()}>
-            <Play />
-            {applying ? "Applying…" : running ? "Apply settings" : "Start previews"}
-          </Button>
-          <Button size="lg" variant="outline" disabled={!running} onClick={() => void stopPreview()}>
-            <Square />
-            Stop
-          </Button>
+          {/* mt-5 = label height, so buttons line up with the selects even when the sweep hint adds a line. */}
+          <div className="mt-5 flex gap-2 self-start">
+            <Button disabled={applying || (running && !dirty)} onClick={() => void applyPreview()}>
+              <Play />
+              {applying ? "Applying…" : running ? "Apply settings" : "Start previews"}
+            </Button>
+            <Button variant="destructive" disabled={!running} onClick={() => void stopPreview()}>
+              <Square />
+              Stop
+            </Button>
+          </div>
         </div>
         <div className="mt-3">
           <RecordToggle source="preview" />
@@ -1066,14 +1029,14 @@ export default function CameraPage() {
             </span>
           </summary>
           <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
-            <TuningRange
-              label="JPEG quality (lower is better)"
+            <SliderField
+              label="JPEG quality"
               value={draft.jpegQuality}
               min={0}
               max={63}
               onChange={(jpegQuality) => setDraft((current) => ({ ...current, jpegQuality }))}
             />
-            <label className="space-y-1.5">
+            <div role="group" aria-label="Exposure" className="space-y-1.5">
               <span className="block text-xs font-medium text-muted-foreground">Exposure</span>
               <div className="flex gap-2">
                 <Select
@@ -1091,16 +1054,16 @@ export default function CameraPage() {
                 </Select>
               </div>
               {draft.exposureLines >= 0 && (
-                <TuningRange
-                  label="rows"
+                <SliderField
+                  label="Rows"
                   value={draft.exposureLines}
                   min={1}
                   max={1200}
                   onChange={(exposureLines) => setDraft((current) => ({ ...current, exposureLines }))}
                 />
               )}
-            </label>
-            <label className="space-y-1.5">
+            </div>
+            <div role="group" aria-label="Gain" className="space-y-1.5">
               <span className="block text-xs font-medium text-muted-foreground">Gain</span>
               <div className="flex gap-2">
                 <Select
@@ -1118,15 +1081,15 @@ export default function CameraPage() {
                 </Select>
               </div>
               {draft.gain >= 0 && (
-                <TuningRange
-                  label="1x-64x"
+                <SliderField
+                  label="Gain" hint="1×–64×"
                   value={draft.gain}
                   min={0}
                   max={64}
                   onChange={(gain) => setDraft((current) => ({ ...current, gain }))}
                 />
               )}
-            </label>
+            </div>
             <label className="space-y-1.5">
               <span className="block text-xs font-medium text-muted-foreground">White balance</span>
               <Select
@@ -1147,13 +1110,13 @@ export default function CameraPage() {
                 </SelectContent>
               </Select>
             </label>
-            <TuningRange label="Brightness" value={draft.brightness} min={-3} max={3}
+            <SliderField label="Brightness" value={draft.brightness} min={-3} max={3}
               onChange={(brightness) => setDraft((current) => ({ ...current, brightness }))} />
-            <TuningRange label="Contrast" value={draft.contrast} min={-3} max={3}
+            <SliderField label="Contrast" value={draft.contrast} min={-3} max={3}
               onChange={(contrast) => setDraft((current) => ({ ...current, contrast }))} />
-            <TuningRange label="Saturation" value={draft.saturation} min={-4} max={4}
+            <SliderField label="Saturation" value={draft.saturation} min={-4} max={4}
               onChange={(saturation) => setDraft((current) => ({ ...current, saturation }))} />
-            <TuningRange label="Sharpness" value={draft.sharpness} min={-3} max={3}
+            <SliderField label="Sharpness" value={draft.sharpness} min={-3} max={3}
               onChange={(sharpness) => setDraft((current) => ({ ...current, sharpness }))} />
           </div>
           <p className="mt-3 text-xs text-muted-foreground">
@@ -1179,7 +1142,7 @@ export default function CameraPage() {
             {running ? "Running" : "Stopped"}
           </Badge>
           {dirty && <Badge variant="outline">Pending changes</Badge>}
-          {applyError && <span className="text-red-400">Could not apply: {applyError}</span>}
+          {applyError && <span role="alert" className="text-destructive">Could not apply: {applyError}</span>}
           {settlingSession !== null && !applyError && (
             <span className="text-amber-400">
               Sensors reinitialising — first frames take a few seconds

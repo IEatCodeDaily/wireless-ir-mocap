@@ -1,6 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { PageHeader } from "@/components/page-header";
+import { Button } from "@/components/ui/button";
+import { SliderField } from "@/components/slider-field";
 
 export default function PatternPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -108,39 +111,16 @@ export default function PatternPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Calibration Pattern</h1>
-          <p className="text-sm text-muted-foreground">
-            Display this fullscreen on the monitor facing the camera, then verify one square with a ruler.
-          </p>
-        </div>
-        <button
-          onClick={goFullscreen}
-          className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"
-        >
-          {fullscreen ? "Exit fullscreen" : "⤢ Fullscreen"}
-        </button>
-      </div>
+      <PageHeader title="Calibration Pattern" description="Display this fullscreen on the monitor facing the camera, then verify one square with a ruler.">
+        <Button onClick={goFullscreen}>{fullscreen ? "Exit fullscreen" : "⤢ Fullscreen"}</Button>
+      </PageHeader>
 
       {/* Controls — hidden in fullscreen */}
       {!fullscreen && (
         <div className="flex flex-wrap items-end gap-4 rounded-lg border border-border p-4">
-          <div>
-            <label className="mb-1 block text-xs text-muted-foreground">Columns: {cols}</label>
-            <input type="range" min={4} max={20} value={cols}
-              onChange={(e) => setCols(+e.target.value)} className="w-28" />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-muted-foreground">Rows: {rows}</label>
-            <input type="range" min={4} max={16} value={rows}
-              onChange={(e) => setRows(+e.target.value)} className="w-28" />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-muted-foreground">Square: {squarePx}px</label>
-            <input type="range" min={40} max={200} value={squarePx}
-              onChange={(e) => setSquarePx(+e.target.value)} className="w-28" />
-          </div>
+          <SliderField className="w-40" label="Columns" min={4} max={20} value={cols} onChange={setCols} />
+          <SliderField className="w-40" label="Rows" min={4} max={16} value={rows} onChange={setRows} />
+          <SliderField className="w-40" label="Square" unit="px" min={40} max={200} value={squarePx} onChange={setSquarePx} />
           <div>
             <label className="mb-1 block text-xs text-muted-foreground">Measured square edge</label>
             <div className="font-mono text-sm text-foreground">{squareMm} mm</div>

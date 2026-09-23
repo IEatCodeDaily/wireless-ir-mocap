@@ -18,6 +18,7 @@ import {
   Play, Square, Upload, LoaderCircle, Timer,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { PageHeader } from "@/components/page-header";
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -29,10 +30,10 @@ function syncBadge(node: NodeState) {
     return <Badge variant="secondary">no sync</Badge>;
   const ppm = Math.abs(node.drift_ppm ?? 999);
   if (ppm < 20 && node.r2 > 0.9999)
-    return <Badge className="bg-green-600">±{ppm.toFixed(1)}ppm</Badge>;
+    return <Badge className="bg-emerald-600/20 text-emerald-400 tabular-nums">±{ppm.toFixed(1)}ppm</Badge>;
   if (ppm < 50)
-    return <Badge className="bg-amber-600">±{ppm.toFixed(1)}ppm</Badge>;
-  return <Badge className="bg-red-600">±{ppm.toFixed(0)}ppm</Badge>;
+    return <Badge className="bg-amber-500/15 text-amber-400 tabular-nums">±{ppm.toFixed(1)}ppm</Badge>;
+  return <Badge variant="destructive" className="tabular-nums">±{ppm.toFixed(0)}ppm</Badge>;
 }
 
 function ConnectionBadge({ node }: { node: NodeState }) {
@@ -135,14 +136,7 @@ export function NodeTable() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Nodes</h1>
-          <p className="text-sm text-muted-foreground">
-            {nodes.filter((n) => n.online).length} online · {nodes.length} detected
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
+      <PageHeader title="Nodes" description={`${nodes.filter((n) => n.online).length} online · ${nodes.length} detected`}>
           <Button
             variant="outline"
             disabled={!fleetNode || busy !== null}
@@ -163,8 +157,7 @@ export function NodeTable() {
             <Radar className="mr-2 h-4 w-4" />
             {scanning ? "Scanning…" : "Refresh devices"}
           </Button>
-        </div>
-      </div>
+      </PageHeader>
 
       <div className="rounded-lg border border-border">
         <Table>
@@ -205,7 +198,7 @@ export function NodeTable() {
                       {node.role}
                     </Badge>
                     {node.firmware_protocol === null && (
-                      <Badge variant="outline" className="text-[10px] text-amber-500">
+                      <Badge className="bg-amber-500/15 text-amber-400">
                         legacy firmware
                       </Badge>
                     )}
@@ -234,7 +227,7 @@ export function NodeTable() {
                   )}
                 </TableCell>
                 <TableCell>
-                  <div className="flex min-w-[430px] flex-wrap gap-1.5">
+                  <div className="flex w-[300px] flex-wrap gap-1.5">
                     <Button
                       size="sm"
                       variant="outline"

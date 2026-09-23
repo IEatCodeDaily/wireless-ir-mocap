@@ -1,0 +1,36 @@
+import { useId } from "react";
+import { cn } from "@/lib/utils";
+
+/* The one labelled slider + exact number entry used for exposure, gain and
+ * every other ranged setting. `onCommit` fires when a drag or typed value is
+ * released, for callers that push to hardware only on release. */
+export function SliderField({ label, value, min, max, step = 1, unit, hint, disabled, className, onChange, onCommit }: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  unit?: string;
+  hint?: React.ReactNode;
+  disabled?: boolean;
+  className?: string;
+  onChange: (value: number) => void;
+  onCommit?: () => void;
+}) {
+  const id = useId();
+  const set = (raw: string) => { const next = Number(raw); if (raw !== "" && Number.isFinite(next)) onChange(Math.min(max, Math.max(min, next))); };
+  return <div className={cn("min-w-36 space-y-1", className)}>
+    <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+      <label htmlFor={id} className="truncate" title={label}>{label}{hint && <span className="font-normal"> · {hint}</span>}</label>
+      <span className="flex shrink-0 items-center gap-1">
+        <input aria-label={`${label} value`} type="number" min={min} max={max} step={step} value={value} disabled={disabled}
+          className="h-6 w-14 rounded-md border border-input bg-transparent px-1 text-right text-xs text-foreground tabular-nums outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-60 dark:bg-input/30"
+          onChange={(event) => set(event.target.value)} onBlur={onCommit} onKeyDown={(event) => { if (event.key === "Enter") onCommit?.(); }} />
+        {unit && <span>{unit}</span>}
+      </span>
+    </div>
+    <input id={id} type="range" min={min} max={max} step={step} value={value} disabled={disabled}
+      className="h-2 w-full cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-60"
+      onChange={(event) => onChange(Number(event.target.value))} onPointerUp={onCommit} onKeyUp={onCommit} />
+  </div>;
+}

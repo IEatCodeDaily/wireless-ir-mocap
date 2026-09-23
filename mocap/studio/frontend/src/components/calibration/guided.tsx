@@ -9,6 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { LoaderCircle } from "lucide-react";
+import { SliderField } from "@/components/slider-field";
+import { NativeSelect } from "@/components/ui/native-select";
 
 type Result = { phase: string; selected_node_ids: number[]; preview_session?: number; extrinsic_candidates?: number; intrinsics?: { node_id: number; saved: boolean; rms?: number; views_kept?: number; reason?: string }[]; extrinsic?: { solved: boolean; reason?: string; solution?: { extrinsics: { camera_id: number; reproj_error: number }[] } }; result?: string };
 
@@ -79,15 +81,15 @@ export default function FullCalibrationPage() {
     catch (reason) { setTuneError(reason instanceof Error ? reason.message : String(reason)); }
   };
   const tuning = <div className="flex flex-wrap items-end gap-6">
-    <label className="text-xs">Exposure · {exposure} rows<input className="block w-48 accent-primary" type="range" min={1} max={400} value={exposure} onChange={(e) => setExposure(Number(e.target.value))} onPointerUp={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} onKeyUp={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} /></label>
-    <label className="text-xs">Gain · {gain}<input className="block w-48 accent-primary" type="range" min={0} max={64} value={gain} onChange={(e) => setGain(Number(e.target.value))} onPointerUp={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} onKeyUp={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} /></label>
+    <SliderField className="w-48" label="Exposure" unit="rows" min={1} max={400} value={exposure} onChange={setExposure} onCommit={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} />
+    <SliderField className="w-48" label="Gain" min={0} max={64} value={gain} onChange={setGain} onCommit={() => snapshot?.phase === "capturing" && void liveTune(exposure, gain)} />
     <p className="text-xs text-muted-foreground">{snapshot?.phase === "capturing" ? "Applied live to the selected cameras when you release the slider." : "Too dark? Raise gain first; exposure tops out at 400 rows while synchronized."}</p>
     {tuneError && <p role="alert" className="text-xs text-destructive">Tuning failed: {tuneError}</p>}
   </div>;
   const solve = () => run(async () => { await api.solveFullCalibration(); await queryClient.invalidateQueries({ queryKey: ["saved-calibration"] }); });
   const toggle = (id: number) => setSelected((ids) => ids.includes(id) ? ids.filter((value) => value !== id) : [...ids, id]);
   return <div className="space-y-6">
-    <div><h1 className="text-2xl font-bold tracking-tight">Full Calibration</h1><p className="text-sm text-muted-foreground">One synchronized pass: per-camera intrinsics and shared extrinsics.</p></div>
+    <div><h2 className="text-lg font-semibold tracking-tight">Full calibration</h2><p className="text-sm text-muted-foreground">One synchronized pass: per-camera intrinsics and shared extrinsics.</p></div>
     <Card><CardHeader><CardTitle>Target and cameras</CardTitle></CardHeader><CardContent className="space-y-4">
       <p className="text-sm">Use a checkerboard with a visible <strong>magenta origin marker</strong> (checkerboard_magenta). This target is required for All calibration.</p>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -96,10 +98,10 @@ export default function FullCalibrationPage() {
         <label className="text-xs">Square mm<Input type="number" min={1} max={500} value={squareMm} disabled={!!snapshot} onChange={(e) => setSquareMm(Number(e.target.value))} /></label>
         <label className="text-xs">Views per camera<Input type="number" min={8} max={50} value={views} disabled={!!snapshot} onChange={(e) => setViews(Number(e.target.value))} /></label>
       </div>
-      <div className="flex flex-wrap gap-4">
-        <label className="text-xs">Resolution<select className="ml-2 rounded border bg-background px-2 py-1" value={resolution} disabled={!!snapshot} onChange={(e) => { setResolution(e.target.value); setCaptureFps(0); }}><option value="qvga">QVGA</option><option value="vga">VGA</option><option value="hd">HD 720p</option><option value="fhd">FHD</option></select></label>
-        <label className="text-xs">Transport<select className="ml-2 rounded border bg-background px-2 py-1" value={transport} disabled={!!snapshot} onChange={(e) => { setTransport(e.target.value as "udp" | "usb"); setCaptureFps(0); }}><option value="udp">Wi-Fi UDP</option><option value="usb">USB UVC</option></select></label>
-        <label className="text-xs">Capture cadence (FPS)<Input className="mt-1 w-28" type="number" min={1} max={120} value={fps || ""} disabled={!!snapshot} placeholder="required" onChange={(e) => setCaptureFps(Number(e.target.value))} /></label>
+      <div className="flex flex-wrap items-end gap-4">
+        <label className="space-y-1 text-xs font-medium text-muted-foreground">Resolution<NativeSelect className="block text-foreground" value={resolution} disabled={!!snapshot} onChange={(e) => { setResolution(e.target.value); setCaptureFps(0); }}><option value="qvga">QVGA</option><option value="vga">VGA</option><option value="hd">HD 720p</option><option value="fhd">FHD</option></NativeSelect></label>
+        <label className="space-y-1 text-xs font-medium text-muted-foreground">Transport<NativeSelect className="block text-foreground" value={transport} disabled={!!snapshot} onChange={(e) => { setTransport(e.target.value as "udp" | "usb"); setCaptureFps(0); }}><option value="udp">Wi-Fi UDP</option><option value="usb">USB UVC</option></NativeSelect></label>
+        <label className="space-y-1 text-xs font-medium text-muted-foreground">Capture cadence (FPS)<Input className="w-28 text-foreground" type="number" min={1} max={120} value={fps || ""} disabled={!!snapshot} placeholder="required" onChange={(e) => setCaptureFps(Number(e.target.value))} /></label>
       </div>
       {tuning}
       <div className="flex flex-wrap gap-2">{online.map((node) => <Button key={node.node_id} type="button" variant={ids.includes(node.node_id!) ? "default" : "outline"} onClick={() => toggle(node.node_id!)} disabled={!!snapshot}>Node {node.node_id} · {node.connection}</Button>)}</div>
@@ -117,6 +119,6 @@ export default function FullCalibrationPage() {
       <p role="status">{snapshot.result}</p>
       {snapshot.extrinsic?.solved ? <p>Extrinsics solved for {snapshot.extrinsic.solution?.extrinsics.length} cameras.</p> : <p>Couldn’t solve extrinsics. Run extrinsic calibration separately with the calibration wand or Extrinsic tab.</p>}
     </CardContent></Card>}
-    {error && <div role="alert" className="rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-400">{error}</div>}
+    {error && <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
   </div>;
 }

@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
 
 /* Framesync test target.
  *
@@ -213,30 +215,25 @@ export default function StopwatchPage() {
   return (
     <div className="flex h-full flex-col gap-3 -m-6 p-4">
       <header className="flex flex-wrap items-center gap-3">
-        <h1 className="text-xl font-semibold">Framesync target</h1>
-        <button
-          type="button"
-          onClick={() => void shell.current?.requestFullscreen?.()}
-          className="rounded border border-border/70 px-2 py-1 text-sm"
-        >
+        <h1 className="text-2xl font-semibold tracking-tight">Framesync target</h1>
+        <Button variant="outline" onClick={() => void shell.current?.requestFullscreen?.()}>
           Fullscreen
-        </button>
+        </Button>
         <span className="text-sm text-muted-foreground">
           rendering {sample.fps.toFixed(1)} fps · counter on screen is authoritative
         </span>
         <label className="flex items-center gap-2 text-sm text-muted-foreground">
           clock
-          <select
+          <NativeSelect
             value={tickHz}
             onChange={(event) => setTickHz(Number(event.target.value))}
-            className="rounded border border-border/70 bg-background px-2 py-1"
           >
             {[120, 240, 480, 960, 1920].map((hz) => (
               <option key={hz} value={hz}>
                 {hz} Hz
               </option>
             ))}
-          </select>
+          </NativeSelect>
         </label>
         <span className="text-sm text-muted-foreground">
           panel {sample.fps.toFixed(1)} Hz · draw {sample.drawMs.toFixed(2)} ms

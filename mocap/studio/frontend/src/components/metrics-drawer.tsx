@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PanelRightClose, PanelRightOpen, RefreshCw, Trash2 } from "lucide-react";
+import { PanelRightClose, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
 import type { NodeState } from "@/lib/api";
-import { STUDIO_EVENT } from "@/lib/store";
+import { STUDIO_EVENT, useStore } from "@/lib/store";
 
 /** One entry in the command/reply diagnostics stream. */
 type DiagnosticsLine = {
@@ -68,7 +68,8 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 }
 
 export function MetricsDrawer() {
-  const [open, setOpen] = useState(false);
+  const open = useStore((s) => s.metricsOpen);
+  const setOpen = useStore((s) => s.setMetricsOpen);
   const [tab, setTab] = useState<"metrics" | "diagnostics">("metrics");
   const [nodes, setNodes] = useState<NodeState[]>([]);
   const [details, setDetails] = useState<Record<string, NodeDetail>>({});
@@ -187,18 +188,8 @@ export function MetricsDrawer() {
     return () => clearInterval(timer);
   }, [open, tab, refresh]);
 
-  if (!open) {
-    return (
-      <button
-        type="button"
-        aria-label="Open node metrics"
-        onClick={() => setOpen(true)}
-        className="fixed right-0 top-1/2 z-40 -translate-y-1/2 rounded-l-md border border-r-0 border-border bg-card px-2 py-3 text-muted-foreground shadow hover:text-foreground"
-      >
-        <PanelRightOpen className="h-4 w-4" />
-      </button>
-    );
-  }
+  /* Opened from the sidebar footer; no floating edge button over content. */
+  if (!open) return null;
 
   return (
     <aside

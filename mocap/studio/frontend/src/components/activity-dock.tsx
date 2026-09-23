@@ -23,15 +23,15 @@ export function ActivityDock() {
   ];
   if (!activities.length) return null;
 
-  return <aside aria-label="Active system operations" className="fixed bottom-0 left-56 right-0 z-50 border-t border-border bg-card/95 px-4 py-2 shadow-2xl backdrop-blur">
+  return <aside aria-label="Active system operations" className="shrink-0 border-t border-border bg-card px-4 py-2">
     <div className="flex items-center gap-3 overflow-x-auto">
       <span className="shrink-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">System active</span>
       {activities.map(({ kind, icon: Icon, label }, index) => <div key={`${kind}-${index}`} className="flex shrink-0 items-center gap-2 rounded-lg border bg-background px-3 py-1.5 text-xs">
-        <Icon className="h-3.5 w-3.5 text-green-400" />
+        <Icon className="h-3.5 w-3.5 text-green-400" aria-hidden />
         <span>{label}</span>
-        <Button size="icon" variant="ghost" className="h-6 w-6 text-red-400" aria-label={`Stop ${label}`} disabled={stop.isPending} onClick={() => stop.mutate(kind)}><CircleStop className="h-3.5 w-3.5" /></Button>
+        <Button size="icon-xs" variant="ghost" className="text-destructive" aria-label={`Stop ${label}`} disabled={stop.isPending} onClick={() => stop.mutate(kind)}><CircleStop className="h-3.5 w-3.5" /></Button>
       </div>)}
     </div>
-    {stop.error && <p className="mt-1 text-xs text-red-400">{stop.error.message}</p>}
+    {stop.error && <p role="alert" className="mt-1 text-xs text-destructive">{stop.error.message}</p>}
   </aside>;
 }

@@ -14,6 +14,8 @@ import { Activity, Loader2, Play } from "lucide-react";
 import { api, type SyncSweepHistoryEntry, type SyncSweepStream } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { PageHeader } from "@/components/page-header";
+import { SliderField } from "@/components/slider-field";
 
 const RESOLUTIONS = ["qvga", "vga", "hd"] as const;
 const RESOLUTION_LABEL: Record<string, string> = {
@@ -102,19 +104,11 @@ export default function SyncSweepPage() {
   });
 
   return (
-    <div className="space-y-6 p-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Sync sweep</h1>
-        <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
-          Finds the highest frame rate each resolution can sustain while every
-          camera still captures at the same instant. Scored on the capture
-          spread inside a trigger slot — frame rate alone is not evidence of
-          synchronization.
-        </p>
-      </div>
+    <div className="space-y-6">
+      <PageHeader title="Sync sweep" description="Finds the highest frame rate each resolution can sustain while every camera still captures at the same instant. Scored on the capture spread inside a trigger slot — frame rate alone is not evidence of synchronization." />
 
       <Card className="space-y-4 p-5">
-        <div className="flex flex-wrap items-end gap-6">
+        <div className="flex flex-wrap items-start gap-6">
           <div className="space-y-2">
             <div className="text-sm font-medium">Stream</div>
             <div className="flex gap-2">
@@ -172,23 +166,7 @@ export default function SyncSweepPage() {
           </div>
 
           <div className="space-y-2">
-            <label htmlFor="dwell" className="block text-sm font-medium">
-              Dwell per step
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id="dwell"
-                type="range"
-                min={8}
-                max={45}
-                step={1}
-                value={dwellSeconds}
-                disabled={running}
-                onChange={(event) => setDwellSeconds(Number(event.target.value))}
-                className="w-40"
-              />
-              <span className="w-12 text-sm tabular-nums">{dwellSeconds}s</span>
-            </div>
+            <SliderField className="w-48" label="Dwell per step" unit="s" min={8} max={45} value={dwellSeconds} disabled={running} onChange={setDwellSeconds} />
           </div>
 
           <Button onClick={runSweep} disabled={running || selected.length === 0}>
@@ -215,7 +193,7 @@ export default function SyncSweepPage() {
       </Card>
 
       {error && (
-        <Card className="border-red-500/40 bg-red-500/5 p-4 text-sm text-red-400">
+        <Card role="alert" className="border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
           {error}
         </Card>
       )}

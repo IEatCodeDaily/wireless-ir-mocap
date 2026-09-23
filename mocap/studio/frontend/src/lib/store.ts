@@ -67,6 +67,9 @@ interface AppState {
   wsConnected: boolean;
   wsEverConnected: boolean;
   detections: Record<number, Detection>;
+  /* UI-only: the metrics drawer is opened from the sidebar footer. */
+  metricsOpen: boolean;
+  setMetricsOpen: (open: boolean) => void;
   setNodes: (nodes: NodeState[]) => void;
   setTelemetry: (t: TelemetryUpdate) => void;
   setCalibration: (c: CalibrationProgress | null) => void;
@@ -80,6 +83,8 @@ export const useStore = create<AppState>((set) => ({
   wsConnected: false,
   wsEverConnected: false,
   detections: {},
+  metricsOpen: false,
+  setMetricsOpen: (metricsOpen) => set({ metricsOpen }),
   setNodes: (nodes) => set({ nodes }),
   setTelemetry: (t) => set((s) => ({ telemetry: { ...s.telemetry, [t.port]: t } })),
   setCalibration: (calibration) => set({ calibration }),

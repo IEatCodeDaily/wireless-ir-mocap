@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { WebViewer } from "@rerun-io/web-viewer";
 
 import { blueprintFor } from "./blueprint-select";
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
 
 /* Recordings live under MOCAP_RECORDING_DIR/rerun and the studio serves them at
  * /recordings/rerun/<name>.
@@ -180,40 +182,30 @@ export default function RecordingsPage() {
      * would be invalid anyway since the layout already renders one. */
     <div className="flex h-full flex-col gap-4 -m-6 p-4">
       <header className="flex flex-wrap items-center gap-3">
-        <h1 className="text-xl font-semibold">Recordings</h1>
-        <select
+        <h1 className="text-2xl font-semibold tracking-tight">Recordings</h1>
+        <NativeSelect
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
           aria-label="Filter by source"
-          className="rounded border border-border/70 bg-background px-2 py-1 text-sm"
         >
           {sources.map((source) => (
             <option key={source} value={source}>
               {source}
             </option>
           ))}
-        </select>
-        <button
-          type="button"
-          onClick={() => void refresh()}
-          className="rounded border border-border/70 px-2 py-1 text-sm"
-        >
+        </NativeSelect>
+        <Button variant="outline" onClick={() => void refresh()}>
           Refresh
-        </button>
+        </Button>
         {/* Native Fullscreen API - no library, and it escapes the sidebar
           * entirely, which a CSS-only "fullscreen" cannot do. */}
-        <button
-          type="button"
-          onClick={() => void pane.current?.requestFullscreen?.()}
-          disabled={!selected}
-          className="rounded border border-border/70 px-2 py-1 text-sm disabled:opacity-40"
-        >
+        <Button variant="outline" onClick={() => void pane.current?.requestFullscreen?.()} disabled={!selected}>
           Fullscreen
-        </button>
+        </Button>
         <span className="text-sm text-muted-foreground">
           {shown.length} recording{shown.length === 1 ? "" : "s"}
         </span>
-        {err && <span className="text-sm text-red-500">{err}</span>}
+        {err && <span role="alert" className="text-sm text-destructive">{err}</span>}
       </header>
 
       <div className="flex min-h-0 flex-1 gap-4">
@@ -266,7 +258,7 @@ export default function RecordingsPage() {
           data-testid="rerun-viewer-host"
         >
           {!selected && (
-            <p className="p-4 text-sm text-muted-foreground">
+            <p className="grid h-full place-items-center p-4 text-sm text-muted-foreground">
               Select a recording to play it back.
             </p>
           )}

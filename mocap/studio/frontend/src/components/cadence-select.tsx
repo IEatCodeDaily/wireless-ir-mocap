@@ -11,6 +11,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { api, type SyncSweepStream } from "@/lib/api";
 import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
 import { CADENCE_MAX, CADENCE_MIN, CADENCE_PRESETS, clampCadence, latestProfileFor } from "@/components/cadence";
 
 export { CADENCE_MAX, CADENCE_MIN, CADENCE_PRESETS, cadenceShortfall, clampCadence, latestProfileFor, trialsFor } from "@/components/cadence";
@@ -22,6 +23,7 @@ export function CadenceSelect({
   autoLabel,
   disabled,
   stream = "camera",
+  labelExtra,
   onChange,
 }: {
   value: number;
@@ -30,6 +32,8 @@ export function CadenceSelect({
   autoLabel?: string;
   disabled?: boolean;
   stream?: SyncSweepStream;
+  /* Rendered next to the label (e.g. an info tooltip). */
+  labelExtra?: React.ReactNode;
   onChange: (fps: number) => void;
 }) {
   const history = useQuery({ queryKey: ["sync-sweep-history"], queryFn: api.syncSweepHistory, staleTime: 15_000 });
@@ -44,11 +48,10 @@ export function CadenceSelect({
 
   return (
     <div className="space-y-1.5">
-      <span className="block text-xs font-medium text-muted-foreground">Capture cadence</span>
+      <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">Capture cadence{labelExtra}</span>
       <div className="flex flex-wrap items-center gap-2">
-        <select
+        <NativeSelect
           aria-label="Capture cadence preset"
-          className="rounded border bg-background px-2 py-1.5 text-sm"
           disabled={disabled}
           value={String(value)}
           onChange={(event) => onChange(clampCadence(Number(event.target.value), maximum))}
@@ -59,7 +62,7 @@ export function CadenceSelect({
               {fps} FPS{measured?.profile.fps === fps ? " · sweep verified" : ""}
             </option>
           ))}
-        </select>
+        </NativeSelect>
         <Input
           aria-label="Custom capture cadence"
           className="w-24"
