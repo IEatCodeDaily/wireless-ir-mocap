@@ -155,6 +155,12 @@ pub struct RecordedPose {
     pub quality: f64,
 }
 
+/// A solved rigid-body pose (see mocap_io::tracking::BodyPose).
+pub struct RecordedBody {
+    pub pose: mocap_io::tracking::BodyPose,
+    pub capture_us: u64,
+}
+
 /// One camera of the rig in use: K, resolution and world pose (OpenCV
 /// camera = R * world + t, millimetres). Logged once per recording so the
 /// viewer draws frustums and projects each camera's centroids through it.
@@ -263,6 +269,7 @@ pub enum Sample {
     Frame(RecordedFrame),
     Centroids(RecordedCentroids),
     Pose(RecordedPose),
+    Body(RecordedBody),
     Rig(Vec<RecordedCamera>),
     Rays(RecordedRays),
     Track(RecordedTrack),
@@ -641,6 +648,26 @@ impl FrameRecorder {
                                 &rerun::Scalars::single(p.late_observations as f64),
                             );
                         }
+                        Sample::Body(b) => {
+                            /* Same timeline as its tracks (their Pose sample
+                             * was just logged). Transform3D = body-to-world;
+                             * the points are in the body frame beneath it. */
+                            stream.set_time_sequence("trigger", b.capture_us as i64);
+                            let entity = format!("world/bodies/{}", b.pose.name);
+                            let q = b.pose.rotation.map(|v| v as f32);
+                            let _ = stream.log(
+                                entity.as_str(),
+                                &rerun::Transform3D::from_translation_rotation(
+                                    b.pose.position.map(|v| v as f32),
+                                    rerun::Quaternion::from_xyzw(q),
+                                ),
+                            );
+                            let _ = stream.log(
+                                format!("{entity}/markers"),
+                                &rerun::Points3D::new(b.pose.points_mm.iter().map(|p| p.map(|v| v as f32)))
+                                    .with_labels([format!("{} {:.1} mm", b.pose.name, b.pose.rms_mm)]),
+                            );
+                        }
                         Sample::Rig(cameras) => {
                             /* Static: the rig does not change within a
                              * session. Transform3D is camera-to-world
@@ -923,6 +950,10 @@ impl FrameRecorder {
     }
 
     /// Record the rig (K, resolution, pose per camera) the session tracks with.
+    pub fn record_body(&self, body: RecordedBody) {
+        self.submit(Sample::Body(body));
+    }
+
     pub fn record_rig(&self, cameras: Vec<RecordedCamera>) {
         self.submit(Sample::Rig(cameras));
     }

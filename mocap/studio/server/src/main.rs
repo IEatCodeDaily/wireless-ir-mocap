@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mocap_io::{Connection, NodeRegistry, NodeState};
-use mocap_io::tracking::{Estimator, Observation, Rig, TrackedMarker};
+use mocap_io::tracking::{BodyPose, Estimator, Observation, RigidBody, Rig, TrackedMarker};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Notify};
 use tower_http::cors::CorsLayer;
@@ -302,7 +302,7 @@ async fn require_studio_mutation_middleware(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if request.method() == Method::POST {
+    if matches!(*request.method(), Method::POST | Method::PUT) {
         let allowed = request
             .headers()
             .get("x-mocap-studio")
@@ -5671,6 +5671,9 @@ fn status_snapshots(state: &AppState) -> Vec<String> {
     if let Ok(saved) = saved_calibration_value() {
         events.push(("saved_calibration", saved));
     }
+    if let Ok(bodies) = load_rigid_bodies() {
+        events.push(("rigid_bodies", serde_json::to_value(bodies).unwrap_or_default()));
+    }
     events
         .into_iter()
         .map(|(event, payload)| serde_json::json!({ "event": event, "payload": payload }).to_string())
@@ -5928,10 +5931,42 @@ fn load_estimator(resolution: &str) -> Result<Estimator, String> {
     let knobs = studio.join("tracking.json");
     if let Ok(bytes) = std::fs::read(&knobs) {
         estimator.cfg = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("parse {}: {error}", knobs.display()))?;
-    }
-    Ok(estimator)
-}
+        .map_err(|error| format!("parse {}: {error}", knobs.display()))?;
+        }
+        estimator.set_bodies(load_rigid_bodies()?);
+        Ok(estimator)
+        }
+
+        /// Rigid-body constellations, next to tracking.json. Absent file = none.
+        fn rigid_bodies_path() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("rigid_bodies.json")
+        }
+
+        fn load_rigid_bodies() -> Result<Vec<RigidBody>, String> {
+        let path = rigid_bodies_path();
+        match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("parse {}: {error}", path.display())),
+        Err(_) => Ok(Vec::new()),
+        }
+        }
+
+        async fn get_rigid_bodies() -> ApiResult<Json<Vec<RigidBody>>> {
+        load_rigid_bodies().map(Json).map_err(ApiError)
+        }
+
+        /// Replace the whole list: validate, persist, hand to the running estimator
+        /// (next group uses it), push to every client.
+        async fn put_rigid_bodies(State(state): State<AppState>, Json(bodies): Json<Vec<RigidBody>>) -> ApiResult<Json<Vec<RigidBody>>> {
+        mocap_io::tracking::validate_bodies(&bodies)?;
+        let path = rigid_bodies_path();
+        let tmp = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(&bodies).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|error| format!("write {}: {error}", path.display()))?;
+        if let Some(est) = state.estimator.lock().as_mut() { est.set_bodies(bodies.clone()); }
+        publish(&state, "rigid_bodies", &bodies);
+        Ok(Json(bodies))
+        }
 
 /// One IRP1 packet -> (hub-clock capture time rebased to the host epoch,
 /// estimator observations). Shared by the UDP loop and its tests.
@@ -6150,6 +6185,7 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
         let (capture_s, observations) = estimator_input(&pkt, host_s, &mut rx.hub_offset);
     // Every live track, only when a capture-time group actually closed
     // (ingest otherwise returns a snapshot that was already published).
+    let mut bodies: Vec<BodyPose> = Vec::new();
     let pose3d: Vec<TrackedMarker> = {
         let mut guard = state.estimator.lock();
         match guard.as_mut() {
@@ -6159,7 +6195,7 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
                 }
                 let flushes = est.flushes();
                 let mut out = est.ingest(capture_s.unwrap_or(host_s), &observations);
-                if est.flushes() == flushes { out.clear(); }
+                if est.flushes() == flushes { out.clear(); } else { bodies = est.body_poses().to_vec(); }
                 /* Quorum yield, not per-node fps, is what a
                  * capture cadence has to be tuned against: a
                  * node can report a healthy rate while the
@@ -6215,6 +6251,9 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
                 state: tm.state,
                 quality: tm.quality,
             }); }
+            for body in &bodies {
+                state.recorder.record_body(frame_recorder::RecordedBody { pose: body.clone(), capture_us: pkt.capture_us });
+            }
         }
         publish(
             &state,
@@ -6229,6 +6268,7 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
                 "quality": tm.quality,
                 "age_s": tm.age_s,
                 "tracks": &pose3d,
+                "bodies": &bodies,
                 "time_basis": if capture_s.is_some() {
                     "node_capture_hub_clock"
                 } else {
@@ -6454,7 +6494,7 @@ fn studio_router(state: AppState) -> Router {
             "http://127.0.0.1:3002".parse::<HeaderValue>().unwrap(),
             "http://localhost:3002".parse().unwrap(),
         ])
-        .allow_methods([Method::GET, Method::POST])
+        .allow_methods([Method::GET, Method::POST, Method::PUT])
         .allow_headers([
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderName::from_static("x-mocap-studio"),
@@ -6530,6 +6570,7 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/tracking/start", post(start_tracking_route))
         .route("/api/tracking/stop", post(stop_tracking))
         .route("/api/tracking/status", get(tracking_status))
+        .route("/api/tracking/bodies", get(get_rigid_bodies).put(put_rigid_bodies))
         .route("/api/tracking/detections", get(tracking_detections))
         .route("/api/extrinsics/solve", post(solve_extrinsics))
         .route("/api/calibration", get(saved_calibration))
@@ -7965,14 +8006,30 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
      * Scored against truth: RMS 3D error, yield, ID switches, latency.
      * `cargo test --release -p studio-server tracking_benchmark -- --nocapture`. */
     struct BenchResult { markers: usize, packets: usize, parse_us: f64, handle_us: f64, ingest_us: f64,
-        rms_mm: f64, rms_clear_mm: f64, switches_clear: usize, late: u64, yield_frac: f64, id_switches: usize, latency_ms_p50: f64, latency_ms_p95: f64, poses: usize }
+        rms_mm: f64, rms_clear_mm: f64, switches_clear: usize, late: u64, yield_frac: f64, id_switches: usize, latency_ms_p50: f64, latency_ms_p95: f64, poses: usize,
+        /* Rigid body (when one is simulated): clear-window pose RMS, groups
+         * with a body pose, and groups whose point -> truth-marker mapping
+         * differs from the previous one (a symmetric flip or a mis-match). */
+        body_pos_rms_mm: f64, body_ang_rms_deg: f64, body_poses: usize, body_flips: usize }
 
-    fn run_tracking_benchmark(n_markers: usize, seconds: f64, cfg: mocap_io::tracking::TrackingConfig) -> BenchResult {
+    /// Truth pose of the simulated rigid body at t: R = Rz(0.8 t) Rx(0.4 sin 2t), centre on a 80 mm circle.
+    fn body_truth(t: f64) -> ([[f64; 3]; 3], [f64; 3]) {
+        let (a, b) = (0.8 * t, 0.4 * (2.0 * t).sin());
+        let (ca, sa, cb, sb) = (a.cos(), a.sin(), b.cos(), b.sin());
+        let r = [[ca, -sa * cb, sa * sb], [sa, ca * cb, -ca * sb], [0.0, sb, cb]];
+        (r, [40.0 + 80.0 * (2.0 * t).cos(), -30.0 + 80.0 * (2.0 * t).sin(), -60.0 + 20.0 * (3.0 * t).sin()])
+    }
+
+    fn run_tracking_benchmark(n_markers: usize, seconds: f64, cfg: mocap_io::tracking::TrackingConfig, body: Option<&[[f64; 3]]>) -> BenchResult {
+        let n_markers = body.map_or(n_markers, <[_]>::len);
         use mocap_io::tracking::project;
         let rig = sim_rig();
         let state = test_state();
         let mut est = mocap_io::tracking::Estimator::new(rig.clone());
         est.cfg = cfg;
+        if let Some(points) = body {
+            est.set_bodies(vec![mocap_io::tracking::RigidBody { name: "sim".into(), points_mm: points.to_vec(), enabled: true }]);
+        }
         *state.estimator.lock() = Some(est);
         let mut events = state.events.subscribe();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ n_markers as u64;
@@ -7986,6 +8043,11 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             let ph = k as f64;
             let mut v = rig.cameras[0].2.center();
             (v.x, v.y, v.z) = (40.0 + cx + 120.0 * (w * t + ph).cos(), -30.0 + cy + 120.0 * (w * t + ph).sin(), -60.0 + 40.0 * (2.0 * t + ph).sin());
+            if let Some(points) = body {
+                let ((r, c), p) = (body_truth(t), points[k]);
+                (v.x, v.y, v.z) = (0..3).map(|i| c[i] + r[i][0] * p[0] + r[i][1] * p[1] + r[i][2] * p[2])
+                    .collect::<Vec<_>>().try_into().map(|a: [f64; 3]| (a[0], a[1], a[2])).unwrap();
+            }
             v
         };
         let fps = [35.0, 45.0, 55.0, 60.0];
@@ -8027,6 +8089,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         let mut latencies = Vec::new();
         let mut owner = std::collections::HashMap::<u64, usize>::new();
         let mut id_switches = 0;
+        let (mut body_sq, mut body_ang_sq, mut body_poses, mut body_flips) = (0.0, 0.0, 0usize, 0usize);
         let settle = 0.3; // filter warm-up excluded from error and yield
         let (mut seen, mut hit_slots) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         for (arrival, bytes) in &packets {
@@ -8061,6 +8124,25 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
                         if d < 50.0 { hit_slots.insert((group_s.to_bits(), k)); }
                     }
                 }
+                for b in v["payload"]["bodies"].as_array().into_iter().flatten() {
+                    if t <= settle || !clear(t) { continue; }
+                    let f = |key: &str| -> Vec<f64> { b[key].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+                    let (p, q) = (f("position"), f("rotation"));
+                    let (rt, ct) = body_truth(t);
+                    body_sq += (0..3).map(|i| (p[i] - ct[i]).powi(2)).sum::<f64>();
+                    // Angle between truth and estimate: |w| of q_truth^-1 * q_est = cos(angle / 2).
+                    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+                    let re = [[1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+                        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+                        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)]];
+                    let trace: f64 = (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).map(|(i, j)| rt[i][j] * re[i][j]).sum();
+                    body_ang_sq += ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees().powi(2);
+                    body_poses += 1;
+                    // Body point i must sit on truth marker i (owner maps track id -> truth index).
+                    let wrong = b["marker_track_ids"].as_array().unwrap().iter().enumerate()
+                        .any(|(i, id)| id.as_u64().is_some_and(|id| owner.get(&id) != Some(&i)));
+                    body_flips += usize::from(wrong);
+                }
             }
         }
         let est = state.estimator.lock();
@@ -8079,6 +8161,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             rms_clear_mm: (sq_clear / n_clear as f64).sqrt(), switches_clear, late: est.late_observations(),
             yield_frac: hit_slots.len() as f64 / (flushes * n_markers as f64),
             id_switches, latency_ms_p50: pct(0.5), latency_ms_p95: pct(0.95), poses,
+            body_pos_rms_mm: (body_sq / body_poses as f64).sqrt(), body_ang_rms_deg: (body_ang_sq / body_poses as f64).sqrt(), body_poses, body_flips,
         }
     }
 
@@ -8173,7 +8256,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         for (mode, pixel_updates) in [("pixel", true), ("point", false)] {
         for n in [1usize, 4, 8] {
             let cfg = mocap_io::tracking::TrackingConfig { pixel_updates, ..Default::default() };
-            let r = run_tracking_benchmark(n, 4.0, cfg);
+            let r = run_tracking_benchmark(n, 4.0, cfg, None);
             eprint!("{mode} ");
             eprintln!("| {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.3} | {} ({}) | {:.1}/{:.1} | {} | {} |", r.markers, r.packets, r.parse_us, r.handle_us, r.ingest_us, r.rms_mm, r.rms_clear_mm, r.yield_frac, r.id_switches, r.switches_clear, r.latency_ms_p50, r.latency_ms_p95, r.poses, r.late);
             // Regression: every marker reaches the tracker (estimator_input
@@ -8181,6 +8264,48 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             assert!(r.yield_frac > 0.9 && r.rms_clear_mm < 10.0, "{mode} n={n}: yield {} rms {}", r.yield_frac, r.rms_clear_mm);
         }
         }
+    }
+
+    /* A 4-marker body (asymmetric: 60/80/100 mm arms + one out of plane)
+     * moving and rotating through the real packet path must publish its pose
+     * within a few mm / ~1 degree, with body point i always on truth marker i. */
+    #[test]
+    fn rigid_body_pose_through_benchmark() {
+        let points = [[0.0, 0.0, 0.0], [60.0, 0.0, 0.0], [0.0, 80.0, 0.0], [20.0, 30.0, 100.0]];
+        let r = run_tracking_benchmark(0, 4.0, Default::default(), Some(&points));
+        eprintln!("body: pos rms {:.2} mm, ang rms {:.2} deg, poses {}, flips {}, marker rms {:.2}", r.body_pos_rms_mm, r.body_ang_rms_deg, r.body_poses, r.body_flips, r.rms_clear_mm);
+        assert!(r.body_poses > 80, "body poses {}", r.body_poses);
+        assert!(r.body_pos_rms_mm < 3.0 && r.body_ang_rms_deg < 1.0, "pos {} ang {}", r.body_pos_rms_mm, r.body_ang_rms_deg);
+        assert_eq!(r.body_flips, 0, "body point <-> marker assignment changed");
+    }
+
+    #[test]
+    fn rigid_bodies_put_rejects_invalid_and_accepts_valid() {
+        use mocap_io::tracking::{validate_bodies, RigidBody};
+        let body = |name: &str, points: &[[f64; 3]]| RigidBody { name: name.into(), points_mm: points.to_vec(), enabled: true };
+        let tri = [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 70.0, 0.0]];
+        assert!(validate_bodies(&[body("wand", &tri), body("hat", &tri)]).is_ok());
+        for (bad, why) in [
+            (vec![body("", &tri)], "empty name"),
+            (vec![body("a", &tri), body("a", &tri)], "duplicate name"),
+            (vec![body("a", &tri[..2])], "two points"),
+            (vec![body("a", &[[0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [25.0, 25.0, 25.0]])], "collinear"),
+            (vec![body("a", &[[0.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0], [0.0, 70.0, 0.0]])], "NaN"),
+            (vec![body("a", &[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 70.0, 0.0]])], "coincident"),
+        ] {
+            assert!(validate_bodies(&bad).is_err(), "{why} accepted");
+        }
+        // The route answers 400 on invalid bodies (and needs the mutation token).
+        let app = studio_router(test_state());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let status = |token: bool| {
+            let mut req = Request::builder().method("PUT").uri("/api/tracking/bodies").header("content-type", "application/json");
+            if token { req = req.header("x-mocap-studio", "1"); }
+            let body = Body::from(r#"[{"name":"a","points_mm":[[0,0,0],[1,1,1],[2,2,2]]}]"#);
+            rt.block_on(app.clone().oneshot(req.body(body).unwrap())).unwrap().status()
+        };
+        assert_eq!(status(true), TestStatus::BAD_REQUEST);
+        assert_eq!(status(false), TestStatus::FORBIDDEN);
     }
 
     #[test]
