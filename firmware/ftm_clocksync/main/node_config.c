@@ -22,6 +22,7 @@
 #include "strobe_gpio.h"
 #include "wifi_setup.h"
 #include "lan_coord.h"
+#include "ftm_sync.h"
 
 static const char *TAG = "node_config";
 #define NVS_NAMESPACE "ftmcs"
@@ -228,6 +229,8 @@ static int cmd_status(int argc, char **argv)
     printf("model: valid=%d rev=%u inliers=%lu/%lu drift_ppm=%.3f resid_ns_std=%.2f resid_ns_max=%.2f r2=%.6f rtt_med_ns=%.1f\n",
            m.valid, m.model_rev, (unsigned long)m.n_inlier, (unsigned long)m.n_total,
            m.drift_ppm, m.resid_ns_std, m.resid_ns_max, m.r2, m.rtt_med_ns);
+    printf("sync: last_report_age_ms=%lld rearms=%lu\n",
+           (long long)ftm_sync_last_report_age_ms(), (unsigned long)wifi_rearm_count());
     return 0;
 }
 

@@ -12,6 +12,7 @@
 #ifndef FTM_SYNC_H
 #define FTM_SYNC_H
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +23,8 @@ bool ftm_sync_init(void);
 
 /* Run the loop appropriate to this node's runtime role. Never returns. */
 void ftm_sync_loop(void);
+/* ms since this initiator's last successful FTM round; -1 = never. */
+int64_t ftm_sync_last_report_age_ms(void);
 
 #ifdef __cplusplus
 }

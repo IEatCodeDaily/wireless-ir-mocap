@@ -228,6 +228,7 @@ mod tests {
                 resid_ns_max: drift_ppm,
                 r2: drift_ppm,
                 rtt_med_ns: drift_ppm,
+                sync_age_ms: None,
             }),
         }
     }

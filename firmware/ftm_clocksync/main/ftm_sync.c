@@ -8,6 +8,7 @@
  */
 #include "ftm_sync.h"
 #include "ftm_clock_diag.h"
+#include "lan_cmd.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -214,7 +215,12 @@ static clock_model_t process_report(uint32_t session)
 /* Over-Wi-Fi debug: why each initiator round ended (printed by clockdiag). */
 static volatile uint32_t s_n_no_master, s_n_init_fail, s_n_timeout, s_n_fail, s_n_report;
 static volatile int32_t s_last_init_err, s_last_fail_status = -1;
-static volatile int64_t s_last_round_us;
+static volatile int64_t s_last_round_us, s_last_report_us;
+static uint32_t s_consecutive_fail;
+int64_t ftm_sync_last_report_age_ms(void)
+{
+    return s_last_report_us ? (esp_timer_get_time() - s_last_report_us) / 1000 : -1;
+}
 void ftm_sync_print_loop_stats(void)
 {
     printf("clockdiag loop rounds: report=%lu no_master=%lu init_fail=%lu (last_err=%ld) fail=%lu (last_status=%ld) timeout=%lu last_round_age_us=%lld\n",
@@ -275,7 +281,7 @@ static void initiator_loop(void)
             s_eg, BIT_REPORT | BIT_FAIL, pdTRUE, pdFALSE,
             pdMS_TO_TICKS(SESSION_TIMEOUT_MS));
         if (bits & BIT_REPORT) {
-            s_n_report++;
+            s_n_report++; s_consecutive_fail = 0; s_last_report_us = esp_timer_get_time();
             process_report(session);
         } else {
             if (bits & BIT_FAIL) {
@@ -286,6 +292,9 @@ static void initiator_loop(void)
                 ESP_LOGW(TAG, "session %lu timed out; ending", (unsigned long)session);
                 esp_wifi_ftm_end_session();
             }
+            /* Nudge the responder every 8 straight failures (~10-20 s). */
+            if (++s_consecutive_fail % 8 == 0)
+                lan_cmd_broadcast(LAN_CMD_FTM_KICK, 0, (uint16_t)s_consecutive_fail);
             clock_model_t m = clock_model_get();
             telemetry_session(session, &m);
         }

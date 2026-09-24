@@ -43,6 +43,9 @@ typedef struct {
 wifi_connectivity_t wifi_get_connectivity(void);
 /* Main-task-only reconciliation; reuses the existing AP interface. */
 bool wifi_reconcile_responder(void);
+/* Responder only: toggle the AP FTM responder off/on (rate-limited 30 s). */
+void wifi_rearm_responder(uint8_t requester);
+uint32_t wifi_rearm_count(void);
 bool wifi_responder_ready(void);
 bool wifi_get_responder_info(uint8_t bssid_out[6], uint8_t *channel_out);
 

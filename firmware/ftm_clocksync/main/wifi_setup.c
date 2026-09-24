@@ -19,6 +19,7 @@
 #include "esp_wifi_default.h"
 #include "esp_netif_defaults.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "freertos/event_groups.h"
 #include "nvs_flash.h"
 
@@ -312,6 +313,34 @@ bool wifi_get_responder_info(uint8_t bssid_out[6], uint8_t *channel_out)
     }
     taskEXIT_CRITICAL(&s_connectivity_lock);
     return ready;
+}
+
+static uint32_t s_rearm_count;
+uint32_t wifi_rearm_count(void) { return s_rearm_count; }
+
+/* Measured 2026-09-24: the responder stopped answering one initiator
+ * (FTM_STATUS_NO_RESPONSE on every round) while still serving the others;
+ * only a responder reboot cleared it. Re-arming the AP FTM responder is the
+ * lightest reset of that driver state.
+ * ponytail: guess at the stuck layer; escalate to esp_restart() if kicks
+ * keep arriving after a re-arm (visible as rearm count climbing). */
+void wifi_rearm_responder(uint8_t requester)
+{
+    static int64_t s_last_rearm_us;
+    if (node_config_get_ftm_role() != 1 || !wifi_responder_ready()) return;
+    int64_t now = esp_timer_get_time();
+    if (s_last_rearm_us && now - s_last_rearm_us < 30000000LL) return;
+    s_last_rearm_us = now;
+    wifi_config_t ap = {0};
+    if (esp_wifi_get_config(WIFI_IF_AP, &ap) != ESP_OK) return;
+    ap.ap.ftm_responder = false;
+    esp_err_t off = esp_wifi_set_config(WIFI_IF_AP, &ap);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    ap.ap.ftm_responder = true;
+    esp_err_t on = esp_wifi_set_config(WIFI_IF_AP, &ap);
+    s_rearm_count++;
+    ESP_LOGW(TAG, "FTM responder re-armed for node %u (off=%s on=%s)", requester,
+             esp_err_to_name(off), esp_err_to_name(on));
 }
 
 bool wifi_reconcile_responder(void)

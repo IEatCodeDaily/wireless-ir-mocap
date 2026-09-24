@@ -25,7 +25,10 @@ function errorMessage(error: unknown) {
 }
 
 function syncBadge(node: NodeState) {
-  if (node.role === "MASTER") return <Badge variant="outline">hub</Badge>;
+  // The FTM responder is the clock reference: it has no model of its own.
+  if (node.role === "MASTER" || node.role === "RESPONDER") return <Badge variant="outline">{node.role === "RESPONDER" ? "clock ref" : "hub"}</Badge>;
+  if (node.sync_age_ms != null && (node.sync_age_ms < 0 || node.sync_age_ms > 30000))
+    return <Badge variant="destructive">sync stale</Badge>;
   if (!node.sync_valid || node.r2 === null)
     return <Badge variant="secondary">no sync</Badge>;
   const ppm = Math.abs(node.drift_ppm ?? 999);

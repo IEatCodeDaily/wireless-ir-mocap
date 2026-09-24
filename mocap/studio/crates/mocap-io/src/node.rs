@@ -161,6 +161,7 @@ fn parse_discovery(payload: &[u8], ip: &str) -> Option<NodeState> {
             resid_ns_max: None,
             r2: None,
             rtt_med_ns: None,
+            sync_age_ms: None,
         }),
     })
 }

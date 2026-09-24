@@ -45,6 +45,8 @@ pub struct StatusResponse {
     pub resid_ns_max: Option<f64>,
     pub r2: Option<f64>,
     pub rtt_med_ns: Option<f64>,
+    /// ms since the node's last successful FTM round (newer firmware only).
+    pub sync_age_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +352,7 @@ pub fn parse_status(text: &str) -> Option<StatusResponse> {
         resid_ns_max: None,
         r2: None,
         rtt_med_ns: None,
+        sync_age_ms: None,
     };
     for line in text.lines() {
         if let Some(c) = model_re.captures(line) {
@@ -362,5 +365,34 @@ pub fn parse_status(text: &str) -> Option<StatusResponse> {
             break;
         }
     }
+    /* The model stays "valid" in firmware after ranging stops; the node's
+     * clock gate then drops every frame older than 30 s. Report that truth. */
+    resp.sync_age_ms = Regex::new(r"last_report_age_ms=(-?\d+)").ok()?
+        .captures(text)
+        .and_then(|c| c.get(1)?.as_str().parse().ok());
+    if resp.sync_age_ms.is_some_and(|age| !(0..=SYNC_STALE_MS).contains(&age)) {
+        resp.model_valid = false;
+    }
     Some(resp)
+}
+
+/// Matches the firmware's 30 s model-age gate in sample_mac_clock().
+pub const SYNC_STALE_MS: i64 = 30_000;
+
+#[cfg(test)]
+mod sync_age_tests {
+    use super::*;
+    const BASE: &str = "role=NODE node_id=1 leader_id=255 fw_proto=1\nmodel: valid=1 rev=429 inliers=64/64 drift_ppm=-5.137 resid_ns_std=3.32 resid_ns_max=8.54 r2=1.000000 rtt_med_ns=21.9\n";
+    #[test]
+    fn stale_ranging_invalidates_model() {
+        let fresh = parse_status(&format!("{BASE}sync: last_report_age_ms=900 rearms=0\n")).unwrap();
+        assert!(fresh.model_valid);
+        assert_eq!(fresh.sync_age_ms, Some(900));
+        let stale = parse_status(&format!("{BASE}sync: last_report_age_ms=35292943 rearms=0\n")).unwrap();
+        assert!(!stale.model_valid, "a 9 h old fit must not read as synced");
+        let never = parse_status(&format!("{BASE}sync: last_report_age_ms=-1 rearms=0\n")).unwrap();
+        assert!(!never.model_valid);
+        let old_fw = parse_status(BASE).unwrap();
+        assert!(old_fw.model_valid && old_fw.sync_age_ms.is_none(), "old firmware keeps old behaviour");
+    }
 }

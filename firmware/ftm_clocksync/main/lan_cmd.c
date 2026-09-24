@@ -10,6 +10,7 @@
 #include "mode_ctrl.h"
 #include "strobe_gpio.h"
 #include "task_cores.h"
+#include "wifi_setup.h"
 
 static const char *TAG = "lan_cmd";
 static QueueHandle_t s_command_queue;
@@ -31,6 +32,9 @@ static void command_task(void *arg)
             case LAN_CMD_WIDTH:
                 strobe_gpio_set_width_us(c.value);
                 break;
+            case LAN_CMD_FTM_KICK:
+                wifi_rearm_responder(c.sender_node_id);
+                break;
             default:
                 break;
         }
@@ -40,7 +44,7 @@ static void command_task(void *arg)
 
 void lan_cmd_on_recv(const lan_command_t *command)
 {
-    if (!command || command->kind > LAN_CMD_WIDTH ||
+    if (!command || command->kind > LAN_CMD_FTM_KICK ||
         (command->kind == LAN_CMD_MODE && command->mode > STROBE_UVC)) {
         return;
     }

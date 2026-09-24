@@ -342,6 +342,7 @@ struct NodeDto {
     resid_ns_max: Option<f64>,
     r2: Option<f64>,
     rtt_med_ns: Option<f64>,
+    sync_age_ms: Option<i64>,
     last_status_at: Option<u64>,
     last_error: Option<String>,
 }
@@ -374,6 +375,7 @@ fn to_dto(n: &NodeState) -> NodeDto {
         resid_ns_max: st.and_then(|s| s.resid_ns_max),
         r2: st.and_then(|s| s.r2),
         rtt_med_ns: st.and_then(|s| s.rtt_med_ns),
+        sync_age_ms: st.and_then(|s| s.sync_age_ms),
         last_status_at: Some(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

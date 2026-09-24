@@ -9,6 +9,9 @@ typedef enum {
     LAN_CMD_MODE = 1,
     LAN_CMD_THRESH = 2,
     LAN_CMD_WIDTH = 3,
+    /* An initiator whose FTM rounds keep failing asks the responder to
+     * re-arm (value = sender's consecutive failures). */
+    LAN_CMD_FTM_KICK = 4,
 } lan_cmd_kind_t;
 
 typedef struct {

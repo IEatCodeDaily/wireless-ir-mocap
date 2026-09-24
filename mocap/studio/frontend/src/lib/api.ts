@@ -62,6 +62,8 @@ export interface NodeState {
   resid_ns_max: number | null;
   r2: number | null;
   rtt_med_ns: number | null;
+  /** ms since last successful clock-sync round; null on older firmware. */
+  sync_age_ms?: number | null;
   last_status_at: number | null;
   last_error: string | null;
 }
