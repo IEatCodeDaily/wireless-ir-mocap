@@ -1238,6 +1238,16 @@ fn parse_live_tuning(reply: &str) -> NodeTuningState {
             }
         }
     }
+    /* Camera off (idle between sessions): no live registers, but the node's
+     * tune store is what the sensor gets on next start, so report that rather
+     * than nothing (the UI would otherwise fall back to its defaults). */
+    if state.exposure_rows.is_none() {
+        if let Some(line) = reply.lines().map(str::trim).find(|line| line.starts_with("tune:")) {
+            let field = |name: &str| line.split_whitespace().find_map(|t| t.strip_prefix(name)?.strip_prefix('=')?.parse::<f32>().ok());
+            state.exposure_rows = field("exposure").map(|v| v as i32).filter(|v| *v >= 0);
+            state.gain = field("gain").filter(|v| *v >= 0.0);
+        }
+    }
     state.max_exposure_rows = state.vts.map(|vts| vts.saturating_sub(1));
     /* Only meaningful when the node reported both halves; a zero row period
      * means the sensor could not be read, not a zero-length exposure. */
@@ -7221,6 +7231,16 @@ mod response_tests {
         );
         assert_eq!(legacy.row_period_ns, None);
         assert_eq!(legacy.exposure_us, None);
+    }
+
+    #[test]
+    fn idle_camera_reports_its_stored_tune() {
+        let state = parse_live_tuning("tune: quality=20 exposure=300 gain=20 wb=3 brightness=0 contrast=0 saturation=0 sharpness=0\nlive: unavailable (camera not initialised)");
+        assert_eq!((state.exposure_rows, state.gain), (Some(300), Some(20.0)));
+        let live = parse_live_tuning("tune: quality=20 exposure=300 gain=20 wb=3\nlive: exposure_rows=216 gain=7.94x hts=2060 vts=984");
+        assert_eq!((live.exposure_rows, live.gain), (Some(216), Some(7.94)), "live registers win when present");
+        let auto = parse_live_tuning("tune: quality=20 exposure=-1 gain=-1 wb=0\nlive: unavailable");
+        assert_eq!((auto.exposure_rows, auto.gain), (None, None), "-1 means auto, not a value");
     }
 
     #[test]
