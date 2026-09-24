@@ -3571,6 +3571,9 @@ async fn capture_intrinsic_candidate(state: &AppState, key: &str, calibration_id
     }
     let (resolution_name, _, _) = geometry(&resolution)?;
     let capture_transport = PreviewTransport::parse(&transport).map_err(ApiError)?;
+    let synchronized = state.preview_config.lock().as_ref()
+        .filter(|(epoch, _)| *epoch == preview_session)
+        .map_or(false, |(_, config)| config.synchronized);
     /* UVC descriptor changes can give the CDC interface a new COM number.
      * The calibration session is bound to the immutable node ID, so resolve
      * its current transport identity instead of the original route key. */
@@ -3603,7 +3606,11 @@ async fn capture_intrinsic_candidate(state: &AppState, key: &str, calibration_id
                 node_id,
                 prefer_jpeg,
                 capture_transport,
-                true,
+                /* Match the running preview's timing. A hard-coded `true`
+                 * disagreed with free-running intrinsic previews, so every
+                 * attempt re-armed the node in sync mode and the preview
+                 * re-armed it back: ~5 s per frame and a choppy view. */
+                synchronized,
                 capture_fps,
                 resolution_name,
                 width,

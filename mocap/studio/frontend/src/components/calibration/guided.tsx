@@ -1,6 +1,7 @@
 "use client";
 
 import { AutoCaptureStatus } from "./intrinsic";
+import { LivePreview } from "./live-preview";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
@@ -14,30 +15,6 @@ import { NativeSelect } from "@/components/ui/native-select";
 
 type Result = { phase: string; selected_node_ids: number[]; preview_session?: number; extrinsic_candidates?: number; intrinsics?: { node_id: number; saved: boolean; rms?: number; views_kept?: number; reason?: string }[]; extrinsic?: { solved: boolean; reason?: string; solution?: { extrinsics: { camera_id: number; reproj_error: number }[] } }; result?: string };
 
-function CalibrationPreview({ routeKey, session, resolution }: { routeKey: string; session: number; resolution: string }) {
-  const [url, setUrl] = useState("");
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    let controller: AbortController | undefined;
-    const tick = async () => {
-      controller = new AbortController();
-      try {
-        const next = await api.frameUrl(routeKey, "", session, true, resolution, controller.signal);
-        if (cancelled) URL.revokeObjectURL(next);
-        else setUrl((previous) => { if (previous) URL.revokeObjectURL(previous); return next; });
-        setError("");
-      } catch (reason) {
-        if (!cancelled && !(reason instanceof DOMException && reason.name === "AbortError")) setError(reason instanceof Error ? reason.message : String(reason));
-      }
-      if (!cancelled) timer = setTimeout(tick, 500);
-    };
-    void tick();
-    return () => { cancelled = true; controller?.abort(); clearTimeout(timer); setUrl((previous) => { if (previous) URL.revokeObjectURL(previous); return ""; }); };
-  }, [routeKey, session, resolution]);
-  return <div className="overflow-hidden rounded-md border bg-black">{url ? <img src={url} alt={`Calibration preview for ${routeKey}`} className="aspect-video w-full object-contain" /> : <div className="flex aspect-video items-center justify-center text-sm text-muted-foreground">{error || "Waiting for camera frame…"}</div>}</div>;
-}
 
 export default function FullCalibrationPage() {
   const nodes = useStore((state) => state.nodes);
@@ -110,7 +87,7 @@ export default function FullCalibrationPage() {
     {snapshot?.phase === "capturing" && <Card><CardHeader><CardTitle>Automatic capture</CardTitle></CardHeader><CardContent className="space-y-4">
       <p className="text-sm">Move and tilt the whole board through the cameras’ views. Synchronized views: {snapshot.extrinsic_candidates ?? 0}</p>
       {tuning}
-      <div className="grid gap-4 md:grid-cols-2">{ids.map((id) => { const item = cameraSessions.find((s) => s.node_id === id); return <div key={id} className="space-y-2"><h3 className="font-medium">Node {id} · {item?.recorded ?? 0}/{item?.target_frames ?? views} views</h3>{item && <><CalibrationPreview routeKey={item.key} session={item.preview_session} resolution={resolution} /><AutoCaptureStatus session={item} /></>}</div>; })}</div>
+      <div className="grid gap-4 md:grid-cols-2">{ids.map((id) => { const item = cameraSessions.find((s) => s.node_id === id); return <div key={id} className="space-y-2"><h3 className="font-medium">Node {id} · {item?.recorded ?? 0}/{item?.target_frames ?? views} views</h3>{item && <><LivePreview routeKey={item.key} session={item.preview_session} label={`Calibration preview for ${item.key}`} /><AutoCaptureStatus session={item} /></>}</div>; })}</div>
       <Button onClick={solve} disabled={busy || ids.some((id) => !cameraSessions.some((s) => s.node_id === id && s.recorded >= s.target_frames))}>{busy && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}Solve and save</Button>
     </CardContent></Card>}
     {snapshot?.phase === "solving" && <p role="status">Solving and saving camera intrinsics…</p>}

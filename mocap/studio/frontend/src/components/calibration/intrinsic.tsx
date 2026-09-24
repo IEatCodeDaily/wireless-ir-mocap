@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { LivePreview } from "./live-preview";
 import { useStore } from "@/lib/store";
 import { api, type IntrinsicCalibrationSolution, type SystemStatus } from "@/lib/api";
 import { BoardConfigCard, CaptureConfigCard, boardValid, type Board, type Capture } from "./config";
@@ -36,7 +37,7 @@ export default function IntrinsicPanel({ system, selectedId, onSaved }: { system
     <div className="space-y-6"><BoardConfigCard value={board} onChange={setBoard} disabled={Boolean(session)} /><CaptureConfigCard mode="intrinsic" value={capture} onChange={setCapture} disabled={Boolean(session)} />
       <Card><CardHeader><CardTitle>Record diverse views</CardTitle></CardHeader><CardContent className="space-y-4">
         <p className="text-sm text-muted-foreground">Keep the board sharp and fully visible. Cover the center, edges and corners; vary distance and tilt between captures.</p>
-        {session ? <Preview routeKey={session.routeKey} session={session.previewSession} resolution={capture.resolution} /> : <p className="text-sm text-muted-foreground">Start a session to open the preview.</p>}
+        {session ? <LivePreview routeKey={session.routeKey} session={session.previewSession} label="Calibration camera preview" /> : <p className="text-sm text-muted-foreground">Start a session to open the preview.</p>}
         <div role="progressbar" aria-valuenow={recorded} aria-valuemin={0} aria-valuemax={session?.targetFrames ?? capture.targetFrames} className="h-2 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary" style={{ width: `${Math.min(100, recorded / (session?.targetFrames ?? capture.targetFrames) * 100)}%` }} /></div>
         <p className="font-mono text-sm">{recorded} / {session?.targetFrames ?? capture.targetFrames} minimum views</p>
         {serverSession && <AutoCaptureStatus session={serverSession} />}
@@ -53,11 +54,6 @@ export default function IntrinsicPanel({ system, selectedId, onSaved }: { system
   </div>;
 }
 
-function Preview({ routeKey, session, resolution }: { routeKey: string; session: number; resolution: string }) {
-  const frame = useQuery({ queryKey: ["calibration-frame", routeKey, session], queryFn: ({ signal }) => api.frameUrl(routeKey, "", session, true, resolution, signal), refetchInterval: 750, staleTime: 500 });
-  useEffect(() => () => { if (frame.data) URL.revokeObjectURL(frame.data); }, [frame.data]);
-  return <div className="overflow-hidden rounded-md border bg-muted">{frame.data ? <img src={frame.data} alt="Calibration camera preview" className="aspect-video w-full object-contain" /> : <div className="flex aspect-video items-center justify-center text-sm text-muted-foreground">{frame.error?.message ?? "Waiting for camera frame…"}</div>}</div>;
-}
 
 /* Server-owned auto-capture progress, shared by the Intrinsic tab and the
  * guided All-tab flow. */
