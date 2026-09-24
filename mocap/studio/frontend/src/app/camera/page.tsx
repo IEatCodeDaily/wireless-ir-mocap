@@ -38,7 +38,6 @@ import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning
 import { SliderField } from "@/components/slider-field";
 import { Segmented } from "@/components/segmented";
 import { NativeSelect } from "@/components/ui/native-select";
-import { TrackingDetectPanel } from "@/components/tracking-detect-panel";
 import { DetectionView } from "@/components/detection-view";
 import { PageHeader } from "@/components/page-header";
 
@@ -914,6 +913,13 @@ export default function CameraPage() {
       <PageHeader title="Camera" description="Configure the capture path, then start all previews together. Each camera badge shows the delivered FPS." />
       <Card className="p-4">
         <div className="flex flex-wrap items-end gap-3">
+          {/* View first: Video streams JPEG previews, Detect runs the on-node detector (dots only). */}
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-muted-foreground">View</span>
+            <Segmented label="Camera view" value={trackingRunning ? "detect" : "video"} disabled={detectToggle.isPending}
+              options={[{ value: "video", label: "Video" }, { value: "detect", label: "Detect" }]}
+              onChange={(v) => detectToggle.mutate(v === "detect")} />
+          </div>
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Capture timing</span>
             <Segmented label="Capture timing" value={draft.timing} onChange={(value) => setTiming(value as CaptureTiming)}
@@ -986,6 +992,11 @@ export default function CameraPage() {
             </Button>
           </div>
         </div>
+        {trackingRunning && <div className="mt-3 space-y-2">
+          <p className="text-xs text-muted-foreground">Detect: each camera's on-board detector output (dots at detected size). Min blob 4 px, threshold 180; tune them on the Tracking page.</p>
+          {detectToggle.error && <p role="alert" className="text-xs text-destructive">{detectToggle.error instanceof Error ? detectToggle.error.message : String(detectToggle.error)}</p>}
+          <DetectionView nodeIds={cams.map((c) => c.node_id!).filter((id) => id != null)} />
+        </div>}
         <div className="mt-3">
           <RecordToggle source="preview" />
         </div>
@@ -1071,20 +1082,7 @@ export default function CameraPage() {
           </span>
         </div>
       </Card>
-      <Card className="space-y-3 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-medium">Tracking detection</h2>
-          {/* Detect runs the on-node detector (tracking mode, dots only) instead of video. */}
-          <div className="flex items-center gap-2">
-            <Segmented label="Detection view" size="sm" value={trackingRunning ? "detect" : "off"} disabled={detectToggle.isPending}
-              options={[{ value: "off", label: "Off" }, { value: "detect", label: "Detect" }]}
-              onChange={(v) => detectToggle.mutate(v === "detect")} />
-          </div>
-        </div>
-        {detectToggle.error && <p role="alert" className="text-xs text-destructive">{String(detectToggle.error instanceof Error ? detectToggle.error.message : detectToggle.error)}</p>}
-        {trackingRunning ? <DetectionView nodeIds={cams.map((c) => c.node_id!).filter((id) => id != null)} /> : <TrackingDetectPanel enabled={false} />}
-      </Card>
-      {cams.length === 0 ? (
+            {cams.length === 0 ? (
         <div className="rounded-lg border border-border p-8 text-center text-muted-foreground">
           No camera nodes yet — waiting for discovery…
         </div>
