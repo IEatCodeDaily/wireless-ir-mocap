@@ -5365,6 +5365,10 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                         send_idempotent_cmd_with_retry(usb, ip, &format!("collector {collector}"))
                     })
                     .and_then(|_| {
+                        /* Detector knobs are rejected while any capture runs, and a
+                         * preview stop is accepted before nodes finish leaving it.
+                         * Quiesce this node first so the knobs always land. */
+                        if knobs != (None, None) { send_mode_verified(usb, ip, "mode off --nomesh", "OFF")?; }
                         if let Some(area) = knobs.0 { send_idempotent_cmd_with_retry(usb, ip, &format!("cam minarea {area}"))?; }
                         if let Some(level) = knobs.1 { send_idempotent_cmd_with_retry(usb, ip, &format!("strobe thresh {level}"))?; }
                         Ok(String::new())

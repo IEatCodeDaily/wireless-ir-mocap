@@ -999,9 +999,12 @@ export default function CameraPage() {
             </Button>
           </div>
         </div>
+        {/* Start failures come back as tracking.last_error with running=false; show them outside the running-only block. */}
+        {view === "detect" && !trackingRunning && !detectToggle.isPending && (detectToggle.error || system.data?.tracking?.last_error) && (
+          <p role="alert" className="mt-3 line-clamp-3 text-xs text-destructive">Detection did not start: {detectToggle.error instanceof Error ? detectToggle.error.message : system.data?.tracking?.last_error}</p>
+        )}
         {trackingRunning && <div className="mt-3 space-y-2">
           <p className="text-xs text-muted-foreground">Each camera's on-board detector output, dots at detected size. Min blob 4 px, threshold 180; tune them on the Tracking page.</p>
-          {detectToggle.error && <p role="alert" className="text-xs text-destructive">{detectToggle.error instanceof Error ? detectToggle.error.message : String(detectToggle.error)}</p>}
           <DetectionView nodeIds={cams.map((c) => c.node_id!).filter((id) => id != null)} />
         </div>}
         <div className="mt-3">
