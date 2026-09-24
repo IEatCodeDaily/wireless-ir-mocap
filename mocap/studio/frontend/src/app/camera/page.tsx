@@ -1004,7 +1004,7 @@ export default function CameraPage() {
           <p role="alert" className="mt-3 line-clamp-3 text-xs text-destructive">Detection did not start: {detectToggle.error instanceof Error ? detectToggle.error.message : system.data?.tracking?.last_error}</p>
         )}
         {trackingRunning && <div className="mt-3 space-y-2">
-          <p className="text-xs text-muted-foreground">Each camera's on-board detector output, dots at detected size. Min blob 4 px, threshold 180; tune them on the Tracking page.</p>
+          <p className="text-xs text-muted-foreground">Each camera's on-board detector output, labelled with blob area. Counted: 4–4096 px at brightness ≥180, ≥4 px from the frame edge. Tune Min blob / Threshold on the Tracking page.</p>
           <DetectionView nodeIds={cams.map((c) => c.node_id!).filter((id) => id != null)} />
         </div>}
         <div className="mt-3">

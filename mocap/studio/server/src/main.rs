@@ -5356,7 +5356,12 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         let mut failures = Vec::new();
         let mut warnings = Vec::new();
         let knobs = *state.detector_knobs.lock();
-        for (node_id, key, usb, ip) in &nodes {
+        /* Nodes are independent: bring them up in parallel. Serially, 4 nodes
+         * cost ~4 x (3.2 s camera init + ~1 s of commands). */
+        let results: Vec<(u8, String, Result<String, String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = nodes.iter().map(|(node_id, key, usb, ip)| {
+                let resolution = &resolution;
+                scope.spawn(move || {
             let result = if enabled {
                 ip.as_deref()
                     .ok_or_else(|| "tracking requires a current Wi-Fi address".to_string())
@@ -5409,8 +5414,14 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
             } else {
                 send_mode_verified(usb, ip, "mode off --nomesh", "OFF")
             };
+            (*node_id, key.clone(), result)
+                })
+            }).collect();
+            handles.into_iter().map(|h| h.join().expect("node setup thread panicked")).collect()
+        });
+        for (node_id, key, result) in results {
             match result {
-                Ok(_) if enabled => active.push(*node_id),
+                Ok(_) if enabled => active.push(node_id),
                 Ok(_) => {}
                 Err(e) => failures.push(format!("{key}: {e}")),
             }

@@ -20,6 +20,7 @@ function DotCanvas({ nodeId }: { nodeId: number }) {
     ctx.strokeStyle = "#22d3ee";
     ctx.fillStyle = "#fff";
     ctx.lineWidth = Math.max(1, cam.width / 320);
+    ctx.font = `${12 * ctx.lineWidth}px ui-monospace, monospace`;
     for (const m of cam.markers) {
       const r = Math.max(1.5, Math.sqrt(m.area / Math.PI));
       ctx.beginPath();
@@ -28,6 +29,10 @@ function DotCanvas({ nodeId }: { nodeId: number }) {
       ctx.beginPath();
       ctx.arc(m.x, m.y, r + 6 * ctx.lineWidth, 0, Math.PI * 2);
       ctx.stroke();
+      // Area label: the detector's pixel count, the number Min blob compares against.
+      ctx.fillStyle = "#22d3ee";
+      ctx.fillText(`${m.area}px`, m.x + r + 8 * ctx.lineWidth, m.y + 4 * ctx.lineWidth);
+      ctx.fillStyle = "#fff";
     }
   }, [cam]);
   if (!cam) return <div className="flex aspect-[4/3] items-center justify-center rounded-md border bg-black text-xs text-muted-foreground">Node {nodeId} · waiting for detections</div>;
@@ -37,6 +42,10 @@ function DotCanvas({ nodeId }: { nodeId: number }) {
       <span>Node {nodeId} · {cam.marker_count} blob{cam.marker_count === 1 ? "" : "s"}{cam.markers[0] ? ` · ${cam.markers.map((m) => m.area).sort((a, b) => a - b)[0]}–${Math.max(...cam.markers.map((m) => m.area))} px` : ""}</span>
       <span>{cam.fps.toFixed(1)} fps</span>
     </figcaption>
+    {cam.markers.length > 0 && <ul className="flex flex-wrap gap-x-3 font-mono text-[11px] text-muted-foreground" aria-label={`Node ${nodeId} blob sizes`}>
+      {cam.markers.slice(0, 8).map((m, i) => <li key={i}>{m.area}px · peak {m.peak}</li>)}
+      {cam.markers.length > 8 && <li>+{cam.markers.length - 8} more</li>}
+    </ul>}
   </figure>;
 }
 
