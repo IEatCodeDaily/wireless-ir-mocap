@@ -33,7 +33,7 @@ export function Segmented<T extends string>({ label, value, options, onChange, d
         onClick={() => onChange(option.value)}
         className={cn("h-full whitespace-nowrap rounded-full font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50",
           size === "sm" ? "px-2 text-[11px]" : "px-3 text-xs",
-          checked ? "bg-background text-foreground shadow-sm dark:bg-input/60" : "text-muted-foreground hover:text-foreground")}>
+          checked ? "bg-background text-foreground shadow-sm ring-1 ring-border dark:bg-primary/20 dark:text-foreground dark:ring-primary/40" : "text-muted-foreground hover:text-foreground")}>
         {option.label}
       </button>;
     })}

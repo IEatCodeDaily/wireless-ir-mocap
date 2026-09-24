@@ -30,7 +30,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Usb, Wifi, Lightbulb, Play, Square, Info } from "lucide-react";
+import { Usb, Wifi, Lightbulb, Play, Square, Info, LoaderCircle } from "lucide-react";
 import { RecordToggle } from "@/components/record-toggle";
 import { CadenceSelect, cadenceShortfall, latestProfileFor } from "@/components/cadence-select";
 import { shouldReportOutage } from "./preview-outage";
@@ -55,7 +55,7 @@ const DEFAULT_CAMERA_SETTINGS: PreviewConfig = {
    *
    * The settings key is bumped because saved preferences from before this
    * change all carry the old forced "udp" and would mask the new default. */
-  transport: "usb",
+  transport: "udp",
   timing: "unsynchronized",
   shutterMode: "rolling",
   color: "color",
@@ -919,8 +919,11 @@ export default function CameraPage() {
           {/* View first: Video streams JPEG previews, Detect runs the on-node detector (dots only). */}
           <div className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">View</span>
-            <Segmented label="Camera view" value={view} disabled={detectToggle.isPending || applying || running || trackingRunning}
-              options={[{ value: "video", label: "Video" }, { value: "detect", label: "Detect" }]}
+            {/* Locked while something runs, but the chosen mode must still read as selected:
+                lock the other option only, not the whole group. */}
+            <Segmented label="Camera view" value={view}
+              options={[{ value: "video", label: "Video", disabled: view !== "video" && (detectToggle.isPending || trackingRunning), title: trackingRunning ? "Stop detection first" : undefined },
+                { value: "detect", label: "Detect", disabled: view !== "detect" && (applying || running), title: running ? "Stop previews first" : undefined }]}
               onChange={(v) => setView(v as "video" | "detect")} />
           </div>
           <label className="space-y-1.5">
@@ -945,7 +948,7 @@ export default function CameraPage() {
             <Segmented label="Pixel format" value={draft.color} onChange={(value) => setColor(value as ColorMode)}
               options={[{ value: "color", label: "MJPEG", disabled: draft.transport === "wifi" }, { value: "gray", label: "Grayscale", disabled: draft.timing === "synchronized", title: "Diagnostic" }]} />
           </label>
-          <label className="space-y-1.5">
+          <label className="flex flex-col gap-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Resolution</span>
             <Select
               value={draft.resolution}
@@ -986,10 +989,10 @@ export default function CameraPage() {
           {/* mt-5 = label height, so buttons line up with the selects even when the sweep hint adds a line. */}
           <div className="mt-5 flex gap-2 self-start">
             {view === "detect" ? <Button disabled={detectToggle.isPending || trackingRunning} onClick={() => detectToggle.mutate(true)}>
-              <Play />
-              {detectToggle.isPending ? "Starting…" : "Start detection"}
+              {detectToggle.isPending ? <LoaderCircle className="animate-spin" /> : <Play />}
+              {detectToggle.isPending ? "Starting…" : trackingRunning ? "Detecting" : "Start detection"}
             </Button> : <Button disabled={applying || (running && !dirty)} onClick={() => void applyPreview()}>
-              <Play />
+              {applying ? <LoaderCircle className="animate-spin" /> : <Play />}
               {applying ? "Applying…" : running ? "Apply settings" : "Start previews"}
             </Button>}
             <Button variant="destructive" disabled={view === "detect" ? !trackingRunning || detectToggle.isPending : !running}
@@ -1018,7 +1021,9 @@ export default function CameraPage() {
               shared by preview and tracking; persisted on every node
             </span>
           </summary>
-          <div className="mt-3 grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-4">
+          {/* Exposure/Gain carry a pill + value box: a half-width row of their own,
+              then the six plain controls as one even row. */}
+          <div className="mt-3 grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-6 xl:[&>*:nth-child(-n+2)]:col-span-3">
             <SliderField label="Exposure" unit="rows" value={draft.exposureLines} min={1} max={1200}
               auto={draft.exposureLines < 0}
               onAutoChange={(auto) => setDraft((current) => ({ ...current, exposureLines: auto ? -1 : (current.exposureLines > 0 ? current.exposureLines : 120) }))}
@@ -1069,8 +1074,8 @@ export default function CameraPage() {
           </div>
         </details>
         <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <Badge variant={running ? "default" : "secondary"}>
-            {running ? "Running" : "Stopped"}
+          <Badge variant={running || trackingRunning ? "default" : "secondary"}>
+            {running ? "Previews running" : trackingRunning ? "Detecting" : "Stopped"}
           </Badge>
           {dirty && <Badge variant="outline">Pending changes</Badge>}
           {applyError && <span role="alert" className="text-destructive">Could not apply: {applyError}</span>}

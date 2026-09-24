@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { LoaderCircle } from "lucide-react";
 import { useStore } from "@/lib/store";
 
 /* Tracking-detection view: what each node's on-board detector reports, drawn
@@ -35,7 +36,13 @@ function DotCanvas({ nodeId }: { nodeId: number }) {
       ctx.fillStyle = "#fff";
     }
   }, [cam]);
-  if (!cam) return <div className="flex aspect-[4/3] items-center justify-center rounded-md border bg-black text-xs text-muted-foreground">Node {nodeId} · waiting for detections</div>;
+  /* Same box + caption as a live tile, so the grid never shifts when data arrives. */
+  if (!cam) return <figure className="space-y-1">
+    <div className="flex aspect-[4/3] items-center justify-center gap-2 rounded-md border bg-black text-xs text-muted-foreground">
+      <LoaderCircle className="size-3.5 animate-spin" aria-hidden /> waiting for detections
+    </div>
+    <figcaption className="flex justify-between text-xs text-muted-foreground"><span>Node {nodeId}</span><span>– fps</span></figcaption>
+  </figure>;
   return <figure className="space-y-1">
     <canvas ref={ref} className="aspect-[4/3] w-full rounded-md border bg-black" aria-label={`Node ${nodeId} detected markers`} />
     <figcaption className="flex justify-between text-xs text-muted-foreground">

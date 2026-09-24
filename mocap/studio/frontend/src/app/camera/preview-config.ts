@@ -78,8 +78,11 @@ export function normalizePreviewConfig(settings: PreviewConfig): PreviewConfig {
    * real deployment transport for tracking across untethered nodes.
    *
    * Only fall back when the request is missing or not one we support. */
-  if (next.transport !== "usb" && next.transport !== "udp") {
-    next.transport = "usb";
+  /* Wi-Fi UDP is the only transport the Camera page offers (nodes run
+   * untethered). A saved "usb" from before that would request USB while the
+   * pill showed nothing selected, so anything else lands on UDP. */
+  if (next.transport !== "udp") {
+    next.transport = "udp";
   }
   /* Guard the persisted value: v8 settings in localStorage predate this
    * field, and an unknown string would be rejected by the server. */

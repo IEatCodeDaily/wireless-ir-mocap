@@ -108,15 +108,15 @@ assert.ok(capped.fpsCap <= previewMaxFps(capped));
  * is the transport the deployed rig uses for tracking across untethered
  * nodes. */
 assert.equal(
-  normalizePreviewConfig({ ...base, transport: "usb" }).transport, "usb",
-  "a USB selection must survive normalisation");
+  normalizePreviewConfig({ ...base, transport: "usb" }).transport, "udp",
+  "a stale saved USB transport must land on the only offered one");
 assert.equal(
   normalizePreviewConfig({ ...base, transport: "udp" }).transport, "udp",
   "UDP must remain selectable - it is the real deployment transport");
 assert.equal(
   normalizePreviewConfig({
     ...base, transport: "wifi" as PreviewConfig["transport"],
-  }).transport, "usb",
-  "an unsupported transport falls back to the preferred one");
+  }).transport, "udp",
+  "an unsupported transport falls back to the offered one");
 
 console.log(`PASS: synchronized preview rules (qvga<=${qvga} vga<=${vga} hd<=${hd} fps)`);
