@@ -476,9 +476,7 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
     }
     if (target_fps > 1000) target_fps = 1000;
 
-    /* ponytail: always the single-buffer synchronized profile (see below);
-     * start + buffering in one driver init. */
-    if (!camera_start_grayscale_sync(res)) {
+    if (!camera_start_grayscale(res)) {
         ESP_LOGE(TAG, "native Y8 camera start failed; LIVE_TRACK not started");
         return false;
     }
@@ -490,7 +488,8 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
      * anything, because free-running grabs never let AEC converge. Keep the
      * single-buffer path for both until continuous is proven on pixels. */
     bool continuous = false;
-    bool buffering_ok = continuous ? camera_config_continuous_mode() : true;
+    bool buffering_ok = continuous ? camera_config_continuous_mode()
+                                   : camera_config_sync_mode();
     if (!buffering_ok) {
         ESP_LOGE(TAG, "%s Y8 buffering configuration failed",
                  target_fps ? "synchronized" :
@@ -527,17 +526,11 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
      * emitting an all-black image after the settle window, rebuild it once.
      * A real scene always has some pixel above the black floor; a stuck sensor
      * reads 4. */
-    /* The profile writes above sometimes leave the pixel array emitting only
-     * the black level (peak 4). A standby/wake cycle recovered 9/10 of those
-     * in ~0.3 s; do it up front so a good start never has to fail first. */
-    (void)camera_sensor_standby_cycle();
     bool sensor_live = false;
     for (int attempt = 0; attempt < 5 && !sensor_live; attempt++) {
-        /* Leave as soon as a converged frame is live. Measured 2026-09-24: a
-         * start is either live at frame 7 or still black at frame 36, so a
-         * longer window never rescues a bad start; only a rebuild does. */
-        int settle = 0, got = 0; unsigned peak_max = 0, sum_first = 0;
-        for (; settle < 12 && !sensor_live; settle++) {
+        /* Leave at the first converged live frame (frame 7 on a good start)
+         * instead of always burning all 12. */
+        for (int settle = 0; settle < 12 && !sensor_live; settle++) {
             size_t settle_len = 0;
             int settle_stride = 0;
             int64_t settle_us = 0;
@@ -548,22 +541,11 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
                 for (size_t i = 0; i < settle_len; ++i) {
                     if (settle_frame[i] > settle_peak) settle_peak = settle_frame[i];
                 }
-                got++; if (settle_peak > peak_max) peak_max = settle_peak;
-                sum_first = settle_frame[0] + settle_frame[settle_len / 2] + settle_frame[settle_len - 1];
                 camera_release(settle_frame);
                 /* Later frames are the converged ones; only trust the tail. */
                 if (settle >= 6 && settle_peak > 16) sensor_live = true;
             }
             vTaskDelay(pdMS_TO_TICKS(20));
-        }
-        ESP_LOGI(TAG, "sensor settle attempt %d: %s after %d frames (got=%d peak_max=%u probe=%u)",
-                 attempt, sensor_live ? "live" : "black", settle, got, peak_max, sum_first);
-        if (!sensor_live && attempt == 0) {
-            /* Experiment: a register-level rewrite of the tracking profile
-             * (~tens of ms) before paying a full driver rebuild (~1.3 s). */
-            ESP_LOGW(TAG, "sensor came up black after settle; standby cycle");
-            if (!camera_sensor_standby_cycle()) ESP_LOGE(TAG, "sensor standby cycle failed");
-            continue;
         }
         if (!sensor_live && attempt + 1 < 5) {
             ESP_LOGW(TAG, "sensor came up black after settle; rebuild %d", attempt + 1);
@@ -571,7 +553,7 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
             /* Give the sensor time to fully power down before re-init; a
              * back-to-back restart tends to land in the same bad phase. */
             vTaskDelay(pdMS_TO_TICKS(120));
-            if (!camera_start_grayscale_sync(res) || !camera_enable_fast_tracking()
+            if (!camera_start_grayscale(res) || !camera_enable_fast_tracking()
                 || !camera_apply_tuning()) {
                 ESP_LOGE(TAG, "tracking sensor rebuild failed");
                 camera_stop();
