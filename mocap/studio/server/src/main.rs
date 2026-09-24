@@ -25,6 +25,7 @@ mod frame_recorder;
 mod calibration;
 mod command_target;
 mod extrinsic;
+mod world_origin;
 mod lan_coord;
 mod ota_flash;
 mod uart_flash;
