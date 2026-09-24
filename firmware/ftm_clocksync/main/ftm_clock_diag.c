@@ -77,6 +77,8 @@ static void print_model(const char *label, const clock_model_t *m)
            m->slope, m->offset_ps);
 }
 
+void ftm_sync_print_loop_stats(void);
+
 int ftm_clock_diag_command(int argc, char **argv)
 {
     (void)argv;
@@ -85,6 +87,7 @@ int ftm_clock_diag_command(int argc, char **argv)
     bool present = ftm_clock_diag_copy(&d);
     int64_t now = esp_timer_get_time();
     printf("clockdiag record=%d generation=%" PRIu32 "\n", present, d.generation);
+    ftm_sync_print_loop_stats();
     if (present) {
         printf("clockdiag report session=%" PRIu32 " count=%" PRIu32
                " index=%" PRIu32 " status=%u tuple=%d extensions=%d reason=%s"

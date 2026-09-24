@@ -211,6 +211,18 @@ static clock_model_t process_report(uint32_t session)
     return m;
 }
 
+/* Over-Wi-Fi debug: why each initiator round ended (printed by clockdiag). */
+static volatile uint32_t s_n_no_master, s_n_init_fail, s_n_timeout, s_n_fail, s_n_report;
+static volatile int32_t s_last_init_err, s_last_fail_status = -1;
+static volatile int64_t s_last_round_us;
+void ftm_sync_print_loop_stats(void)
+{
+    printf("clockdiag loop rounds: report=%lu no_master=%lu init_fail=%lu (last_err=%ld) fail=%lu (last_status=%ld) timeout=%lu last_round_age_us=%lld\n",
+           (unsigned long)s_n_report, (unsigned long)s_n_no_master, (unsigned long)s_n_init_fail, (long)s_last_init_err,
+           (unsigned long)s_n_fail, (long)s_last_fail_status, (unsigned long)s_n_timeout,
+           (long long)(s_last_round_us ? esp_timer_get_time() - s_last_round_us : -1));
+}
+
 static void initiator_loop(void)
 {
     /* Stagger session starts across nodes so bursts don't collide. */
@@ -233,7 +245,9 @@ static void initiator_loop(void)
         uint8_t bssid[6];
         uint8_t channel = 0;
         lan_announce_t announce;
+        s_last_round_us = esp_timer_get_time();
         if (!lan_coord_get_master(&announce)) {
+            s_n_no_master++;
             /* Never range the server hotspot: wait for the designated node's
              * responder BSSID announcement. */
             vTaskDelay(pdMS_TO_TICKS(2000));
@@ -251,6 +265,7 @@ static void initiator_loop(void)
 
         esp_err_t e = esp_wifi_ftm_initiate_session(&cfg);
         if (e != ESP_OK) {
+            s_n_init_fail++; s_last_init_err = e;
             ESP_LOGW(TAG, "initiate_session failed: %s", esp_err_to_name(e));
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
@@ -260,11 +275,14 @@ static void initiator_loop(void)
             s_eg, BIT_REPORT | BIT_FAIL, pdTRUE, pdFALSE,
             pdMS_TO_TICKS(SESSION_TIMEOUT_MS));
         if (bits & BIT_REPORT) {
+            s_n_report++;
             process_report(session);
         } else {
             if (bits & BIT_FAIL) {
+                s_n_fail++; s_last_fail_status = s_status;
                 ESP_LOGW(TAG, "session %lu reported failure", (unsigned long)session);
             } else {
+                s_n_timeout++;
                 ESP_LOGW(TAG, "session %lu timed out; ending", (unsigned long)session);
                 esp_wifi_ftm_end_session();
             }
