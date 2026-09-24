@@ -851,6 +851,24 @@ bool camera_print_sensor_registers(void)
 }
 
 
+/* OV5640 software standby (0x3008 bit6) and wake. Registers survive, so this
+ * is a ~20 ms retry for a start whose pixel array came up emitting only the
+ * black level, instead of a ~1.3 s driver rebuild. */
+bool camera_sensor_standby_cycle(void)
+{
+    if (!camera_sensor_mutation_begin()) return false;
+    sensor_t *s = s_inited ? esp_camera_sensor_get() : NULL;
+    bool ok = s && s->set_reg;
+    if (ok) {
+        ok = s->set_reg(s, 0x3008, 0x40, 0x40) == 0;
+        vTaskDelay(pdMS_TO_TICKS(10));
+        ok = (s->set_reg(s, 0x3008, 0x40, 0x00) == 0) && ok;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    camera_sensor_mutation_end();
+    return ok;
+}
+
 void camera_get_framesize(uint16_t *w, uint16_t *h)
 {
     if (w) *w = s_w;

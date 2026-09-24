@@ -527,12 +527,16 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
      * emitting an all-black image after the settle window, rebuild it once.
      * A real scene always has some pixel above the black floor; a stuck sensor
      * reads 4. */
+    /* The profile writes above sometimes leave the pixel array emitting only
+     * the black level (peak 4). A standby/wake cycle recovered 9/10 of those
+     * in ~0.3 s; do it up front so a good start never has to fail first. */
+    (void)camera_sensor_standby_cycle();
     bool sensor_live = false;
     for (int attempt = 0; attempt < 5 && !sensor_live; attempt++) {
         /* Leave as soon as a converged frame is live. Measured 2026-09-24: a
          * start is either live at frame 7 or still black at frame 36, so a
          * longer window never rescues a bad start; only a rebuild does. */
-        int settle = 0;
+        int settle = 0, got = 0; unsigned peak_max = 0, sum_first = 0;
         for (; settle < 12 && !sensor_live; settle++) {
             size_t settle_len = 0;
             int settle_stride = 0;
@@ -544,21 +548,21 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
                 for (size_t i = 0; i < settle_len; ++i) {
                     if (settle_frame[i] > settle_peak) settle_peak = settle_frame[i];
                 }
+                got++; if (settle_peak > peak_max) peak_max = settle_peak;
+                sum_first = settle_frame[0] + settle_frame[settle_len / 2] + settle_frame[settle_len - 1];
                 camera_release(settle_frame);
                 /* Later frames are the converged ones; only trust the tail. */
                 if (settle >= 6 && settle_peak > 16) sensor_live = true;
             }
             vTaskDelay(pdMS_TO_TICKS(20));
         }
-        ESP_LOGI(TAG, "sensor settle attempt %d: %s after %d frames",
-                 attempt, sensor_live ? "live" : "black", settle);
+        ESP_LOGI(TAG, "sensor settle attempt %d: %s after %d frames (got=%d peak_max=%u probe=%u)",
+                 attempt, sensor_live ? "live" : "black", settle, got, peak_max, sum_first);
         if (!sensor_live && attempt == 0) {
             /* Experiment: a register-level rewrite of the tracking profile
              * (~tens of ms) before paying a full driver rebuild (~1.3 s). */
-            ESP_LOGW(TAG, "sensor came up black after settle; rewriting profile");
-            if (!camera_enable_fast_tracking() || !camera_apply_tuning()) {
-                ESP_LOGE(TAG, "tracking profile rewrite failed");
-            }
+            ESP_LOGW(TAG, "sensor came up black after settle; standby cycle");
+            if (!camera_sensor_standby_cycle()) ESP_LOGE(TAG, "sensor standby cycle failed");
             continue;
         }
         if (!sensor_live && attempt + 1 < 5) {
