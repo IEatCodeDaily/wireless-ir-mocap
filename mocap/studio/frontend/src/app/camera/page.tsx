@@ -709,6 +709,9 @@ export default function CameraPage() {
    * it already carries tracking state at 1s, fast enough to gate a panel. */
   const trackingRunning = system.data?.tracking?.running ?? false;
   const queryClient = useQueryClient();
+  // Explicit mode for Start/Stop: Video = JPEG previews, Detect = on-node detector (dots only).
+  const [view, setView] = useState<"video" | "detect">("video");
+  useEffect(() => { if (trackingRunning) setView("detect"); }, [trackingRunning]);
   const detectToggle = useMutation({
     mutationFn: async (on: boolean) => {
       if (!on) return api.stopTracking();
@@ -916,9 +919,9 @@ export default function CameraPage() {
           {/* View first: Video streams JPEG previews, Detect runs the on-node detector (dots only). */}
           <div className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">View</span>
-            <Segmented label="Camera view" value={trackingRunning ? "detect" : "video"} disabled={detectToggle.isPending}
+            <Segmented label="Camera view" value={view} disabled={detectToggle.isPending || applying || running || trackingRunning}
               options={[{ value: "video", label: "Video" }, { value: "detect", label: "Detect" }]}
-              onChange={(v) => detectToggle.mutate(v === "detect")} />
+              onChange={(v) => setView(v as "video" | "detect")} />
           </div>
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Capture timing</span>
@@ -982,18 +985,22 @@ export default function CameraPage() {
           </div>
           {/* mt-5 = label height, so buttons line up with the selects even when the sweep hint adds a line. */}
           <div className="mt-5 flex gap-2 self-start">
-            <Button disabled={applying || (running && !dirty)} onClick={() => void applyPreview()}>
+            {view === "detect" ? <Button disabled={detectToggle.isPending || trackingRunning} onClick={() => detectToggle.mutate(true)}>
+              <Play />
+              {detectToggle.isPending ? "Starting…" : "Start detection"}
+            </Button> : <Button disabled={applying || (running && !dirty)} onClick={() => void applyPreview()}>
               <Play />
               {applying ? "Applying…" : running ? "Apply settings" : "Start previews"}
-            </Button>
-            <Button variant="destructive" disabled={!running} onClick={() => void stopPreview()}>
+            </Button>}
+            <Button variant="destructive" disabled={view === "detect" ? !trackingRunning || detectToggle.isPending : !running}
+              onClick={() => view === "detect" ? detectToggle.mutate(false) : void stopPreview()}>
               <Square />
               Stop
             </Button>
           </div>
         </div>
         {trackingRunning && <div className="mt-3 space-y-2">
-          <p className="text-xs text-muted-foreground">Detect: each camera's on-board detector output (dots at detected size). Min blob 4 px, threshold 180; tune them on the Tracking page.</p>
+          <p className="text-xs text-muted-foreground">Each camera's on-board detector output, dots at detected size. Min blob 4 px, threshold 180; tune them on the Tracking page.</p>
           {detectToggle.error && <p role="alert" className="text-xs text-destructive">{detectToggle.error instanceof Error ? detectToggle.error.message : String(detectToggle.error)}</p>}
           <DetectionView nodeIds={cams.map((c) => c.node_id!).filter((id) => id != null)} />
         </div>}
