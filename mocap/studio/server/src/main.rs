@@ -994,11 +994,17 @@ async fn cleanup_previews(state: AppState, stopping_config: Option<PreviewConfig
             .map(|node| (node.usb_port.clone(), node.ip.clone(), node.node_id))
             .collect();
         if let Err(error) = tokio::task::spawn_blocking(move || {
-            for (usb, ip, id) in nodes {
-                if let Err(error) = send_idempotent_cmd_with_retry(&usb, &ip, "mode off --nomesh") {
-                    eprintln!("node {id:?} preview stop failed: {error}");
+            /* Parallel: a serial teardown held the nodes ~1 s each, and a
+             * Detect/Tracking start right after a stop queued behind it. */
+            std::thread::scope(|scope| {
+                for (usb, ip, id) in &nodes {
+                    scope.spawn(move || {
+                        if let Err(error) = send_idempotent_cmd_with_retry(usb, ip, "mode off --nomesh") {
+                            eprintln!("node {id:?} preview stop failed: {error}");
+                        }
+                    });
                 }
-            }
+            });
         }).await {
             eprintln!("stop preview worker failed: {error}");
         }
