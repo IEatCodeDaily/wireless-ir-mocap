@@ -609,6 +609,7 @@ static bool reinit_camera(cam_res_t res, pixformat_t format)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "camera reinit format=%d failed: %s",
                  (int)format, esp_err_to_name(err));
+        s_preset = 0; /* next start re-probes */
         return false;
     }
     apply_mount_orientation(res);
@@ -783,7 +784,7 @@ static void camera_stop_ordinary_owned(void)
         camera_driver_deinit();
         s_inited = false;
         s_square_pattern_active = false;
-        s_preset = 0;
+        /* s_preset survives stop (board wiring): next start skips the ~0.85 s probe. */
         s_driver_buffer_count = 0;
         s_w = s_h = 0;
         s_is_gray = false;
@@ -909,7 +910,7 @@ void camera_release(const uint8_t *buf)
 static bool camera_start_grayscale_ordinary_owned(cam_res_t res)
 {
     if (s_inited && !s_profile_dirty && s_is_gray && res == s_res) return true;
-    if (!s_inited) {
+    if (!s_inited && (s_preset < 1 || s_preset > PRESET_COUNT)) {
         cam_detect_result_t detected = camera_detect();
         if (!detected.ok) return false;
     }

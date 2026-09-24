@@ -1,0 +1,19 @@
+--- a/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
++++ b/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
+@@ -242,6 +242,16 @@
+             if (esp_timer_get_time() >= deadline) return ESP_ERR_TIMEOUT;
+         }
+         GDMA.channel[channel].in.int_clr.val = ~0u;
++        /* Disconnect the channel from LCD_CAM and drop its descriptor link
++         * before the descriptors and ring are freed. A parked channel still
++         * holds peri_sel=CAM and the old link; the next init sets cam_start
++         * before its own DMA reset, and a restart pushed pixels through the
++         * stale link into freed heap (poisoned-heap catch at the next
++         * 30720-byte ring malloc; TLSP/stack/TLSF corruption otherwise). */
++        GDMA.channel[channel].in.peri_sel.sel = 0x3F; /* GDMA_LL_INVALID_PERIPH_ID */
++        GDMA.channel[channel].in.link.addr = 0;
++        GDMA.channel[channel].in.conf0.in_rst = 1;
++        GDMA.channel[channel].in.conf0.in_rst = 0;
+     }
+     LCD_CAM.lc_dma_int_ena.cam_vsync_int_ena = 0;
+     LCD_CAM.lc_dma_int_clr.cam_vsync_int_clr = 1;
