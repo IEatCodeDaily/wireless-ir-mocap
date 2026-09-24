@@ -44,13 +44,39 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
   const [error, setError] = useState("");
   const client = useQueryClient();
   useEffect(() => () => Object.values(urls.current).forEach((url) => URL.revokeObjectURL(url)), []);
-  const qualifiedFps = [...(history.data ?? [])].reverse().flatMap((h) => h.report.profiles).find((p) => p.resolution === capture.resolution)?.fps;
+  // Only a camera-stream sweep qualifies JPEG capture; tracking sweeps measure the dots-only stream (35 vs ~15 fps at VGA).
+  const qualifiedFps = [...(history.data ?? [])].reverse().filter((h) => (h.request.stream ?? "camera") === "camera").flatMap((h) => h.report.profiles).find((p) => p.resolution === capture.resolution)?.fps;
   const calibrated = nodes.filter((n) => readyIntrinsic(saved.data, n.node_id!, capture.resolution));
   const eligible = calibrated.filter((n) => n.ip_address);
   // Only calibrated cameras are captured, so an uncalibrated one cannot break the solve; requiring all of them blocked 3-of-4 rigs.
   const ready = saved.isSuccess && eligible.length >= 2;
   const mutation = useMutation({ mutationFn: async (operation: () => Promise<void>) => operation(), onMutate: () => setError(""), onError: (e) => setError(e instanceof Error ? e.message : String(e)), onSettled: () => client.invalidateQueries({ queryKey: ["system-status"] }) });
   const run = (op: () => Promise<void>) => mutation.mutate(op);
+  const [wandSeconds, setWandSeconds] = useState(30);
+  const [wandNotes, setWandNotes] = useState<string[]>([]);
+  const markers = () => board.constellation.trim().split(/\n+/).map((line) => {
+    const v = line.split(/[,\s]+/).filter(Boolean).map(Number);
+    if (v.length !== 3 || v.some((n) => !Number.isFinite(n))) throw new Error(`Invalid marker point: ${line}`);
+    return v as [number, number, number];
+  });
+  // Wand modes read the live centroid stream, so tracking must be running at the capture resolution.
+  const ensureTracking = async () => {
+    const status = await api.trackingStatus();
+    if (!status.running) await api.startTracking({ target_node_ids: eligible.map((n) => n.node_id!), resolution: capture.resolution });
+  };
+  const toMm = (e: { camera_id: number; R: number[][]; t: number[]; reproj_error: number }[]) => e.map((p) => ({ ...p, t: p.t.map((v) => v * 1000) }));
+  const recordWand = async () => {
+    await ensureTracking();
+    const r = await api.solveWand({ markers_mm: markers(), seconds: wandSeconds });
+    setPoses(toMm(r.solution.extrinsics));
+    setWandNotes([`RMS ${r.rms_px.toFixed(2)} px · ${r.ticks} ticks from ${r.packets} packets`, ...r.notes]);
+  };
+  const zeroWorld = async () => {
+    await ensureTracking();
+    const r = await api.zeroWorld({ markers_mm: markers(), seconds: 1 });
+    setPoses(toMm(r.solution.extrinsics));
+    setWandNotes([`World origin set from ${r.ticks} ticks`, ...r.notes]);
+  };
   const captureAndSolve = async () => {
     if (!ready) throw new Error("At least two online cameras with saved intrinsics and Wi-Fi IPs are required.");
     if (!boardValid(board)) throw new Error("Correct the board dimensions before capture.");
@@ -95,7 +121,15 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
       })}{!nodes.length && <p className="text-sm text-muted-foreground">No cameras online.</p>}<p className="text-xs text-muted-foreground">Only real host calibration records at the selected resolution count. Simulated records cannot qualify a real capture.</p></CardContent></Card>
       <BoardConfigCard value={board} onChange={setBoard} showTargetSelect disabled={mutation.isPending} /><CaptureConfigCard mode="extrinsic" value={capture} onChange={setCapture} nodeCount={eligible.length} qualifiedFps={qualifiedFps} disabled={mutation.isPending} />
       <Card><CardHeader><CardTitle>Synchronized capture</CardTitle></CardHeader><CardContent className="space-y-3"><Button className="w-full" disabled={!ready || !boardValid(board) || mutation.isPending} onClick={() => run(captureAndSolve)}>{mutation.isPending && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}Capture & solve</Button>{!ready && <p className="text-xs text-destructive">{saved.isPending ? "Checking saved intrinsics…" : saved.isError ? "Could not load saved calibrations; capture is blocked." : "At least two cameras are required; at least two cameras need real saved intrinsics at this resolution and a Wi-Fi IP; uncalibrated cameras are left out of the solve. Calibrate missing cameras first."}</p>}<p className="text-xs text-muted-foreground">The selected resolution is applied before capture. Keep the board still and fully visible in every camera.</p></CardContent></Card>
-      {poses.length > 0 && <Card><CardHeader><CardTitle>Extrinsic result</CardTitle></CardHeader><CardContent className="space-y-2">{poses.map((p) => <div key={p.camera_id} className="flex justify-between gap-2 rounded border p-2 text-xs"><span>cam {p.camera_id} · t=[{p.t.map((v) => v.toFixed(0)).join(", ")}] mm</span><Badge variant="outline">{p.reproj_error.toFixed(2)} px · {p.reproj_error < 0.5 ? "Good" : p.reproj_error <= 1 ? "Fair" : "Re-calibrate"}</Badge></div>)}<p className="text-xs text-muted-foreground">Poses are in the board frame.</p></CardContent></Card>}
+      {board.target === "ir_constellation" && <Card><CardHeader><CardTitle>Wand calibration</CardTitle></CardHeader><CardContent className="space-y-3">
+        <p className="text-xs text-muted-foreground">Uses the LED coordinates above; any number of markers (1 or more). Straight-line wands need unequal gaps so the ends can be told apart.</p>
+        <div className="flex items-end gap-2"><div className="flex-1"><label htmlFor="wand-seconds" className="text-xs">Record for (s)</label><input id="wand-seconds" type="number" min={5} max={120} value={wandSeconds} onChange={(e) => setWandSeconds(Number(e.target.value) || 30)} disabled={mutation.isPending} className="w-full rounded-md border bg-background px-2 py-1 text-sm" /></div>
+          <Button className="flex-1" disabled={!ready || mutation.isPending} onClick={() => run(recordWand)}>{mutation.isPending && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}Record wand & solve</Button></div>
+        <Button variant="secondary" className="w-full" disabled={!ready || mutation.isPending} onClick={() => run(zeroWorld)}>Zero world coordinate</Button>
+        <p className="text-xs text-muted-foreground">Record: wave the calibrator through the whole volume. Zero: place it where the world origin should be, hold it still, then press.</p>
+        {wandNotes.map((n) => <p key={n} className="text-xs">{n}</p>)}
+      </CardContent></Card>}
+      {poses.length > 0 && <Card><CardHeader><CardTitle>Extrinsic result</CardTitle></CardHeader><CardContent className="space-y-2">{poses.map((p) => <div key={p.camera_id} className="flex justify-between gap-2 rounded border p-2 text-xs"><span>cam {p.camera_id} · t=[{p.t.map((v) => v.toFixed(0)).join(", ")}] mm</span><Badge variant="outline">{p.reproj_error.toFixed(2)} px · {p.reproj_error < 0.5 ? "Good" : p.reproj_error <= 1 ? "Fair" : "Re-calibrate"}</Badge></div>)}<p className="text-xs text-muted-foreground">Poses are in the calibration target frame.</p></CardContent></Card>}
       {error && <Card className="border-destructive/50 bg-destructive/5"><CardContent role="alert" className="pt-6 text-sm text-destructive whitespace-pre-wrap">{error}</CardContent></Card>}
     </div>
   </div>;

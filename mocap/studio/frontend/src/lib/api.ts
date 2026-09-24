@@ -496,7 +496,7 @@ export const api = {
       body: firmware,
     }));
   },
-  startTracking: (spec?: { target_node_ids?: number[]; resolution?: string; fps?: number }) =>
+  startTracking: (spec?: { target_node_ids?: number[]; resolution?: string; fps?: number; min_area?: number; threshold?: number }) =>
     postText("/api/tracking/start", spec),
   stopTracking: () => postText("/api/tracking/stop"),
   /* Live per-camera marker detections. Poll while tracking to answer "is this
@@ -755,6 +755,11 @@ export const api = {
     ),
   getIntrinsics: () => Promise.resolve([] as IntrinsicEntry[]),
   getExtrinsics: () => Promise.resolve([]),
+  /* Live wand bundle solve / world re-base from the tracking centroid stream. */
+  solveWand: (body: { markers_mm: [number, number, number][]; seconds?: number; baseline_mm?: number }) =>
+    postJson<{ rms_px: number; ticks: number; packets: number; notes: string[]; solution: { extrinsics: { camera_id: number; R: number[][]; t: number[]; reproj_error: number }[] } }>("/api/extrinsics/wand", body),
+  zeroWorld: (body: { markers_mm: [number, number, number][]; seconds?: number }) =>
+    postJson<{ ticks: number; notes: string[]; solution: { extrinsics: { camera_id: number; R: number[][]; t: number[]; reproj_error: number }[] } }>("/api/extrinsics/zero", body),
   solveExtrinsics: async (payload: {
     target: "checkerboard_magenta" | "checkerboard_ambiguous" | "ir_constellation";
     cols: number;

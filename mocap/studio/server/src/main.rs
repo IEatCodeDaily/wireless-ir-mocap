@@ -27,6 +27,7 @@ mod command_target;
 mod extrinsic;
 mod world_origin;
 mod bundle_extrinsics;
+mod wand_routes;
 mod lan_coord;
 mod ota_flash;
 mod uart_flash;
@@ -91,6 +92,8 @@ struct AppState {
     full_candidates: Arc<Mutex<Vec<Vec<extrinsic::ExtrinsicFrame>>>>,
     control_mode: Arc<Mutex<ControlMode>>,
     sync_probe: Arc<sync_probe::SyncProbe>,
+    /* (min_area, threshold) for the next tracking start; None = node default. */
+    detector_knobs: Arc<Mutex<(Option<u16>, Option<u8>)>>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -2973,6 +2976,8 @@ async fn autotune_cadence(
         let spec_for_fps = TrackingStartSpec {
             fps: Some(fps),
             target_node_ids: spec.target_node_ids.clone(),
+            min_area: None,
+            threshold: None,
             resolution: spec.resolution.clone(),
         };
         if start_tracking(State(state.clone()), Some(Json(spec_for_fps)))
@@ -3031,6 +3036,8 @@ async fn autotune_cadence(
         Some(Json(TrackingStartSpec {
             fps: Some(best_fps),
             target_node_ids: spec.target_node_ids.clone(),
+            min_area: None,
+            threshold: None,
             resolution: spec.resolution.clone(),
         })),
     )
@@ -5346,6 +5353,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         let mut active = Vec::new();
         let mut failures = Vec::new();
         let mut warnings = Vec::new();
+        let knobs = *state.detector_knobs.lock();
         for (node_id, key, usb, ip) in &nodes {
             let result = if enabled {
                 ip.as_deref()
@@ -5353,6 +5361,11 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                     .and_then(collector_ip_for_node)
                     .and_then(|collector| {
                         send_idempotent_cmd_with_retry(usb, ip, &format!("collector {collector}"))
+                    })
+                    .and_then(|_| {
+                        if let Some(area) = knobs.0 { send_idempotent_cmd_with_retry(usb, ip, &format!("cam minarea {area}"))?; }
+                        if let Some(level) = knobs.1 { send_idempotent_cmd_with_retry(usb, ip, &format!("strobe thresh {level}"))?; }
+                        Ok(String::new())
                     })
                     /* Pace tracking instead of free-running. Measured on the
                      * same scene: `mode live 0` peaked at 133 and detected zero
@@ -5719,9 +5732,19 @@ struct TrackingStartSpec {
     resolution: Option<String>,
     #[serde(default)]
     fps: Option<u32>,
+    /* Detector knobs, applied before `mode live` (firmware reads them at
+     * start and rejects `cam minarea` while capturing). None = keep node's. */
+    #[serde(default)]
+    min_area: Option<u16>,
+    #[serde(default)]
+    threshold: Option<u8>,
 }
 async fn start_tracking(State(s): State<AppState>, body: Option<Json<TrackingStartSpec>>) -> ApiResult<String> {
     let spec = body.map(|Json(spec)| spec).unwrap_or_default();
+    if spec.min_area.is_some_and(|a| !(1..=4096).contains(&a)) {
+        return Err(ApiError("min_area must be 1..4096 pixels".into()));
+    }
+    *s.detector_knobs.lock() = (spec.min_area, spec.threshold);
     set_tracking_selected(s, true, spec.target_node_ids, spec.resolution.unwrap_or_else(|| "qvga".into()), spec.fps).await
 }
 async fn stop_tracking(State(s): State<AppState>) -> ApiResult<String> {
@@ -6482,6 +6505,7 @@ async fn main() {
         full_candidates: Arc::new(Mutex::new(Vec::new())),
         control_mode: Arc::new(Mutex::new(ControlMode::Idle)),
         sync_probe: sync_probe.clone(),
+        detector_knobs: Default::default(),
     };
     let shutdown = state.shutdown.clone();
     start_background(state.clone());
@@ -6585,6 +6609,8 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/tracking/bodies", get(get_rigid_bodies).put(put_rigid_bodies))
         .route("/api/tracking/detections", get(tracking_detections))
         .route("/api/extrinsics/solve", post(solve_extrinsics))
+        .route("/api/extrinsics/wand", post(wand_routes::solve_wand))
+        .route("/api/extrinsics/zero", post(wand_routes::zero_world))
         .route("/api/calibration", get(saved_calibration))
         .route("/api/firmware/uart", post(flash_uart))
         .route("/api/firmware/ota", post(flash_ota))
@@ -7662,6 +7688,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             full_candidates: Arc::new(parking_lot::Mutex::new(Vec::new())),
             control_mode: Arc::new(parking_lot::Mutex::new(ControlMode::Idle)),
             sync_probe: Arc::new(crate::sync_probe::SyncProbe::default()),
+            detector_knobs: Default::default(),
         }
     }
 

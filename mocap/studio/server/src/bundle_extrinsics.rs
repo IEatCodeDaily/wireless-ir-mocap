@@ -291,6 +291,81 @@ fn finish(
     Ok(BundleSolution { cameras, rms_px, notes })
 }
 
+/// One camera's detections from one IRP1 packet, already normalized
+/// (undistorted x/z, y/z).
+#[derive(Clone, Debug)]
+pub struct Packet { pub camera: u8, pub capture_us: u64, pub points: Vec<[f64; 2]> }
+
+/// Marker order along a straight-line calibrator: indices sorted by position
+/// along the line, or None when the markers are not collinear.
+fn line_order(markers_mm: &[[f64; 3]]) -> Option<Vec<f64>> {
+    let p: Vec<Vec3> = markers_mm.iter().map(|m| Vec3::new(m[0], m[1], m[2])).collect();
+    let dir = (p[p.len() - 1] - p[0]).try_normalize(1e-9)?;
+    p.iter().all(|x| (x - p[0]).cross(&dir).norm() < 1.0).then(|| p.iter().map(|x| (x - p[0]).dot(&dir)).collect())
+}
+
+/// Label one packet's blobs as calibrator markers, or None when ambiguous.
+/// 1 marker: the single blob. Straight line of 3+: order along the image line,
+/// with the direction picked by matching the unequal gap pattern.
+pub fn label(points: &[[f64; 2]], markers_mm: &[[f64; 3]]) -> Option<Vec<[f64; 2]>> {
+    if points.len() != markers_mm.len() { return None; }
+    if points.len() == 1 { return Some(points.to_vec()); }
+    let along = line_order(markers_mm)?;
+    if along.len() < 3 { return None; }
+    // Principal image direction = the farthest pair.
+    let (mut a, mut b, mut best) = (0, 0, -1.0);
+    for i in 0..points.len() { for j in i + 1..points.len() {
+        let d = (points[i][0] - points[j][0]).hypot(points[i][1] - points[j][1]);
+        if d > best { (a, b, best) = (i, j, d); }
+    } }
+    let dir = [(points[b][0] - points[a][0]) / best, (points[b][1] - points[a][1]) / best];
+    let mut idx: Vec<(f64, usize)> = points.iter().enumerate()
+        .map(|(k, p)| ((p[0] - points[a][0]) * dir[0] + (p[1] - points[a][1]) * dir[1], k)).collect();
+    idx.sort_by(|x, y| x.0.total_cmp(&y.0));
+    if along.windows(2).any(|w| w[1] <= w[0]) { return None; } // markers must be listed in line order
+    let n = points.len();
+    let u: Vec<f64> = idx.iter().map(|(t, _)| (t - idx[0].0) / (idx[n - 1].0 - idx[0].0)).collect();
+    let body: Vec<f64> = along.iter().map(|x| (x - along[0]) / (along[n - 1] - along[0])).collect();
+    // Forward: image j is marker j. Reverse: image j is marker n-1-j, at 1 - body.
+    let fwd: f64 = (0..n).map(|j| (u[j] - body[j]).powi(2)).sum();
+    let rev: f64 = (0..n).map(|j| (u[j] - (1.0 - body[n - 1 - j])).powi(2)).sum();
+    // ponytail: affine gap match; perspective along a steeply foreshortened wand
+    // can flip it. Use cross-ratio when real captures show flips.
+    if (fwd - rev).abs() < 0.01 { return None; }
+    let mut out = vec![[0.0; 2]; points.len()];
+    for (k, (_, src)) in idx.iter().enumerate() {
+        out[if fwd < rev { k } else { points.len() - 1 - k }] = points[*src];
+    }
+    Some(out)
+}
+
+/// Group packets from different cameras into synchronized ticks (capture
+/// stamps within `window_us`), keep ticks seen by 2+ cameras, label markers,
+/// and evenly subsample to at most `max_ticks`.
+pub fn ticks_from_packets(mut packets: Vec<Packet>, markers_mm: &[[f64; 3]], window_us: u64, max_ticks: usize) -> Vec<Vec<Obs>> {
+    packets.sort_by_key(|p| p.capture_us);
+    let mut ticks: Vec<Vec<Obs>> = Vec::new();
+    let mut start = None::<u64>;
+    let mut current: Vec<Obs> = Vec::new();
+    for p in packets {
+        if start.is_none_or(|s| p.capture_us - s > window_us) {
+            if current.iter().map(|o| o.camera).collect::<std::collections::HashSet<_>>().len() >= 2 { ticks.push(std::mem::take(&mut current)); }
+            current.clear();
+            start = Some(p.capture_us);
+        }
+        if current.iter().any(|o| o.camera == p.camera) { continue; }
+        if let Some(labelled) = label(&p.points, markers_mm) {
+            current.extend(labelled.into_iter().enumerate().map(|(marker, xy)| Obs { camera: p.camera, marker, xy }));
+        }
+    }
+    if current.iter().map(|o| o.camera).collect::<std::collections::HashSet<_>>().len() >= 2 { ticks.push(current); }
+    if ticks.len() > max_ticks {
+        let step = ticks.len() as f64 / max_ticks as f64;
+        ticks = (0..max_ticks).map(|k| ticks[(k as f64 * step) as usize].clone()).collect();
+    }
+    ticks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +463,25 @@ mod tests {
         let (cerr, r, rms) = run(&[[0.0, 0.0, 0.0]], Some(far * 1000.0), false);
         eprintln!("1 marker: centre {cerr:.2} mm, rot {r:.3} deg, rms {rms:.3} px");
         assert!(cerr < 5.0 && r < 0.3 && rms < 1.0, "1 marker: centre {cerr} rot {r} rms {rms}");
+    }
+
+    #[test]
+    fn wand_labels_follow_the_gap_pattern() {
+        let wand = [[0.0, 0.0, 0.0], [150.0, 0.0, 0.0], [400.0, 0.0, 0.0]];
+        // Shuffled blobs on a line, near end at x=1.0.
+        let got = label(&[[1.4, 0.2], [1.0, 0.2], [1.15, 0.2]], &wand).unwrap();
+        assert_eq!(got, vec![[1.0, 0.2], [1.15, 0.2], [1.4, 0.2]]);
+        // Wand pointing the other way in the image: marker 0 is the end next to the short gap.
+        let got = label(&[[0.0, 0.0], [-0.25, 0.0], [-0.4, 0.0]], &wand).unwrap();
+        assert_eq!(got, vec![[-0.4, 0.0], [-0.25, 0.0], [0.0, 0.0]]);
+        // Equal gaps are ambiguous, 2 markers are ambiguous, wrong count rejects.
+        assert!(label(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]], &[[0.0; 3], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]]).is_none());
+        assert!(label(&[[0.0, 0.0], [1.0, 0.0]], &[[0.0; 3], [100.0, 0.0, 0.0]]).is_none());
+        assert!(label(&[[0.0, 0.0]], &wand).is_none());
+        let pk = |camera, capture_us| Packet { camera, capture_us, points: vec![[0.1, 0.1]] };
+        let ticks = ticks_from_packets(vec![pk(0, 1000), pk(1, 1300), pk(0, 34000), pk(2, 70000)], &[[0.0; 3]], 5000, 300);
+        assert_eq!(ticks.len(), 1, "only the 2-camera group survives");
+        assert_eq!(ticks[0].len(), 2);
     }
 
     #[test]

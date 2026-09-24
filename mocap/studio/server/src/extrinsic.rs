@@ -185,12 +185,12 @@ fn load_intrinsics(studio: &Path, resolution: Option<&str>) -> Result<serde_json
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SavedIntrinsics {
-    k: [[f64; 3]; 3],
-    dist: [f64; 5],
+pub(crate) struct SavedIntrinsics {
+    pub(crate) k: [[f64; 3]; 3],
+    pub(crate) dist: [f64; 5],
 }
 
-fn parse_intrinsics(
+pub(crate) fn parse_intrinsics(
     intrinsics: &serde_json::Value,
     camera_id: u8,
 ) -> Result<SavedIntrinsics, String> {
@@ -377,7 +377,7 @@ fn distort_normalized(point: Pt2, dist: [f64; 5]) -> Pt2 {
     )
 }
 
-fn undistort_pixel(pixel: Pt2, intrinsics: SavedIntrinsics) -> Result<Pt2, String> {
+pub(crate) fn undistort_pixel(pixel: Pt2, intrinsics: SavedIntrinsics) -> Result<Pt2, String> {
     let fx = intrinsics.k[0][0];
     let skew = intrinsics.k[0][1];
     let fy = intrinsics.k[1][1];

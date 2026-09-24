@@ -129,6 +129,9 @@ export default function TrackingPage() {
   const [fps, setFps] = useState(0);
   const [exposure, setExposure] = useState<number | null>(null);
   const [gain, setGain] = useState<number | null>(null);
+  // Detector knobs, applied at Start. 4 px keeps small/far markers; firmware default 12 drops them.
+  const [minArea, setMinArea] = useState(4);
+  const [threshold, setThreshold] = useState(180);
   const [listWidth, setListWidth] = useState(() => clampWidth(Number(localStorage.getItem(LIST_WIDTH_KEY)) || 260));
   const drag = useRef<{ x: number; width: number } | null>(null);
   useEffect(() => { localStorage.setItem(LIST_WIDTH_KEY, String(listWidth)); }, [listWidth]);
@@ -158,7 +161,7 @@ export default function TrackingPage() {
   const [now, setNow] = useState(Date.now());
   useEffect(() => { if (!feeding) return; const id = setInterval(() => setNow(Date.now()), 100); return () => clearInterval(id); }, [feeding]);
   const mutation = useMutation({
-    mutationFn: (action: "start" | "stop") => action === "start" ? api.startTracking({ resolution, fps }) : api.stopTracking(),
+    mutationFn: (action: "start" | "stop") => action === "start" ? api.startTracking({ resolution, fps, min_area: minArea, threshold }) : api.stopTracking(),
     onSuccess: async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ["tracking-status"] }), queryClient.invalidateQueries({ queryKey: ["system-status"] })]); },
   });
   /* Marker-count history: sampled once a second from the pushed detections
@@ -237,6 +240,9 @@ export default function TrackingPage() {
     <SliderField className="w-44" label="Exposure" unit="rows" hint={mixed ? <span className="text-amber-400">cameras differ</span> : undefined} min={1} max={400} value={shownExposure} onChange={setExposure} />
     <SliderField className="w-36" label="Gain" min={0} max={64} value={shownGain} onChange={setGain} />
     <Button type="submit" variant="secondary" disabled={tune.isPending || !online.length || (exposure === null && gain === null)}>Apply to all cameras</Button>
+    <SliderField className="w-36" label="Min blob" unit="px" min={1} max={64} value={minArea} onChange={setMinArea} />
+    <SliderField className="w-36" label="Threshold" min={60} max={250} value={threshold} onChange={setThreshold} />
+    <span className="text-xs text-muted-foreground">Min blob / threshold apply on the next Start.</span>
   </form>;
     const errors = [status.error ?? system.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`].filter(Boolean);
 

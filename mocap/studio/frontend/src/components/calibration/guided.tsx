@@ -39,7 +39,7 @@ export default function FullCalibrationPage() {
   const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
   const sweepHistory = useQuery({ queryKey: ["sync-sweep-history"], queryFn: api.syncSweepHistory });
   const snapshot = system.data?.full_calibration as Result | null | undefined;
-  const latestProfile = [...(sweepHistory.data ?? [])].reverse().flatMap((entry) => entry.report.profiles).find((profile) => profile.resolution === resolution);
+  const latestProfile = [...(sweepHistory.data ?? [])].reverse().filter((entry) => (entry.request.stream ?? "camera") === "camera").flatMap((entry) => entry.report.profiles).find((profile) => profile.resolution === resolution);
   const fps = captureFps || latestProfile?.fps || 0;
   const ids = snapshot?.selected_node_ids ?? selected;
   const cameraSessions = system.data?.intrinsic.filter((item) => ids.includes(item.node_id)) ?? [];

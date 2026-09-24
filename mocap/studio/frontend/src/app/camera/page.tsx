@@ -1,7 +1,7 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useStore } from "@/lib/store";
 import {
   MJPEG_CAPTURE_FPS,
@@ -39,6 +39,7 @@ import { SliderField } from "@/components/slider-field";
 import { Segmented } from "@/components/segmented";
 import { NativeSelect } from "@/components/ui/native-select";
 import { TrackingDetectPanel } from "@/components/tracking-detect-panel";
+import { DetectionView } from "@/components/detection-view";
 import { PageHeader } from "@/components/page-header";
 
 
@@ -708,6 +709,16 @@ export default function CameraPage() {
   /* Reuse the existing system-status poll rather than adding a second one;
    * it already carries tracking state at 1s, fast enough to gate a panel. */
   const trackingRunning = system.data?.tracking?.running ?? false;
+  const queryClient = useQueryClient();
+  const detectToggle = useMutation({
+    mutationFn: async (on: boolean) => {
+      if (!on) return api.stopTracking();
+      // Detection and video share the sensor: stop previews first, like the busy guard requires.
+      await stopPreview();
+      return api.startTracking({ resolution: draft.resolution, min_area: 4 });
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["system-status"] }),
+  });
   const serverApplied: AppliedPreviewConfig | null = serverPreview ? {
     session: serverPreview.session,
     transport: serverPreview.config.transport as CameraTransport,
@@ -1060,9 +1071,18 @@ export default function CameraPage() {
           </span>
         </div>
       </Card>
-      <Card className="space-y-2 p-4">
-        <h2 className="text-sm font-medium">Tracking detection</h2>
-        <TrackingDetectPanel enabled={trackingRunning} />
+      <Card className="space-y-3 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-medium">Tracking detection</h2>
+          {/* Detect runs the on-node detector (tracking mode, dots only) instead of video. */}
+          <div className="flex items-center gap-2">
+            <Segmented label="Detection view" size="sm" value={trackingRunning ? "detect" : "off"} disabled={detectToggle.isPending}
+              options={[{ value: "off", label: "Off" }, { value: "detect", label: "Detect" }]}
+              onChange={(v) => detectToggle.mutate(v === "detect")} />
+          </div>
+        </div>
+        {detectToggle.error && <p role="alert" className="text-xs text-destructive">{String(detectToggle.error instanceof Error ? detectToggle.error.message : detectToggle.error)}</p>}
+        {trackingRunning ? <DetectionView nodeIds={cams.map((c) => c.node_id!).filter((id) => id != null)} /> : <TrackingDetectPanel enabled={false} />}
       </Card>
       {cams.length === 0 ? (
         <div className="rounded-lg border border-border p-8 text-center text-muted-foreground">
