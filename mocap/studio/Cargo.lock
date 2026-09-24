@@ -7621,6 +7621,7 @@ dependencies = [
  "futures-util",
  "image",
  "mocap-io",
+ "nalgebra 0.34.2",
  "parking_lot",
  "re_chunk",
  "re_log_encoding",

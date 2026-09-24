@@ -33,4 +33,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chess-corners = "1"
 calib-targets-chessboard = "0.15"
 vision-calibration = "0.8"
+nalgebra = "0.34"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "pnm"] }
