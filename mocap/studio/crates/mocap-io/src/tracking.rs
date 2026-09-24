@@ -434,6 +434,11 @@ pub struct TrackingConfig {
     /// pinhole, each at its row-corrected capture time); false = one
     /// triangulated 3D point per group.
     pub pixel_updates: bool,
+    /// Rigid bodies: max |body distance - track distance| (mm) for a pair
+    /// to count as the same two markers...
+    pub body_tolerance_mm: f64,
+    /// ...and max Kabsch RMS residual (mm) for a fit to be published.
+    pub body_max_rms_mm: f64,
 }
 
 impl Default for TrackingConfig {
@@ -449,6 +454,8 @@ impl Default for TrackingConfig {
             max_misses: 10,
             max_coast_s: 0.3,
             pixel_updates: false,
+            body_tolerance_mm: 8.0,
+            body_max_rms_mm: 5.0,
         }
     }
 }
@@ -507,6 +514,11 @@ pub struct Estimator {
     /// Optional observer of triangulation internals. None by default, so the
     /// estimator costs nothing when nobody is recording.
     debug_sink: Option<DebugSink>,
+    /// Rigid bodies to fit each group (see `set_bodies`).
+    bodies: Vec<RigidBody>,
+    /// Last accepted body-point -> track id assignment, per body name.
+    body_tracks: std::collections::HashMap<String, Vec<Option<u64>>>,
+    body_poses: Vec<BodyPose>,
 }
 
 impl Estimator {
@@ -531,6 +543,9 @@ impl Estimator {
             flushes_with_quorum: 0,
             late_observations: 0,
             ingest_ns: 0,
+            bodies: Vec::new(),
+            body_tracks: Default::default(),
+            body_poses: Vec::new(),
         }
     }
 
@@ -545,6 +560,17 @@ impl Estimator {
     /// state describes).
     pub fn last_flush(&self) -> Option<f64> {
         self.last_flush
+    }
+
+    /// Replace the rigid-body set; takes effect at the next group.
+    pub fn set_bodies(&mut self, bodies: Vec<RigidBody>) {
+        self.body_tracks.retain(|name, _| bodies.iter().any(|b| &b.name == name));
+        self.bodies = bodies;
+    }
+
+    /// Bodies fitted in the newest closed group.
+    pub fn body_poses(&self) -> &[BodyPose] {
+        &self.body_poses
     }
 
     pub fn flushes(&self) -> u64 {
@@ -736,7 +762,9 @@ impl Estimator {
         let tentative_budget = u64::from(cfg.confirm_window.saturating_sub(cfg.confirm_hits));
         self.tracks.retain(|t| t.misses < cfg.max_misses && now_s - t.last_seen <= cfg.max_coast_s
             && (t.confirmed || t.misses <= tentative_budget));
-        self.snapshot()
+        let out = self.snapshot();
+        self.solve_bodies(&out);
+        out
     }
 
     /// EKF update of one track from one cluster. Pixel mode: each member ray's
@@ -803,6 +831,156 @@ impl Estimator {
     fn snapshot(&self) -> Vec<TrackedMarker> {
         self.snapshot_at(self.last_flush.unwrap_or(0.0))
     }
+
+    /// Fit every enabled rigid body to this group's confirmed/coasting
+    /// tracks; result in `body_poses`. A track serves at most one body.
+    fn solve_bodies(&mut self, tracks: &[TrackedMarker]) {
+        let mut free: Vec<(u64, Vector3<f64>)> = tracks.iter()
+            .filter(|t| t.state != "tentative").map(|t| (t.id, t.position.into())).collect();
+        self.body_poses.clear();
+        for body in self.bodies.iter().filter(|b| b.enabled) {
+            let model: Vec<Vector3<f64>> = body.points_mm.iter().map(|&p| p.into()).collect();
+            let prior = self.body_tracks.get(&body.name).cloned().unwrap_or_default();
+            let mut m = BodyMatch { model: &model, pts: &free, prior: &prior, tol: self.cfg.body_tolerance_mm,
+                max_rms: self.cfg.body_max_rms_mm, cur: vec![None; model.len()], best: None };
+            m.search(0);
+            let Some(best) = m.best else { self.body_tracks.remove(&body.name); continue };
+            let ids: Vec<Option<u64>> = best.assign.iter().map(|a| a.map(|a| free[a].0)).collect();
+            let q = nalgebra::UnitQuaternion::from_matrix(&best.r);
+            self.body_poses.push(BodyPose {
+                name: body.name.clone(), position: best.t.into(), rotation: [q.i, q.j, q.k, q.w], rms_mm: best.rms,
+                marker_track_ids: ids.clone(), visible: best.count,
+                points_mm: body.points_mm.clone(),
+            });
+            free.retain(|(id, _)| !ids.contains(&Some(*id)));
+            self.body_tracks.insert(body.name.clone(), ids);
+        }
+    }
+}
+
+/// Most markers one body may have: correspondence is a brute-force search.
+pub const MAX_BODY_MARKERS: usize = 8;
+
+/// A rigid marker constellation, points in its own body frame (mm).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, Serialize)]
+pub struct RigidBody {
+    pub name: String,
+    pub points_mm: Vec<[f64; 3]>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+fn yes() -> bool { true }
+
+/// Solved pose: world = R * body + t. `marker_track_ids[i]` = track seen as
+/// body point i (null = not visible this group).
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyPose {
+    pub name: String,
+    pub position: [f64; 3],
+    /// Quaternion [x, y, z, w].
+    pub rotation: [f64; 4],
+    pub rms_mm: f64,
+    pub marker_track_ids: Vec<Option<u64>>,
+    pub visible: usize,
+    /// Body-frame points, so a reader can draw the constellation.
+    pub points_mm: Vec<[f64; 3]>,
+}
+
+/// Save-time checks: unique non-empty names, 3..=8 finite, distinct,
+/// non-collinear points.
+pub fn validate_bodies(bodies: &[RigidBody]) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    for b in bodies {
+        let name = b.name.trim();
+        if name.is_empty() { return Err("body name is empty".into()); }
+        if name != b.name || !names.insert(name) { return Err(format!("body name \"{}\" is duplicated or padded", b.name)); }
+        let n = b.points_mm.len();
+        if !(3..=MAX_BODY_MARKERS).contains(&n) { return Err(format!("{name}: needs 3 to {MAX_BODY_MARKERS} points, has {n}")); }
+        if b.points_mm.iter().flatten().any(|v| !v.is_finite()) { return Err(format!("{name}: non-finite coordinate")); }
+        let p: Vec<Vector3<f64>> = b.points_mm.iter().map(|&p| p.into()).collect();
+        for i in 0..n { for j in i + 1..n {
+            if (p[i] - p[j]).norm() < 1.0 { return Err(format!("{name}: points {} and {} coincide", i + 1, j + 1)); }
+        } }
+        // Some pair of edges from point 0 must span a plane.
+        if !spans_plane(&p) { return Err(format!("{name}: points are collinear")); }
+    }
+    Ok(())
+}
+
+/// True when the points are not all on one line (sin > 0.01 between edges).
+fn spans_plane(p: &[Vector3<f64>]) -> bool {
+    (1..p.len()).any(|i| (i + 1..p.len()).any(|j| {
+        let (a, b) = (p[i] - p[0], p[j] - p[0]);
+        a.cross(&b).norm() > 0.01 * a.norm() * b.norm()
+    }))
+}
+
+struct Fit { assign: Vec<Option<usize>>, r: Matrix3<f64>, t: Vector3<f64>, rms: f64, count: usize, sticky: usize }
+
+/// Correspondence search: body point i -> free track index or unseen.
+/// A pair is kept only if its distance matches the body's within `tol`
+/// against every point already placed; leaves with >= 3 non-collinear
+/// points are Kabsch-fitted. Best = most visible, then most agreement with
+/// last group's assignment (so symmetric bodies do not flip), then lowest rms.
+/// ponytail: brute force, O((tracks+1)^points) before pruning; fine for
+/// <= MAX_BODY_MARKERS points and a handful of tracks. Upgrade = seed from the
+/// prior assignment / geometric hashing if track counts grow.
+struct BodyMatch<'a> {
+    model: &'a [Vector3<f64>],
+    pts: &'a [(u64, Vector3<f64>)],
+    prior: &'a [Option<u64>],
+    tol: f64,
+    max_rms: f64,
+    cur: Vec<Option<usize>>,
+    best: Option<Fit>,
+}
+
+impl BodyMatch<'_> {
+    fn search(&mut self, i: usize) {
+        let placed = self.cur[..i].iter().filter(|a| a.is_some()).count();
+        if i == self.model.len() {
+            if placed >= 3 { self.score(); }
+            return;
+        }
+        for k in 0..self.pts.len() {
+            if self.cur[..i].contains(&Some(k)) { continue; }
+            let ok = (0..i).all(|j| self.cur[j].is_none_or(|kj| {
+                ((self.model[i] - self.model[j]).norm() - (self.pts[k].1 - self.pts[kj].1).norm()).abs() <= self.tol
+            }));
+            if ok { self.cur[i] = Some(k); self.search(i + 1); }
+        }
+        // Unseen, only while 3 placed points are still reachable.
+        if placed + self.model.len() - i - 1 >= 3 { self.cur[i] = None; self.search(i + 1); }
+        self.cur[i] = None;
+    }
+
+    fn score(&mut self) {
+        let (m, w): (Vec<_>, Vec<_>) = self.cur.iter().enumerate()
+            .filter_map(|(i, a)| a.map(|k| (self.model[i], self.pts[k].1))).unzip();
+        if !spans_plane(&m) { return; }
+        let (r, t, rms) = kabsch(&m, &w);
+        if rms > self.max_rms { return; }
+        let sticky = self.cur.iter().zip(self.prior).filter(|(a, p)| a.is_some() && a.map(|k| self.pts[k].0) == **p).count();
+        let key = (m.len(), sticky, -rms);
+        if self.best.as_ref().is_none_or(|b| key > (b.count, b.sticky, -b.rms)) {
+            self.best = Some(Fit { assign: self.cur.clone(), r, t, rms, count: m.len(), sticky });
+        }
+    }
+}
+
+/// Least-squares rigid fit world ~ R * model + t (Kabsch, reflection-safe).
+fn kabsch(model: &[Vector3<f64>], world: &[Vector3<f64>]) -> (Matrix3<f64>, Vector3<f64>, f64) {
+    let n = model.len() as f64;
+    let cm = model.iter().sum::<Vector3<f64>>() / n;
+    let cw = world.iter().sum::<Vector3<f64>>() / n;
+    let h: Matrix3<f64> = model.iter().zip(world).map(|(m, w)| (m - cm) * (w - cw).transpose()).sum();
+    let svd = h.svd(true, true);
+    let (u, vt) = (svd.u.unwrap(), svd.v_t.unwrap());
+    let d = (vt.transpose() * u.transpose()).determinant().signum();
+    let r = vt.transpose() * Matrix3::from_diagonal(&Vector3::new(1.0, 1.0, d)) * u.transpose();
+    let t = cw - r * cm;
+    let sq: f64 = model.iter().zip(world).map(|(m, w)| (r * m + t - w).norm_squared()).sum();
+    (r, t, (sq / n).sqrt())
 }
 
 #[cfg(test)]
@@ -1181,5 +1359,31 @@ let mut est = Estimator::new(rig.clone());
         // Knobs: partial JSON keeps defaults for the rest.
         let cfg: TrackingConfig = serde_json::from_str(r#"{"confirm_hits": 2}"#).unwrap();
         assert_eq!((cfg.confirm_hits, cfg.confirm_window), (2, 5));
+    }
+
+    /* A rectangle has four equally good fits (its 180 degree symmetries).
+     * Under noise the lowest-rms one changes group to group; the previous
+     * assignment must win so the published pose never flips. */
+    #[test]
+    fn symmetric_body_keeps_its_marker_assignment() {
+        let mut est = Estimator::new(test_rig());
+        let rect = [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 60.0, 0.0], [0.0, 60.0, 0.0]];
+        est.set_bodies(vec![RigidBody { name: "rect".into(), points_mm: rect.to_vec(), enabled: true }]);
+        let mut seed = 7u64;
+        let mut noise = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5 };
+        let mut first = None;
+        for group in 0..50 {
+            // Track order changes as tracks die and respawn; symmetric fits tie
+            // exactly, so without the sticky prior the first-found one wins.
+            let mut tracks: Vec<TrackedMarker> = rect.iter().enumerate().map(|(i, p)| TrackedMarker {
+                id: 10 + i as u64, position: [p[0] + 200.0 + noise(), p[1] + noise(), p[2] + 500.0 + noise()],
+                hits: 9, velocity: [0.0; 3], state: "confirmed", quality: 1.0, age_s: 1.0,
+            }).collect();
+            tracks.rotate_left(group % 4);
+            est.solve_bodies(&tracks);
+            let pose = est.body_poses().first().expect("rect fitted").clone();
+            assert!(pose.rms_mm < 2.0 && pose.visible == 4, "{pose:?}");
+            assert_eq!(first.get_or_insert(pose.marker_track_ids.clone()), &pose.marker_track_ids, "assignment flipped");
+        }
     }
 }
