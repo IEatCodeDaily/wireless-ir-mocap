@@ -36,6 +36,8 @@ import { CadenceSelect, cadenceShortfall, latestProfileFor } from "@/components/
 import { shouldReportOutage } from "./preview-outage";
 import { PerCameraTuning, type NodeTuning } from "@/components/per-camera-tuning";
 import { SliderField } from "@/components/slider-field";
+import { Segmented } from "@/components/segmented";
+import { NativeSelect } from "@/components/ui/native-select";
 import { TrackingDetectPanel } from "@/components/tracking-detect-panel";
 import { PageHeader } from "@/components/page-header";
 
@@ -903,69 +905,25 @@ export default function CameraPage() {
         <div className="flex flex-wrap items-end gap-3">
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Capture timing</span>
-            <Select value={draft.timing} onValueChange={(value) => value && setTiming(value as CaptureTiming)}>
-              <SelectTrigger className="w-[180px]" title="Capture timing">
-                <SelectValue>
-                  {draft.timing === "synchronized" ? "Synchronized" : "Free-running"}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="unsynchronized">Unsynchronized</SelectItem>
-                <SelectItem value="synchronized">Synchronized</SelectItem>
-              </SelectContent>
-            </Select>
+            <Segmented label="Capture timing" value={draft.timing} onChange={(value) => setTiming(value as CaptureTiming)}
+              options={[{ value: "unsynchronized", label: "Free-running" }, { value: "synchronized", label: "Synchronized" }]} />
           </label>
           {draft.timing === "synchronized" && (
             <label className="space-y-1.5">
               <span className="block text-xs font-medium text-muted-foreground">Shutter</span>
-              <Select
-                value={draft.shutterMode}
-                onValueChange={(value) =>
-                  value && setDraft({ ...draft, shutterMode: value as ShutterMode })
-                }
-              >
-                <SelectTrigger className="w-[210px]" title="Synchronized-capture shutter">
-                  <SelectValue>
-                    {draft.shutterMode === "frex" ? "FREX (global)" : "Rolling"}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="rolling">Rolling (recommended)</SelectItem>
-                  <SelectItem value="frex">FREX (global shutter)</SelectItem>
-                </SelectContent>
-              </Select>
+              <Segmented label="Synchronized-capture shutter" value={draft.shutterMode} onChange={(value) => setDraft({ ...draft, shutterMode: value as ShutterMode })}
+                options={[{ value: "rolling", label: "Rolling", title: "Recommended" }, { value: "frex", label: "FREX (global)" }]} />
             </label>
           )}
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Transport</span>
-            <Select value={draft.transport} onValueChange={(value) => value && setTransport(value as CameraTransport)}>
-              <SelectTrigger className="w-[170px]" title="Camera transport">
-                <SelectValue>
-                  {draft.transport === "auto"
-                    ? "Auto (USB first)"
-                    : draft.transport === "usb"
-                      ? "USB"
-                      : draft.transport === "udp"
-                        ? "Wi-Fi UDP (lossy)"
-                        : "Wi-Fi TCP"}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="udp">Wi-Fi UDP</SelectItem>
-              </SelectContent>
-            </Select>
+            <Segmented label="Camera transport" value={draft.transport} onChange={(value) => setTransport(value as CameraTransport)}
+              options={[{ value: "udp", label: "Wi-Fi UDP" }]} />
           </label>
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Color</span>
-            <Select value={draft.color} onValueChange={(value) => value && setColor(value as ColorMode)}>
-              <SelectTrigger className="w-[160px]" title="Pixel format">
-                <SelectValue>{draft.color === "color" ? "MJPEG" : "Grayscale"}</SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="gray" disabled={draft.timing === "synchronized"}>Grayscale (diagnostic)</SelectItem>
-                <SelectItem value="color" disabled={draft.transport === "wifi"}>MJPEG (high FPS)</SelectItem>
-              </SelectContent>
-            </Select>
+            <Segmented label="Pixel format" value={draft.color} onChange={(value) => setColor(value as ColorMode)}
+              options={[{ value: "color", label: "MJPEG", disabled: draft.transport === "wifi" }, { value: "gray", label: "Grayscale", disabled: draft.timing === "synchronized", title: "Diagnostic" }]} />
           </label>
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Resolution</span>
@@ -1028,88 +986,29 @@ export default function CameraPage() {
               shared by preview and tracking; persisted on every node
             </span>
           </summary>
-          <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
-            <SliderField
-              label="JPEG quality"
-              value={draft.jpegQuality}
-              min={0}
-              max={63}
-              onChange={(jpegQuality) => setDraft((current) => ({ ...current, jpegQuality }))}
-            />
-            <div role="group" aria-label="Exposure" className="space-y-1.5">
-              <span className="block text-xs font-medium text-muted-foreground">Exposure</span>
-              <div className="flex gap-2">
-                <Select
-                  value={draft.exposureLines < 0 ? "auto" : "manual"}
-                  onValueChange={(value) => value && setDraft((current) => ({
-                    ...current,
-                    exposureLines: value === "auto" ? -1 : (current.exposureLines > 0 ? current.exposureLines : 120),
-                  }))}
-                >
-                  <SelectTrigger className="w-24"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">Auto</SelectItem>
-                    <SelectItem value="manual">Manual</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              {draft.exposureLines >= 0 && (
-                <SliderField
-                  label="Rows"
-                  value={draft.exposureLines}
-                  min={1}
-                  max={1200}
-                  onChange={(exposureLines) => setDraft((current) => ({ ...current, exposureLines }))}
-                />
-              )}
-            </div>
-            <div role="group" aria-label="Gain" className="space-y-1.5">
-              <span className="block text-xs font-medium text-muted-foreground">Gain</span>
-              <div className="flex gap-2">
-                <Select
-                  value={draft.gain < 0 ? "auto" : "manual"}
-                  onValueChange={(value) => value && setDraft((current) => ({
-                    ...current,
-                    gain: value === "auto" ? -1 : (current.gain >= 0 ? current.gain : 8),
-                  }))}
-                >
-                  <SelectTrigger className="w-24"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">Auto</SelectItem>
-                    <SelectItem value="manual">Manual</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              {draft.gain >= 0 && (
-                <SliderField
-                  label="Gain" hint="1×–64×"
-                  value={draft.gain}
-                  min={0}
-                  max={64}
-                  onChange={(gain) => setDraft((current) => ({ ...current, gain }))}
-                />
-              )}
-            </div>
-            <label className="space-y-1.5">
-              <span className="block text-xs font-medium text-muted-foreground">White balance</span>
-              <Select
-                value={draft.whiteBalance}
-                onValueChange={(value) => value && setDraft((current) => ({
-                  ...current,
-                  whiteBalance: value as WhiteBalanceMode,
-                }))}
-              >
-                <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="auto">Auto</SelectItem>
-                  <SelectItem value="sunny">Sunny</SelectItem>
-                  <SelectItem value="cloudy">Cloudy</SelectItem>
-                  <SelectItem value="office">Office</SelectItem>
-                  <SelectItem value="home">Home</SelectItem>
-                  <SelectItem value="off">Disabled</SelectItem>
-                </SelectContent>
-              </Select>
+          <div className="mt-3 grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-4">
+            <SliderField label="Exposure" unit="rows" value={draft.exposureLines} min={1} max={1200}
+              auto={draft.exposureLines < 0}
+              onAutoChange={(auto) => setDraft((current) => ({ ...current, exposureLines: auto ? -1 : (current.exposureLines > 0 ? current.exposureLines : 120) }))}
+              onChange={(exposureLines) => setDraft((current) => ({ ...current, exposureLines }))} />
+            <SliderField label="Gain" hint="1×–64×" value={draft.gain} min={0} max={64}
+              auto={draft.gain < 0}
+              onAutoChange={(auto) => setDraft((current) => ({ ...current, gain: auto ? -1 : (current.gain >= 0 ? current.gain : 8) }))}
+              onChange={(gain) => setDraft((current) => ({ ...current, gain }))} />
+            <label className="min-w-36 space-y-1">
+              <span className="flex h-6 items-center text-xs font-medium text-muted-foreground">White balance</span>
+              <NativeSelect className="h-7 w-full text-xs" value={draft.whiteBalance}
+                onChange={(event) => setDraft((current) => ({ ...current, whiteBalance: event.target.value as WhiteBalanceMode }))}>
+                <option value="auto">Auto</option>
+                <option value="sunny">Sunny</option>
+                <option value="cloudy">Cloudy</option>
+                <option value="office">Office</option>
+                <option value="home">Home</option>
+                <option value="off">Disabled</option>
+              </NativeSelect>
             </label>
+            <SliderField label="JPEG quality" hint="0 best" value={draft.jpegQuality} min={0} max={63}
+              onChange={(jpegQuality) => setDraft((current) => ({ ...current, jpegQuality }))} />
             <SliderField label="Brightness" value={draft.brightness} min={-3} max={3}
               onChange={(brightness) => setDraft((current) => ({ ...current, brightness }))} />
             <SliderField label="Contrast" value={draft.contrast} min={-3} max={3}
@@ -1170,7 +1069,7 @@ export default function CameraPage() {
           No camera nodes yet — waiting for discovery…
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {cams.map((node, index) => (
             <CameraTile
               key={`${stableNodeIdentity(node)}:${applied?.session ?? 0}`}

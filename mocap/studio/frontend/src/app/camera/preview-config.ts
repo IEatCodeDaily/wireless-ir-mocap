@@ -116,7 +116,6 @@ export function normalizePreviewConfig(settings: PreviewConfig): PreviewConfig {
       );
     }
     if (next.gain < 0) next.gain = 8;
-    if (next.whiteBalance === "auto") next.whiteBalance = "office";
   }
   const maximum = previewMaxFps(next);
   if (next.fpsCap > maximum) next.fpsCap = maximum;

@@ -12,6 +12,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { LoaderCircle } from "lucide-react";
 import { SliderField } from "@/components/slider-field";
 import { NativeSelect } from "@/components/ui/native-select";
+import { Segmented } from "@/components/segmented";
 
 type Result = { phase: string; selected_node_ids: number[]; preview_session?: number; extrinsic_candidates?: number; intrinsics?: { node_id: number; saved: boolean; rms?: number; views_kept?: number; reason?: string }[]; extrinsic?: { solved: boolean; reason?: string; solution?: { extrinsics: { camera_id: number; reproj_error: number }[] } }; result?: string };
 
@@ -77,7 +78,7 @@ export default function FullCalibrationPage() {
       </div>
       <div className="flex flex-wrap items-end gap-4">
         <label className="space-y-1 text-xs font-medium text-muted-foreground">Resolution<NativeSelect className="block text-foreground" value={resolution} disabled={!!snapshot} onChange={(e) => { setResolution(e.target.value); setCaptureFps(0); }}><option value="qvga">QVGA</option><option value="vga">VGA</option><option value="hd">HD 720p</option><option value="fhd">FHD</option></NativeSelect></label>
-        <label className="space-y-1 text-xs font-medium text-muted-foreground">Transport<NativeSelect className="block text-foreground" value={transport} disabled={!!snapshot} onChange={(e) => { setTransport(e.target.value as "udp" | "usb"); setCaptureFps(0); }}><option value="udp">Wi-Fi UDP</option><option value="usb">USB UVC</option></NativeSelect></label>
+        <div className="space-y-1 text-xs font-medium text-muted-foreground">Transport<Segmented className="flex" label="Transport" value={transport} disabled={!!snapshot} onChange={(v) => { setTransport(v); setCaptureFps(0); }} options={[{ value: "udp", label: "Wi-Fi UDP" }, { value: "usb", label: "USB UVC" }]} /></div>
         <label className="space-y-1 text-xs font-medium text-muted-foreground">Capture cadence (FPS)<Input className="w-28 text-foreground" type="number" min={1} max={120} value={fps || ""} disabled={!!snapshot} placeholder="required" onChange={(e) => setCaptureFps(Number(e.target.value))} /></label>
       </div>
       {tuning}

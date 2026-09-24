@@ -130,3 +130,8 @@
     @apply font-sans;
   }
 }
+/* Spinner arrows ate a third of the compact number boxes and clipped values;
+ * arrow keys and typing still step the value. */
+input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
