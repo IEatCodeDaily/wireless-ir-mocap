@@ -13,7 +13,7 @@ import { LoaderCircle } from "lucide-react";
 import { cameraRecords, readyIntrinsic, simulated } from "./records";
 
 type Pose = { camera_id: number; R: number[][]; t: number[]; reproj_error: number };
-const initialBoard: Board = { cols: 9, rows: 7, squareMm: 30, target: "checkerboard_magenta", constellation: "0,0,0\n100,0,0\n0,100,0\n0,0,100" };
+const initialBoard: Board = { cols: 9, rows: 7, squareMm: 30, target: "ir_constellation", constellation: "0,0,0\n100,0,0\n0,100,0\n0,0,100" };
 const initialCapture: Capture = { resolution: "vga", transport: "udp", fps: 0, frames: 30, shutter: "frex", quality: 12, exposure: 300, gain: 8, targetFrames: 20, hmirror: true, vflip: true };
 
 function CameraFrustum({ pose, color }: { pose: Pose; color: string }) {
