@@ -16,7 +16,8 @@ import { SliderField } from "@/components/slider-field";
 import { Stat } from "@/components/stat";
 import { ChevronDown, Play, Square } from "lucide-react";
 import { AreaView, rigCameras } from "./area-view";
-import { ingest, trackColor, visibleTracks, type Tracks } from "./tracks";
+import { BODY_DROP_MS, ingest, ingestBodies, trackColor, visibleTracks, type Bodies, type Tracks } from "./tracks";
+import { ObjectsPanel } from "./objects-panel";
 
 /* Placeholder-aware value: one "—" for every missing stat, unit only with a number. */
 const withUnit = (value: number | null | undefined, unit: string, digits = 1) => value == null || !Number.isFinite(value) ? "—" : `${value.toFixed(digits)}${unit}`;
@@ -178,8 +179,9 @@ export default function TrackingPage() {
   /* pose3d events land in the query cache (setQueryData, no fetch), coalesced
    * to one write per animation frame like the centroid store. */
   const trackData = useQuery<Tracks>({ queryKey: ["tracking-tracks"], queryFn: async () => ({}), enabled: false, initialData: {} });
+  const bodyData = useQuery<Bodies>({ queryKey: ["tracking-bodies"], queryFn: async () => ({}), enabled: false, initialData: {} });
   useEffect(() => {
-    if (!feeding) { queryClient.setQueryData(["tracking-tracks"], {}); return; }
+    if (!feeding) { queryClient.setQueryData(["tracking-tracks"], {}); queryClient.setQueryData(["tracking-bodies"], {}); return; }
     let pending: [unknown, number][] = [];
     let frame: number | undefined;
     const listener = (raw: Event) => {
@@ -190,12 +192,14 @@ export default function TrackingPage() {
         frame = undefined;
         const batch = pending; pending = [];
         queryClient.setQueryData<Tracks>(["tracking-tracks"], (old = {}) => batch.reduce<Tracks>((tracks, [payload, at]) => ingest(tracks, payload, at), old));
+        queryClient.setQueryData<Bodies>(["tracking-bodies"], (old = {}) => batch.reduce<Bodies>((bodies, [payload, at]) => ingestBodies(bodies, payload, at), old));
       });
     };
     window.addEventListener(STUDIO_EVENT, listener);
     return () => { window.removeEventListener(STUDIO_EVENT, listener); if (frame !== undefined) cancelAnimationFrame(frame); };
   }, [queryClient, feeding]);
   const tracks = visibleTracks(trackData.data, now);
+  const liveBodies = Object.values(bodyData.data).filter((body) => now - body.lastMs <= BODY_DROP_MS);
   const [highlight, setHighlight] = useState<number | null>(null);
   const [pinned, setPinned] = useState<number | null>(null);
   const [showRays, setShowRays] = useState(true);
@@ -283,7 +287,7 @@ export default function TrackingPage() {
         </p>}
         <div className="relative min-h-0 flex-1">
           {calibration.isPending ? <p className="p-4 text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="p-4 text-sm text-destructive">Could not load calibration.</p>
-            : <AreaView cams={rig} tracks={tracks} detections={cameras} showRays={showRays} showVelocity={showVelocity} highlight={focus} viewCam={viewCam} now={now} />}
+            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} highlight={focus} viewCam={viewCam} now={now} />}
           {rig.length > 0 && <div className="absolute right-2 top-2 flex items-center gap-3 rounded-lg bg-black/60 px-2 py-1 text-xs text-white" aria-label="3D view options">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showRays} onChange={(event) => setShowRays(event.target.checked)} /> Rays</label>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showVelocity} onChange={(event) => setShowVelocity(event.target.checked)} /> Velocity</label>
@@ -317,6 +321,7 @@ export default function TrackingPage() {
             </tr>)}</tbody>
           </table> : <p className="text-[11px] text-muted-foreground">{feeding ? "No 3D tracks yet." : "Start tracking to see 3D tracks."}</p>}
         </Card>
+        <ObjectsPanel tracks={tracks} bodies={bodyData.data} now={now} />
         {running && <p className="text-[11px] text-muted-foreground">Tracking transmits centroids, not pixels; live frames need a preview session.</p>}
         {tiles.length ? tiles.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={feeding} requestedFps={fps} />)
           : <p className="rounded border p-3 text-xs text-muted-foreground">No online camera nodes with IDs.</p>}

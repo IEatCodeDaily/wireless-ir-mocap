@@ -36,6 +36,9 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+/* Rigid-body constellation, body-frame millimetres (server: tracking::RigidBody). */
+export interface RigidBody { name: string; points_mm: [number, number, number][]; enabled: boolean }
+
 const nodePath = (port: string) => `/api/nodes/${encodeURIComponent(port)}`;
 
 export interface NodeState {
@@ -686,6 +689,12 @@ export const api = {
   operations: () => getJson<OperationStatus[]>("/api/operations"),
   systemStatus: () => getJson<SystemStatus>("/api/system/status"),
   savedCalibration: () => getJson<SavedCalibration>("/api/calibration"),
+  rigidBodies: () => getJson<RigidBody[]>("/api/tracking/bodies"),
+  saveRigidBodies: async (bodies: RigidBody[]) => JSON.parse(await responseText(await fetch("/api/tracking/bodies", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
+    body: JSON.stringify(bodies),
+  }))) as RigidBody[],
   updateFullCalibration: (snapshot: Record<string, unknown>) => postJson<Record<string, unknown>>("/api/full-calibration/status", snapshot),
   startFullCalibration: (request: Record<string, unknown>) => postJson<Record<string, unknown>>("/api/full-calibration/start", request),
   solveFullCalibration: () => postJson<Record<string, unknown>>("/api/full-calibration/solve", {}),

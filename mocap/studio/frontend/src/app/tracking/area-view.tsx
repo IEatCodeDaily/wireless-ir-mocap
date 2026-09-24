@@ -10,7 +10,7 @@ import type { SavedCalibration } from "@/lib/api";
 import type { Detection } from "@/lib/store";
 import { backproject, cameraCenter, scaleK, throughCamera, type Mat3, type Vec3 } from "@/lib/pinhole";
 import { effectiveIntrinsic } from "@/components/calibration/records";
-import { trackColor, type Track } from "./tracks";
+import { trackColor, type BodyPose, type Track } from "./tracks";
 
 type Extrinsic = NonNullable<SavedCalibration["extrinsics"]>["extrinsics"][number];
 export type RigCamera = { id: number; R: Mat3; t: number[]; center: Vec3; K: Mat3 | null; width: number; height: number };
@@ -74,6 +74,21 @@ function TrackGlyph({ track, highlighted, showVelocity }: { track: Track; highli
   </group>;
 }
 
+/* Rigid body: axis triad (X red, Y green, Z blue, 50 mm) at its pose, marker
+ * outline through its world points, name label. world = R * body + t. */
+function BodyGlyph({ body }: { body: BodyPose }) {
+  const [x, y, z, w] = body.rotation;
+  const q = new THREE.Quaternion(x, y, z, w);
+  const world = body.points_mm.map((p) => m(p).applyQuaternion(q).add(m(body.position)));
+  return <group>
+    <group position={m(body.position)} quaternion={q}><axesHelper args={[0.05]} /></group>
+    {world.length > 1 && <Line points={[...world, world[0]]} color="#f8fafc" lineWidth={1.5} transparent opacity={0.8} />}
+    <Html position={m(body.position)} style={{ pointerEvents: "none", transform: "translate(8px, -120%)" }}>
+      <span className="whitespace-nowrap rounded bg-black/70 px-1 text-[11px] font-semibold text-white">{body.name}</span>
+    </Html>
+  </group>;
+}
+
 type View = { position: THREE.Vector3; up: THREE.Vector3; look: THREE.Vector3; fov: number };
 
 // Orbit view by default; "view through camera N" pins the three.js camera to that camera's pose and fov_y.
@@ -89,8 +104,8 @@ function CameraRig({ view, orbit }: { view: View | null; orbit: View }) {
   return null;
 }
 
-export function AreaView({ cams, tracks, detections, showRays, showVelocity, highlight, viewCam, now }: {
-  cams: RigCamera[]; tracks: Track[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; highlight: number | null; viewCam: number | null; now: number;
+export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, highlight, viewCam, now }: {
+  cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; highlight: number | null; viewCam: number | null; now: number;
 }) {
   /* Frame the rig: orbit around the centre of the camera centres + world
    * origin, backed off so every camera fits in the 50° view. Memoised so a
@@ -121,6 +136,7 @@ export function AreaView({ cams, tracks, detections, showRays, showVelocity, hig
       {cams.map((cam) => <CameraFrustum key={cam.id} cam={cam} self={cam.id === viewCam && !!view} />)}
       {showRays && <Rays cams={cams} detections={detections} now={now} />}
       {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} />)}
+      {bodies.map((body) => <BodyGlyph key={body.name} body={body} />)}
       <OrbitControls makeDefault target={layout.target} />
       <CameraRig view={view} orbit={layout.orbit} />
     </Canvas>

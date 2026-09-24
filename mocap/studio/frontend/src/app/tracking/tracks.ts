@@ -72,6 +72,42 @@ export function visibleTracks(tracks: Tracks, now: number): Track[] {
   })).sort((a, b) => a.id - b.id);
 }
 
+/* Rigid-body poses from pose3d `bodies` (world = R * body + position). Kept
+ * per name with its arrival time; a body not in the newest batch is "not seen". */
+export interface BodyPose { name: string; position: Vec3; rotation: [number, number, number, number]; rms_mm: number; marker_track_ids: (number | null)[]; visible: number; points_mm: Vec3[]; lastMs: number }
+export type Bodies = Record<string, BodyPose>;
+export const BODY_DROP_MS = 500;
+
+export function ingestBodies(bodies: Bodies, payload: unknown, now: number): Bodies {
+  const items = (payload as { bodies?: unknown })?.bodies;
+  if (!Array.isArray(items)) return bodies;
+  const next = { ...bodies };
+  for (const raw of items as Record<string, unknown>[]) {
+    const position = vec(raw?.position);
+    const q = raw?.rotation;
+    if (typeof raw?.name !== "string" || !position || !Array.isArray(q) || q.length !== 4 || !Array.isArray(raw.points_mm)) continue;
+    next[raw.name] = { ...(raw as unknown as BodyPose), position, lastMs: now };
+  }
+  return next;
+}
+
+/* Same rules as the server's validate_bodies, so an invalid body never reaches Save. */
+export function bodyError(points: number[][], name: string, others: string[]): string | null {
+  if (!name.trim() || name !== name.trim()) return "Name must be non-empty without leading/trailing spaces.";
+  if (others.includes(name)) return `Another object is already named "${name}".`;
+  if (points.length < 3 || points.length > 8) return "Needs 3 to 8 points.";
+  if (points.some((p) => p.length !== 3 || !p.every(Number.isFinite))) return "Every coordinate must be a number.";
+  const sub = (a: number[], b: number[]) => a.map((v, i) => v - b[i]);
+  const norm = (a: number[]) => Math.hypot(...a);
+  for (let i = 0; i < points.length; i++) for (let j = i + 1; j < points.length; j++) if (norm(sub(points[i], points[j])) < 1) return `Points ${i + 1} and ${j + 1} coincide.`;
+  const planar = points.some((_, i) => i > 0 && points.some((__, j) => {
+    if (j <= i) return false;
+    const [a, b] = [sub(points[i], points[0]), sub(points[j], points[0])];
+    return norm([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]) > 0.01 * norm(a) * norm(b);
+  }));
+  return planar ? null : "Points are collinear.";
+}
+
 // Stable per-ID colour: golden-angle hue steps keep neighbouring IDs far apart.
 // Comma syntax: THREE.Color.setStyle does not parse the space-separated form.
 export const trackColor = (id: number) => `hsl(${Math.round((id * 137.508 + 25) % 360)}, 90%, 60%)`;
