@@ -3971,7 +3971,10 @@ fn intrinsic_set_command(
         .collect::<Vec<_>>()
         .join(",");
     let command = format!(
-        "intrinsic set {resolution} {k_csv} {d_csv} {} {} {} {:.17} {} {}",
+        /* `--` ends option parsing: argtable reads a leading "-0.02" in the
+         * distortion CSV as an unknown short option and rejects the whole
+         * command, so any camera with a negative k1 could never save. */
+        "intrinsic -- set {resolution} {k_csv} {d_csv} {} {} {} {:.17} {} {}",
         solution.image_size[0],
         solution.image_size[1],
         sensor_pid,
@@ -6828,7 +6831,11 @@ mod response_tests {
         let command =
             intrinsic_set_command("vga", &calibration_solution(), 0x5640, true, true).unwrap();
         assert!(command.len() < 768, "{} bytes", command.len());
-        assert_eq!(command.split_whitespace().count(), 11);
+        assert_eq!(command.split_whitespace().count(), 12);
+        /* The fixture's k1 is negative; without `--` argtable reads the
+         * "-0.1,..." CSV as an option and the device rejects the save. */
+        assert!(command.starts_with("intrinsic -- set vga "), "{command}");
+        assert!(command.contains(" -0.1"), "{command}");
     }
 
     #[test]
