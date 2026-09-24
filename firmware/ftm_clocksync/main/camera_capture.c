@@ -609,6 +609,7 @@ static bool reinit_camera(cam_res_t res, pixformat_t format)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "camera reinit format=%d failed: %s",
                  (int)format, esp_err_to_name(err));
+        s_preset = 0; /* next start re-probes (sensor unplugged / reseated) */
         return false;
     }
     apply_mount_orientation(res);
@@ -753,7 +754,8 @@ static bool camera_start_ordinary_owned(cam_res_t r)
     /* A format or geometry change must rebuild the driver configuration. */
     if (s_inited) return reinit_camera(r, PIXFORMAT_JPEG);
 
-    /* Not inited: detect first (uses Kconfig forced preset or scans all). */
+    if (s_preset >= 1 && s_preset <= PRESET_COUNT) return reinit_camera(r, PIXFORMAT_JPEG);
+    /* Never detected: probe first (uses Kconfig forced preset or scans all). */
     cam_detect_result_t d = camera_detect();
     if (!d.ok) {
         ESP_LOGE(TAG, "camera_start: no sensor detected");
@@ -783,7 +785,8 @@ static void camera_stop_ordinary_owned(void)
         camera_driver_deinit();
         s_inited = false;
         s_square_pattern_active = false;
-        s_preset = 0;
+        /* s_preset survives stop: the pinout is board wiring, so the next start
+         * builds straight from it instead of paying a ~0.85 s probe init. */
         s_driver_buffer_count = 0;
         s_w = s_h = 0;
         s_is_gray = false;
@@ -909,7 +912,7 @@ void camera_release(const uint8_t *buf)
 static bool camera_start_grayscale_ordinary_owned(cam_res_t res)
 {
     if (s_inited && !s_profile_dirty && s_is_gray && res == s_res) return true;
-    if (!s_inited) {
+    if (!s_inited && (s_preset < 1 || s_preset > PRESET_COUNT)) {
         cam_detect_result_t detected = camera_detect();
         if (!detected.ok) return false;
     }
@@ -1011,8 +1014,8 @@ bool camera_prime_preview(void)
 
 static bool camera_config_buffering_ordinary_owned(bool synchronized)
 {
-    if (!s_inited) return false;
-    if (s_sync_configured == synchronized) return true;
+    if (s_inited && s_sync_configured == synchronized) return true;
+    if (!s_inited && (s_preset < 1 || s_preset > PRESET_COUNT)) return false;
     /* esp32-camera doesn't expose runtime grab_mode/fb_count changes directly,
      * so we deinit + reinit with the sync-optimized config. Native-Y keeps a
      * single FIFO buffer. JPEG uses two latest-frame buffers: at 100+ Hz the
@@ -1023,10 +1026,13 @@ static bool camera_config_buffering_ordinary_owned(bool synchronized)
     bool grayscale = s_is_gray;
     if (preset < 1 || preset > PRESET_COUNT) return false;
 
-    camera_driver_deinit();
+    if (s_last_fb) {
+        esp_camera_fb_return(s_last_fb);
+        s_last_fb = NULL;
+    }
+    if (s_inited) camera_driver_deinit();
     s_inited = false;
     s_square_pattern_active = false;
-    s_last_fb = NULL;
 
     /* Clone the preset config but override fb_count + grab_mode. */
     camera_config_t cfg = PRESETS[preset]->cfg;
@@ -1062,6 +1068,7 @@ static bool camera_config_buffering_ordinary_owned(bool synchronized)
     esp_err_t err = camera_driver_init(&cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "sync-mode reinit failed: %s", esp_err_to_name(err));
+        s_preset = 0; /* next start re-probes (sensor unplugged / reseated) */
         return false;
     }
     apply_mount_orientation(res);
@@ -1082,6 +1089,26 @@ static bool camera_config_buffering_ordinary_owned(bool synchronized)
              grayscale ? "gray" : "jpeg", cfg.fb_count,
              cfg.grab_mode == CAMERA_GRAB_WHEN_EMPTY ? "GRAB_WHEN_EMPTY" : "GRAB_LATEST");
     return true;
+}
+
+/* Native Y8 in synchronized buffering with ONE driver init. start_grayscale
+ * followed by config_sync_mode built the driver twice (plus a probe init
+ * after every stop): ~2.5 s of each tracking/preview start. */
+bool camera_start_grayscale_sync(cam_res_t res)
+{
+    if (!camera_sensor_mutation_begin()) { return false; }
+    bool ok = true;
+    if (!(s_inited && !s_profile_dirty && s_is_gray && res == s_res && s_sync_configured)) {
+        if (s_preset < 1 || s_preset > PRESET_COUNT) ok = camera_detect_ordinary_owned().ok;
+        if (ok) {
+            s_res = res;
+            s_is_gray = true;
+            s_sync_configured = false; /* forces the rebuild below */
+            ok = camera_config_buffering_ordinary_owned(true);
+        }
+    }
+    camera_sensor_mutation_end();
+    return ok;
 }
 
 static bool camera_config_buffering(bool synchronized)

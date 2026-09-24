@@ -592,7 +592,7 @@ static void scheduler_task(void *arg)
             uint32_t cadence_fps = (1000000U + s_period_us / 2U) / s_period_us;
             bool recovered = s_udp
                 ? configure_udp_sensor(s_res, cadence_fps)
-                : (camera_start_grayscale(s_res) && camera_config_sync_mode());
+                : camera_start_grayscale_sync(s_res);
             frex_ok = recovered && frex_sync_enable(0);
             s_stats_frex = frex_ok;
             if (!frex_ok) {
@@ -670,7 +670,7 @@ bool sync_capture_start(uint32_t period_ms, cam_res_t res)
     if (camera_server_running() && !camera_server_stop()) return false;
     /* Synchronized Wi-Fi preview is native Y8. The server only transmits
      * scheduler-produced frames and never grabs independently. */
-    if (!camera_start_grayscale(res) || !camera_config_sync_mode() ||
+    if (!camera_start_grayscale_sync(res) ||
         !camera_server_start_sync(res) ||
         (s_frex_enabled && !frex_sync_enable(0))) {
         ESP_LOGE(TAG, "sync camera configuration failed");

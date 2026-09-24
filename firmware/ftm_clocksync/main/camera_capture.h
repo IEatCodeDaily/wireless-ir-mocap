@@ -201,6 +201,9 @@ bool camera_enable_perf_preview(void);
  * the default (fb_count=2, GRAB_LATEST) via camera_start(). */
 bool camera_config_sync_mode(void);
 
+/* camera_start_grayscale(res) + camera_config_sync_mode() in one driver init. */
+bool camera_start_grayscale_sync(cam_res_t res);
+
 /* Restore the normal two-buffer JPEG producer after a synchronized session.
  * Native grayscale remains one-buffer because continuous raw multi-buffer
  * capture is not reliable in esp32-camera. */
