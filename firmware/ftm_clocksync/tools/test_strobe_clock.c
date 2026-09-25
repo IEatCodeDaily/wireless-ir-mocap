@@ -24,6 +24,14 @@ int main(void)
      * The stamp must land ~9 ms before the local anchor, not 72.84 s. */
     assert(strobe_ftm_extend(788084917778125ULL, 5083061252ULL*1000000ULL)
            == 5083052213778125ULL);
+    /* Responder t1 is also cut to the 48-bit air field. Real node-0 report:
+     * raw t1 = 252005508456531 with the responder epoch at 9122.964150 s. The
+     * P-only rule returned 8841940100456531 (281.47 s early). */
+    assert(strobe_ftm_extend(252005508456531ULL, 9122964150ULL*1000000ULL)
+           == 9123415077167187ULL);
+    /* A local stamp below 2^48 must NOT be moved by a 2^48 alias. */
+    assert(strobe_ftm_extend(100000000000000ULL, 2*wrap+100000000000000ULL+5000)
+           == 2*wrap+100000000000000ULL);
     puts("MAC and FTM epoch, rollover, and independent-clock RTT tests passed");
     return 0;
 }

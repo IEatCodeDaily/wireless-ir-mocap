@@ -2,20 +2,32 @@
 #pragma once
 #include <stdint.h>
 
-/* FTM over-the-air timestamps carry 48 picosecond bits (281.474976710656 s).
- * A coarse, recent peer epoch selects the cycle; it does NOT set fine timing. */
+/* FTM picosecond stamps are the 32-bit MAC microsecond counter times 1e6,
+ * which wraps every P = 2^32 us (71.6 min). The responder's t1/t4 are
+ * additionally cut to the 48-bit over-the-air field, so they also wrap every
+ * 2^48 ps (281.47 s):
+ *   local  t2/t3: raw = t mod P              (measured raw t2 = 788084917778125 > 2^48)
+ *   remote t1/t4: raw = (t mod P) mod 2^48   (measured raw t1 = 252005508456531
+ *                                             with the responder at 9123.4 s)
+ * Extending t1 by P alone put it exactly 2^48 ps (281.47 s) early for about
+ * 281 s in every P cycle whenever (t mod P) >= 2^48: every initiator fitted a
+ * model 281 s off at the same moment and the whole fleet's capture stamps
+ * jumped together (the shared all-camera stall). Candidates of the form
+ * k*P + j*2^48 + raw (j*2^48 + raw < P) cover both encodings; the one nearest
+ * the anchor wins. The anchor only needs to be within +-140 s: a coarse, recent
+ * epoch selects the cycle; it does NOT set fine timing. */
 static inline uint64_t strobe_ftm_extend(uint64_t raw_ps, uint64_t anchor_ps)
 {
-    /* FTM picosecond stamps are the 32-bit MAC microsecond counter times 1e6,
-     * so they wrap every 2^32 us (71.6 min), not at 2^48 ps. Measured: raw
-     * t2 = 788084917778125 exceeds 2^48. With a 2^48 period every node past
-     * 71.6 min of uptime was off by (2^32*1e6) mod 2^48 = 72.84 s, which the
-     * staleness guard rejected, so tracking and sync capture went silent on
-     * every non-reference node. */
-    const uint64_t period=(1ULL<<32)*1000000ULL;
-    uint64_t delta=((raw_ps%period)+period-(anchor_ps%period))%period;
-    int64_t signed_delta=delta<(period>>1)?(int64_t)delta:(int64_t)delta-(int64_t)period;
-    return (uint64_t)((int64_t)anchor_ps+signed_delta);
+    const int64_t period=(int64_t)((1ULL<<32)*1000000ULL), air=(int64_t)(1ULL<<48);
+    const int64_t anchor=(int64_t)anchor_ps, base=anchor-anchor%period;
+    int64_t best=(int64_t)raw_ps, best_dist=INT64_MAX;
+    for (int64_t k=-1; k<=1; ++k)
+        for (int64_t low=(int64_t)(raw_ps%(uint64_t)period); low<period; low+=air) {
+            int64_t v=base+k*period+low, d=v>anchor ? v-anchor : anchor-v;
+            if (v>=0 && d<best_dist) { best=v; best_dist=d; }
+            if (raw_ps>=(uint64_t)air) break;  /* >= 2^48: not cut to the air field */
+        }
+    return (uint64_t)best;
 }
 
 /* Extend a 32-bit Wi-Fi MAC microsecond counter near a recent 64-bit anchor.
