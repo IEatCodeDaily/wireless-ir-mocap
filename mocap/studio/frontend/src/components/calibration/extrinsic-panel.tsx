@@ -41,6 +41,7 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
   const [frames, setFrames] = useState<Record<number, string>>({});
   const urls = useRef<Record<number, string>>({});
   const [errors, setErrors] = useState<Record<number, string>>({});
+  const [blobs, setBlobs] = useState<Record<number, [number, number, number][]>>({});
   const [error, setError] = useState("");
   const client = useQueryClient();
   useEffect(() => () => Object.values(urls.current).forEach((url) => URL.revokeObjectURL(url)), []);
@@ -50,6 +51,7 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
   const eligible = calibrated.filter((n) => n.ip_address);
   // Only calibrated cameras are captured, so an uncalibrated one cannot break the solve; requiring all of them blocked 3-of-4 rigs.
   const ready = saved.isSuccess && eligible.length >= 2;
+  const frameSize = ({ qvga: [320, 240], vga: [640, 480], hd: [1280, 720], fhd: [1920, 1080] } as Record<string, number[]>)[capture.resolution] ?? [640, 480];
   const mutation = useMutation({ mutationFn: async (operation: () => Promise<void>) => operation(), onMutate: () => setError(""), onError: (e) => setError(e instanceof Error ? e.message : String(e)), onSettled: () => client.invalidateQueries({ queryKey: ["system-status"] }) });
   const run = (op: () => Promise<void>) => mutation.mutate(op);
   const [wandSeconds, setWandSeconds] = useState(30);
@@ -87,7 +89,7 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
       if (values.length !== 3 || values.some((n) => !Number.isFinite(n))) throw new Error(`Invalid constellation point: ${line}`);
       return values as [number, number, number];
     }) : [];
-    Object.values(urls.current).forEach((url) => URL.revokeObjectURL(url)); urls.current = {}; setFrames({}); setErrors({});
+    Object.values(urls.current).forEach((url) => URL.revokeObjectURL(url)); urls.current = {}; setFrames({}); setErrors({}); setBlobs({});
     // Configure resolution before capture; the solve endpoint does not accept a resolution.
     const { session } = await api.startCameraSession({ resolution: capture.resolution, transport: capture.transport, capture_fps: fps, synchronized: true, shutter_mode: capture.shutter, prefer_jpeg: true, jpeg_quality: capture.quality, exposure_lines: capture.exposure, gain: capture.gain, white_balance: 1, brightness: 0, contrast: 0, saturation: 0, sharpness: 0, target_node_ids: eligible.map((n) => n.node_id!) });
     // Frame GET starts the configured synchronized stream on each eligible node.
@@ -105,13 +107,19 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
       setErrors((current) => ({ ...current, [eligible[i].node_id!]: String(r.reason) })); return [];
     });
     if (captured.length < 2) throw new Error("Fewer than two JPEG frames captured. Check the per-camera errors.");
+    if (board.target === "ir_constellation") {
+      const found = await api.detectExtrinsicBlobs(captured);
+      setBlobs(Object.fromEntries(found.map((f) => [f.camera_id, f.blobs])));
+      // A still 3-LED pose is ambiguous (P3P has up to 4 exact solutions); the wand solve is the path for it.
+      if (constellationPoints.length < 4) throw new Error(`Frames captured and detections drawn. A still ${constellationPoints.length}-LED constellation cannot fix a camera pose (need 4..8 LEDs). For the L: "Record wand & solve" while moving it, then "Zero world coordinate" with it lying still.`);
+    }
     const solved = await api.solveExtrinsics({ target: board.target, cols: board.cols, rows: board.rows, square_size_mm: board.squareMm, constellation_points_mm: constellationPoints, frames: captured });
     setPoses(solved.extrinsics);
     await client.invalidateQueries({ queryKey: ["saved-calibration"] });
   };
   return <div className="grid gap-6 xl:grid-cols-[1fr_380px]">
     <div className="space-y-6"><Card><CardHeader><CardTitle>3D layout</CardTitle></CardHeader><CardContent><div className="h-[420px] rounded-md border bg-muted"><Canvas camera={{ position: [2, 1.5, 2], fov: 50 }}><Suspense fallback={null}><ambientLight intensity={0.5} /><pointLight position={[2, 2, 2]} intensity={0.5} /><gridHelper args={[4, 20, 0x333333, 0x222222]} />{poses.map((pose, i) => <CameraFrustum key={pose.camera_id} pose={pose} color={["#5b9dff", "#4ade80", "#fbbf24", "#f87171"][i % 4]} />)}{!poses.length && <Html center><div className="rounded bg-muted p-2 text-xs">Capture a shared static board and solve to place cameras here.</div></Html>}<OrbitControls makeDefault /></Suspense></Canvas></div></CardContent></Card>
-      <Card><CardHeader><CardTitle>Captured frames</CardTitle></CardHeader><CardContent>{Object.keys(frames).length || Object.keys(errors).length ? <div className="grid gap-4 sm:grid-cols-2">{eligible.map((n) => <div key={n.node_id}><p className="mb-2 font-mono text-xs">Node {n.node_id}</p><div className="flex aspect-[4/3] items-center justify-center rounded border bg-muted">{frames[n.node_id!] ? <img src={frames[n.node_id!]} alt={`Node ${n.node_id} captured frame`} className="h-full w-full object-contain" /> : <span className="p-2 text-xs text-destructive">{errors[n.node_id!] ?? "Waiting…"}</span>}</div>{poses.find((p) => p.camera_id === n.node_id) && <p className="font-mono text-xs">{poses.find((p) => p.camera_id === n.node_id)!.reproj_error.toFixed(2)} px</p>}</div>)}</div> : <p className="text-sm text-muted-foreground">No frames captured yet. Point every camera at the same static board, with the magenta origin visible.</p>}</CardContent></Card>
+      <Card><CardHeader><CardTitle>Captured frames</CardTitle></CardHeader><CardContent>{Object.keys(frames).length || Object.keys(errors).length ? <div className="grid gap-4 sm:grid-cols-2">{eligible.map((n) => <div key={n.node_id}><p className="mb-2 font-mono text-xs">Node {n.node_id}</p><div className="relative flex aspect-[4/3] items-center justify-center rounded border bg-muted">{frames[n.node_id!] ? <><img src={frames[n.node_id!]} alt={`Node ${n.node_id} captured frame`} className="h-full w-full object-contain" />{blobs[n.node_id!] && <svg viewBox={`0 0 ${frameSize[0]} ${frameSize[1]}`} className="pointer-events-none absolute inset-0 h-full w-full" preserveAspectRatio="xMidYMid meet" aria-label={`${blobs[n.node_id!].length} detected points`}>{blobs[n.node_id!].map(([x, y], i) => <g key={i}><circle cx={x} cy={y} r={8} fill="none" stroke="#22d3ee" strokeWidth={2} /><text x={x + 10} y={y - 8} fill="#22d3ee" fontSize={14} fontFamily="monospace">{i + 1}</text></g>)}</svg>}</> : <span className="p-2 text-xs text-destructive">{errors[n.node_id!] ?? "Waiting…"}</span>}</div>{blobs[n.node_id!] && <p className="font-mono text-xs">{blobs[n.node_id!].length} point{blobs[n.node_id!].length === 1 ? "" : "s"} detected</p>}{poses.find((p) => p.camera_id === n.node_id) && <p className="font-mono text-xs">{poses.find((p) => p.camera_id === n.node_id)!.reproj_error.toFixed(2)} px</p>}</div>)}</div> : <p className="text-sm text-muted-foreground">No frames captured yet. Point every camera at the same static board, with the magenta origin visible.</p>}</CardContent></Card>
     </div><div className="space-y-6">
       <Card><CardHeader><CardTitle>Ready to solve · {calibrated.length} of {nodes.length} cameras</CardTitle></CardHeader><CardContent className="space-y-2">{nodes.map((n) => {
         const matching = cameraRecords(saved.data, n.node_id!).filter((entry) => entry.record?.resolution === capture.resolution);

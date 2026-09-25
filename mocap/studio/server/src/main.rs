@@ -2537,6 +2537,9 @@ fn system_status_value(state: &AppState) -> serde_json::Value {
     let full_calibration = state.full_calibration.lock().clone();
     let control = state.control_mode.lock().clone();
     serde_json::json!({
+        /* Per-node details (IP, id, role, sync, camera state): scripts and the
+         * UI resolve nodes from here instead of hard-coding DHCP addresses. */
+        "nodes": snapshot(state),
         "control": control,
         "preview": preview,
         "full_calibration": full_calibration,
@@ -5817,6 +5820,23 @@ struct SolveExtrinsicsBody {
     frames: Vec<extrinsic::ExtrinsicFrame>,
 }
 
+/* Bright blobs the constellation solver sees in each captured JPEG, so the
+ * capture panel can draw them. Same detector as the solve (extrinsic::bright_blobs). */
+async fn detect_extrinsic_blobs(
+    Json(frames): Json<Vec<extrinsic::ExtrinsicFrame>>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    if frames.len() > 16 || frames.iter().any(|f| f.jpeg_base64.len() > 12 * 1024 * 1024) {
+        return Err(ApiError("at most 16 frames of 12 MiB each".into()));
+    }
+    tokio::task::spawn_blocking(move || frames.iter().map(|frame| match extrinsic::detect_frame(frame) {
+        Ok(blobs) => serde_json::json!({ "camera_id": frame.camera_id, "blobs": blobs }),
+        Err(error) => serde_json::json!({ "camera_id": frame.camera_id, "blobs": [], "error": error }),
+    }).collect())
+    .await
+    .map(Json)
+    .map_err(|error| ApiError(format!("blob detector worker failed: {error}")))
+}
+
 async fn solve_extrinsics(
     State(state): State<AppState>,
     Json(body): Json<SolveExtrinsicsBody>,
@@ -6681,6 +6701,7 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/tracking/bodies", get(get_rigid_bodies).put(put_rigid_bodies))
         .route("/api/tracking/detections", get(tracking_detections))
         .route("/api/extrinsics/solve", post(solve_extrinsics))
+        .route("/api/extrinsics/detect", post(detect_extrinsic_blobs))
         .route("/api/extrinsics/wand", post(wand_routes::solve_wand))
         .route("/api/extrinsics/zero", post(wand_routes::zero_world))
         .route("/api/calibration", get(saved_calibration))

@@ -57,7 +57,7 @@ impl ExtrinsicRequest {
                 if !(4..=8).contains(&self.constellation_points_mm.len())
                     || self.constellation_points_mm.iter().flatten().any(|value| !value.is_finite())
                 {
-                    return Err("IR constellation requires 4..8 finite XYZ points in millimetres".into());
+                    return Err("a still IR constellation needs 4..8 LEDs (not all on one line): with 3 LEDs one frame has up to 4 equally exact camera poses. For a 3-LED L use 'Record wand & solve' (move it through the volume), then 'Zero world coordinate' with it lying still".into());
                 }
             }
             _ => {
@@ -410,9 +410,16 @@ fn project_pixel(point: Pt2, intrinsics: SavedIntrinsics) -> Pt2 {
     )
 }
 
-fn bright_blob_centroids(image: &image::DynamicImage, count: usize) -> Result<Vec<Pt2>, String> {
+/// Every bright blob (>= 3 px) as (area, centroid), largest first. Shared by the
+/// constellation solve and the capture overlay so both show the same points.
+pub fn bright_blobs(image: &image::DynamicImage) -> Vec<(usize, Pt2)> {
     let gray = image.to_luma8();
-    let threshold = gray.pixels().map(|p| p[0]).max().unwrap_or(0).saturating_sub(35).max(180);
+    /* LEDs in one frame differ ~4x in brightness (angle/distance): measured peaks
+     * 229/200/227 on node 0 and 207/88/60 on node 2 over a background of 5. The
+     * old max-35 (>=180) cut kept only the brightest LED. A fifth of the peak,
+     * floored well above JPEG noise (p99.9 <= 19), keeps every LED. */
+    let peak = gray.pixels().map(|p| p[0]).max().unwrap_or(0);
+    let threshold = (peak / 5).clamp(35, 180);
     let (width, height) = gray.dimensions();
     let mut seen = vec![false; (width * height) as usize];
     let mut blobs: Vec<(usize, Pt2)> = Vec::new();
@@ -437,8 +444,19 @@ fn bright_blob_centroids(image: &image::DynamicImage, count: usize) -> Result<Ve
         }
     }
     blobs.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
+    blobs
+}
+
+fn bright_blob_centroids(image: &image::DynamicImage, count: usize) -> Result<Vec<Pt2>, String> {
+    let blobs = bright_blobs(image);
     if blobs.len() < count { return Err(format!("detected {} bright blobs, need {count}", blobs.len())); }
     Ok(blobs.into_iter().take(count).map(|(_, point)| point).collect())
+}
+
+/// Decode one captured frame and list its bright blobs as [x, y, area] pixels.
+pub fn detect_frame(frame: &ExtrinsicFrame) -> Result<Vec<[f64; 3]>, String> {
+    Ok(bright_blobs(&decode_jpeg(frame)?).into_iter().take(32)
+        .map(|(area, p)| [p.x, p.y, area as f64]).collect())
 }
 
 fn permutations(values: &mut [Pt2], start: usize, visit: &mut impl FnMut(&[Pt2])) {
@@ -617,6 +635,18 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn bright_blobs_finds_every_led_largest_first() {
+        let mut img = image::GrayImage::new(64, 48);
+        for (cx, cy, r, v) in [(10u32, 10u32, 1u32, 70u8), (40, 20, 3, 250), (20, 40, 2, 250)] {
+            for y in cy - r..=cy + r { for x in cx - r..=cx + r { img.put_pixel(x, y, image::Luma([v])); } }
+        }
+        img.put_pixel(60, 5, image::Luma([20])); // JPEG-level noise must not count
+        let found = bright_blobs(&image::DynamicImage::ImageLuma8(img));
+        let at: Vec<(i64, i64)> = found.iter().map(|(_, p)| (p.x.round() as i64, p.y.round() as i64)).collect();
+        assert_eq!(at, vec![(40, 20), (20, 40), (10, 10)]);
     }
 
     #[test]

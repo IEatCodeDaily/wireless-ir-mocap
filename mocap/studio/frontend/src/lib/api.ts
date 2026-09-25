@@ -787,4 +787,13 @@ export const api = {
       }[];
     }>;
   },
+  detectExtrinsicBlobs: async (frames: { camera_id: number; jpeg_base64: string }[]) => {
+    const response = await fetch("/api/extrinsics/detect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
+      body: JSON.stringify(frames),
+    });
+    if (!response.ok) throw new Error(await response.text());
+    return response.json() as Promise<{ camera_id: number; blobs: [number, number, number][]; error?: string }[]>;
+  },
 };
