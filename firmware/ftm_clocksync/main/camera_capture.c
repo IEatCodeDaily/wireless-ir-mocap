@@ -940,7 +940,11 @@ static const uint8_t *camera_grab_gray_impl(size_t *out_len, int *out_y_stride,
         return NULL;
     }
     if (s_last_fb) { esp_camera_fb_return(s_last_fb); s_last_fb = NULL; }
-    camera_fb_t *fb = esp_camera_fb_get();
+    /* FREX: the driver arms only on a trigger's image VSYNC, so a grab that
+     * waits for a missed frame must return and let the caller trigger again,
+     * not block the trigger loop for the default 4 s.
+     * ponytail: 100 ms = >3 slots at 35 fps; derive from the slot if paced < 12 fps. */
+    camera_fb_t *fb = frex_sync_active() ? esp_camera_fb_get_timeout(100) : esp_camera_fb_get();
     if (!fb) {
         if (out_len) *out_len = 0;
         if (out_y_stride) *out_y_stride = 0;

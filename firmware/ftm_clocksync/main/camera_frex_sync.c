@@ -9,6 +9,7 @@
 
 #include "esp_camera.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_rom_sys.h"
 #include "sensor.h"
 #include "strobe_gpio.h"
@@ -191,9 +192,14 @@ static bool frex_sync_trigger_ordinary_owned(void)
     return true;
 }
 
+/* cam_hal.c (patch esp32-camera-real-vsync-start): the driver starts a frame
+ * only at the image VSYNC of the latest trigger. 0 = untriggered free-run. */
+extern void cam_hal_set_trigger_us(int64_t us);
+
 bool frex_sync_trigger(void)
 {
     if (!camera_sensor_mutation_begin()) { return false; }
+    cam_hal_set_trigger_us(esp_timer_get_time());
     bool result = frex_sync_trigger_ordinary_owned();
     camera_sensor_mutation_end();
     return result;
@@ -229,6 +235,7 @@ static void frex_sync_disable_ordinary_owned(void)
     write_sensor_reg(REG_FREX_MODE, 0x00);
     write_sensor_reg(REG_FREX_REQUEST, 0x00);
     s_enabled = false;
+    cam_hal_set_trigger_us(0);
     ESP_LOGI(TAG, "FREX disabled (back to autonomous streaming)");
 }
 

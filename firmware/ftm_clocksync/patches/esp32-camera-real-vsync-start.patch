@@ -1,0 +1,72 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -469,8 +469,29 @@
+     return false;
+ }
+ 
++/* OV5640 FREX: each trigger emits a VSYNC as the request lands (~0.3 ms after
++ * the trigger, rows that are not the image) and the image VSYNC ~3.5 ms after
++ * the trigger. Arming on the first one produced the junk half-rejects and the
++ * +30..+100-row shifted frames; so a frame starts only at the VSYNC that
++ * belongs to the latest trigger's image. s_trig_us == 0: not triggered, every
++ * VSYNC starts a frame. */
++static DRAM_ATTR volatile int64_t s_vs_us, s_trig_us;
++#define VS_FRESH_US 300     /* ponytail: arm latency budget before image row 0; measured arm 15-80 us after the edge */
++#define TRIG_IMAGE_MIN_US 1500   /* ponytail: between request VSYNC (+0.3 ms) and image VSYNC (+3.5 ms); re-measure if FREX delay regs change */
++#define TRIG_IMAGE_MAX_US 12000  /* later VSYNCs are the sensor's autonomous, unsynced frames */
++void cam_hal_set_trigger_us(int64_t us) { s_trig_us = us; }
++static bool vsync_is_frame_start(void)
++{
++    if (cam_obj->jpeg_mode || cam_obj->psram_mode) return true;
++    const int64_t at = s_vs_us, trig = s_trig_us;
++    if (esp_timer_get_time() - at > VS_FRESH_US) return false;  /* stale: image already running */
++    if (!trig) return true;
++    return at - trig > TRIG_IMAGE_MIN_US && at - trig < TRIG_IMAGE_MAX_US;
++}
++
+ void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)
+ {
++    if (cam_event == CAM_VSYNC_EVENT) s_vs_us = esp_timer_get_time();
+     FTMCS_RAW_TRACE(cam, FTMCS_TRACE_ENQUEUE_BEGIN, cam_event, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
+     cam_diag_inc(cam_event == CAM_IN_SUC_EOF_EVENT ? FTMCS_CAM_EOF : FTMCS_CAM_VSYNC);
+     if (xQueueSendFromISR(cam->event_queue, (void *)&cam_event, HPTaskAwoken) != pdTRUE) {
+@@ -609,7 +630,7 @@
+         switch (cam_obj->state) {
+ 
+             case CAM_STATE_IDLE: {
+-                if (cam_event == CAM_VSYNC_EVENT) {
++                if (cam_event == CAM_VSYNC_EVENT && vsync_is_frame_start()) {
+                     //DBG_PIN_SET(1);
+                     if(cam_start_frame(&frame_pos, FTMCS_START_IDLE)){
+                         cam_obj->frames[frame_pos].fb.len = 0;
+@@ -696,6 +717,10 @@
+                     }
+ 
+                     cnt++;
++                    /* A raw frame ends at its byte count: its own VSYNC pulse is
++                     * not a frame end (in FREX the next one is a pre-frame). */
++                    if (!cam_obj->jpeg_mode && frame_buffer_event->len == cam_obj->fb_size && !s_defer_enabled)
++                        goto frame_complete;
+ 
+                 } else if (cam_event == CAM_VSYNC_EVENT) {
+                     //DBG_PIN_SET(1);
+@@ -720,7 +745,10 @@
+                         cnt=0;
+                         continue;
+                     }
++frame_complete:
+                     ll_cam_stop(cam_obj);
++                    /* Byte-count completion lands in blanking: wait for the next edge. */
++                    const bool arm = cam_event == CAM_VSYNC_EVENT && vsync_is_frame_start();
+ 
+                     if (cnt || !cam_obj->jpeg_mode || cam_obj->psram_mode) {
+                         if (cam_obj->jpeg_mode) {
+@@ -776,7 +804,7 @@
+                         }
+                     }
+ 
+-                    if(!cam_start_frame(&frame_pos, FTMCS_START_STEADY)){
++                    if(!arm || !cam_start_frame(&frame_pos, FTMCS_START_STEADY)){
+                         cam_obj->state = CAM_STATE_IDLE;
+                     } else {
+                         cam_obj->frames[frame_pos].fb.len = 0;

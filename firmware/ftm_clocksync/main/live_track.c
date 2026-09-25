@@ -203,6 +203,7 @@ static void loop_task(void *arg)
     uint64_t last_slot_index = 0;
     uint64_t slot_local_us = 0;
     uint64_t last_capture_us = 0;
+    bool skip_grab = false;
     live_track_stats_t stats = stats_snapshot();
 
     ESP_LOGI(TAG,
@@ -225,6 +226,15 @@ static void loop_task(void *arg)
             stats.trigger_failures++;
             if (stats.trigger_failures == 1 ||
                 (stats.trigger_failures & 7U) == 0U) stats_publish(&stats);
+            continue;
+        }
+        /* Pipelined FREX: the grab after trigger k returns trigger k-1's frame,
+         * which completes right as slot k begins. If one arm is ever missed the
+         * grab waits for trigger k's own frame, returns after slot k+1 started,
+         * the slot is skipped, and the loop locks at half rate. Leave one grab
+         * out to put a frame back in flight. */
+        if (skip_grab) {
+            skip_grab = false;
             continue;
         }
 
@@ -254,6 +264,8 @@ static void loop_task(void *arg)
             continue;
         }
         stats.frames_acquired++;
+        /* ponytail: half-slot wait = lockstep; tune if the readout-to-slot phase changes. */
+        if (period_ps && capture_wait > (uint32_t)(period_ps / 2000000ULL)) skip_grab = true;
         if (capture_us > 0) {
             uint64_t current_capture_us = (uint64_t)capture_us;
             if (last_capture_us && current_capture_us > last_capture_us) {
