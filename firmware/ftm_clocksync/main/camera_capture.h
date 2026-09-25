@@ -157,6 +157,9 @@ bool camera_start_grayscale(cam_res_t res);
  * Returns NULL on failure / not running. */
 const uint8_t *camera_grab_gray(size_t *out_len, int *out_y_stride,
                                 int64_t *out_capture_us);
+/* Same, but gives up after timeout_ms (0 = the camera_grab_gray default). */
+const uint8_t *camera_grab_gray_timeout(size_t *out_len, int *out_y_stride,
+                                        int64_t *out_capture_us, uint32_t timeout_ms);
 
 /* Producer variant used by LIVE_TRACK's RTOS ring. The consumer emits the
  * GPIO pulse only for frames actually selected for telemetry. */

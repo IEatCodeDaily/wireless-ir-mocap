@@ -203,7 +203,6 @@ static void loop_task(void *arg)
     uint64_t last_slot_index = 0;
     uint64_t slot_local_us = 0;
     uint64_t last_capture_us = 0;
-    bool skip_grab = false;
     live_track_stats_t stats = stats_snapshot();
 
     ESP_LOGI(TAG,
@@ -228,16 +227,6 @@ static void loop_task(void *arg)
                 (stats.trigger_failures & 7U) == 0U) stats_publish(&stats);
             continue;
         }
-        /* Pipelined FREX: the grab after trigger k returns trigger k-1's frame,
-         * which completes right as slot k begins. If one arm is ever missed the
-         * grab waits for trigger k's own frame, returns after slot k+1 started,
-         * the slot is skipped, and the loop locks at half rate. Leave one grab
-         * out to put a frame back in flight. */
-        if (skip_grab) {
-            skip_grab = false;
-            continue;
-        }
-
         size_t gray_len = 0;
         int y_stride = 1;
         int64_t capture_us = 0;
@@ -251,7 +240,15 @@ static void loop_task(void *arg)
              * 4-56 while this direct grab peaked at 255 and detected markers.
              * It was added for throughput and never validated for content. */
             uint64_t grab_start_us = (uint64_t)esp_timer_get_time();
-            gray = camera_grab_gray(&gray_len, &y_stride, &capture_us);
+            /* Paced FREX is pipelined: this grab returns the previous trigger's
+             * frame, which is ready within ~1 ms of the slot. If that frame was
+             * lost, waiting longer only returns THIS trigger's frame after the
+             * next slot began, the slot is skipped and the loop locks at half
+             * rate. Give up by half a slot instead; the in-flight frame is
+             * grabbed after the next, on-time trigger.
+             * ponytail: half a slot; the ready-by bound is the FREX readout phase. */
+            gray = camera_grab_gray_timeout(&gray_len, &y_stride, &capture_us,
+                                            period_ps ? (uint32_t)(period_ps / 2000000000ULL) : 0);
             capture_wait = (uint32_t)((uint64_t)esp_timer_get_time() - grab_start_us);
             frame_ready_us = (uint64_t)esp_timer_get_time();
         }
@@ -264,8 +261,6 @@ static void loop_task(void *arg)
             continue;
         }
         stats.frames_acquired++;
-        /* ponytail: half-slot wait = lockstep; tune if the readout-to-slot phase changes. */
-        if (period_ps && capture_wait > (uint32_t)(period_ps / 2000000ULL)) skip_grab = true;
         if (capture_us > 0) {
             uint64_t current_capture_us = (uint64_t)capture_us;
             if (last_capture_us && current_capture_us > last_capture_us) {

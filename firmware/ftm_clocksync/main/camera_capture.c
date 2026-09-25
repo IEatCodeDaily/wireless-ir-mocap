@@ -931,7 +931,7 @@ bool camera_start_grayscale(cam_res_t res)
 
 static const uint8_t *camera_grab_gray_impl(size_t *out_len, int *out_y_stride,
                                             int64_t *out_capture_us,
-                                            bool emit_strobe)
+                                            bool emit_strobe, uint32_t timeout_ms)
 {
     if (!s_inited || !s_is_gray) {
         if (out_len) *out_len = 0;
@@ -944,7 +944,8 @@ static const uint8_t *camera_grab_gray_impl(size_t *out_len, int *out_y_stride,
      * waits for a missed frame must return and let the caller trigger again,
      * not block the trigger loop for the default 4 s.
      * ponytail: 100 ms = >3 slots at 35 fps; derive from the slot if paced < 12 fps. */
-    camera_fb_t *fb = frex_sync_active() ? esp_camera_fb_get_timeout(100) : esp_camera_fb_get();
+    if (!timeout_ms) timeout_ms = frex_sync_active() ? 100 : 4000;
+    camera_fb_t *fb = esp_camera_fb_get_timeout(timeout_ms);
     if (!fb) {
         if (out_len) *out_len = 0;
         if (out_y_stride) *out_y_stride = 0;
@@ -978,13 +979,19 @@ static const uint8_t *camera_grab_gray_impl(size_t *out_len, int *out_y_stride,
 const uint8_t *camera_grab_gray(size_t *out_len, int *out_y_stride,
                                 int64_t *out_capture_us)
 {
-    return camera_grab_gray_impl(out_len, out_y_stride, out_capture_us, true);
+    return camera_grab_gray_impl(out_len, out_y_stride, out_capture_us, true, 0);
+}
+
+const uint8_t *camera_grab_gray_timeout(size_t *out_len, int *out_y_stride,
+                                        int64_t *out_capture_us, uint32_t timeout_ms)
+{
+    return camera_grab_gray_impl(out_len, out_y_stride, out_capture_us, true, timeout_ms);
 }
 
 const uint8_t *camera_grab_gray_quiet(size_t *out_len, int *out_y_stride,
                                       int64_t *out_capture_us)
 {
-    return camera_grab_gray_impl(out_len, out_y_stride, out_capture_us, false);
+    return camera_grab_gray_impl(out_len, out_y_stride, out_capture_us, false, 0);
 }
 
 bool camera_is_grayscale(void) { return s_is_gray; }
