@@ -96,17 +96,42 @@ function VolumeSliceMesh({ slice }: { slice: VolumeSlice }) {
     tex.needsUpdate = true;
     return tex;
   }, [slice]);
-  useEffect(() => () => texture.dispose(), [texture]);
+  // Same cells, flat grey: the slice's footprint on the floor.
+  const shadow = useMemo(() => {
+    const data = new Uint8Array(slice.nx * slice.ny * 4);
+    slice.sigma.forEach((sigma, i) => { if (Number.isFinite(sigma)) data.set([148, 163, 184, slice.cams[i] >= 3 ? 255 : 110], i * 4); });
+    const tex = new THREE.DataTexture(data, slice.nx, slice.ny);
+    tex.magFilter = THREE.NearestFilter;
+    tex.needsUpdate = true;
+    return tex;
+  }, [slice]);
+  useEffect(() => () => { texture.dispose(); shadow.dispose(); }, [texture, shadow]);
   const w = slice.nx * slice.step, h = slice.ny * slice.step;
   const { x0, y0, z } = slice;
-  // Plane outline: the height cue that stops the slice reading as paint on the floor.
-  const rim = [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h], [x0, y0]].map(([x, y]) => m([x, y, z]));
-  return <group>
-    <mesh position={m([x0 + w / 2, y0 + h / 2, z])} renderOrder={2}>
+  // Outline of the COVERED cells (not the whole grid): the height cue that stops
+  // the slice reading as paint on the floor, and the anchor for the z label.
+  let [ix0, iy0, ix1, iy1] = [slice.nx, slice.ny, -1, -1];
+  slice.sigma.forEach((sigma, i) => {
+    if (!Number.isFinite(sigma)) return;
+    const ix = i % slice.nx, iy = Math.floor(i / slice.nx);
+    ix0 = Math.min(ix0, ix); iy0 = Math.min(iy0, iy); ix1 = Math.max(ix1, ix); iy1 = Math.max(iy1, iy);
+  });
+  const [ax, ay, bx, by] = ix1 < 0 ? [x0, y0, x0 + w, y0 + h]
+    : [x0 + ix0 * slice.step, y0 + iy0 * slice.step, x0 + (ix1 + 1) * slice.step, y0 + (iy1 + 1) * slice.step];
+  const rim = [[ax, ay], [bx, ay], [bx, by], [ax, by], [ax, ay]].map(([x, y]) => m([x, y, z]));
+  const plane = (height: number, map: THREE.Texture, opacity: number, order: number) =>
+    <mesh position={m([x0 + w / 2, y0 + h / 2, height])} renderOrder={order}>
       <planeGeometry args={[w / 1000, h / 1000]} />
-      <meshBasicMaterial map={texture} transparent side={THREE.DoubleSide} depthWrite={false} />
-    </mesh>
+      <meshBasicMaterial map={map} transparent opacity={opacity} side={THREE.DoubleSide} depthWrite={false} />
+    </mesh>;
+  return <group>
+    {z > 1 && plane(1, shadow, 0.5, 1) /* floor footprint + drop lines: where the slice is in height */}
+    {z > 1 && <Line points={rim.slice(0, 4).flatMap((p) => [p, p.clone().setZ(0.001)])} segments color="#94a3b8" lineWidth={1} transparent opacity={0.5} dashed dashSize={0.02} gapSize={0.015} />}
+    {plane(z, texture, 1, 2)}
     <Line points={rim} color="#94a3b8" lineWidth={1} transparent opacity={0.5} />
+    <Html position={rim[1]} style={{ pointerEvents: "none", transform: "translate(6px, -50%)" }}>
+      <span className="whitespace-nowrap rounded bg-black/70 px-1 font-mono text-[11px] text-slate-200">z {Math.round(z)} mm</span>
+    </Html>
   </group>;
 }
 
@@ -188,7 +213,7 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
     const radius = Math.max(0.3, box.getBoundingSphere(new THREE.Sphere()).radius);
     const size = box.getSize(new THREE.Vector3());
     const gridSize = Math.max(0.5, Math.ceil(Math.max(size.x, size.y) * 1.4 * 10) / 10);
-    const eye = target.clone().add(new THREE.Vector3(0, -0.6, 1).normalize().multiplyScalar(radius / Math.sin(THREE.MathUtils.degToRad(22))));
+    const eye = target.clone().add(new THREE.Vector3(0, -1, 0.7).normalize() /* ~35° elevation: height reads as vertical offset */.multiplyScalar(1.15 * radius / Math.sin(THREE.MathUtils.degToRad(22)))); // 15% margin: labels clear the corner overlays
     return { target, gridSize, orbit: { position: eye, up: new THREE.Vector3(0, 0, 1), look: target, fov: 50 } };
   }, [cams]);
   const view = useMemo<View | null>(() => {
