@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 
 import type { Mat3, Vec3 } from "./pinhole.ts";
-import { computeVolume, volumeStats, voxelAccuracy, type VolumeCamera } from "./volume.ts";
+import { computeVolume, densestZ, sigmaRgb, sigmaT, volumeSlice, volumeStats, voxelAccuracy, type VolumeCamera } from "./volume.ts";
 
 const K: Mat3 = [[559.95, 0, 320], [0, 558.95, 240], [0, 0, 1]]; // node-0 VGA-like
 
@@ -54,6 +54,19 @@ const s = volumeStats(vol);
 assert.ok(vol.voxels.length > 0 && vol.voxels.every((v) => v.cams >= 2 && v.z > 0));
 assert.ok(ms < 200, `computeVolume took ${ms.toFixed(0)} ms`);
 
+// Slice: agrees with voxelAccuracy at a cell centre, fast, and densestZ lands on a real voxel layer.
+const t1 = performance.now();
+const sl = volumeSlice(rig, 800)!;
+const sliceMs = performance.now() - t1;
+const ci = sl.nx >> 1, cj = sl.ny >> 1, at = voxelAccuracy(rig, [sl.x0 + (ci + 0.5) * sl.step, sl.y0 + (cj + 0.5) * sl.step, 800]);
+assert.equal(sl.cams[cj * sl.nx + ci], at.cams); assert.equal(sl.sigma[cj * sl.nx + ci], Math.fround(at.sigma_mm));
+assert.ok(sliceMs < 150, `volumeSlice took ${sliceMs.toFixed(0)} ms`);
+assert.ok(vol.voxels.some((v) => v.z === densestZ(vol.voxels)) && Number.isNaN(densestZ([])));
+// Ramp: clamped log scale, endpoints are the ramp ends (good = yellow #fde725).
+assert.equal(sigmaT(0.01), 0); assert.equal(sigmaT(99), 1); assert.ok(Math.abs(sigmaT(Math.sqrt(0.5)) - 0.5) < 1e-12);
+assert.deepEqual(sigmaRgb(0.1).map((v) => Math.round(v * 255)), [0xfd, 0xe7, 0x25]);
+
 console.log(`volume OK: 2 cams @2 m 90° σ=${two.sigma_mm.toFixed(3)} mm (σpx 0.3) -> ${half.sigma_mm.toFixed(3)} (0.15); 3 cams ${three.sigma_mm.toFixed(3)}, 4 cams ${four.sigma_mm.toFixed(3)}`);
 console.log(`volume perf: 4 cams, step ${vol.step.toFixed(0)} mm, ${vol.voxels.length} voxels in volume, ${ms.toFixed(1)} ms; ${s.m3.toFixed(1)} m³, median ${s.median.toFixed(2)} mm, 3+ cams ${(s.three * 100).toFixed(0)}%`);
+console.log(`volume slice: ${sl.nx}×${sl.ny} cells @ ${sl.step.toFixed(0)} mm in ${sliceMs.toFixed(1)} ms`);
 console.log("PASS volume.check");

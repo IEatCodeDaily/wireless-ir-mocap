@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { api, type NodeState } from "@/lib/api";
@@ -15,8 +15,8 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { SliderField } from "@/components/slider-field";
 import { Stat } from "@/components/stat";
 import { ChevronDown, Play, Square } from "lucide-react";
-import { AreaView, rigCameras } from "./area-view";
-import { computeVolume, volumeStats } from "@/lib/volume";
+import { AreaView, VolumeLegend, rigCameras } from "./area-view";
+import { computeVolume, densestZ, volumeSlice, volumeStats } from "@/lib/volume";
 import { BODY_DROP_MS, ingest, ingestBodies, trackColor, visibleTracks, type Bodies, type Tracks } from "./tracks";
 import { ObjectsPanel } from "./objects-panel";
 
@@ -219,8 +219,15 @@ export default function TrackingPage() {
     if (!volume) return null;
     if (!volume.voxels.length) return "Volume: no point seen by ≥2 calibrated cams";
     const s = volumeStats(volume);
-    return `Volume: ${s.m3.toFixed(1)} m³ (≥2 cams) · median ${s.median.toFixed(1)} mm · 3+ cams ${Math.round(s.three * 100)}%`;
+    return `${s.m3.toFixed(1)} m³ (≥2 cams) · median ${s.median.toFixed(1)} mm · 3+ cams ${Math.round(s.three * 100)}%`;
   }, [volume]);
+  // Slice height: null = auto (densest voxel layer); deferred so dragging stays smooth while the slice recomputes.
+  const [sliceZ, setSliceZ] = useState<number | null>(null);
+  const volumeTop = volume?.voxels.length ? Math.max(...volume.voxels.map((v) => v.z)) + volume.step / 2 : 2000;
+  const autoZ = volume?.voxels.length ? Math.round(densestZ(volume.voxels)) : 1000;
+  const shownZ = Math.min(sliceZ ?? autoZ, Math.round(volumeTop));
+  const deferredZ = useDeferredValue(shownZ);
+  const slice = useMemo(() => volume?.voxels.length ? volumeSlice(rig, deferredZ) : null, [volume, rig, deferredZ]);
   const missingK = rig.filter((cam) => !cam.K).map((cam) => cam.id);
   /* Settings fold away while tracking runs (the 3D view needs the height);
    * an explicit toggle wins until the next start/stop. */
@@ -302,17 +309,22 @@ export default function TrackingPage() {
         </p>}
         <div className="relative min-h-0 flex-1">
           {calibration.isPending ? <p className="p-4 text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="p-4 text-sm text-destructive">Could not load calibration.</p>
-            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} highlight={focus} viewCam={viewCam} now={now} volume={volume} />}
+            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} highlight={focus} viewCam={viewCam} now={now} volume={volume} slice={slice} />}
           {rig.length > 0 && <div className="absolute right-2 top-2 flex items-center gap-3 rounded-lg bg-black/60 px-2 py-1 text-xs text-white" aria-label="3D view options">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showRays} onChange={(event) => setShowRays(event.target.checked)} /> Rays</label>
-            <label className="flex items-center gap-1.5" title="Voxels seen by ≥2 cameras, coloured by expected worst-axis 1σ at 0.3 px centroid noise: green ≤1 mm, yellow 3 mm, red ≥10 mm"><input type="checkbox" checked={showVolume} onChange={(event) => setShowVolume(event.target.checked)} /> Volume</label>
-            {volumeSummary && <span className="tabular-nums text-white/70">{volumeSummary}</span>}
+            <label className="flex items-center gap-1.5" title="Region seen by ≥2 cameras, coloured by expected worst-axis 1σ at 0.3 px centroid noise"><input type="checkbox" checked={showVolume} onChange={(event) => setShowVolume(event.target.checked)} /> Volume</label>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showVelocity} onChange={(event) => setShowVelocity(event.target.checked)} /> Velocity</label>
             <NativeSelect aria-label="3D viewpoint" className="h-7 text-xs" value={viewCam ?? ""} onChange={(event) => setViewCam(event.target.value === "" ? null : Number(event.target.value))}>
               <option value="">Orbit view</option>
               {rig.map((cam) => <option key={cam.id} value={cam.id} disabled={!cam.K}>Through cam {cam.id}</option>)}
             </NativeSelect>
           </div>}
+          {volumeSummary && <VolumeLegend>
+            {slice && <label className="flex items-center gap-2 text-white/80">Slice z
+              <input type="range" className="min-w-0 flex-1 accent-white" min={0} max={Math.round(volumeTop)} step={10} value={shownZ} onChange={(event) => setSliceZ(Number(event.target.value))} />
+              <span className="w-14 text-right tabular-nums">{shownZ} mm</span></label>}
+            <p className="tabular-nums text-white/70">{volumeSummary}</p>
+          </VolumeLegend>}
         </div>
       </Card>
       <div role="separator" aria-orientation="vertical" aria-label="Resize camera list" aria-valuenow={listWidth} aria-valuemin={LIST_MIN} aria-valuemax={LIST_MAX} tabIndex={0}

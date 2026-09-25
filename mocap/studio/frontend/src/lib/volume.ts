@@ -57,14 +57,19 @@ export function voxelAccuracy(cams: VolumeCamera[], X: Vec3, opts: VolumeOptions
   return { cams: n, sigma_mm: Math.sqrt(maxEig(cov)) };
 }
 
+/** Grid extent: camera bounding box +500 mm in xy, floor to top camera + 200 mm. */
+function bounds(cams: VolumeCamera[]) {
+  const centers = cams.map((c) => cameraCenter(c.R, c.t));
+  const lo = [0, 1].map((i) => Math.min(...centers.map((p) => p[i])) - 500);
+  const hi = [0, 1].map((i) => Math.max(...centers.map((p) => p[i])) + 500);
+  return { lo, hi, top: Math.max(...centers.map((p) => p[2])) + 200 };
+}
+
 /** Voxels seen by ≥ 2 cameras over the camera bounding box (+500 mm in xy, floor to top camera + 200 mm). */
 export function computeVolume(cams: VolumeCamera[], opts: VolumeOptions = {}): { step: number; voxels: VolumeVoxel[] } {
   const withK = cams.filter((c) => c.K);
   if (withK.length < 2) return { step: opts.step ?? 150, voxels: [] };
-  const centers = withK.map((c) => cameraCenter(c.R, c.t));
-  const lo = [0, 1].map((i) => Math.min(...centers.map((p) => p[i])) - 500);
-  const hi = [0, 1].map((i) => Math.max(...centers.map((p) => p[i])) + 500);
-  const top = Math.max(...centers.map((p) => p[2])) + 200;
+  const { lo, hi, top } = bounds(withK);
   const span = [hi[0] - lo[0], hi[1] - lo[1], Math.max(top, 1)];
   // Grow the step until the grid fits the voxel budget.
   let step = opts.step ?? 150;
@@ -88,4 +93,47 @@ export function volumeStats({ step, voxels }: { step: number; voxels: VolumeVoxe
     median: sorted.length ? sorted[sorted.length >> 1] : NaN,
     three: voxels.length ? voxels.filter((v) => v.cams >= 3).length / voxels.length : 0,
   };
+}
+
+export type VolumeSlice = { x0: number; y0: number; step: number; nx: number; ny: number; z: number; cams: Uint8Array; sigma: Float32Array };
+
+/** One horizontal slice at height z on a fine xy grid (cells row-major, y rows, x columns; cell centre
+ * x0 + (i + ½)·step). sigma = Infinity where < 2 cams. ponytail: ≤ 100² cells, finer only if the view needs it. */
+export function volumeSlice(cams: VolumeCamera[], z: number, opts: VolumeOptions = {}): VolumeSlice | null {
+  const withK = cams.filter((c) => c.K);
+  if (withK.length < 2) return null;
+  const { lo, hi } = bounds(withK);
+  const step = Math.max(opts.step ?? 25, Math.max(hi[0] - lo[0], hi[1] - lo[1]) / 100);
+  const nx = Math.ceil((hi[0] - lo[0]) / step), ny = Math.ceil((hi[1] - lo[1]) / step);
+  const out = { x0: lo[0], y0: lo[1], step, nx, ny, z, cams: new Uint8Array(nx * ny), sigma: new Float32Array(nx * ny) };
+  for (let j = 0; j < ny; j++)
+    for (let i = 0; i < nx; i++) {
+      const a = voxelAccuracy(withK, [lo[0] + (i + 0.5) * step, lo[1] + (j + 0.5) * step, z], opts);
+      out.cams[j * nx + i] = a.cams;
+      out.sigma[j * nx + i] = a.cams >= 2 ? a.sigma_mm : Infinity;
+    }
+  return out;
+}
+
+/** Height (mm) of the voxel layer holding the most voxels; NaN when empty. */
+export function densestZ(voxels: VolumeVoxel[]): number {
+  const count = new Map<number, number>();
+  for (const v of voxels) count.set(v.z, (count.get(v.z) ?? 0) + 1);
+  let best = NaN, n = 0;
+  for (const [z, c] of count) if (c > n) { best = z; n = c; }
+  return best;
+}
+
+/* Sequential viridis-like ramp (5 hand-picked stops) on log σ, clamped to 0.1 .. 5 mm. */
+export const SIGMA_MIN = 0.1, SIGMA_MAX = 5;
+export const RAMP = ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"];
+/** σ (mm) -> position 0..1 on the ramp (log scale, clamped). */
+export function sigmaT(mm: number): number {
+  return Math.min(1, Math.max(0, Math.log(mm / SIGMA_MIN) / Math.log(SIGMA_MAX / SIGMA_MIN)));
+}
+/** σ (mm) -> [r, g, b] in 0..1. Reversed so good (small σ) is bright yellow and bad fades to purple on the dark UI. */
+export function sigmaRgb(mm: number): [number, number, number] {
+  const t = (1 - sigmaT(mm)) * (RAMP.length - 1), i = Math.min(RAMP.length - 2, Math.floor(t)), f = t - i;
+  const hex = (h: string, k: number) => parseInt(h.slice(1 + 2 * k, 3 + 2 * k), 16) / 255;
+  return [0, 1, 2].map((k) => hex(RAMP[i], k) * (1 - f) + hex(RAMP[i + 1], k) * f) as [number, number, number];
 }

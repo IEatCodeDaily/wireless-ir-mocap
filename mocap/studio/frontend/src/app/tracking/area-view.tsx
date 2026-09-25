@@ -2,14 +2,14 @@
 
 /* Tracking 3D view: pinhole frustums from saved K + [R|t], live centroid rays,
  * and tracks. Three.js works in metres; the calibration is in millimetres. */
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { Canvas, useThree } from "@react-three/fiber";
 import { Html, Line, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
 import type { SavedCalibration } from "@/lib/api";
 import type { Detection } from "@/lib/store";
 import { backproject, cameraCenter, scaleK, throughCamera, type Mat3, type Vec3 } from "@/lib/pinhole";
-import type { VolumeVoxel } from "@/lib/volume";
+import { RAMP, sigmaRgb, sigmaT, type VolumeSlice, type VolumeVoxel } from "@/lib/volume";
 import { effectiveIntrinsic } from "@/components/calibration/records";
 import { trackColor, type BodyPose, type Track } from "./tracks";
 
@@ -55,14 +55,10 @@ function Rays({ cams, detections, now }: { cams: RigCamera[]; detections: Detect
   })}</>;
 }
 
-/* Capture volume: one InstancedMesh, colour = worst-axis σ on a log ramp
- * green ≤1 mm → yellow 3 mm → red ≥10 mm. Faint so tracks stay readable. */
-const GREEN = new THREE.Color("#22c55e"), YELLOW = new THREE.Color("#facc15"), RED = new THREE.Color("#ef4444");
-export function sigmaColor(mm: number, out = new THREE.Color()) {
-  const k = Math.min(1, Math.max(0, Math.log10(mm))); // 0 at 1 mm, 1 at 10 mm; log10(3) ≈ 0.48 → yellow
-  return k < 0.477 ? out.copy(GREEN).lerp(YELLOW, k / 0.477) : out.copy(YELLOW).lerp(RED, (k - 0.477) / 0.523);
-}
-
+/* Capture volume: a faint full-step hull (shape + depth, never hides tracks) plus
+ * one opaque-ish horizontal slice heatmap that carries the accuracy reading.
+ * Colour = worst-axis σ on the shared viridis ramp (sigmaRgb); 2-camera cells
+ * are drawn at half strength so 3+ coverage stands out. */
 function VolumeCloud({ voxels, step }: { voxels: VolumeVoxel[]; step: number }) {
   const ref = useRef<THREE.InstancedMesh>(null);
   useLayoutEffect(() => {
@@ -71,17 +67,63 @@ function VolumeCloud({ voxels, step }: { voxels: VolumeVoxel[]; step: number }) 
     const matrix = new THREE.Matrix4(), color = new THREE.Color();
     voxels.forEach((v, i) => {
       mesh.setMatrixAt(i, matrix.makeTranslation(v.x / 1000, v.y / 1000, v.z / 1000));
-      mesh.setColorAt(i, sigmaColor(v.sigma_mm, color));
+      mesh.setColorAt(i, color.setRGB(...sigmaRgb(v.sigma_mm), THREE.SRGBColorSpace).multiplyScalar(v.cams >= 3 ? 1 : 0.5));
     });
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
   }, [voxels]);
-  const size = (step * 0.4) / 1000;
+  const size = step / 1000; // cells touch: reads as a solid, not stripes of dots
   // key: InstancedMesh capacity is fixed at construction, so a new count needs a new mesh.
-  return <instancedMesh key={voxels.length} ref={ref} args={[undefined, undefined, voxels.length]} frustumCulled={false}>
+  return <instancedMesh key={voxels.length} ref={ref} args={[undefined, undefined, voxels.length]} frustumCulled={false} renderOrder={1}>
     <boxGeometry args={[size, size, size]} />
-    <meshBasicMaterial transparent opacity={0.25} depthWrite={false} />
+    <meshBasicMaterial transparent opacity={0.1} depthWrite={false} />
   </instancedMesh>;
+}
+
+function VolumeSliceMesh({ slice }: { slice: VolumeSlice }) {
+  const texture = useMemo(() => {
+    const data = new Uint8Array(slice.nx * slice.ny * 4);
+    slice.sigma.forEach((sigma, i) => {
+      if (!Number.isFinite(sigma)) return; // alpha 0: outside the ≥2-camera volume
+      const rgb = sigmaRgb(sigma);
+      for (let k = 0; k < 3; k++) data[i * 4 + k] = Math.round(rgb[k] * 255);
+      data[i * 4 + 3] = slice.cams[i] >= 3 ? 230 : 110;
+    });
+    // Row 0 = lowest y = PlaneGeometry's v = 0 edge, so no flip is needed.
+    const tex = new THREE.DataTexture(data, slice.nx, slice.ny);
+    tex.magFilter = THREE.NearestFilter;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }, [slice]);
+  useEffect(() => () => texture.dispose(), [texture]);
+  const w = slice.nx * slice.step, h = slice.ny * slice.step;
+  const { x0, y0, z } = slice;
+  // Plane outline: the height cue that stops the slice reading as paint on the floor.
+  const rim = [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h], [x0, y0]].map(([x, y]) => m([x, y, z]));
+  return <group>
+    <mesh position={m([x0 + w / 2, y0 + h / 2, z])} renderOrder={2}>
+      <planeGeometry args={[w / 1000, h / 1000]} />
+      <meshBasicMaterial map={texture} transparent side={THREE.DoubleSide} depthWrite={false} />
+    </mesh>
+    <Line points={rim} color="#94a3b8" lineWidth={1} transparent opacity={0.5} />
+  </group>;
+}
+
+/* σ legend: same ramp, same log mapping as the scene (ticks placed by sigmaT).
+ * children = the slice-height control + summary, owned by the page. */
+export function VolumeLegend({ children }: { children?: ReactNode }) {
+  return <div className="absolute bottom-2 left-2 w-72 space-y-1.5 rounded-lg bg-black/60 px-2.5 py-2 text-[11px] text-white" aria-label="Capture volume legend">
+    <p className="text-white/80">Expected 1σ error (worst axis) at 0.3 px, mm</p>
+    <div>
+      <div className="h-2.5 rounded-sm" style={{ background: `linear-gradient(to right, ${[...RAMP].reverse().join(", ")})` }} />
+      <div className="relative mt-0.5 h-3.5 tabular-nums text-white/70">
+        {[0.1, 0.3, 1, 3, 5].map((mm) => <span key={mm} className="absolute -translate-x-1/2 first:translate-x-0 last:-translate-x-full" style={{ left: `${sigmaT(mm) * 100}%` }}>{mm}</span>)}
+      </div>
+    </div>
+    <p className="text-white/60">Log scale, clamped · faded = 2 cams, solid = 3+</p>
+    {children}
+  </div>;
 }
 
 function TrackGlyph({ track, highlighted, showVelocity }: { track: Track; highlighted: boolean; showVelocity: boolean }) {
@@ -134,8 +176,8 @@ function CameraRig({ view, orbit }: { view: View | null; orbit: View }) {
   return null;
 }
 
-export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, highlight, viewCam, now, volume }: {
-  volume?: { step: number; voxels: VolumeVoxel[] }; cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; highlight: number | null; viewCam: number | null; now: number;
+export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, highlight, viewCam, now, volume, slice }: {
+  volume?: { step: number; voxels: VolumeVoxel[] }; slice?: VolumeSlice | null; cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; highlight: number | null; viewCam: number | null; now: number;
 }) {
   /* Frame the rig: orbit around the centre of the camera centres + world
    * origin, backed off so every camera fits in the 50° view. Memoised so a
@@ -161,10 +203,12 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
     <Canvas camera={{ position: layout.orbit.position.toArray(), fov: 50, up: [0, 0, 1], near: 0.005 }}>
       <ambientLight intensity={0.7} /><directionalLight position={[2, 3, 2]} />
       {/* Board frame: the checkerboard is the XY plane. */}
-      <gridHelper args={[layout.gridSize, Math.round(layout.gridSize * 10)]} position={[layout.target.x, layout.target.y, 0]} rotation={[Math.PI / 2, 0, 0]} />
+      {/* Demoted (slate, near background) so the data wins. */}
+      <gridHelper args={[layout.gridSize, Math.round(layout.gridSize * 10), "#475569", "#1e293b"]} position={[layout.target.x, layout.target.y, 0]} rotation={[Math.PI / 2, 0, 0]} />
       <axesHelper args={[0.25]} />
       {cams.map((cam) => <CameraFrustum key={cam.id} cam={cam} self={cam.id === viewCam && !!view} />)}
       {volume && volume.voxels.length > 0 && <VolumeCloud voxels={volume.voxels} step={volume.step} />}
+      {volume && slice && <VolumeSliceMesh slice={slice} />}
       {showRays && <Rays cams={cams} detections={detections} now={now} />}
       {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} />)}
       {bodies.map((body) => <BodyGlyph key={body.name} body={body} />)}
