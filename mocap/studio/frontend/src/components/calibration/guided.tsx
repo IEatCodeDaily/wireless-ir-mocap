@@ -51,7 +51,7 @@ export default function FullCalibrationPage() {
   const begin = () => run(async () => {
     if (selected.length < 2) throw new Error("Select at least two cameras.");
     if (!fps) throw new Error("Set a synchronized capture cadence first.");
-    await api.startFullCalibration({ node_ids: selected, cols, rows, square_size_mm: squareMm, resolution, transport, capture_fps: fps, target_frames: views, hmirror: true, vflip: true, jpeg_quality: 12, exposure_lines: exposure, gain });
+    await api.startFullCalibration({ node_ids: selected, cols, rows, square_size_mm: squareMm, resolution, transport, capture_fps: fps, target_frames: views, hmirror: false, vflip: true, jpeg_quality: 12, exposure_lines: exposure, gain });
   });
   const liveTune = async (nextExposure: number, nextGain: number) => {
     setTuneError("");
