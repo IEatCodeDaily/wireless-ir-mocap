@@ -2440,6 +2440,8 @@ async fn start_sync_qualification(
     Json(spec): Json<SyncSweepSpec>,
 ) -> ApiResult<Json<OperationStatus>> {
     const KEY: &str = "sync-qualification";
+    // Validate before claiming the FSM: a `?` after the claim left Studio stuck busy.
+    let stream_kind = sweep_stream_kind(&spec.stream)?;
     {
         let mut mode = state.control_mode.lock();
         if !matches!(*mode, ControlMode::Idle) {
@@ -2460,7 +2462,7 @@ async fn start_sync_qualification(
     /* The authoritative path comes from recorder.stop() once the file is
      * flushed; this only proves the recording could be created before the
      * sweep claims the FSM. */
-    let _recording_path = state.recorder.start(&recordings_root().join("rerun"), &format!("sync-sweep-{}", sweep_stream_kind(&spec.stream)?)).map_err(|error| {
+    let _recording_path = state.recorder.start(&recordings_root().join("rerun"), &format!("sync-sweep-{stream_kind}")).map_err(|error| {
         *state.control_mode.lock() = ControlMode::Idle;
         ApiError(error)
     })?;
