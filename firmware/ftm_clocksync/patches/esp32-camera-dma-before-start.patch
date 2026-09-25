@@ -1,0 +1,23 @@
+--- a/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
++++ b/managed_components/espressif__esp32-camera/target/esp32s3/ll_cam.c
+@@ -436,12 +436,16 @@
+     }
+ #endif
+ 
++    /* Reset/unlink GDMA before LCD_CAM can push: a start ahead of the reset
++     * follows whatever link the channel still holds. cam_start must stay
++     * (it arms VSYNC; without it cam_task never starts). */
++    ret = ll_cam_dma_init(cam);
++    if (ret != ESP_OK) {
++        return ret;
++    }
+     LCD_CAM.cam_ctrl.cam_update = 1;
+     LCD_CAM.cam_ctrl1.cam_start = 1;
+-
+-    ret = ll_cam_dma_init(cam);
+-
+-    return ret;
++    return ESP_OK;
+ }
+ 
+ void ll_cam_vsync_intr_enable(cam_obj_t *cam, bool en)
