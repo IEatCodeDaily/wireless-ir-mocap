@@ -1,9 +1,9 @@
 /* Track model for the Tracking page, fed from `pose3d` WS events.
  *
- * Today's server sends one `{ id, position, hits }` per triangulated marker.
- * The tracking-engine rewrite adds per-track fields (state, velocity,
- * quality, age) — read here when present, derived when absent, so the UI works
- * against either server. See /mnt/c/tmp/tracking_contract.md. */
+ * Contract (tracking MOT, /mnt/c/tmp/tracking_contract.md): `tracks[]` is the
+ * full live set with state/velocity/quality/age_s. A legacy single-marker
+ * `{ id, position, hits }` payload still works; missing fields are derived.
+ * Pinned by tracks.check.ts. */
 import type { Vec3 } from "@/lib/pinhole";
 
 export type TrackState = "tentative" | "confirmed" | "coasting";
@@ -51,6 +51,11 @@ export function ingest(tracks: Tracks, payload: unknown, now: number): Tracks {
       firstMs: Number.isFinite(age) ? now - age * 1000 : prev?.firstMs ?? now,
       lastMs: now,
     };
+  }
+  // A `tracks` batch is the server's full live set: an id missing from it has been deleted, not merely unseen.
+  if (Array.isArray((payload as { tracks?: unknown })?.tracks)) {
+    const live = new Set((items as Record<string, unknown>[]).map((raw) => Number(raw?.id ?? raw?.track_id)));
+    for (const id of Object.keys(next)) if (!live.has(Number(id))) delete next[Number(id)];
   }
   return next;
 }

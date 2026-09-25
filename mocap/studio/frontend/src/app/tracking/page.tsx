@@ -298,7 +298,7 @@ export default function TrackingPage() {
         <span className="shrink-0">MCAP {recording!.active ? "recording" : "saved"}:</span>
         <span className="min-w-0 truncate font-mono" title={recording!.path!}>{mcapName}</span>
         <span className="shrink-0 tabular-nums">· {recording!.written} frames ·</span>
-        <Link to="/recordings" className="shrink-0 underline-offset-2 hover:text-foreground hover:underline">Recordings</Link>
+        <Link to="/recordings" className="shrink-0 underline underline-offset-2 hover:text-foreground">Recordings</Link>
       </p>}
     </Card>
     <div className="flex min-h-0 flex-1">
@@ -351,7 +351,6 @@ export default function TrackingPage() {
           </table> : <p className="text-[11px] text-muted-foreground">{feeding ? "No 3D tracks yet." : "Start tracking to see 3D tracks."}</p>}
         </Card>
         <ObjectsPanel tracks={tracks} bodies={bodyData.data} now={now} />
-        {running && <p className="text-[11px] text-muted-foreground">Tracking transmits centroids, not pixels; live frames need a preview session.</p>}
         {tiles.length ? tiles.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={feeding} requestedFps={fps} />)
           : <p className="rounded border p-3 text-xs text-muted-foreground">No online camera nodes with IDs.</p>}
         <Card className="shrink-0 gap-0 p-2"><details><summary className="cursor-pointer text-sm font-semibold">History</summary><MarkerChart samples={history} nodeIds={online.map((node) => node.node_id!)} />
