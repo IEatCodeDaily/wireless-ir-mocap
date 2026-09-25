@@ -77,11 +77,14 @@ impl NetworkSession {
         /* `restart` deliberately resets the MCU before it can emit another
          * prompt. Treat its explicit acknowledgement followed by EOF/RST as
          * success; every other command still requires a complete prompt. */
+        /* "no reply" marks the command as delivered: callers must not replay
+         * it (a replayed `mode live` restarts the camera). */
         let raw = read_until_prompt(
             &mut stream,
             Duration::from_secs(15),
             command_allows_disconnect(cmd),
-        )?;
+        )
+        .map_err(|error| anyhow!("no reply to `{cmd}`: {error}"))?;
         Ok(clean_response(&raw, cmd))
     }
 

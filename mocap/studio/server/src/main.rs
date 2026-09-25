@@ -611,6 +611,11 @@ fn send_idempotent_cmd_with_retry(
     for attempt in 1..=ATTEMPTS {
         match send_cmd_lockfree(usb, ip, cmd) {
             Ok(reply) => return Ok(reply),
+            /* Delivered but unanswered: the node ran (or is running) it. */
+            Err(error) if error.contains("no reply to `") => {
+                failures.push(format!("attempt {attempt}: {error}"));
+                break;
+            }
             Err(error) => failures.push(format!("attempt {attempt}: {error}")),
         }
         if attempt < ATTEMPTS {
@@ -5279,6 +5284,9 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         return Err(ApiError("tracking resolution must be qvga, vga, hd, sxga, or fhd".into()));
     }
     let _transition = state.tracking_transition.lock().await;
+    /* A background preview stop still sends `mode off`; let it land before
+     * this start so it cannot switch a verified node back off. */
+    let _preview = state.preview_transition.lock().await;
     if enabled && !targets.is_empty() {
         let registry = state.registry.lock();
         let known = registry.snapshot();
@@ -5458,13 +5466,15 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
             // An unacknowledged start may still have executed. Unwind every
             // attempted node, including the one whose reply/readback failed.
             active.clear();
-            for (node_id, key, usb, ip) in &nodes {
-                match send_mode_verified(usb, ip, "mode off --nomesh", "OFF") {
-                    Ok(_) => {},
-                    Err(error) => {
-                        rollback_failed.push(format!("{key} rollback: {error}"));
-                        active.push(*node_id);
-                    }
+            let unwound: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = nodes.iter().map(|(node_id, key, usb, ip)| scope.spawn(move ||
+                    (*node_id, key, send_mode_verified(usb, ip, "mode off --nomesh", "OFF")))).collect();
+                handles.into_iter().map(|h| h.join().expect("rollback thread panicked")).collect()
+            });
+            for (node_id, key, result) in unwound {
+                if let Err(error) = result {
+                    rollback_failed.push(format!("{key} rollback: {error}"));
+                    active.push(node_id);
                 }
             }
             failures.extend(rollback_failed);
