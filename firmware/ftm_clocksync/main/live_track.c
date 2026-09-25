@@ -539,7 +539,10 @@ bool live_track_start(uint32_t target_fps, cam_res_t res,
             int64_t settle_us = 0;
             const uint8_t *settle_frame =
                 camera_grab_gray(&settle_len, &settle_stride, &settle_us);
-            if (settle_frame) {
+            /* A NULL grab already waited 4 s: treat it as not live and move on,
+             * so 5 attempts stay inside the 30 s command recovery lease. */
+            if (!settle_frame) break;
+            {
                 uint8_t settle_peak = 0;
                 for (size_t i = 0; i < settle_len; ++i) {
                     if (settle_frame[i] > settle_peak) settle_peak = settle_frame[i];
