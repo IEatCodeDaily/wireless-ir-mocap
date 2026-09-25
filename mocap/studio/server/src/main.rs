@@ -5375,11 +5375,13 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         let mut failures = Vec::new();
         let mut warnings = Vec::new();
         let knobs = *state.detector_knobs.lock();
+        let host_crcs = saved_intrinsic_crcs(&resolution);
         /* Nodes are independent: bring them up in parallel. Serially, 4 nodes
          * cost ~4 x (3.2 s camera init + ~1 s of commands). */
         let results: Vec<(u8, String, Result<String, String>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = nodes.iter().map(|(node_id, key, usb, ip)| {
                 let resolution = &resolution;
+                let host_crcs = &host_crcs;
                 scope.spawn(move || {
             let result = if enabled {
                 ip.as_deref()
@@ -5433,6 +5435,15 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
             } else {
                 send_mode_verified(usb, ip, "mode off --nomesh", "OFF")
             };
+            /* The node undistorts with ITS stored intrinsic and the host
+             * back-projects with the saved file's K: a mismatch bends every ray
+             * silently. Warn; don't block a live session. */
+            let result = result.map(|reply| {
+                if !enabled { return reply; }
+                let node_crc = send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}")).ok()
+                    .and_then(|r| r.split("crc=").nth(1).map(|s| s.chars().take(8).collect::<String>().to_ascii_lowercase()));
+                intrinsic_crc_warning(*node_id, host_crcs.get(node_id).map(String::as_str), node_crc.as_deref()).unwrap_or(reply)
+            });
             (*node_id, key.clone(), result)
                 })
             }).collect();
@@ -5440,7 +5451,10 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         });
         for (node_id, key, result) in results {
             match result {
-                Ok(_) if enabled => active.push(node_id),
+                Ok(warning) if enabled => {
+                    if warning.starts_with("node ") { warnings.push(warning); }
+                    active.push(node_id)
+                }
                 Ok(_) => {}
                 Err(e) => failures.push(format!("{key}: {e}")),
             }
@@ -5989,6 +6003,24 @@ async fn ws_client(mut socket: WebSocket, state: AppState) {
 /// intrinsics (calibrations/node-*.json) + the last extrinsic solve
 /// (extrinsic-frames/last-solution.json). Missing files mean "not calibrated
 /// yet" — the estimator stays off until both exist.
+/// node_id -> `node_crc` of each saved host intrinsic at this resolution.
+fn saved_intrinsic_crcs(resolution: &str) -> std::collections::HashMap<u8, String> {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("calibrations");
+    std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
+        .filter(|v| v["resolution"] == resolution && v["source"] != "blender-sim")
+        .filter_map(|v| Some((u8::try_from(v["node_id"].as_u64()?).ok()?, v["node_crc"].as_str()?.to_ascii_lowercase())))
+        .collect()
+}
+
+fn intrinsic_crc_warning(node_id: u8, host: Option<&str>, node: Option<&str>) -> Option<String> {
+    match (host, node) {
+        (Some(h), Some(n)) if h != n => Some(format!(
+            "node {node_id}: stored intrinsic crc={n} differs from the host calibration crc={h}; rays will be wrong until they match (re-save intrinsics)")),
+        _ => None,
+    }
+}
+
 fn load_estimator(resolution: &str) -> Result<Estimator, String> {
     let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -6666,6 +6698,14 @@ fn studio_router(state: AppState) -> Router {
 
 #[cfg(test)]
 mod response_tests {
+    #[test]
+    fn intrinsic_crc_mismatch_warns_only_on_real_difference() {
+        assert!(super::intrinsic_crc_warning(2, Some("8ef3ab39"), Some("8ef3ab39")).is_none());
+        assert!(super::intrinsic_crc_warning(2, Some("8ef3ab39"), None).is_none());
+        let w = super::intrinsic_crc_warning(2, Some("8ef3ab39"), Some("deadbeef")).unwrap();
+        assert!(w.starts_with("node 2:") && w.contains("deadbeef"));
+    }
+
     use super::{
         diagnostics_emit, DIAGNOSTICS, DIAGNOSTICS_LOG, DIAGNOSTICS_LOG_CAP,
         calibration_capture_fps, checked_reply, intrinsic_set_command, newer_sequence_delta,
