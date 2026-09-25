@@ -16,6 +16,7 @@ import { SliderField } from "@/components/slider-field";
 import { Stat } from "@/components/stat";
 import { ChevronDown, Play, Square } from "lucide-react";
 import { AreaView, rigCameras } from "./area-view";
+import { computeVolume, volumeStats } from "@/lib/volume";
 import { BODY_DROP_MS, ingest, ingestBodies, trackColor, visibleTracks, type Bodies, type Tracks } from "./tracks";
 import { ObjectsPanel } from "./objects-panel";
 
@@ -206,12 +207,20 @@ export default function TrackingPage() {
   const [highlight, setHighlight] = useState<number | null>(null);
   const [pinned, setPinned] = useState<number | null>(null);
   const [showRays, setShowRays] = useState(true);
+  const [showVolume, setShowVolume] = useState(false);
   const [showVelocity, setShowVelocity] = useState(false);
   const [viewCam, setViewCam] = useState<number | null>(null);
   const extrinsics = calibration.data?.extrinsics?.extrinsics ?? [];
   const rig = useMemo(() => rigCameras(calibration.data?.extrinsics?.extrinsics ?? [], calibration.data, resolution), [calibration.data, resolution]);
   useEffect(() => { if (!SIM || !rig.length) return; let stop: (() => void) | undefined; let dead = false; void import("./sim").then(({ startSim }) => { if (!dead) stop = startSim(rig); }); return () => { dead = true; stop?.(); }; }, [rig]);
   const simulatedK = rig.length > 0 && extrinsics.some((ext) => effectiveIntrinsic(calibration.data, ext.camera_id, resolution)?.simulated);
+  const volume = useMemo(() => showVolume ? computeVolume(rig) : undefined, [showVolume, rig]);
+  const volumeSummary = useMemo(() => {
+    if (!volume) return null;
+    if (!volume.voxels.length) return "Volume: no point seen by ≥2 calibrated cams";
+    const s = volumeStats(volume);
+    return `Volume: ${s.m3.toFixed(1)} m³ (≥2 cams) · median ${s.median.toFixed(1)} mm · 3+ cams ${Math.round(s.three * 100)}%`;
+  }, [volume]);
   const missingK = rig.filter((cam) => !cam.K).map((cam) => cam.id);
   /* Settings fold away while tracking runs (the 3D view needs the height);
    * an explicit toggle wins until the next start/stop. */
@@ -293,9 +302,11 @@ export default function TrackingPage() {
         </p>}
         <div className="relative min-h-0 flex-1">
           {calibration.isPending ? <p className="p-4 text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="p-4 text-sm text-destructive">Could not load calibration.</p>
-            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} highlight={focus} viewCam={viewCam} now={now} />}
+            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} highlight={focus} viewCam={viewCam} now={now} volume={volume} />}
           {rig.length > 0 && <div className="absolute right-2 top-2 flex items-center gap-3 rounded-lg bg-black/60 px-2 py-1 text-xs text-white" aria-label="3D view options">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showRays} onChange={(event) => setShowRays(event.target.checked)} /> Rays</label>
+            <label className="flex items-center gap-1.5" title="Voxels seen by ≥2 cameras, coloured by expected worst-axis 1σ at 0.3 px centroid noise: green ≤1 mm, yellow 3 mm, red ≥10 mm"><input type="checkbox" checked={showVolume} onChange={(event) => setShowVolume(event.target.checked)} /> Volume</label>
+            {volumeSummary && <span className="tabular-nums text-white/70">{volumeSummary}</span>}
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showVelocity} onChange={(event) => setShowVelocity(event.target.checked)} /> Velocity</label>
             <NativeSelect aria-label="3D viewpoint" className="h-7 text-xs" value={viewCam ?? ""} onChange={(event) => setViewCam(event.target.value === "" ? null : Number(event.target.value))}>
               <option value="">Orbit view</option>

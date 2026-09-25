@@ -2,13 +2,14 @@
 
 /* Tracking 3D view: pinhole frustums from saved K + [R|t], live centroid rays,
  * and tracks. Three.js works in metres; the calibration is in millimetres. */
-import { useEffect, useMemo } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { Canvas, useThree } from "@react-three/fiber";
 import { Html, Line, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
 import type { SavedCalibration } from "@/lib/api";
 import type { Detection } from "@/lib/store";
 import { backproject, cameraCenter, scaleK, throughCamera, type Mat3, type Vec3 } from "@/lib/pinhole";
+import type { VolumeVoxel } from "@/lib/volume";
 import { effectiveIntrinsic } from "@/components/calibration/records";
 import { trackColor, type BodyPose, type Track } from "./tracks";
 
@@ -52,6 +53,35 @@ function Rays({ cams, detections, now }: { cams: RigCamera[]; detections: Detect
     return det.markers.map(({ x, y }, i) => <Line key={`${det.node_id}:${i}`} points={[m(cam.center), m(backproject(K, cam.R, cam.t, x, y, RAY_MM))]}
       color="#fde047" lineWidth={1} transparent opacity={0.8 * (1 - age / RAY_FADE_MS)} />);
   })}</>;
+}
+
+/* Capture volume: one InstancedMesh, colour = worst-axis σ on a log ramp
+ * green ≤1 mm → yellow 3 mm → red ≥10 mm. Faint so tracks stay readable. */
+const GREEN = new THREE.Color("#22c55e"), YELLOW = new THREE.Color("#facc15"), RED = new THREE.Color("#ef4444");
+export function sigmaColor(mm: number, out = new THREE.Color()) {
+  const k = Math.min(1, Math.max(0, Math.log10(mm))); // 0 at 1 mm, 1 at 10 mm; log10(3) ≈ 0.48 → yellow
+  return k < 0.477 ? out.copy(GREEN).lerp(YELLOW, k / 0.477) : out.copy(YELLOW).lerp(RED, (k - 0.477) / 0.523);
+}
+
+function VolumeCloud({ voxels, step }: { voxels: VolumeVoxel[]; step: number }) {
+  const ref = useRef<THREE.InstancedMesh>(null);
+  useLayoutEffect(() => {
+    const mesh = ref.current;
+    if (!mesh) return;
+    const matrix = new THREE.Matrix4(), color = new THREE.Color();
+    voxels.forEach((v, i) => {
+      mesh.setMatrixAt(i, matrix.makeTranslation(v.x / 1000, v.y / 1000, v.z / 1000));
+      mesh.setColorAt(i, sigmaColor(v.sigma_mm, color));
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  }, [voxels]);
+  const size = (step * 0.4) / 1000;
+  // key: InstancedMesh capacity is fixed at construction, so a new count needs a new mesh.
+  return <instancedMesh key={voxels.length} ref={ref} args={[undefined, undefined, voxels.length]} frustumCulled={false}>
+    <boxGeometry args={[size, size, size]} />
+    <meshBasicMaterial transparent opacity={0.25} depthWrite={false} />
+  </instancedMesh>;
 }
 
 function TrackGlyph({ track, highlighted, showVelocity }: { track: Track; highlighted: boolean; showVelocity: boolean }) {
@@ -104,8 +134,8 @@ function CameraRig({ view, orbit }: { view: View | null; orbit: View }) {
   return null;
 }
 
-export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, highlight, viewCam, now }: {
-  cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; highlight: number | null; viewCam: number | null; now: number;
+export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, highlight, viewCam, now, volume }: {
+  volume?: { step: number; voxels: VolumeVoxel[] }; cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; highlight: number | null; viewCam: number | null; now: number;
 }) {
   /* Frame the rig: orbit around the centre of the camera centres + world
    * origin, backed off so every camera fits in the 50° view. Memoised so a
@@ -134,6 +164,7 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
       <gridHelper args={[layout.gridSize, Math.round(layout.gridSize * 10)]} position={[layout.target.x, layout.target.y, 0]} rotation={[Math.PI / 2, 0, 0]} />
       <axesHelper args={[0.25]} />
       {cams.map((cam) => <CameraFrustum key={cam.id} cam={cam} self={cam.id === viewCam && !!view} />)}
+      {volume && volume.voxels.length > 0 && <VolumeCloud voxels={volume.voxels} step={volume.step} />}
       {showRays && <Rays cams={cams} detections={detections} now={now} />}
       {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} />)}
       {bodies.map((body) => <BodyGlyph key={body.name} body={body} />)}

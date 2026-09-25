@@ -1,0 +1,91 @@
+/* Capture volume + expected triangulation accuracy over a voxel grid.
+ * World is Z-up millimetres, floor z = 0 (same frame as pinhole.ts). For each
+ * voxel: which cameras see it (in frame with the detector's 4 px edge margin,
+ * in front, within range), and the linearised triangulation covariance
+ * (Σ J_cᵀJ_c / σ_px²)⁻¹. sigma_mm = sqrt(largest eigenvalue) = 1σ error along
+ * the WORST axis (usually depth), not an average. */
+import { cameraCenter, project, type Mat3, type Vec3 } from "./pinhole.ts";
+
+export type VolumeCamera = { K: Mat3 | null; R: Mat3; t: number[]; width: number; height: number };
+export type VolumeVoxel = { x: number; y: number; z: number; cams: number; sigma_mm: number };
+export type VolumeOptions = { step?: number; sigmaPx?: number; maxRange?: number; margin?: number; maxVoxels?: number };
+
+/** Eigenvalues of a symmetric 3x3 (trigonometric closed form); returns the largest. */
+function maxEig(a: number[]): number {
+  const [a00, a01, a02, a11, a12, a22] = a;
+  const p1 = a01 * a01 + a02 * a02 + a12 * a12;
+  const q = (a00 + a11 + a22) / 3;
+  if (p1 < 1e-18 * (q * q + 1e-30)) return Math.max(a00, a11, a22);
+  const b00 = a00 - q, b11 = a11 - q, b22 = a22 - q;
+  const p = Math.sqrt((b00 * b00 + b11 * b11 + b22 * b22 + 2 * p1) / 6);
+  const det = b00 * (b11 * b22 - a12 * a12) - a01 * (a01 * b22 - a12 * a02) + a02 * (a01 * a12 - b11 * a02);
+  const r = Math.max(-1, Math.min(1, det / (2 * p * p * p)));
+  return q + 2 * p * Math.cos(Math.acos(r) / 3);
+}
+
+/** Visibility count + worst-axis 1σ (mm) at X; sigma_mm = Infinity when < 2 cams or ill-conditioned. */
+export function voxelAccuracy(cams: VolumeCamera[], X: Vec3, opts: VolumeOptions = {}): { cams: number; sigma_mm: number } {
+  const { sigmaPx = 0.3, maxRange = 6000, margin = 4 } = opts;
+  // Information matrix H (symmetric, upper triangle: 00 01 02 11 12 22), in px⁻²·mm⁻² before /σ².
+  const H = [0, 0, 0, 0, 0, 0];
+  let n = 0;
+  for (const c of cams) {
+    if (!c.K) continue;
+    const px = project(c.K, c.R, c.t, X);
+    if (!px || px[0] < margin || px[0] > c.width - margin || px[1] < margin || px[1] > c.height - margin) continue;
+    const { R, t, K } = c;
+    const xc = [0, 1, 2].map((i) => R[i][0] * X[0] + R[i][1] * X[1] + R[i][2] * X[2] + t[i]);
+    if (Math.hypot(xc[0], xc[1], xc[2]) > maxRange) continue;
+    const z = xc[2], fx = K[0][0], s = K[0][1], fy = K[1][1];
+    // d(u,v)/d(x_cam) for u = (fx·x + s·y)/z + cx, v = fy·y/z + cy; then chain through R.
+    const du = [fx / z, s / z, -(fx * xc[0] + s * xc[1]) / (z * z)];
+    const dv = [0, fy / z, -fy * xc[1] / (z * z)];
+    const ju = [0, 1, 2].map((j) => du[0] * R[0][j] + du[1] * R[1][j] + du[2] * R[2][j]);
+    const jv = [0, 1, 2].map((j) => dv[0] * R[0][j] + dv[1] * R[1][j] + dv[2] * R[2][j]);
+    let k = 0;
+    for (let i = 0; i < 3; i++) for (let j = i; j < 3; j++) H[k++] += ju[i] * ju[j] + jv[i] * jv[j];
+    n++;
+  }
+  if (n < 2) return { cams: n, sigma_mm: Infinity };
+  const [h00, h01, h02, h11, h12, h22] = H;
+  const c00 = h11 * h22 - h12 * h12, c01 = h02 * h12 - h01 * h22, c02 = h01 * h12 - h02 * h11;
+  const det = h00 * c00 + h01 * c01 + h02 * c02;
+  // Relative conditioning guard: two near-parallel rays leave H rank-2.
+  const scale = Math.max(h00, h11, h22);
+  if (!(det > 1e-9 * scale * scale * scale)) return { cams: n, sigma_mm: Infinity };
+  const cov = [c00, c01, c02, h00 * h22 - h02 * h02, h01 * h02 - h00 * h12, h00 * h11 - h01 * h01].map((v) => (v / det) * sigmaPx * sigmaPx);
+  return { cams: n, sigma_mm: Math.sqrt(maxEig(cov)) };
+}
+
+/** Voxels seen by ≥ 2 cameras over the camera bounding box (+500 mm in xy, floor to top camera + 200 mm). */
+export function computeVolume(cams: VolumeCamera[], opts: VolumeOptions = {}): { step: number; voxels: VolumeVoxel[] } {
+  const withK = cams.filter((c) => c.K);
+  if (withK.length < 2) return { step: opts.step ?? 150, voxels: [] };
+  const centers = withK.map((c) => cameraCenter(c.R, c.t));
+  const lo = [0, 1].map((i) => Math.min(...centers.map((p) => p[i])) - 500);
+  const hi = [0, 1].map((i) => Math.max(...centers.map((p) => p[i])) + 500);
+  const top = Math.max(...centers.map((p) => p[2])) + 200;
+  const span = [hi[0] - lo[0], hi[1] - lo[1], Math.max(top, 1)];
+  // Grow the step until the grid fits the voxel budget.
+  let step = opts.step ?? 150;
+  const maxVoxels = opts.maxVoxels ?? 20000;
+  while (span.reduce((acc, s) => acc * (Math.floor(s / step) + 1), 1) > maxVoxels) step *= 1.25;
+  const voxels: VolumeVoxel[] = [];
+  for (let x = lo[0] + step / 2; x < hi[0]; x += step)
+    for (let y = lo[1] + step / 2; y < hi[1]; y += step)
+      for (let z = step / 2; z < span[2]; z += step) {
+        const a = voxelAccuracy(withK, [x, y, z], opts);
+        if (a.cams >= 2 && Number.isFinite(a.sigma_mm)) voxels.push({ x, y, z, ...a });
+      }
+  return { step, voxels };
+}
+
+/** Summary line numbers: volume in m³, median worst-axis σ, fraction seen by 3+ cameras. */
+export function volumeStats({ step, voxels }: { step: number; voxels: VolumeVoxel[] }) {
+  const sorted = voxels.map((v) => v.sigma_mm).sort((a, b) => a - b);
+  return {
+    m3: (voxels.length * step ** 3) / 1e9,
+    median: sorted.length ? sorted[sorted.length >> 1] : NaN,
+    three: voxels.length ? voxels.filter((v) => v.cams >= 3).length / voxels.length : 0,
+  };
+}

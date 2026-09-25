@@ -6,7 +6,7 @@
     "dev": "vite --host 127.0.0.1 --port 3002 --strictPort",
     "build": "tsc --noEmit && vite build",
     "start": "vite preview --host 127.0.0.1 --port 3002 --strictPort",
-    "lint": "tsc --noEmit && node --experimental-strip-types --no-warnings src/lib/pinhole.check.ts"
+    "lint": "tsc --noEmit && node --experimental-strip-types --no-warnings src/lib/pinhole.check.ts && node --experimental-strip-types --no-warnings src/lib/volume.check.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",
