@@ -116,9 +116,14 @@ export function volumeSlice(cams: VolumeCamera[], z: number, opts: VolumeOptions
 }
 
 /** Height (mm) of the voxel layer holding the most voxels; NaN when empty. */
+/** Height layer with the most 3+-camera voxels (where tracking is solid). The
+ *  floor layer usually has the most >=2-cam voxels but says little. Falls back to
+ *  all voxels when no layer has 3 cameras. */
 export function densestZ(voxels: VolumeVoxel[]): number {
+  const strong = voxels.filter((v) => v.cams >= 3);
+  const pool = strong.length ? strong : voxels;
   const count = new Map<number, number>();
-  for (const v of voxels) count.set(v.z, (count.get(v.z) ?? 0) + 1);
+  for (const v of pool) count.set(v.z, (count.get(v.z) ?? 0) + 1);
   let best = NaN, n = 0;
   for (const [z, c] of count) if (c > n) { best = z; n = c; }
   return best;

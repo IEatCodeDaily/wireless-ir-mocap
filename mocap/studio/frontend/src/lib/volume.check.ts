@@ -62,6 +62,11 @@ const ci = sl.nx >> 1, cj = sl.ny >> 1, at = voxelAccuracy(rig, [sl.x0 + (ci + 0
 assert.equal(sl.cams[cj * sl.nx + ci], at.cams); assert.equal(sl.sigma[cj * sl.nx + ci], Math.fround(at.sigma_mm));
 assert.ok(sliceMs < 150, `volumeSlice took ${sliceMs.toFixed(0)} ms`);
 assert.ok(vol.voxels.some((v) => v.z === densestZ(vol.voxels)) && Number.isNaN(densestZ([])));
+// 3+-cam layer wins over a larger 2-cam floor layer.
+assert.equal(densestZ([
+  { x: 0, y: 0, z: 0, cams: 2, sigma_mm: 1 }, { x: 1, y: 0, z: 0, cams: 2, sigma_mm: 1 },
+  { x: 0, y: 0, z: 500, cams: 3, sigma_mm: 1 },
+]), 500);
 // Ramp: clamped log scale, endpoints are the ramp ends (good = yellow #fde725).
 assert.equal(sigmaT(0.01), 0); assert.equal(sigmaT(99), 1); assert.ok(Math.abs(sigmaT(Math.sqrt(0.5)) - 0.5) < 1e-12);
 assert.deepEqual(sigmaRgb(0.1).map((v) => Math.round(v * 255)), [0xfd, 0xe7, 0x25]);
