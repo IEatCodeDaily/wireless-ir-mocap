@@ -502,7 +502,9 @@ pub struct Estimator {
     pub rig: Rig,
     tracks: Vec<Track>,
     next_id: u64,
-    sync_window_s: f64,
+    /// Grouping window. Paced nodes share one hub slot grid, so the server
+    /// sets half the slot period: it never merges two slots or splits one.
+    pub sync_window_s: f64,
     pub cfg: TrackingConfig,
     min_cameras: usize,
     pending: Vec<(f64, Observation)>,
@@ -1074,6 +1076,29 @@ mod estimator_tests {
             degraded_yield < healthy_yield,
             "half-rate camera must lower quorum yield: {degraded_yield} vs {healthy_yield}"
         );
+    }
+
+    /* Paced 60 Hz grid, camera 2 skips odd slots (an overrunning node). A
+     * 20 ms window pairs camera 1's odd-slot sample with camera 2's next even
+     * one: rays 16.7 ms apart solved as simultaneous. Half a slot period keeps
+     * every group single-instant, so odd slots are camera-1-only windows. */
+    #[test]
+    fn half_slot_window_never_merges_adjacent_slots() {
+        let obs = |cam: u8| Observation { camera_id: cam, pixel: (160.0, 120.0), t_offset_s: 0.0 };
+        let run = |window: f64| {
+            let mut e = Estimator::new(test_rig());
+            e.sync_window_s = window;
+            for k in 0..60 {
+                let t = k as f64 / 60.0;
+                e.ingest(t, &[obs(1)]);
+                if k % 2 == 0 { e.ingest(t, &[obs(2)]); }
+            }
+            e.quorum_yield().expect("windows were flushed")
+        };
+        // Exactly half the slots hold both cameras; more means slots merged.
+        let correct = run(0.5 / 60.0);
+        assert!((correct - 0.5).abs() < 0.05, "half-slot window yield {correct}");
+        assert!(run(0.02) > 0.6, "20 ms window should merge slots (the bug this guards)");
     }
 
     #[test]

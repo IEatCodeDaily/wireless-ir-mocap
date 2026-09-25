@@ -5361,6 +5361,11 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                      * session setup, never in the receive loop. The sink only
                      * enqueues, and is a no-op while not recording. */
                     estimator.set_debug_sink(recorder_sink(state.recorder.clone()));
+                    /* Paced nodes share one hub slot grid: half a period never
+                     * merges two slots or splits one.
+                     * ponytail: one fps fleet-wide; per-node rates need max(period)/2. */
+                    let fps = fps_override.unwrap_or_else(|| paced_tracking_fps(&resolution)).max(1);
+                    estimator.sync_window_s = 0.5 / f64::from(fps);
                     Some(estimator)
                 }
                 Err(error) => { tracing::info!("3D estimator unavailable: {error}"); None }
