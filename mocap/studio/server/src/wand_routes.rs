@@ -30,6 +30,10 @@ fn validate(markers: &[[f64; 3]]) -> Result<(), ApiError> {
     if markers.is_empty() || markers.len() > 16 || markers.iter().flatten().any(|v| !v.is_finite()) {
         return Err(ApiError("calibrator needs 1..16 finite XYZ points in millimetres".into()));
     }
+    // Coincident points normalise a zero vector into NaN poses.
+    if markers.iter().enumerate().any(|(i, a)| markers[..i].iter().any(|b| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>() < 1.0)) {
+        return Err(ApiError("calibrator points must be at least 1 mm apart".into()));
+    }
     Ok(())
 }
 
@@ -42,7 +46,13 @@ async fn collect(state: &AppState, seconds: f64, resolution: &str) -> Result<(Ve
     let mut rx = state.events.subscribe();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs_f64(seconds.clamp(0.2, 120.0));
     let (mut packets, mut intr) = (Vec::new(), HashMap::new());
-    while let Ok(Ok(message)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+    while let Ok(received) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        // A lagged receiver skipped packets; keep recording instead of ending early.
+        let message = match received {
+            Ok(message) => message,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&message) else { continue };
         if v["event"] != "centroids" { continue; }
         let p = &v["payload"];

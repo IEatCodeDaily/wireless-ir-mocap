@@ -5495,7 +5495,9 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         }
     })
     .await
-    .map_err(|e| ApiError(e.to_string()))?;
+    /* A panicked worker is a failed start, not an early return: the status
+     * write and recording cleanup below must still run. */
+    .unwrap_or_else(|e| Err((format!("tracking worker failed: {e}"), Vec::new())));
 
     /* Recording ownership follows tracking ownership. Never leave an orphan
      * writer after a failed transactional start, and keep recording during a

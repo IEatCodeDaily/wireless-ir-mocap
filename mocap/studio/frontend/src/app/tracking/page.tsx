@@ -256,7 +256,7 @@ export default function TrackingPage() {
     <Card className="shrink-0 gap-2 px-3 py-2">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
         <div><h1 className="text-lg font-semibold tracking-tight">Tracking</h1><p className="text-xs text-muted-foreground">{status.data?.phase ?? "loading"}{fps > 0 ? ` · ${fps} FPS requested` : ""}{SIM ? " · simulated source" : ""}</p></div>
-        <div className="flex gap-2"><Button disabled={running || mutation.isPending || status.isPending} onClick={() => mutation.mutate("start")}><Play /> Start</Button>
+        <div className="flex gap-2"><Button disabled={running || mutation.isPending || status.isPending || status.data?.phase === "starting" || status.data?.phase === "stopping"} onClick={() => mutation.mutate("start")}><Play /> Start</Button>
           <Button variant="destructive" disabled={!running || mutation.isPending} onClick={() => mutation.mutate("stop")}><Square /> Stop</Button></div>
         <RecordToggle source="tracking" />
         <div className="ml-auto flex gap-5" aria-label="Tracking statistics">

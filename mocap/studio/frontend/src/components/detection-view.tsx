@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 import { useStore } from "@/lib/store";
 
@@ -8,7 +8,11 @@ import { useStore } from "@/lib/store";
  * as blobs at their detected size on a black frame. Fed by the pushed
  * `centroids` stream (no polling), so it runs at the tracking rate. */
 function DotCanvas({ nodeId }: { nodeId: number }) {
-  const cam = useStore((state) => state.detections[nodeId]);
+  const latest = useStore((state) => state.detections[nodeId]);
+  // Same 1.5 s freshness rule as the Tracking page: a silent node falls back to "waiting".
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => { const id = setInterval(() => setNow(Date.now()), 500); return () => clearInterval(id); }, []);
+  const cam = latest && now - latest.received_ms <= 1500 ? latest : undefined;
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
