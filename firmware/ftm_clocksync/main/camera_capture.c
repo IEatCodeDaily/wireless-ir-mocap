@@ -609,7 +609,8 @@ static bool reinit_camera(cam_res_t res, pixformat_t format)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "camera reinit format=%d failed: %s",
                  (int)format, esp_err_to_name(err));
-        s_preset = 0; /* next start re-probes (sensor unplugged / reseated) */
+        /* Only a missing sensor re-probes; OOM/busy keeps the known pinout. */
+        if (err == ESP_ERR_NOT_SUPPORTED || err == ESP_ERR_NOT_FOUND) s_preset = 0;
         return false;
     }
     apply_mount_orientation(res);
@@ -698,6 +699,7 @@ static cam_detect_result_t camera_detect_ordinary_owned(void)
 
     /* If already inited, deinit first so the probe is clean. */
     if (s_inited) {
+        if (s_last_fb) { esp_camera_fb_return(s_last_fb); s_last_fb = NULL; }
         camera_driver_deinit();
         s_inited = false;
         s_square_pattern_active = false;
@@ -1068,7 +1070,8 @@ static bool camera_config_buffering_ordinary_owned(bool synchronized)
     esp_err_t err = camera_driver_init(&cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "sync-mode reinit failed: %s", esp_err_to_name(err));
-        s_preset = 0; /* next start re-probes (sensor unplugged / reseated) */
+        /* Only a missing sensor re-probes; OOM/busy keeps the known pinout. */
+        if (err == ESP_ERR_NOT_SUPPORTED || err == ESP_ERR_NOT_FOUND) s_preset = 0;
         return false;
     }
     apply_mount_orientation(res);
@@ -1565,7 +1568,7 @@ bool camera_set_perf_profile(bool enabled)
 }
 bool camera_get_perf_profile(void) { return s_perf_profile; }
 
-static bool camera_enable_fast_tracking_ordinary_owned(void)
+static bool camera_enable_fast_tracking_profile_owned(void)
 {
     if (!s_inited) return false;
     sensor_t *s = esp_camera_sensor_get();
@@ -1712,6 +1715,18 @@ static bool camera_enable_fast_tracking_ordinary_owned(void)
     ESP_LOGI(TAG, "OV5640 high-rate QVGA profile active (%s)",
              s_is_gray ? "Y8" : "JPEG");
     return true;
+}
+
+/* PLL/timing must change in OV5640 software standby (0x3008 bit 6): rewritten
+ * while streaming, ~1/3 of starts latched an internal black state (peak 4)
+ * with identical register contents. */
+static bool camera_enable_fast_tracking_ordinary_owned(void)
+{
+    sensor_t *s = s_inited ? esp_camera_sensor_get() : NULL;
+    if (!s || !s->set_reg) return false;
+    if (s->set_reg(s, 0x3008, 0x40, 0x40) != 0) return false;
+    bool ok = camera_enable_fast_tracking_profile_owned();
+    return s->set_reg(s, 0x3008, 0x40, 0x00) == 0 && ok;
 }
 
 bool camera_enable_fast_tracking(void)
