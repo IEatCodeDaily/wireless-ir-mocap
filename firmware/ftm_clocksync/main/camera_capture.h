@@ -182,6 +182,8 @@ bool camera_get_perf_profile(void);
 void camera_print_profile(void);
 bool camera_set_raw_buffer_count(unsigned count);
 bool camera_set_raw_direct_dma(bool enabled);
+/* cam_task priority: 0 default (24), 20..24 explicit; applies at the next camera init. */
+bool camera_set_copy_prio(unsigned prio);
 /* Internal bounce ring capacity experiment; preserves the JPEG path. */
 bool camera_set_raw_dma_ring(unsigned kib);
 /* OFF-only, volatile native QVGA Y8 EOF experiment: 0 (default), 7680 or 3840.

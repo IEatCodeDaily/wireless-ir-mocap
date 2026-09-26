@@ -39,6 +39,7 @@
 
 static const char *TAG = "camera_capture";
 static int s_driver_task_core = -1;
+static unsigned s_copy_prio; /* 0 = default 24 (see camera_driver_init) */
 static size_t s_dma_buffer_bytes, s_dma_chunk_bytes;
 /* Framebuffers for paced Y8 capture. `cam syncbufs`.
  *
@@ -253,6 +254,15 @@ static esp_err_t camera_driver_init(const camera_config_t *config)
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t result = camera_driver_init_owned(config);
+    /* cam_task is created at configMAX_PRIORITIES-2, the Wi-Fi task's priority.
+     * On core0 the two round-robin, and a VSYNC event served >VS_FRESH_US late
+     * never starts its frame. Worst on the FTM responder (it serves every
+     * initiator's burst). Measured 2026-09-26, same rig, 3x75 s: capture_fail
+     * responder 2.4-3.0% / initiators 0.3-0.9% at 23, 0.0% on all four at 24;
+     * capture-vs-slot offset unchanged. `cam copyprio 20..24` overrides. */
+    unsigned prio = s_copy_prio ? s_copy_prio : configMAX_PRIORITIES - 1;
+    TaskHandle_t cam_task = result == ESP_OK ? xTaskGetHandle("cam_task") : NULL;
+    if (cam_task) vTaskPrioritySet(cam_task, prio);
     s_sensor_lifetime_ready = result == ESP_OK;
     if (result == ESP_OK) ++s_sensor_generation;
     sensor_lifetime_give();
@@ -1446,6 +1456,14 @@ static void camera_set_raw_direct_dma_ordinary_owned(bool enabled)
     s_raw_direct_dma = enabled;
 }
 
+bool camera_set_copy_prio(unsigned prio)
+{
+    if ((prio && (prio < 20 || prio >= configMAX_PRIORITIES)) || !camera_sensor_mutation_begin()) return false;
+    s_copy_prio = prio;
+    s_profile_dirty = true;
+    camera_sensor_mutation_end();
+    return true;
+}
 bool camera_set_raw_direct_dma(bool enabled)
 {
     if (!camera_sensor_mutation_begin()) return false;
