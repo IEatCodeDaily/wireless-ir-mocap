@@ -1,0 +1,93 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -450,6 +450,8 @@
+         cam->fb_bytes_per_pixel==1 && cam->dma_bytes_per_item==1;
+ }
+ 
++static void check_frame_guard_at(const cam_frame_t *frame, uint8_t site, uint32_t cnt);
++static void check_all_guards(uint8_t site, uint32_t cnt);
+ static bool cam_start_frame(int * frame_pos, ftmcs_frame_start_reason_t reason)
+ {
+     if (cam_get_next_frame(frame_pos)) {
+@@ -627,6 +629,7 @@
+         FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_DEQUEUE, cam_event, (uint32_t)cnt,
+                         cam_obj->frames[frame_pos].fb.len);
+         DBG_PIN_SET(1);
++        if (cam_event == CAM_VSYNC_EVENT) check_all_guards(2, (uint32_t)cnt);
+         switch (cam_obj->state) {
+ 
+             case CAM_STATE_IDLE: {
+@@ -656,6 +659,7 @@
+                             &frame_buffer_event->buf[frame_buffer_event->len],
+                             &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
+                             cam_obj->dma_half_buffer_size);
++                        check_frame_guard_at(&cam_obj->frames[frame_pos], 1, (uint32_t)cnt);
+                     } else {
+                         // stop if the next DMA copy would exceed the framebuffer slot
+                         // size, since we're called only after the copy occurs
+@@ -852,9 +856,14 @@
+     size_t capacity;
+     size_t bad_offset;
+     uint8_t actual;
++    /* ponytail: guard-diag - which check saw it first and what the bytes look like */
++    uint8_t site, frame_idx, state, bad_count;
++    uint32_t len, cnt, us_since_ok;
++    uint8_t tail[32], guard[32];
+ } s_frame_guard_fault;
++static DRAM_ATTR int64_t s_guard_ok_us;
+ 
+-static void check_frame_guard(const cam_frame_t *frame)
++static void check_frame_guard_at(const cam_frame_t *frame, uint8_t site, uint32_t cnt)
+ {
+     if (!frame->fb.buf || !s_guard_offset) return;
+     const uint8_t *allocation = frame->fb.buf - frame->fb_offset;
+@@ -864,9 +873,28 @@
+             s_frame_guard_fault.capacity = s_guard_offset;
+             s_frame_guard_fault.bad_offset = i;
+             s_frame_guard_fault.actual = allocation[s_guard_offset + i];
++            s_frame_guard_fault.site = site;
++            s_frame_guard_fault.frame_idx = (uint8_t)(frame - cam_obj->frames);
++            s_frame_guard_fault.state = (uint8_t)cam_obj->state;
++            s_frame_guard_fault.len = frame->fb.len;
++            s_frame_guard_fault.cnt = cnt;
++            s_frame_guard_fault.us_since_ok = (uint32_t)(esp_timer_get_time() - s_guard_ok_us);
++            uint8_t bad = 0;
++            for (size_t k = 0; k < FTMCS_FB_GUARD; ++k) {
++                s_frame_guard_fault.guard[k] = allocation[s_guard_offset + k];
++                s_frame_guard_fault.tail[k] = allocation[s_guard_offset - FTMCS_FB_GUARD + k];
++                bad += allocation[s_guard_offset + k] != 0xa5;
++            }
++            s_frame_guard_fault.bad_count = bad;
+             abort(); /* Remains enabled in release builds with NDEBUG. */
+         }
+     }
++    s_guard_ok_us = esp_timer_get_time();
++}
++static void check_frame_guard(const cam_frame_t *frame) { check_frame_guard_at(frame, 0, 0); }
++static void check_all_guards(uint8_t site, uint32_t cnt)
++{
++    for (int x = 0; cam_obj->frames && x < cam_obj->frame_cnt; ++x) check_frame_guard_at(&cam_obj->frames[x], site, cnt);
+ }
+ 
+ static esp_err_t cam_dma_config(const camera_config_t *config)
+@@ -1197,10 +1225,11 @@
+ 
+         for (int x = 0; x < cam_obj->frame_cnt; ++x) {
+             if (&cam_obj->frames[x].fb == dma_buffer) {
+-                check_frame_guard(&cam_obj->frames[x]);
++                check_frame_guard_at(&cam_obj->frames[x], 3, 0);
+                 break;
+             }
+         }
++        check_all_guards(4, 0);
+ 
+         if (cam_obj->jpeg_mode) {
+             /* find the end marker for JPEG. Data after that can be discarded */
+@@ -1260,6 +1289,7 @@
+ {
+     for (int x = 0; x < cam_obj->frame_cnt; x++) {
+         if (&cam_obj->frames[x].fb == dma_buffer) {
++            check_frame_guard_at(&cam_obj->frames[x], 5, 0);
+             cam_obj->frames[x].en = 1;
+             break;
+         }
