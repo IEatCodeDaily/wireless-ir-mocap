@@ -33,6 +33,10 @@
 #include "argtable3/argtable3.h"
 #include "esp_console.h"
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "driver/temperature_sensor.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 
@@ -59,6 +63,40 @@ static struct {
     struct arg_int *a1i;
     struct arg_end *end;
 } cam_args;
+
+
+typedef struct { size_t words; unsigned passes, errors, first_off; uint32_t got, want, xor_bits; bool failed; SemaphoreHandle_t done; } memtest_job_t;
+static void memtest_run(memtest_job_t *j)
+{
+    uint32_t *m = heap_caps_malloc(j->words * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!m) { j->failed = true; return; }
+    for (unsigned p = 0; p < j->passes; ++p) {
+        uint32_t seed = 0x9e3779b9u * (p + 1);
+        for (size_t i = 0; i < j->words; ++i) m[i] = (uint32_t)(uintptr_t)&m[i] ^ seed ^ (uint32_t)(i * 0x01000193u);
+        for (size_t i = 0; i < j->words; ++i) {
+            uint32_t want = (uint32_t)(uintptr_t)&m[i] ^ seed ^ (uint32_t)(i * 0x01000193u);
+            if (m[i] != want) {
+                if (!j->errors) { j->first_off = i * 4; j->got = m[i]; j->want = want; }
+                j->xor_bits |= m[i] ^ want; ++j->errors;
+            }
+        }
+        vTaskDelay(1);
+    }
+    heap_caps_free(m);
+}
+static float chip_temp_c(void)
+{
+    /* ponytail: sensor installed once and left enabled; ~uA, only used by memtest */
+    static temperature_sensor_handle_t t;
+    float c = -99;
+    if (!t) {
+        temperature_sensor_config_t cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
+        if (temperature_sensor_install(&cfg, &t) != ESP_OK || temperature_sensor_enable(t) != ESP_OK) { t = NULL; return c; }
+    }
+    temperature_sensor_get_celsius(t, &c);
+    return c;
+}
+static void memtest_task(void *arg) { memtest_job_t *j = arg; memtest_run(j); xSemaphoreGive(j->done); vTaskDelete(NULL); }
 
 static int cmd_cam(int argc, char **argv)
 {
@@ -252,6 +290,28 @@ static int cmd_cam(int argc, char **argv)
                   quality <= 63 && camera_set_jpeg_quality((uint8_t)quality);
         printf("cam rawquality %s: %s\n", value, ok ? "OK" : "FAILED");
         return ok ? 0 : 1;
+    }
+    if (strcmp(sub, "memtest") == 0 || strcmp(sub, "memtest2") == 0) {
+        /* ponytail: PSRAM pattern test through the cache - buffer >> 64 KiB dcache, so every
+         * line is written back and re-read from the chip. memtest2 also loads the other core. */
+        unsigned kib = 1024; char extra;
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        if (*value && sscanf(value, "%u%c", &kib, &extra) != 1) kib = 0;
+        if (kib < 128 || kib > 4096) { printf("usage: cam memtest|memtest2 <128..4096 KiB>\n"); return 1; }
+        memtest_job_t me = { .words = (size_t)kib * 256, .passes = 4 }, other = me;
+        TaskHandle_t helper = NULL;
+        if (strcmp(sub, "memtest2") == 0) {
+            other.done = xSemaphoreCreateBinary();
+            if (!other.done || xTaskCreatePinnedToCore(memtest_task, "memtest", 3072, &other, 5, &helper, !xPortGetCoreID()) != pdPASS) {
+                printf("memtest: helper start failed\n"); return 1;
+            }
+        }
+        memtest_run(&me);
+        if (helper) { xSemaphoreTake(other.done, portMAX_DELAY); vSemaphoreDelete(other.done); }
+        printf("memtest: temp_c=%.1f kib=%u passes=%u errors=%u other_core_errors=%u first_off=0x%x got=0x%08lx want=0x%08lx xor_bits=0x%08lx\n",
+               chip_temp_c(), kib, me.passes, me.errors, other.errors, me.first_off, (unsigned long)me.got,
+               (unsigned long)me.want, (unsigned long)(me.xor_bits | other.xor_bits));
+        return (me.errors || other.errors || me.failed || other.failed) ? 1 : 0;
     }
     if (strcmp(sub, "syncfrex") == 0) {
         /* Selects the synchronized-capture shutter mode. Read only when
