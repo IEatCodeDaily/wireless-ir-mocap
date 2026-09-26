@@ -43,6 +43,9 @@
 #include "esp_psram.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_attr.h"
+#include "esp_private/cache_utils.h"
+#include "soc/spi_mem_reg.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 
@@ -106,6 +109,32 @@ static float chip_temp_c(void)
     return c;
 }
 static void memtest_task(void *arg) { memtest_job_t *j = arg; memtest_run(j); xSemaphoreGive(j->done); vTaskDelete(NULL); }
+/* ponytail: PSRAM read-timing probe. IDF picks one point of this table at boot from a single
+ * 64-byte test (MSPI_TIMING_PSRAM_CONFIG_TABLE_CORE_CLK_160M_MODULE_CLK_80M_DTR_MODE, IDF 5.5.1)
+ * and never revisits it; `cam psramtiming <idx>` lets memtest2 map the real eye per board. */
+static const DRAM_ATTR uint8_t s_psram_pts[14][3] = {{0,0,0},{4,2,2},{2,1,2},{4,1,2},{1,0,1},{4,0,2},{0,0,1},{4,2,3},{2,1,3},{4,1,3},{1,0,2},{4,0,3},{0,0,2},{4,2,4}};
+/* noinline: a static IRAM_ATTR function inlined into its flash caller runs from flash with the cache off. */
+static void __attribute__((noinline)) IRAM_ATTR psram_timing_apply(int idx)
+{
+    const uint8_t mode = s_psram_pts[idx][0], num = s_psram_pts[idx][1], dummy = s_psram_pts[idx][2];
+    uint32_t m = 0, n = 0;
+    for (int b = 0; b < 9; ++b) { m |= (uint32_t)mode << (3 * b); n |= (uint32_t)num << (2 * b); }   /* DIN0..7 + DQS */
+    spi_flash_disable_interrupts_caches_and_other_cpu();
+    REG_WRITE(SPI_MEM_SPI_SMEM_DIN_MODE_REG(0), (REG_READ(SPI_MEM_SPI_SMEM_DIN_MODE_REG(0)) & ~0x07ffffffu) | m);
+    REG_WRITE(SPI_MEM_SPI_SMEM_DIN_NUM_REG(0), (REG_READ(SPI_MEM_SPI_SMEM_DIN_NUM_REG(0)) & ~0x0003ffffu) | n);
+    uint32_t cali = REG_READ(SPI_MEM_SPI_SMEM_TIMING_CALI_REG(0)) & ~(SPI_MEM_SPI_SMEM_TIMING_CALI_M | (SPI_MEM_SPI_SMEM_EXTRA_DUMMY_CYCLELEN_V << SPI_MEM_SPI_SMEM_EXTRA_DUMMY_CYCLELEN_S));
+    if (dummy) cali |= SPI_MEM_SPI_SMEM_TIMING_CALI_M | ((uint32_t)dummy << SPI_MEM_SPI_SMEM_EXTRA_DUMMY_CYCLELEN_S);
+    REG_WRITE(SPI_MEM_SPI_SMEM_TIMING_CALI_REG(0), cali);
+    spi_flash_enable_interrupts_caches_and_other_cpu();
+}
+static int psram_timing_current(unsigned *mode, unsigned *num, unsigned *dummy)
+{
+    *mode = REG_READ(SPI_MEM_SPI_SMEM_DIN_MODE_REG(0)) & 7; *num = REG_READ(SPI_MEM_SPI_SMEM_DIN_NUM_REG(0)) & 3;
+    uint32_t cali = REG_READ(SPI_MEM_SPI_SMEM_TIMING_CALI_REG(0));
+    *dummy = (cali & SPI_MEM_SPI_SMEM_TIMING_CALI_M) ? (cali >> SPI_MEM_SPI_SMEM_EXTRA_DUMMY_CYCLELEN_S) & SPI_MEM_SPI_SMEM_EXTRA_DUMMY_CYCLELEN_V : 0;
+    for (int i = 0; i < 14; ++i) if (s_psram_pts[i][0] == *mode && s_psram_pts[i][1] == *num && s_psram_pts[i][2] == *dummy) return i;
+    return -1;
+}
 
 static int cmd_cam(int argc, char **argv)
 {
@@ -325,6 +354,17 @@ static int cmd_cam(int argc, char **argv)
                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], (unsigned)chip.revision, (unsigned)(esp_psram_get_size() / 1024), (int)esp_reset_reason(),
                (unsigned long long)(esp_timer_get_time() / 1000000));
         return (me.errors || other.errors || me.failed || other.failed) ? 1 : 0;
+    }
+    if (strcmp(sub, "psramtiming") == 0) {
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        unsigned idx = 0; char extra;
+        if (*value) {
+            if (sscanf(value, "%u%c", &idx, &extra) != 1 || idx > 13) { printf("usage: cam psramtiming [0..13]\n"); return 1; }
+            psram_timing_apply((int)idx);
+        }
+        unsigned mode, num, dummy; int cur = psram_timing_current(&mode, &num, &dummy);
+        printf("psramtiming: idx=%d din_mode=%u din_num=%u extra_dummy=%u\n", cur, mode, num, dummy);
+        return 0;
     }
     if (strcmp(sub, "syncfrex") == 0) {
         /* Selects the synchronized-capture shutter mode. Read only when

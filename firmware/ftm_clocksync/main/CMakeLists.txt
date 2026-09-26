@@ -54,6 +54,7 @@ idf_component_register(
         esp_http_server
         espcoredump
         esp_psram
+        spi_flash
 )
 
 # The tracking path is deliberately throughput-first.  ESP-IDF's global
