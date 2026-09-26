@@ -2263,9 +2263,10 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
                 contrast: 0,
                 saturation: 0,
                 sharpness: 0,
-                /* Sweeps measure capture timing, not shutter behaviour; leave
-                 * whatever mode the operator selected in place. */
-                shutter_mode: None,
+                /* Pin FREX: `cam syncfrex` is volatile and boots off, so
+                 * inheriting it measured rolling shutter (5-18 ms spread) after
+                 * every reboot/OTA and read like a sync regression. */
+                shutter_mode: Some("frex".into()),
                 node_tuning: Default::default(), keep_other: false,
             };
             let start = if stream == "tracking" {
