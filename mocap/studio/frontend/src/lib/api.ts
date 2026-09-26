@@ -222,6 +222,18 @@ export interface SyncSweepTrial {
   reason: string;
 }
 
+export interface HardwareCheck {
+  node_id: number | null;
+  port: string | null;
+  verdict: "PASS" | "FAIL" | "UNSUPPORTED" | "ERROR";
+  runs: number;
+  errors: number;
+  xor_bits: number;
+  temp_c: number | null;
+  mac: string | null;
+  detail: string;
+}
+
 export interface SyncSweepHistoryEntry {
   started_unix_ms: number;
   completed_unix_ms: number;
@@ -232,6 +244,8 @@ export interface SyncSweepHistoryEntry {
     cameras: number[];
     stream: SyncSweepStream;
     trials: SyncSweepTrial[];
+    /* PSRAM check per board, before and after the trials; absent in old runs. */
+    hardware?: HardwareCheck[];
     profiles: { resolution: string; fps: number; spread_median_us: number | null; full_slot_yield: number; full_slots_per_s: number }[];
   };
 }

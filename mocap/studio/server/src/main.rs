@@ -1765,6 +1765,10 @@ struct SyncSweepReport {
     /// their results must never be compared as if interchangeable.
     stream: String,
     trials: Vec<SyncTrial>,
+    /// PSRAM check per node, run before and after the trials. Any FAIL means
+    /// the sync results come from a board that corrupts its own frames.
+    #[serde(default)]
+    hardware: Vec<HardwareCheck>,
     /* The recommended fps per resolution with the evidence attached.
      * Single source: an earlier duplicate `best` field was pure max PASS
      * fps and could contradict these yield-aware profiles. */
@@ -1999,6 +2003,149 @@ async fn collect_node_telemetry(state: &AppState, cameras: &[u8]) -> Vec<NodeTel
     .unwrap_or_default()
 }
 
+/// Board-level capability check: `cam memtest2` exercises PSRAM from both
+/// cores at the 80 MHz bus speed the camera path uses. A board with a marginal
+/// PSRAM bus corrupts frame buffers and heap long before it fails anything
+/// the sweep measures, so a sync PASS on such a board is not trustworthy.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+struct HardwareCheck {
+    node_id: Option<u8>,
+    /// USB port for a board checked over UART before it has an id.
+    port: Option<String>,
+    /// PASS, FAIL (bit errors or a reboot), UNSUPPORTED (old firmware), ERROR.
+    verdict: String,
+    runs: u32,
+    errors: u64,
+    /// OR of every flipped bit; a fixed pattern names the failing data lines.
+    xor_bits: u32,
+    temp_c: Option<f64>,
+    mac: Option<String>,
+    reset_reason: Option<i64>,
+    uptime_s: Option<i64>,
+    detail: String,
+}
+
+const HARDWARE_CHECK_CMD: &str = "cam memtest2 2048";
+
+/// Score one board from its memtest replies. Pure so the verdict rules are
+/// testable without hardware. A reply is Err when the node flagged the run
+/// (it exits non-zero on bit errors) or the channel failed.
+fn hardware_check_from_replies(node_id: Option<u8>, port: Option<String>, replies: &[Result<String, String>]) -> HardwareCheck {
+    let mut check = HardwareCheck { node_id, port, runs: replies.len() as u32, ..Default::default() };
+    let mut last_uptime: Option<i64> = None;
+    let mut problems: Vec<String> = Vec::new();
+    for (index, reply) in replies.iter().enumerate() {
+        let text = match reply { Ok(text) | Err(text) => text };
+        let Some(line) = text.lines().find(|line| line.trim_start().starts_with("memtest:")) else {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("does not support") || lower.contains("usage: cam <") {
+                check.verdict = "UNSUPPORTED".into();
+                check.detail = "firmware has no `cam memtest2`; update it".into();
+                return check;
+            }
+            problems.push(format!("run {}: {}", index + 1, text.lines().last().unwrap_or("no reply").chars().take(120).collect::<String>()));
+            continue;
+        };
+        let values = parse_cam_stats(line);
+        let get = |key: &str| values.get(key).copied();
+        check.errors += (get("errors").unwrap_or(0) + get("other_core_errors").unwrap_or(0)).max(0) as u64;
+        if let Some(hex) = line.split_whitespace().find_map(|token| token.strip_prefix("xor_bits=0x")) {
+            check.xor_bits |= u32::from_str_radix(hex, 16).unwrap_or(0);
+        }
+        if let Some(temp) = line.split_whitespace().find_map(|token| token.strip_prefix("temp_c=")) {
+            check.temp_c = temp.parse().ok();
+        }
+        if let Some(mac) = line.split_whitespace().find_map(|token| token.strip_prefix("mac=")) {
+            check.mac = Some(mac.to_string());
+        }
+        check.reset_reason = get("reset_reason");
+        /* Uptime going backwards between runs means the board rebooted under
+         * the test itself: the strongest failure there is. */
+        if let (Some(before), Some(now)) = (last_uptime, get("uptime_s")) {
+            if now < before {
+                problems.push(format!("rebooted during run {}", index + 1));
+            }
+        }
+        last_uptime = get("uptime_s").or(last_uptime);
+    }
+    check.uptime_s = last_uptime;
+    check.verdict = if check.errors > 0 || problems.iter().any(|p| p.starts_with("rebooted")) {
+        "FAIL"
+    } else if !problems.is_empty() {
+        "ERROR"
+    } else {
+        "PASS"
+    }
+    .into();
+    if check.errors > 0 {
+        problems.insert(0, format!("{} PSRAM bit errors, flipped bits 0x{:08x}", check.errors, check.xor_bits));
+    }
+    check.detail = problems.join("; ");
+    check
+}
+
+/// Run the check on every target. Sequential per node: memtest2 saturates the
+/// board, and parallel runs would hide which node a reboot came from.
+async fn check_hardware(state: &AppState, targets: Vec<(Option<String>, Option<String>, Option<u8>)>, runs: u32) -> Vec<HardwareCheck> {
+    let gate = state.discovery.clone();
+    tokio::task::spawn_blocking(move || {
+        let _control = gate.lock();
+        targets
+            .into_iter()
+            .map(|(usb, ip, id)| {
+                let replies: Vec<_> = (0..runs.clamp(1, 20)).map(|_| send_cmd_lockfree(&usb, &ip, HARDWARE_CHECK_CMD)).collect();
+                hardware_check_from_replies(id, if ip.is_none() { usb.clone() } else { None }, &replies)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn camera_channels(state: &AppState, cameras: &[u8]) -> Vec<(Option<String>, Option<String>, Option<u8>)> {
+    state
+        .registry
+        .lock()
+        .snapshot()
+        .iter()
+        .filter_map(|node| {
+            let id = node.node_id?;
+            let usb = node.ip.is_none().then(|| node.usb_port.clone()).flatten();
+            cameras.contains(&id).then(|| (usb, node.ip.clone(), Some(id)))
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct HardwareCheckSpec {
+    #[serde(default)]
+    target_node_ids: Vec<u8>,
+    /// Boards on UART that may not have an id or IP yet.
+    #[serde(default)]
+    ports: Vec<String>,
+    #[serde(default)]
+    runs: Option<u32>,
+}
+
+async fn hardware_check_route(State(state): State<AppState>, Json(spec): Json<HardwareCheckSpec>) -> ApiResult<Json<Vec<HardwareCheck>>> {
+    reject_if_camera_busy(&state, CameraActivity::SyncSweep)?;
+    let mut targets = if spec.target_node_ids.is_empty() && !spec.ports.is_empty() {
+        Vec::new()
+    } else {
+        let ids: Vec<u8> = if spec.target_node_ids.is_empty() {
+            state.registry.lock().snapshot().iter().filter_map(|node| node.node_id).collect()
+        } else {
+            spec.target_node_ids.clone()
+        };
+        camera_channels(&state, &ids)
+    };
+    targets.extend(spec.ports.iter().map(|port| (Some(port.clone()), None, None)));
+    if targets.is_empty() {
+        return Err(ApiError("no boards to check".into()));
+    }
+    Ok(Json(check_hardware(&state, targets, spec.runs.unwrap_or(5)).await))
+}
+
 async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncSweepReport> {
     let stream = sweep_stream_kind(&spec.stream)?;
     let resolutions = if spec.resolutions.is_empty() {
@@ -2059,6 +2206,7 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
         )));
     }
 
+    let mut hardware = check_hardware(&state, camera_channels(&state, &cameras), 3).await;
     let mut trials: Vec<SyncTrial> = Vec::new();
     for resolution in &resolutions {
         let ladder = if spec.candidates_fps.is_empty() {
@@ -2381,6 +2529,19 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
         }
     }
 
+    /* Again after the trials: a marginal bus fails warm and under load, and a
+     * reboot during the sweep shows up here as a FAIL. Keep the worse result. */
+    for after in check_hardware(&state, camera_channels(&state, &cameras), 3).await {
+        match hardware.iter_mut().find(|before| before.node_id == after.node_id) {
+            /* Uptime lower than before the trials: it rebooted mid-sweep. */
+            Some(before) if before.verdict == "PASS" && matches!((before.uptime_s, after.uptime_s), (Some(b), Some(a)) if a < b) => {
+                *before = HardwareCheck { verdict: "FAIL".into(), detail: format!("rebooted during the sweep; {}", after.detail), ..after };
+            }
+            Some(before) if before.verdict == "PASS" => *before = after,
+            Some(_) => {}
+            None => hardware.push(after),
+        }
+    }
     let profiles = best_profiles(&trials);
     if state.recorder.is_active() {
         state.recorder.record_calibration_metadata(serde_json::json!({
@@ -2393,6 +2554,7 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
             "request": { "resolutions": resolutions, "dwell_ms": dwell.as_millis() as u64, "repeats": SWEEP_REPEATS, "stream": stream },
             "trials": trials,
             "profiles": profiles,
+            "hardware": hardware,
         }));
     }
     Ok(SyncSweepReport {
@@ -2400,6 +2562,7 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
         cameras,
         stream: stream.to_string(),
         trials,
+        hardware,
         profiles,
     })
 }
@@ -6686,6 +6849,7 @@ fn studio_router(state: AppState) -> Router {
         .nest_service("/recordings/rerun", ServeDir::new(recordings_root().join("rerun")))
         .route("/api/camera/sync-sweep", post(start_sync_qualification_route))
         .route("/api/camera/sync-sweep/history", get(sync_sweep_history))
+        .route("/api/hardware/check", post(hardware_check_route))
         .route("/api/operations", get(operation_list))
         .route("/api/operations/{kind}", get(operation_status))
         .route("/api/system/status", get(system_status))
@@ -6730,7 +6894,7 @@ mod response_tests {
     }
 
     use super::{
-        diagnostics_emit, DIAGNOSTICS, DIAGNOSTICS_LOG, DIAGNOSTICS_LOG_CAP,
+        diagnostics_emit, hardware_check_from_replies, DIAGNOSTICS, DIAGNOSTICS_LOG, DIAGNOSTICS_LOG_CAP,
         calibration_capture_fps, checked_reply, intrinsic_set_command, newer_sequence_delta,
         paced_tracking_fps,
         plan_udp_recovery, preview_stop_needs_firmware_off, preview_usb_profile, select_mjpeg_fps,
@@ -7611,6 +7775,22 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         }
     }
 
+    #[test]
+    fn hardware_check_scores_memtest_replies() {
+        let line = |errors: u32, xor: &str, up: u32| format!("via Wi-Fi 1.2.3.4\nmemtest: temp_c=74.7 kib=2048 passes=4 errors={errors} other_core_errors=0 reread_ok=0 first_off=0x0 got=0x0 want=0x0 xor_bits=0x{xor} mac=a0b1c2d3e4f5 chip_rev=2 psram_kib=8192 reset_reason=1 uptime_s={up}");
+        let clean = hardware_check_from_replies(Some(2), None, &[Ok(line(0, "00000000", 10)), Ok(line(0, "00000000", 11))]);
+        assert_eq!((clean.verdict.as_str(), clean.errors, clean.mac.as_deref()), ("PASS", 0, Some("a0b1c2d3e4f5")));
+        /* Firmware exits non-zero on bit errors, so the reply arrives as Err. */
+        let bad = hardware_check_from_replies(Some(1), None, &[Ok(line(0, "00000000", 10)), Err(format!("{}\nError: command returned 1", line(7, "00840084", 11)))]);
+        assert_eq!((bad.verdict.as_str(), bad.errors, bad.xor_bits), ("FAIL", 7, 0x0084_0084));
+        let rebooted = hardware_check_from_replies(Some(1), None, &[Ok(line(0, "00000000", 500)), Ok(line(0, "00000000", 3))]);
+        assert_eq!(rebooted.verdict, "FAIL");
+        let old = hardware_check_from_replies(Some(0), None, &[Err("device does not support `cam memtest2`; update its firmware".into())]);
+        assert_eq!(old.verdict, "UNSUPPORTED");
+        let lost = hardware_check_from_replies(Some(3), None, &[Err("no reply to `cam memtest2 2048`: timed out".into())]);
+        assert_eq!(lost.verdict, "ERROR");
+    }
+
     fn trial(resolution: &str, fps: u32, yield_: f64, verdict: &str) -> SyncTrial {
         SyncTrial {
             resolution: resolution.into(),
@@ -8039,6 +8219,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             cameras: vec![0, 1, 2],
             stream: "camera".into(),
             trials: trials.clone(),
+            hardware: Vec::new(),
             profiles: best_profiles(&trials),
         };
         let json = serde_json::to_value(&report).unwrap();

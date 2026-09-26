@@ -38,6 +38,11 @@
 #include "freertos/semphr.h"
 #include "driver/temperature_sensor.h"
 #include "esp32s3/rom/cache.h"
+#include "esp_chip_info.h"
+#include "esp_mac.h"
+#include "esp_psram.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 
@@ -312,9 +317,13 @@ static int cmd_cam(int argc, char **argv)
         }
         memtest_run(&me);
         if (helper) { xSemaphoreTake(other.done, portMAX_DELAY); vSemaphoreDelete(other.done); }
-        printf("memtest: temp_c=%.1f kib=%u passes=%u errors=%u other_core_errors=%u reread_ok=%u first_off=0x%x got=0x%08lx want=0x%08lx xor_bits=0x%08lx\n",
+        uint8_t mac[6] = {0}; esp_chip_info_t chip; esp_efuse_mac_get_default(mac); esp_chip_info(&chip);
+        printf("memtest: temp_c=%.1f kib=%u passes=%u errors=%u other_core_errors=%u reread_ok=%u first_off=0x%x got=0x%08lx want=0x%08lx xor_bits=0x%08lx"
+               " mac=%02x%02x%02x%02x%02x%02x chip_rev=%u psram_kib=%u reset_reason=%d uptime_s=%llu\n",
                chip_temp_c(), kib, me.passes, me.errors, other.errors, me.reread_ok + other.reread_ok, me.first_off, (unsigned long)me.got,
-               (unsigned long)me.want, (unsigned long)(me.xor_bits | other.xor_bits));
+               (unsigned long)me.want, (unsigned long)(me.xor_bits | other.xor_bits),
+               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], (unsigned)chip.revision, (unsigned)(esp_psram_get_size() / 1024), (int)esp_reset_reason(),
+               (unsigned long long)(esp_timer_get_time() / 1000000));
         return (me.errors || other.errors || me.failed || other.failed) ? 1 : 0;
     }
     if (strcmp(sub, "syncfrex") == 0) {

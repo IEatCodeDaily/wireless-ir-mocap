@@ -249,6 +249,20 @@ export default function SyncSweepPage() {
 
       {report && (
         <div className="space-y-6">
+          {report.hardware?.some((check) => check.verdict !== "PASS") && (
+            /* A board that corrupts its own memory makes every row below suspect. */
+            <Card className="border-red-500/40 p-5">
+              <div className="text-sm font-medium text-red-400">Hardware check failed: results from these boards are not trustworthy</div>
+              <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
+                {report.hardware.filter((check) => check.verdict !== "PASS").map((check) => (
+                  <li key={check.node_id ?? check.port ?? check.mac}>
+                    <span className={check.verdict === "FAIL" ? "text-red-400" : "text-amber-400"}>{check.verdict}</span>
+                    {" "}node {check.node_id ?? check.port}{check.mac ? ` (${check.mac})` : ""}: {check.detail}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
           <Card className="p-5">
             <div className="text-sm font-medium">
               {activeRun ? `Run ${new Date(activeRun.completed_unix_ms).toLocaleString()}` : "Latest result"} · recommended settings
