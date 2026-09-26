@@ -37,6 +37,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "driver/temperature_sensor.h"
+#include "esp32s3/rom/cache.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 
@@ -65,7 +66,7 @@ static struct {
 } cam_args;
 
 
-typedef struct { size_t words; unsigned passes, errors, first_off; uint32_t got, want, xor_bits; bool failed; SemaphoreHandle_t done; } memtest_job_t;
+typedef struct { size_t words; unsigned passes, errors, reread_ok, first_off; uint32_t got, want, xor_bits; bool failed; SemaphoreHandle_t done; } memtest_job_t;
 static void memtest_run(memtest_job_t *j)
 {
     uint32_t *m = heap_caps_malloc(j->words * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -76,6 +77,9 @@ static void memtest_run(memtest_job_t *j)
         for (size_t i = 0; i < j->words; ++i) {
             uint32_t want = (uint32_t)(uintptr_t)&m[i] ^ seed ^ (uint32_t)(i * 0x01000193u);
             if (m[i] != want) {
+                /* Re-read (evict the line first): correct now = read-path error, still wrong = stored wrong. */
+                Cache_Invalidate_Addr((uint32_t)(uintptr_t)&m[i], 4);
+                if (m[i] == want) ++j->reread_ok;
                 if (!j->errors) { j->first_off = i * 4; j->got = m[i]; j->want = want; }
                 j->xor_bits |= m[i] ^ want; ++j->errors;
             }
@@ -308,8 +312,8 @@ static int cmd_cam(int argc, char **argv)
         }
         memtest_run(&me);
         if (helper) { xSemaphoreTake(other.done, portMAX_DELAY); vSemaphoreDelete(other.done); }
-        printf("memtest: temp_c=%.1f kib=%u passes=%u errors=%u other_core_errors=%u first_off=0x%x got=0x%08lx want=0x%08lx xor_bits=0x%08lx\n",
-               chip_temp_c(), kib, me.passes, me.errors, other.errors, me.first_off, (unsigned long)me.got,
+        printf("memtest: temp_c=%.1f kib=%u passes=%u errors=%u other_core_errors=%u reread_ok=%u first_off=0x%x got=0x%08lx want=0x%08lx xor_bits=0x%08lx\n",
+               chip_temp_c(), kib, me.passes, me.errors, other.errors, me.reread_ok + other.reread_ok, me.first_off, (unsigned long)me.got,
                (unsigned long)me.want, (unsigned long)(me.xor_bits | other.xor_bits));
         return (me.errors || other.errors || me.failed || other.failed) ? 1 : 0;
     }
