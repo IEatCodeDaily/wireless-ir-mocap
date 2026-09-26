@@ -32,6 +32,27 @@ int main(void)
     /* A local stamp below 2^48 must NOT be moved by a 2^48 alias. */
     assert(strobe_ftm_extend(100000000000000ULL, 2*wrap+100000000000000ULL+5000)
            == 2*wrap+100000000000000ULL);
-    puts("MAC and FTM epoch, rollover, and independent-clock RTT tests passed");
+    /* Deterministic t1/t4 air-field rollover sweep, including backwards
+     * anchor jitter. Keep the pair ordered while each stamp straddles 2^48. */
+    uint32_t rng=0x6d2b79f5U;
+    const uint64_t air=1ULL<<48, epoch=2*wrap;
+    for (int i=0; i<100000; ++i) {
+        rng=rng*1664525U+1013904223U;
+        uint64_t before=1+(rng%3000000U);
+        rng=rng*1664525U+1013904223U;
+        uint64_t after=rng%3000000U;
+        rng=rng*1664525U+1013904223U;
+        int64_t jitter=(int64_t)(rng%6000001U)-3000000;
+        uint64_t expected_t1=epoch+air-before;
+        uint64_t expected_t4=epoch+air+after;
+        uint64_t anchor=(uint64_t)((int64_t)expected_t1+jitter);
+        uint64_t extended_t1=strobe_ftm_extend((expected_t1%wrap)%air,anchor);
+        uint64_t extended_t4=strobe_ftm_extend((expected_t4%wrap)%air,extended_t1);
+        assert(extended_t1==expected_t1);
+        assert(extended_t4==expected_t4);
+        assert(extended_t4>=extended_t1);
+        assert(extended_t4-extended_t1==before+after);
+    }
+    puts("MAC and FTM epoch, rollover, and independent-clock RTT tests passed (100000 air-wrap cases)");
     return 0;
 }

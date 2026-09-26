@@ -153,8 +153,7 @@ impl UdpCameraHub {
     pub fn bind() -> Result<Self, String> {
         let socket = UdpSocket::bind(("0.0.0.0", PORT))
             .map_err(|error| format!("bind synchronized camera UDP :{PORT}: {error}"))?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(100)))
+        configure_receiver(&socket)
             .map_err(|error| format!("configure synchronized camera UDP: {error}"))?;
         let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let receiver_shared = shared.clone();
@@ -306,6 +305,17 @@ impl UdpCameraHub {
         ready.notify_all();
         Ok(generation)
     }
+}
+
+/* Four nodes burst whole frames (55 datagrams per QVGA Y8 frame) at the same
+ * slot. The Windows default receive buffer (~64 KiB) overflows whenever the
+ * receiver thread is descheduled for a few ms, and the frame expires
+ * incomplete (live: 11244 of 1.35M frames, 1.7% on one node). */
+const RECV_BUFFER_BYTES: usize = 8 << 20;
+
+fn configure_receiver(socket: &UdpSocket) -> std::io::Result<()> {
+    socket2::SockRef::from(socket).set_recv_buffer_size(RECV_BUFFER_BYTES)?;
+    socket.set_read_timeout(Some(Duration::from_millis(100)))
 }
 
 fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
@@ -968,6 +978,49 @@ mod tests {
         bytes[36..38].copy_from_slice(&(index as u16).to_le_bytes());
         bytes[38..40].copy_from_slice(&(payload.len().div_ceil(PAYLOAD_LEN) as u16).to_le_bytes());
         bytes.extend_from_slice(&payload[start..end]); bytes
+    }
+
+    #[tokio::test]
+    async fn fake_node_udp_survives_loss_replay_and_unknown_sender() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        configure_receiver(&receiver).unwrap();
+        let address = receiver.local_addr().unwrap();
+        let hub = UdpCameraHub::test_hub();
+        let shared = hub.shared.clone();
+        thread::spawn(move || receive_loop(receiver, shared));
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let source = sender.local_addr().unwrap().ip();
+        let pixels = vec![77; 320 * 240];
+        let send = |node: u8, sequence: u32| {
+            for index in 0..pixels.len().div_ceil(PAYLOAD_LEN) {
+                let mut bytes = packet(FLAG_Y8 | FLAG_SYNCED, 320, 240, &pixels, index);
+                bytes[5] = node;
+                bytes[8..12].copy_from_slice(&sequence.to_le_bytes());
+                bytes[12..20].copy_from_slice(&(sequence as u64 * 1_000).to_le_bytes());
+                bytes[20..28].copy_from_slice(&(sequence as u64 * 1_000 + 10).to_le_bytes());
+                sender.send_to(&bytes, address).unwrap();
+            }
+        };
+        // No reset_stream subscription: the receive loop must adopt the sender.
+        for sequence in [10, 11, 13] { // 12 was lost in transit
+            send(1, sequence);
+            let after = (sequence != 10).then_some((1, if sequence == 11 { 10 } else { 11 }));
+            let frame = hub.wait_next(1, source, Duration::from_secs(2), after).unwrap();
+            assert_eq!((frame.sequence, frame.tick_us, frame.capture_us),
+                (sequence, sequence as u64 * 1_000, sequence as u64 * 1_000 + 10));
+            assert_eq!(frame.data, pixels);
+        }
+        send(1, 11); // replay must not move the latest frame backwards
+        send(1, 13); // duplicate must not be delivered twice
+        send(2, 1); // previously unknown node, same valid wire protocol
+        assert_eq!(hub.wait_next(2, source, Duration::from_secs(2), Some((0, 0))).unwrap().sequence, 1);
+        assert!(hub.wait_next(1, source, Duration::ZERO, Some((1, 13))).is_err());
+        assert_eq!(hub.snapshot_all().len(), 2);
+        let metrics = hub.metrics();
+        let streams = metrics["streams"].as_array().unwrap();
+        let first = streams.iter().find(|s| s["node_id"] == 1).unwrap();
+        assert_eq!(first["complete"], 3, "replays must not publish again");
+        assert_eq!(first["last_sequence"], 13);
     }
 
     #[test]

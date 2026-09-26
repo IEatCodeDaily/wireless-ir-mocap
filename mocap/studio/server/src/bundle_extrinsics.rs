@@ -131,8 +131,12 @@ fn proj_jac(p: &Vec3) -> SMatrix<f64, 2, 3> {
 }
 
 /// Gauss-Newton refine of one camera pose against fixed points (left perturbation).
-fn refine_camera(pose: &mut (Mat3, Vec3), sights: &[(Vec3, [f64; 2])], f: f64) {
-    for _ in 0..5 {
+pub(crate) fn refine_camera(pose: &mut (Mat3, Vec3), sights: &[(Vec3, [f64; 2])], f: f64) {
+    refine_camera_iters(pose, sights, f, 5);
+}
+
+pub(crate) fn refine_camera_iters(pose: &mut (Mat3, Vec3), sights: &[(Vec3, [f64; 2])], f: f64, iters: usize) {
+    for _ in 0..iters {
         let (mut h, mut g) = (Matrix6::<f64>::zeros(), Vector6::<f64>::zeros());
         for (x, xy) in sights {
             let rx = pose.0 * x;

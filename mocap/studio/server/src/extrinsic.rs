@@ -476,13 +476,25 @@ fn solve_constellation_pose(camera_id: u8, image: &image::DynamicImage, points_m
     let mut best: Option<(f64, vision_calibration::core::Iso3)> = None;
     permutations(&mut detected, 0, &mut |pixels| {
         let Ok(normalized) = pixels.iter().copied().map(|p| undistort_pixel(p, intrinsics)).collect::<Result<Vec<_>, _>>() else { return; };
-        let Ok(pose) = PnpSolver::epnp(&world, &normalized, &normalized_k) else { return; };
-        if world.iter().any(|p| pose.transform_point(p).z <= 0.0) { return; }
-        let error = world.iter().zip(pixels).map(|(point, observed)| {
-            let p = pose.transform_point(point);
-            (project_pixel(Pt2::new(p.x / p.z, p.y / p.z), intrinsics) - observed).norm_squared()
-        }).sum::<f64>();
-        if best.as_ref().is_none_or(|(old, _)| error < *old) { best = Some((error, pose)); }
+        // EPnP alone is a coarse seed on 4-8 points (measured: t off by >0.8 m on exact
+        // synthetic data). Seed from every exact P3P root of the first three points
+        // plus EPnP, polish each with the bundle solver's Gauss-Newton camera refine
+        // over all points, keep the best reprojection.
+        let sights: Vec<_> = world.iter().zip(&normalized).map(|(w, n)| (w.coords, [n.x, n.y])).collect();
+        let mut seeds = PnpSolver::p3p(&world[..3], &normalized[..3], &normalized_k).unwrap_or_default();
+        seeds.extend(PnpSolver::epnp(&world, &normalized, &normalized_k));
+        for seed in seeds {
+            let mut rt = (*seed.rotation.to_rotation_matrix().matrix(), seed.translation.vector);
+            crate::bundle_extrinsics::refine_camera_iters(&mut rt, &sights, intrinsics.k[0][0], 30);
+            let pose = vision_calibration::core::Iso3::from_parts(rt.1.into(),
+                nalgebra::UnitQuaternion::from_matrix(&rt.0));
+            if world.iter().any(|p| pose.transform_point(p).z <= 0.0) { continue; }
+            let error = world.iter().zip(pixels).map(|(point, observed)| {
+                let p = pose.transform_point(point);
+                (project_pixel(Pt2::new(p.x / p.z, p.y / p.z), intrinsics) - observed).norm_squared()
+            }).sum::<f64>();
+            if best.as_ref().is_none_or(|(old, _)| error < *old) { best = Some((error, pose)); }
+        }
     });
     let (squared_error, pose) = best.ok_or_else(|| format!("camera {camera_id}: no valid IR constellation correspondence"))?;
     let rotation_binding = pose.rotation.to_rotation_matrix();
@@ -647,6 +659,58 @@ mod tests {
         let found = bright_blobs(&image::DynamicImage::ImageLuma8(img));
         let at: Vec<(i64, i64)> = found.iter().map(|(_, p)| (p.x.round() as i64, p.y.round() as i64)).collect();
         assert_eq!(at, vec![(40, 20), (20, 40), (10, 10)]);
+    }
+
+    #[test]
+    fn synthetic_gaussian_leds_survive_noise_and_imbalance() {
+        let leds = [(18.2, 19.7), (57.4, 42.3), (98.6, 18.4), (132.3, 52.6)];
+        for peaks in [[210.0, 190.0, 255.0, 220.0], [60.0, 120.0, 240.0, 255.0]] {
+            let mut img = image::GrayImage::from_pixel(160, 80, image::Luma([5]));
+            for y in 0..80 { for x in 0..160 {
+                let v = leds.iter().zip(peaks).map(|(&(cx, cy), peak)| {
+                    peak * (-((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)) / 8.0).exp()
+                }).sum::<f64>();
+                // Deterministic sparse salt below the connected-component area gate.
+                let noise = if (x * 7919 + y * 104729) % 3797 == 0 { 255.0 } else { 0.0 };
+                img.put_pixel(x, y, image::Luma([(5.0_f64 + v + noise).min(255.0).round() as u8]));
+            }}
+            let found = bright_blobs(&image::DynamicImage::ImageLuma8(img));
+            assert_eq!(found.len(), leds.len(), "unexpected blobs: {found:?}");
+            for (cx, cy) in leds {
+                let error = found.iter().map(|(_, p)| ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt())
+                    .fold(f64::INFINITY, f64::min);
+                assert!(error < 0.3, "LED at ({cx},{cy}) centroid error {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_constellation_recovers_pose() {
+        let intrinsics = SavedIntrinsics { k: [[800.0, 0.0, 320.0], [0.0, 800.0, 240.0], [0.0, 0.0, 1.0]], dist: [0.0; 5] };
+        let points = [[-70.0, -40.0, 0.0], [60.0, -35.0, 20.0], [-45.0, 60.0, 35.0], [75.0, 65.0, -25.0], [5.0, 10.0, 55.0]];
+        let pose = vision_calibration::core::Iso3::translation(0.03, -0.02, 0.85)
+            * vision_calibration::core::Iso3::rotation(vision_calibration::core::Vec3::new(0.09, -0.07, 0.04));
+        let mut img = image::GrayImage::from_pixel(640, 480, image::Luma([5]));
+        for (index, p) in points.iter().enumerate() {
+            let q = pose.transform_point(&Pt3::new(p[0] / 1000.0, p[1] / 1000.0, p[2] / 1000.0));
+            let pixel = project_pixel(Pt2::new(q.x / q.z, q.y / q.z), intrinsics);
+            for y in (pixel.y as u32 - 5)..=(pixel.y as u32 + 5) {
+                for x in (pixel.x as u32 - 5)..=(pixel.x as u32 + 5) {
+                    let value = 5.0 + (210.0 - index as f64 * 35.0)
+                        * (-((x as f64 - pixel.x).powi(2) + (y as f64 - pixel.y).powi(2)) / 8.0).exp();
+                    img.put_pixel(x, y, image::Luma([value.round() as u8]));
+                }
+            }
+        }
+        let solved = solve_constellation_pose(2, &image::DynamicImage::ImageLuma8(img), &points, intrinsics).unwrap();
+        assert!(solved.reproj_error < 0.5, "reprojection: {} t={:?} r={:?}", solved.reproj_error, solved.t, solved.r);
+        for axis in 0..3 {
+            assert!((solved.t[axis] - pose.translation.vector[axis]).abs() < 0.01, "translation: {:?}", solved.t);
+            for col in 0..3 {
+                let expected = pose.rotation.to_rotation_matrix().matrix()[(axis, col)];
+                assert!((solved.r[axis][col] - expected).abs() < 0.03, "rotation: {:?}", solved.r);
+            }
+        }
     }
 
     #[test]
