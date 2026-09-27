@@ -64,15 +64,27 @@ static double percentile_sorted(const double *sorted, int n, double p)
 
 void clock_model_init(int window)
 {
+    if (s_lock) return;
     if (window <= 0) window = DEFAULT_WINDOW;
-    s_lock = xSemaphoreCreateMutex();
+    SemaphoreHandle_t lock = xSemaphoreCreateMutex();
+    if (!lock) {
+        ESP_LOGE(TAG, "could not create clock-model mutex");
+        return;
+    }
+    s_buf = calloc(window, sizeof(clock_sample_t));
+    if (!s_buf) {
+        vSemaphoreDelete(lock);
+        ESP_LOGE(TAG, "could not allocate clock-model samples");
+        return;
+    }
     s_cap = window;
-    s_buf = calloc(s_cap, sizeof(clock_sample_t));
     s_len = 0;
     s_head = 0;
     memset(&s_model, 0, sizeof(s_model));
     s_ref_set = false;
     s_warned_invalid = false;
+    /* Publish readiness only after both allocations and state initialization. */
+    s_lock = lock;
     ESP_LOGI(TAG, "init: window=%d samples, LOS k=%.1f*mad, min_inliers=%d",
              s_cap, LOS_MAD_K, MIN_FIT_INLIERS);
 }

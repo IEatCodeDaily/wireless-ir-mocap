@@ -176,7 +176,6 @@ static void server_task(void *arg)
             if (s_running) ESP_LOGW(TAG, "accept() failed");
             continue;
         }
-        uint32_t client_guard=recovery_begin(REC_COMMAND,30000);
         /* A connect-only probe or abandoned browser request must not occupy
          * the node's deliberately single-command stdout redirect for five
          * seconds. Real clients write their one-line command immediately;
@@ -211,7 +210,6 @@ static void server_task(void *arg)
             }
         }
         close(csock);
-        recovery_end(client_guard);
     }
     esp_vfs_unregister(VFS_PREFIX);
     close(listen_sock);

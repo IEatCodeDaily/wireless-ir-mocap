@@ -218,16 +218,14 @@ static int cmd_cam(int argc, char **argv)
      * the next reconfigure, so a bad poke costs one reconfigure. */
     if (strcmp(sub, "reg") == 0) {
         if (argc < 3) { printf("usage: cam reg <addr_hex> [value_hex]\\n"); return 1; }
-        sensor_t *s = esp_camera_sensor_get();
-        if (!s || !s->get_reg || !s->set_reg) { printf("cam reg: no sensor\\n"); return 1; }
         unsigned addr = (unsigned)strtoul(cam_args.opts->sval[0], NULL, 16);
         if (argc >= 4) {
             unsigned val = (unsigned)strtoul(cam_args.opts->sval[1], NULL, 16);
-            int rc = s->set_reg(s, (int)addr, 0xff, (int)val);
+            int rc = camera_sensor_register(true, addr, val);
             printf("cam reg 0x%04x <- 0x%02x: %s\\n", addr, val, rc == 0 ? "OK" : "FAILED");
             return rc == 0 ? 0 : 1;
         }
-        int got = s->get_reg(s, (int)addr, 0xff);
+        int got = camera_sensor_register(false, addr, 0);
         if (got < 0) { printf("cam reg 0x%04x: read failed\\n", addr); return 1; }
         printf("cam reg 0x%04x = 0x%02x\\n", addr, got);
         return 0;

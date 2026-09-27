@@ -177,6 +177,21 @@ bool camera_sensor_mutation_begin(void)
 }
 void camera_sensor_mutation_end(void) { sensor_lifetime_give(); }
 
+int camera_sensor_register(bool write, unsigned addr, unsigned value)
+{
+    if (!camera_sensor_mutation_begin()) return -1;
+    sensor_t *sensor = esp_camera_sensor_get();
+    int result = -1;
+    if (sensor) {
+        if (write && sensor->set_reg)
+            result = sensor->set_reg(sensor, (int)addr, 0xff, (int)value);
+        else if (!write && sensor->get_reg)
+            result = sensor->get_reg(sensor, (int)addr, 0xff);
+    }
+    camera_sensor_mutation_end();
+    return result;
+}
+
 static esp_err_t camera_driver_deinit(void)
 {
     if (!sensor_lifetime_take()) return ESP_ERR_INVALID_STATE;

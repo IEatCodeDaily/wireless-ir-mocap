@@ -84,7 +84,7 @@ bool mode_ctrl_run_raw_pattern_check(cam_res_t resolution)
     if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
     bool owner_active = live_track_running() || sync_capture_running() ||
                         camera_server_running() || uvc_webcam_running();
-    bool ok = !owner_active && camera_check_raw_pattern(resolution);
+    bool ok = !ota_server_uploading() && !owner_active && camera_check_raw_pattern(resolution);
     xSemaphoreGive(s_mode_lock);
     return ok;
 }
@@ -127,6 +127,7 @@ static bool stop_running_mode(void)
 
 static bool apply_locked(strobe_mode_t mode, uint16_t value)
 {
+    if (mode != STROBE_OFF && ota_server_uploading()) return false;
     bool owner_active = live_track_running() || sync_capture_running() ||
                         camera_server_running() || uvc_webcam_running();
     if (mode == s_current && !owner_active && mode != STROBE_LIVE_TRACK &&
@@ -228,11 +229,6 @@ static bool apply_locked(strobe_mode_t mode, uint16_t value)
 
 bool mode_ctrl_apply(strobe_mode_t mode, uint16_t value)
 {
-    if (ota_server_uploading() && mode != STROBE_OFF) {
-        ESP_LOGW(TAG, "rejecting %s while OTA is active",
-                 strobe_gpio_mode_name(mode));
-        return false;
-    }
     if (!s_mode_lock && !mode_ctrl_init()) return false;
     uint32_t guard=recovery_begin(REC_MODE,30000);
     if (xSemaphoreTake(s_mode_lock, pdMS_TO_TICKS(10000)) != pdTRUE) { recovery_end(guard); return false; }
@@ -245,10 +241,6 @@ bool mode_ctrl_apply(strobe_mode_t mode, uint16_t value)
 
 bool mode_ctrl_apply_uvc(uint16_t width, bool jpeg, uint32_t sync_fps)
 {
-    if (ota_server_uploading()) {
-        ESP_LOGW(TAG, "rejecting UVC while OTA is active");
-        return false;
-    }
     if (!s_mode_lock && !mode_ctrl_init()) return false;
     if (width != 320 && width != 640 && width != 1280 && width != 1920) {
         return false;
@@ -256,6 +248,10 @@ bool mode_ctrl_apply_uvc(uint16_t width, bool jpeg, uint32_t sync_fps)
     if (!jpeg && width != 320) return false;
     if (sync_fps > 120) sync_fps = 120;
     if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
+    if (ota_server_uploading()) {
+        xSemaphoreGive(s_mode_lock);
+        return false;
+    }
     ++s_generation;
     if (s_current == STROBE_UVC && uvc_webcam_running() &&
         s_uvc_width == width && s_uvc_jpeg == jpeg &&
@@ -285,7 +281,7 @@ void mode_ctrl_set_threshold(uint8_t threshold)
     ESP_LOGI(TAG, "threshold = %u", threshold);
     /* If LIVE_TRACK is currently running, restart it so the new threshold takes
      * effect immediately. */
-    if (s_current == STROBE_LIVE_TRACK && live_track_running()) {
+    if (!ota_server_uploading() && s_current == STROBE_LIVE_TRACK && live_track_running()) {
         /* The live_track task reads s_cfg at start; restart picks up the
          * change without silently discarding cadence or geometry. */
         if (!live_track_stop()) {
@@ -386,7 +382,7 @@ bool mode_ctrl_start_tcp_preview(cam_res_t resolution)
     if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
     /* Supersede delayed boot auto-start work before changing ownership. */
     ++s_generation;
-    bool ok = stop_running_mode();
+    bool ok = !ota_server_uploading() && stop_running_mode();
     if (ok) {
         strobe_gpio_set_mode(STROBE_OFF);
         s_current = STROBE_OFF;
@@ -403,7 +399,7 @@ bool mode_ctrl_start_sync_preview(uint32_t period_ms, cam_res_t resolution)
     if (xSemaphoreTake(s_mode_lock, portMAX_DELAY) != pdTRUE) return false;
     /* Supersede delayed boot auto-start work before changing ownership. */
     ++s_generation;
-    bool ok = stop_running_mode();
+    bool ok = !ota_server_uploading() && stop_running_mode();
     if (ok) {
         strobe_gpio_set_mode(STROBE_FRAME_SYNC);
         ok = sync_capture_start(period_ms, resolution);

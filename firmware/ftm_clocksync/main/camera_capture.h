@@ -231,6 +231,8 @@ bool camera_sensor_lifetime_init(void);
 /* Task-only ordinary mutation lease; recursive, excludes pending CIP. */
 bool camera_sensor_mutation_begin(void);
 void camera_sensor_mutation_end(void);
+/* Raw diagnostic access under lifetime/CIP ownership; -1 if unavailable. */
+int camera_sensor_register(bool write, unsigned addr, unsigned value);
 /* Requires mode ownership; keeps no sensor pointer after return. */
 typedef enum {
     CAMERA_CIP_MATCH = 0,
