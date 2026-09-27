@@ -671,7 +671,22 @@ impl Estimator {
         for (t, o) in self.pending.drain(..) {
             if now_s < t || now_s - t > self.sync_window_s { continue; }
             let (Some(intr), Some(pose)) = (self.rig.intrinsics(o.camera_id), self.rig.pose(o.camera_id)) else { continue };
-            rays.push((o.camera_id, backproject(intr, pose, o.pixel)));
+            let pixel = if !cfg.pixel_updates && o.t_offset_s.is_finite() {
+                // Predict each known marker at its row's exposure instant and at
+                // the group instant; shift the observed pixel by that motion
+                // before cross-camera association. Unknown markers stay raw.
+                self.tracks.iter().filter_map(|track| {
+                    let velocity = track.kalman.x.fixed_view::<3, 1>(3, 0).into_owned();
+                    let at_row = track.kalman.position() + velocity * (t + o.t_offset_s - track.last_seen);
+                    let at_group = at_row + velocity * (now_s - t - o.t_offset_s);
+                    let row_pixel = project(intr, pose, &at_row)?;
+                    let group_pixel = project(intr, pose, &at_group)?;
+                    let distance = (o.pixel.0 - row_pixel.0).hypot(o.pixel.1 - row_pixel.1);
+                    (distance < 30.0).then_some((distance, (o.pixel.0 + group_pixel.0 - row_pixel.0,
+                        o.pixel.1 + group_pixel.1 - row_pixel.1)))
+                }).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(o.pixel, |(_, pixel)| pixel)
+            } else { o.pixel };
+            rays.push((o.camera_id, backproject(intr, pose, pixel)));
             obs.push((t + o.t_offset_s, o));
         }
         /* Distinct cameras in the group: what triangulation depends on, not
@@ -1152,6 +1167,34 @@ mod estimator_tests {
         let perp = (v - along * ray.dir).norm();
         assert!(perp < 1.0e-6, "residual {perp}");
         assert_eq!(*id, 1);
+    }
+
+    #[test]
+    fn rolling_row_alignment_reduces_moving_marker_3d_error() {
+        let rig = test_rig();
+        let velocity = Vector3::new(800.0, 0.0, 0.0);
+        let truth = Vector3::new(30.0, -20.0, 50.0);
+        let mut est = Estimator::new(rig.clone());
+        let initial = truth - velocity * 0.02;
+        let seed: Vec<_> = rig.cameras.iter().map(|(id, intr, pose)| Observation {
+            camera_id: *id, pixel: project(intr, pose, &initial).unwrap(), t_offset_s: 0.0,
+        }).collect();
+        est.ingest(0.0, &seed);
+        est.tracks[0].kalman.x.fixed_view_mut::<3, 1>(3, 0).copy_from(&velocity);
+        let offsets = [0.001, 0.012]; // different sensor rows, ~25 us/row
+        let observations: Vec<_> = rig.cameras.iter().zip(offsets).map(|((id, intr, pose), offset)| Observation {
+            camera_id: *id, pixel: project(intr, pose, &(truth + velocity * offset)).unwrap(), t_offset_s: offset,
+        }).collect();
+        let raw: Vec<_> = observations.iter().map(|o| {
+            let intr = rig.intrinsics(o.camera_id).unwrap();
+            let pose = rig.pose(o.camera_id).unwrap();
+            (o.camera_id, backproject(intr, pose, o.pixel))
+        }).collect();
+        let raw_error = (associate(&raw, &est.cfg)[0].point - truth).norm();
+        let out = est.ingest(0.02, &observations);
+        let aligned_error = (Vector3::from(out[0].position) - truth).norm();
+        eprintln!("rolling row 3D error: raw {raw_error:.3} mm, aligned {aligned_error:.3} mm");
+        assert!(aligned_error < raw_error * 0.5, "rolling row alignment: raw {raw_error:.3} mm, aligned {aligned_error:.3} mm");
     }
 
     #[test]

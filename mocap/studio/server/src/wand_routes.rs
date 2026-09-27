@@ -30,6 +30,9 @@ fn validate(markers: &[[f64; 3]]) -> Result<(), ApiError> {
     if markers.is_empty() || markers.len() > 16 || markers.iter().flatten().any(|v| !v.is_finite()) {
         return Err(ApiError("calibrator needs 1..16 finite XYZ points in millimetres".into()));
     }
+    if markers.len() == 2 {
+        return Err(ApiError("two-marker live calibration is ambiguous: the markers cannot be labelled from a single view; use one marker or at least three".into()));
+    }
     // Coincident points normalise a zero vector into NaN poses.
     if markers.iter().enumerate().any(|(i, a)| markers[..i].iter().any(|b| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>() < 1.0)) {
         return Err(ApiError("calibrator points must be at least 1 mm apart".into()));
@@ -181,6 +184,14 @@ mod tests {
     fn saved_translation_is_millimetres() {
         let e = entry(0, &Pose { r: Mat3::identity(), t: Vec3::new(0.0, 0.0, 1.4) }, 0.3);
         assert_eq!(e.t, vec![0.0, 0.0, 1400.0]);
+    }
+
+    #[test]
+    fn live_wand_rejects_unlabelled_two_marker_body() {
+        let markers = [[0.0, 0.0, 0.0], [150.0, 0.0, 0.0]];
+        let error = validate(&markers).unwrap_err();
+        assert!(error.0.contains("two-marker live calibration is ambiguous"), "{}", error.0);
+        assert!(validate(&markers[..1]).is_ok());
     }
 
     #[test]

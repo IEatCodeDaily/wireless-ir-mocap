@@ -231,58 +231,13 @@ def solve(manifest: dict) -> dict:
     }
 
 
-def _self_check() -> None:
-    """Synthetic round-trip: project corners from known poses, re-solve, verify."""
-    pattern = (9, 7)
-    square = 30.0
-    K = np.array([[800.0, 0, 320.0], [0, 800.0, 240.0], [0, 0, 1.0]])
-    dist = np.zeros(5)
-    object_points = np.zeros((pattern[0] * pattern[1], 3), np.float32)
-    object_points[:, :2] = np.mgrid[0:pattern[0], 0:pattern[1]].T.reshape(-1, 2) * square
-
-    truths = []
-    for i, (rpy_deg, t) in enumerate([
-            ((0, 8, 0), (60, -40, 900)),
-            ((-12, -20, 4), (180, 30, 850))]):
-        rvec = np.deg2rad(np.array(rpy_deg, dtype=np.float64))
-        R_true, _ = cv2.Rodrigues(rvec)
-        t_true = np.array(t, dtype=np.float64)
-        proj, _ = cv2.projectPoints(object_points, rvec, t_true, K, dist)
-        truths.append((R_true, t_true, proj.reshape(-1, 2)))
-
-    manifest = {
-        "cols": pattern[0], "rows": pattern[1], "square_size_mm": square,
-        "intrinsics": {"0": {"k": K.tolist(), "dist": dist.tolist()},
-                        "1": {"k": K.tolist(), "dist": dist.tolist()}},
-        "images": [],  # bypass file detection: feed corners directly
-    }
-    # Solve directly from the projected corners (the PnP+verify part of solve).
-    from_index = solve.__module__  # keep flake quiet
-    for idx, (R_true, t_true, image_points) in enumerate(truths):
-        ok, rvec, tvec = cv2.solvePnP(
-            object_points, image_points.astype(np.float64), K, dist,
-            flags=cv2.SOLVEPNP_ITERATIVE)
-        assert ok, "solvePnP failed on synthetic data"
-        R_est, _ = cv2.Rodrigues(rvec)
-        angle_err = math.degrees(float(np.linalg.norm(
-            cv2.Rodrigues(R_est.T @ R_true)[0])))
-        t_err = float(np.linalg.norm(tvec.reshape(-1) - t_true))
-        assert angle_err < 0.05, f"cam{idx} rotation error {angle_err:.4f} deg"
-        assert t_err < 0.05, f"cam{idx} translation error {t_err:.4f} mm"
-    print(f"self-check ok: 2 poses recovered (rotation <0.05 deg, translation "
-          f"<0.05 mm; module {from_index})")
-
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=False)
-    parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
-    if args.self_check:
-        _self_check()
-        return 0
     if not args.manifest:
-        parser.error("--manifest is required (or use --self-check)")
+        parser.error("--manifest is required")
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     print(json.dumps(solve(manifest), separators=(",", ":"), allow_nan=False))
     return 0

@@ -235,6 +235,15 @@ pub(crate) fn parse_intrinsics(
     })
 }
 
+fn validate_image_size(saved: &serde_json::Value, camera_id: u8, image: &image::DynamicImage) -> Result<(), String> {
+    let size: [u32; 2] = serde_json::from_value(saved[camera_id.to_string()]["image_size"].clone())
+        .map_err(|_| format!("camera {camera_id}: saved intrinsics have no valid image_size; recalibrate intrinsics"))?;
+    if size != [image.width(), image.height()] {
+        return Err(format!("camera {camera_id}: JPEG is {}x{} but saved intrinsics are {}x{}; capture at the calibrated resolution", image.width(), image.height(), size[0], size[1]));
+    }
+    Ok(())
+}
+
 fn decode_jpeg(frame: &ExtrinsicFrame) -> Result<image::DynamicImage, String> {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -583,12 +592,16 @@ fn solve_planar_pose(
 
 pub fn solve(request: &ExtrinsicRequest) -> Result<ExtrinsicSolution, String> {
     request.validate()?;
-    let saved = load_saved_intrinsics()?;
+    solve_with_intrinsics(request, &load_saved_intrinsics()?)
+}
+
+fn solve_with_intrinsics(request: &ExtrinsicRequest, saved: &serde_json::Value) -> Result<ExtrinsicSolution, String> {
     let mut extrinsics = Vec::with_capacity(request.frames.len());
 
     for frame in &request.frames {
-        let intrinsics = parse_intrinsics(&saved, frame.camera_id)?;
+        let intrinsics = parse_intrinsics(saved, frame.camera_id)?;
         let image = decode_jpeg(frame)?;
+        validate_image_size(saved, frame.camera_id, &image)?;
         let entry = match request.target {
             ExtrinsicTarget::IrConstellation => solve_constellation_pose(
                 frame.camera_id,
@@ -711,6 +724,20 @@ mod tests {
                 assert!((solved.r[axis][col] - expected).abs() < 0.03, "rotation: {:?}", solved.r);
             }
         }
+    }
+
+    #[test]
+    fn still_solve_rejects_intrinsics_resolution_mismatch() {
+        use base64::Engine as _;
+        let mut jpeg = Vec::new();
+        image::DynamicImage::new_rgb8(320, 240).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let frame = ExtrinsicFrame { camera_id: 2, jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg) };
+        let request = ExtrinsicRequest { target: ExtrinsicTarget::CheckerboardAmbiguous, cols: 9, rows: 7,
+            square_size_mm: 30.0, constellation_points_mm: Vec::new(), frames: vec![frame] };
+        let saved = serde_json::json!({"2": {"k": [[500.0, 0.0, 160.0], [0.0, 500.0, 120.0], [0.0, 0.0, 1.0]],
+            "dist": [0.0, 0.0, 0.0, 0.0, 0.0], "image_size": [640, 480]}});
+        let error = solve_with_intrinsics(&request, &saved).unwrap_err();
+        assert!(error.contains("JPEG is 320x240 but saved intrinsics are 640x480"), "{error}");
     }
 
     #[test]
