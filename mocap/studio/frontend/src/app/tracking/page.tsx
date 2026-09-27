@@ -256,7 +256,7 @@ export default function TrackingPage() {
     <SliderField className="w-44" label="Exposure" unit="rows" hint={mixed ? <span className="text-amber-400">cameras differ</span> : undefined} min={1} max={400} value={shownExposure} onChange={setExposure} />
     <SliderField className="w-36" label="Gain" min={0} max={64} value={shownGain} onChange={setGain} />
     <Button type="submit" variant="secondary" disabled={tune.isPending || !online.length || (exposure === null && gain === null)}>Apply to all cameras</Button>
-    <SliderField className="w-36" label="Min blob" unit="px" min={1} max={64} value={minArea} onChange={setMinArea} />
+    <SliderField className="w-40" label="Min blob" unit="px" min={1} max={64} value={minArea} onChange={setMinArea} />
     <SliderField className="w-36" label="Threshold" min={60} max={250} value={threshold} onChange={setThreshold} />
     <span className="text-xs text-muted-foreground">Min blob / threshold apply on the next Start.</span>
   </form>;
