@@ -506,7 +506,8 @@ pub struct Estimator {
     /// sets half the slot period: it never merges two slots or splits one.
     pub sync_window_s: f64,
     pub cfg: TrackingConfig,
-    min_cameras: usize,
+    /// Fewest cameras a marker needs to be triangulated (2 = stereo pairs count).
+    pub min_cameras: usize,
     pending: Vec<(f64, Observation)>,
     last_flush: Option<f64>,
     flushes: u64,

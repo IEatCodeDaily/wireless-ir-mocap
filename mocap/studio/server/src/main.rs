@@ -80,7 +80,8 @@ struct AppState {
      * readout. Bounded by node count, overwritten per datagram: a debug view
      * of the newest frame, never a history buffer. */
     tracking_detections: Arc<Mutex<HashMap<u8, CameraDetection>>>,
-    pose_rate: Arc<Mutex<(Option<Instant>, f64)>>,
+    /* (host instant of last pose, capture time of that group, EMA Hz). */
+    pose_rate: Arc<Mutex<(Option<Instant>, Option<f64>, f64)>>,
     metrics: Arc<ServerMetrics>,
     preview_epoch: Arc<AtomicU64>,
     preview_config: Arc<Mutex<Option<(u64, PreviewConfigSpec)>>>,
@@ -98,6 +99,8 @@ struct AppState {
     sync_probe: Arc<sync_probe::SyncProbe>,
     /* (min_area, threshold) for the next tracking start; None = node default. */
     detector_knobs: Arc<Mutex<(Option<u16>, Option<u8>)>>,
+    /* (min_cameras, two_ray_gate_mm) from the Tracking page; None = tracking.json/default. */
+    tracker_knobs: Arc<Mutex<(Option<usize>, Option<f64>)>>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -3181,9 +3184,8 @@ async fn autotune_cadence(
         let spec_for_fps = TrackingStartSpec {
             fps: Some(fps),
             target_node_ids: spec.target_node_ids.clone(),
-            min_area: None,
-            threshold: None,
             resolution: spec.resolution.clone(),
+            ..Default::default()
         };
         if start_tracking(State(state.clone()), Some(Json(spec_for_fps)))
             .await
@@ -3241,9 +3243,8 @@ async fn autotune_cadence(
         Some(Json(TrackingStartSpec {
             fps: Some(best_fps),
             target_node_ids: spec.target_node_ids.clone(),
-            min_area: None,
-            threshold: None,
             resolution: spec.resolution.clone(),
+            ..Default::default()
         })),
     )
     .await;
@@ -5579,6 +5580,9 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                      * ponytail: one fps fleet-wide; per-node rates need max(period)/2. */
                     let fps = fps_override.unwrap_or_else(|| paced_tracking_fps(&resolution)).max(1);
                     estimator.sync_window_s = 0.5 / f64::from(fps);
+                    let (min_cameras, two_ray_gate_mm) = *state.tracker_knobs.lock();
+                    if let Some(n) = min_cameras { estimator.min_cameras = n; }
+                    if let Some(mm) = two_ray_gate_mm { estimator.cfg.two_ray_gate_mm = mm; }
                     Some(estimator)
                 }
                 Err(error) => { tracing::info!("3D estimator unavailable: {error}"); None }
@@ -5596,6 +5600,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                 let resolution = &resolution;
                 let host_crcs = &host_crcs;
                 scope.spawn(move || {
+            let mut restored = false;
             let result = if enabled {
                 ip.as_deref()
                     .ok_or_else(|| "tracking requires a current Wi-Fi address".to_string())
@@ -5610,7 +5615,8 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                         if knobs != (None, None) { send_mode_verified(usb, ip, "mode off --nomesh", "OFF")?; }
                         if let Some(area) = knobs.0 { send_idempotent_cmd_with_retry(usb, ip, &format!("cam minarea {area}"))?; }
                         if let Some(level) = knobs.1 { send_idempotent_cmd_with_retry(usb, ip, &format!("strobe thresh {level}"))?; }
-                        Ok(String::new())
+                        let restored = restore_missing_intrinsic(usb, ip, *node_id, resolution)?;
+                        Ok(if restored { "restored".to_string() } else { String::new() })
                     })
                     /* Pace tracking instead of free-running. Measured on the
                      * same scene: `mode live 0` peaked at 133 and detected zero
@@ -5634,7 +5640,8 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                      * Same throughput, but the frames are evenly paced and grab
                      * stops blocking, because the frame is ready when the slot
                      * opens. */
-                    .and_then(|_| {
+                    .and_then(|prep| {
+                        restored = prep == "restored";
                         send_mode_verified(
                             usb,
                             ip,
@@ -5652,7 +5659,9 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
              * back-projects with the saved file's K: a mismatch bends every ray
              * silently. Warn; don't block a live session. */
             let result = result.map(|reply| {
-                if !enabled { return reply; }
+                // Just restored from the host file: the node holds the host's K/D
+                // (its crc also covers fields the host record does not keep).
+                if !enabled || restored { return reply; }
                 let node_crc = send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}")).ok()
                     .and_then(|r| r.split("crc=").nth(1).map(|s| s.chars().take(8).collect::<String>().to_ascii_lowercase()));
                 intrinsic_crc_warning(*node_id, host_crcs.get(node_id).map(String::as_str), node_crc.as_deref()).unwrap_or(reply)
@@ -5757,7 +5766,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
         .tracking_status
         .lock();
     status.generation = status.generation.wrapping_add(1);
-    *status_state.pose_rate.lock() = (None, 0.0);
+    *status_state.pose_rate.lock() = (None, None, 0.0);
     status.recording = recording;
     match outcome {
         Ok((active, total, warnings)) => {
@@ -5804,7 +5813,7 @@ async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<Tracki
 fn tracking_status_value(state: &AppState) -> TrackingStatus {
     let mut status = state.tracking_status.lock().clone();
     if status.running {
-        let (last, hz) = *state.pose_rate.lock();
+        let (last, _, hz) = *state.pose_rate.lock();
         status.detect = TrackingDetect {
             pose_hz: if last.is_some_and(|at| at.elapsed().as_secs_f64() <= 2.0) { hz } else { 0.0 },
             quorum_yield: state.metrics.quorum_yield_ppm.load(Ordering::Relaxed) as f64 / 1e6,
@@ -5819,8 +5828,9 @@ fn tracking_status_value(state: &AppState) -> TrackingStatus {
 fn pose_rate(previous: f64, elapsed: std::time::Duration) -> f64 {
     let seconds = elapsed.as_secs_f64();
     if seconds <= 0.0 || seconds > 2.0 { return 0.0; }
-    let instant = 1.0 / seconds;
-    if previous <= 0.0 { instant } else { previous * 0.9 + instant * 0.1 }
+    // Average the INTERVAL, then invert: one split group a few ms apart must
+    // not read as 80+ Hz, which an EMA of 1/dt does.
+    if previous <= 0.0 { 1.0 / seconds } else { 1.0 / (0.9 / previous + 0.1 * seconds) }
 }
 
 /* One camera's most recent marker detections.
@@ -6006,13 +6016,26 @@ struct TrackingStartSpec {
     min_area: Option<u16>,
     #[serde(default)]
     threshold: Option<u8>,
+    /* 2 = markers seen by only two cameras are triangulated; 3 = need three. */
+    #[serde(default)]
+    min_cameras: Option<usize>,
+    /* Max worst-ray residual (mm) for a two-camera point (the ghost filter). */
+    #[serde(default)]
+    two_ray_gate_mm: Option<f64>,
 }
 async fn start_tracking(State(s): State<AppState>, body: Option<Json<TrackingStartSpec>>) -> ApiResult<String> {
     let spec = body.map(|Json(spec)| spec).unwrap_or_default();
     if spec.min_area.is_some_and(|a| !(1..=4096).contains(&a)) {
         return Err(ApiError("min_area must be 1..4096 pixels".into()));
     }
+    if spec.min_cameras.is_some_and(|n| !(2..=8).contains(&n)) {
+        return Err(ApiError("min_cameras must be 2..8".into()));
+    }
+    if spec.two_ray_gate_mm.is_some_and(|mm| !(mm > 0.0 && mm <= 50.0)) {
+        return Err(ApiError("two_ray_gate_mm must be in (0, 50]".into()));
+    }
     *s.detector_knobs.lock() = (spec.min_area, spec.threshold);
+    *s.tracker_knobs.lock() = (spec.min_cameras, spec.two_ray_gate_mm);
     /* fps 0 ("Auto") must mean the paced default, never `mode live 0` - that is
      * free-running, unsynchronized capture: frames up to a period apart get
      * triangulated together (jumping points) and a 0.5 s window drops every
@@ -6262,6 +6285,30 @@ fn saved_intrinsic_crcs(resolution: &str) -> std::collections::HashMap<u8, Strin
         .collect()
 }
 
+/* A node that lost its NVS intrinsic (UART flash, NVS wipe) sends raw pixels,
+ * which the estimator must drop: every camera pair containing it silently
+ * stops triangulating. Re-push the host's saved record for this resolution. */
+fn restore_missing_intrinsic(usb: &Option<String>, ip: &Option<String>, node_id: u8, resolution: &str) -> Result<bool, String> {
+    let reply = send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}"))?;
+    if !intrinsic_missing(&reply, resolution) { return Ok(false); }
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("calibrations");
+    let Some(record) = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
+        .find(|v| v["resolution"] == resolution && v["node_id"].as_u64() == Some(node_id.into()) && v["source"] != "blender-sim")
+    else { return Err(format!("node {node_id} has no {resolution} intrinsic and the host has none saved; calibrate it")); };
+    let solution: CalibrationSolution = serde_json::from_value(record["solution"].clone()).map_err(|e| format!("node {node_id} host intrinsic: {e}"))?;
+    let pid = record["sensor_pid"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or("host intrinsic missing sensor_pid")?;
+    let command = intrinsic_set_command(resolution, &solution, pid, record["hmirror"] == true, record["vflip"] == true)?;
+    let saved = send_cmd_lockfree(usb, ip, &command)?;
+    verify_intrinsic_readback(&saved, &send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}"))?, solution.image_size, pid)?;
+    tracing::warn!(node_id, resolution, "node had no stored intrinsic; restored the host calibration");
+    Ok(true)
+}
+fn intrinsic_missing(reply: &str, resolution: &str) -> bool {
+    // Whole tokens: "QVGA: no intrinsic stored" must not read as VGA missing.
+    let label = format!("{}:", resolution.to_ascii_uppercase());
+    reply.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w[0] == label && w[1] == "no")
+}
 fn intrinsic_crc_warning(node_id: u8, host: Option<&str>, node: Option<&str>) -> Option<String> {
     match (host, node) {
         (Some(h), Some(n)) if h != n => Some(format!(
@@ -6437,8 +6484,10 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
         tick_us: 0,
         capture_us: pkt.capture_us,
         bytes: 0,
-        width: frame_width,
-        height: frame_height,
+        /* Unknown, not the session's profile: that label once stamped
+         * 320x240 on every VGA tracking-sweep trial. */
+        width: 0,
+        height: 0,
     });
     if state.recorder.is_active() {
         /* Same instant as the MCAP record below, but on the
@@ -6542,6 +6591,7 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
     // Every live track, only when a capture-time group actually closed
     // (ingest otherwise returns a snapshot that was already published).
     let mut bodies: Vec<BodyPose> = Vec::new();
+    let mut group_s: Option<f64> = None;
     let pose3d: Vec<TrackedMarker> = {
         let mut guard = state.estimator.lock();
         match guard.as_mut() {
@@ -6551,7 +6601,7 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
                 }
                 let flushes = est.flushes();
                 let mut out = est.ingest(capture_s.unwrap_or(host_s), &observations);
-                if est.flushes() == flushes { out.clear(); } else { bodies = est.body_poses().to_vec(); }
+                if est.flushes() == flushes { out.clear(); } else { bodies = est.body_poses().to_vec(); group_s = est.last_flush(); }
                 /* Quorum yield, not per-node fps, is what a
                  * capture cadence has to be tuned against: a
                  * node can report a healthy rate while the
@@ -6577,8 +6627,14 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
     if let Some(tm) = pose3d.first().copied() {
         let now = Instant::now();
         let mut rate = state.pose_rate.lock();
-        rate.1 = rate.0.map(|at| pose_rate(rate.1, now.duration_since(at))).unwrap_or(0.0);
+        /* Time between groups on the CAPTURE clock: arrival bunches groups
+         * (two in one Wi-Fi burst read as ~200 Hz). Host time only decides
+         * staleness. */
+        if let (Some(prev), Some(now_s)) = (rate.1, group_s) {
+            rate.2 = pose_rate(rate.2, Duration::from_secs_f64((now_s - prev).max(0.0)));
+        }
         rate.0 = Some(now);
+        rate.1 = group_s.or(rate.1);
         drop(rate);
         if state.recorder.is_active() {
             /* The pipeline's OUTPUT, on the same timeline as
@@ -6821,7 +6877,7 @@ async fn main() {
         tracking_transition: Arc::new(tokio::sync::Mutex::new(())),
         tracking_status: Arc::new(Mutex::new(TrackingStatus::default())),
         tracking_detections: Arc::new(Mutex::new(HashMap::new())),
-        pose_rate: Arc::new(Mutex::new((None, 0.0))),
+        pose_rate: Arc::new(Mutex::new((None, None, 0.0))),
         metrics: Arc::new(ServerMetrics::default()),
         preview_epoch: Arc::new(AtomicU64::new(0)),
         preview_config: Arc::new(Mutex::new(None)),
@@ -6838,6 +6894,7 @@ async fn main() {
         control_mode: Arc::new(Mutex::new(ControlMode::Idle)),
         sync_probe: sync_probe.clone(),
         detector_knobs: Default::default(),
+        tracker_knobs: Default::default(),
     };
     let shutdown = state.shutdown.clone();
     if std::env::var_os("MOCAP_DISABLE_DISCOVERY").is_none() {
@@ -6993,6 +7050,13 @@ mod response_tests {
     use super::{detection_fps, pose_rate, CameraDetection, TrackingStatus};
 
     #[test]
+    fn intrinsic_missing_reads_the_right_resolution() {
+        // ponytail: real node-1 reply after its NVS intrinsic was wiped.
+        let r = "VGA: no intrinsic stored QVGA: no intrinsic stored";
+        assert!(super::intrinsic_missing(r, "vga"));
+        assert!(!super::intrinsic_missing("VGA intrinsic: 640x480 crc=0fe88345 QVGA: no intrinsic stored", "vga"));
+    }
+    #[test]
     fn auto_fps_stays_paced() {
         // ponytail: fps 0 once reached the nodes as free-running `mode live 0`.
         assert_eq!(super::paced_override(Some(0)), None);
@@ -7003,7 +7067,9 @@ mod response_tests {
     fn pose_rate_ema_and_gap_reset() {
         use std::time::Duration;
         assert_eq!(pose_rate(0.0, Duration::from_millis(50)), 20.0);
-        assert!((pose_rate(20.0, Duration::from_millis(100)) - 19.0).abs() < 1e-9);
+        assert!((pose_rate(20.0, Duration::from_millis(100)) - 1.0 / 0.055).abs() < 1e-9);
+        // A 3 ms split group barely moves a steady 30 Hz.
+        assert!(pose_rate(30.0, Duration::from_millis(3)) < 33.5);
         assert_eq!(pose_rate(20.0, Duration::from_secs(3)), 0.0);
     }
     use crate::calibration::CalibrationManager;
@@ -8131,7 +8197,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             tracking_transition: Arc::new(tokio::sync::Mutex::new(())),
             tracking_status: Arc::new(parking_lot::Mutex::new(TrackingStatus::default())),
             tracking_detections: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
-            pose_rate: Arc::new(parking_lot::Mutex::new((None, 0.0))),
+            pose_rate: Arc::new(parking_lot::Mutex::new((None, None, 0.0))),
             metrics: Arc::new(ServerMetrics::default()),
             preview_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             preview_config: Arc::new(parking_lot::Mutex::new(None)),
@@ -8148,6 +8214,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             control_mode: Arc::new(parking_lot::Mutex::new(ControlMode::Idle)),
             sync_probe: Arc::new(crate::sync_probe::SyncProbe::default()),
             detector_knobs: Default::default(),
+        tracker_knobs: Default::default(),
         }
     }
 

@@ -513,7 +513,7 @@ export const api = {
       body: firmware,
     }));
   },
-  startTracking: (spec?: { target_node_ids?: number[]; resolution?: string; fps?: number; min_area?: number; threshold?: number }) =>
+  startTracking: (spec?: { target_node_ids?: number[]; resolution?: string; fps?: number; min_area?: number; threshold?: number; min_cameras?: number; two_ray_gate_mm?: number }) =>
     postText("/api/tracking/start", spec),
   stopTracking: () => postText("/api/tracking/stop"),
   /* Live per-camera marker detections. Poll while tracking to answer "is this

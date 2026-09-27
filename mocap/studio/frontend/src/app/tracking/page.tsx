@@ -13,6 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
 import { SliderField } from "@/components/slider-field";
+import { Segmented } from "@/components/segmented";
 import { Stat } from "@/components/stat";
 import { ChevronDown, Play, Square } from "lucide-react";
 import { AreaView, VolumeLegend, rigCameras } from "./area-view";
@@ -136,6 +137,9 @@ export default function TrackingPage() {
   // Detector knobs, applied at Start. 4 px keeps small/far markers; firmware default 12 drops them.
   const [minArea, setMinArea] = useState(4);
   const [threshold, setThreshold] = useState(180);
+  const [minCameras, setMinCameras] = useState<"2" | "3">("2");
+  // Two rays always meet somewhere: this residual cap is the only 2-camera ghost filter.
+  const [twoRayGate, setTwoRayGate] = useState(5);
   const [listWidth, setListWidth] = useState(() => clampWidth(Number(localStorage.getItem(LIST_WIDTH_KEY)) || 260));
   const drag = useRef<{ x: number; width: number } | null>(null);
   useEffect(() => { localStorage.setItem(LIST_WIDTH_KEY, String(listWidth)); }, [listWidth]);
@@ -166,7 +170,7 @@ export default function TrackingPage() {
   const [now, setNow] = useState(Date.now());
   useEffect(() => { if (!feeding) return; const id = setInterval(() => setNow(Date.now()), 100); return () => clearInterval(id); }, [feeding]);
   const mutation = useMutation({
-    mutationFn: (action: "start" | "stop") => action === "start" ? api.startTracking({ resolution, fps, min_area: minArea, threshold }) : api.stopTracking(),
+    mutationFn: (action: "start" | "stop") => action === "start" ? api.startTracking({ resolution, fps, min_area: minArea, threshold, min_cameras: Number(minCameras), two_ray_gate_mm: twoRayGate }) : api.stopTracking(),
     onSuccess: async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ["tracking-status"] }), queryClient.invalidateQueries({ queryKey: ["system-status"] })]); },
   });
   /* Marker-count history: sampled once a second from the pushed detections
@@ -262,7 +266,10 @@ export default function TrackingPage() {
     <Button type="submit" variant="secondary" disabled={tune.isPending || !online.length || (exposure === null && gain === null)}>Apply to all cameras</Button>
     <SliderField className="w-40" label="Min blob" unit="px" min={1} max={64} value={minArea} onChange={setMinArea} />
     <SliderField className="w-36" label="Threshold" min={60} max={250} value={threshold} onChange={setThreshold} />
-    <span className="text-xs text-muted-foreground">Min blob / threshold apply on the next Start.</span>
+    <label className="space-y-1 text-xs font-medium text-muted-foreground">Triangulate from<Segmented className="flex" label="Cameras needed to triangulate" value={minCameras} onChange={setMinCameras}
+      options={[{ value: "2", label: "2 cameras" }, { value: "3", label: "3 cameras" }]} /></label>
+    <SliderField className="w-40" label="2-camera gate" unit="mm" min={1} max={20} value={twoRayGate} onChange={setTwoRayGate} disabled={minCameras !== "2"} />
+    <span className="text-xs text-muted-foreground">Detector and triangulation settings apply on the next Start.</span>
   </form>;
     const errors = [status.error ?? system.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`].filter(Boolean);
 
@@ -282,7 +289,7 @@ export default function TrackingPage() {
         <div className="ml-auto flex gap-5" aria-label="Tracking statistics">
           <Stat label="Cameras live" value={`${running ? live.length : 0}/${running ? active.length : online.length}`} />
           <Stat label="Slowest camera" value={withUnit(slowest || null, " FPS")} className={fpsHealth} />
-          <Stat label="3D detect rate" warning={noPoseReason} value={withUnit(running ? status.data?.detect?.pose_hz ?? 0 : null, " Hz")} />
+          <Stat label="Triangulation rate" warning={noPoseReason} value={withUnit(running ? status.data?.detect?.pose_hz ?? 0 : null, " Hz")} />
           <Stat label="Quorum yield" value={withUnit(running ? (status.data?.detect?.quorum_yield ?? 0) * 100 : null, "%")} />
           <Stat label="Late obs." value={withUnit(running ? status.data?.detect?.late_observations ?? 0 : null, "", 0)} />
         </div>
