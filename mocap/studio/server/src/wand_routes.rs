@@ -88,7 +88,7 @@ fn entry(camera_id: u8, p: &Pose, reproj_error: f64) -> ExtrinsicEntry {
     ExtrinsicEntry {
         camera_id,
         r: (0..3).map(|i| (0..3).map(|j| p.r[(i, j)]).collect()).collect(),
-        t: vec![p.t.x, p.t.y, p.t.z],
+        t: vec![p.t.x * 1000.0, p.t.y * 1000.0, p.t.z * 1000.0], // solver works in metres; saved rig is mm like the board solve
         reproj_error,
     }
 }
@@ -128,7 +128,7 @@ pub async fn zero_world(State(state): State<AppState>, Json(req): Json<WandReque
     let (packets, _) = collect(&state, req.seconds.unwrap_or(1.0), &resolution).await?;
     let poses: HashMap<u8, Pose> = current.extrinsics.iter().map(|e| {
         let r = Mat3::from_fn(|i, j| e.r[i][j]);
-        (e.camera_id, Pose { r, t: Vec3::new(e.t[0], e.t[1], e.t[2]) })
+        (e.camera_id, Pose { r, t: Vec3::new(e.t[0], e.t[1], e.t[2]) / 1000.0 })
     }).collect();
     let ticks = {
         // An L cannot be labelled from one view; the saved poses label it (straight wands ignore them).
@@ -166,6 +166,13 @@ mod tests {
 
     /// Replays a real recording through the wand solve. Opt-in (needs the file):
     /// WAND_MCAP=recordings/<file>.mcap WAND_MARKERS="0,0,0;150,0,0;0,200,0" cargo test --release replay_wand -- --ignored --nocapture
+    // ponytail: one unit check; the saved rig must stay in mm (tracker + 3D view read mm).
+    #[test]
+    fn saved_translation_is_millimetres() {
+        let e = entry(0, &Pose { r: Mat3::identity(), t: Vec3::new(0.0, 0.0, 1.4) }, 0.3);
+        assert_eq!(e.t, vec![0.0, 0.0, 1400.0]);
+    }
+
     #[test]
     #[ignore]
     fn replay_wand_recording() {

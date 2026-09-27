@@ -8301,7 +8301,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
     fn sim_rig() -> mocap_io::tracking::Rig {
         let k = serde_json::json!({"k": [[1066.6666949236842, 0.0, 320.0], [0.0, 1066.6666949236842, 240.0], [0.0, 0.0, 1.0]]});
         let intr = serde_json::json!({"0": k, "1": k, "2": k, "3": k});
-        let sol: serde_json::Value = serde_json::from_str(include_str!("../../extrinsic-frames/last-solution.json")).unwrap();
+        let sol: serde_json::Value = serde_json::from_str(include_str!("../testdata/rig-solution.json") /* pinned: live file changes on every recalibration */).unwrap();
         mocap_io::tracking::Rig::from_json(&intr, &sol).unwrap()
     }
 
