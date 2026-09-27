@@ -226,7 +226,7 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
   if (!cams.length) return <p className="grid h-full place-items-center p-8 text-center text-sm text-muted-foreground">No extrinsic solution saved. Solve extrinsics first.</p>;
   // R3F's Canvas measures its parent, so a full-height parent is all the resize wiring needed.
   return <div className="h-full min-h-0" aria-label="Calibrated 3D tracking area">
-    <Canvas camera={{ position: layout.orbit.position.toArray(), fov: 50, up: [0, 0, 1], near: 0.005 }}>
+    <Canvas gl={{ powerPreference: "high-performance" /* dGPU on hybrid laptops */ }} camera={{ position: layout.orbit.position.toArray(), fov: 50, up: [0, 0, 1], near: 0.005 }}>
       <ambientLight intensity={0.7} /><directionalLight position={[2, 3, 2]} />
       {/* Board frame: the checkerboard is the XY plane. */}
       {/* Demoted (slate, near background) so the data wins. */}

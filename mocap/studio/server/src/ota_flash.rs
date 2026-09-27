@@ -4,6 +4,11 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+const CURL: &str = "curl.exe";
+#[cfg(not(windows))]
+const CURL: &str = "curl";
+
 const OTA_ATTEMPTS: usize = 2;
 const REBOOT_VERIFY_SECS: u64 = 35;
 
@@ -35,7 +40,7 @@ fn success_with_metrics(
 }
 
 fn health(address: Ipv4Addr) -> Option<(String, String)> {
-    let output = Command::new("curl.exe")
+    let output = Command::new(CURL)
         .args([
             "--silent",
             "--show-error",
@@ -104,7 +109,7 @@ pub fn upload(ip: &str, token: &str, firmware: &[u8]) -> Result<String, String> 
         let mut failures = Vec::new();
         for attempt in 1..=OTA_ATTEMPTS {
             let attempt_started = Instant::now();
-            let output = Command::new("curl.exe")
+            let output = Command::new(CURL)
                 .args([
                     "--http1.0",
                     "--fail-with-body",
@@ -142,7 +147,7 @@ pub fn upload(ip: &str, token: &str, firmware: &[u8]) -> Result<String, String> 
                     &format!("http://{address}:8082/ota"),
                 ])
                 .output()
-                .map_err(|error| format!("could not run Windows curl: {error}"))?;
+                .map_err(|error| format!("could not run curl: {error}"))?;
             let body = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if output.status.success() {
                 return Ok(success_with_metrics(

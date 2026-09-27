@@ -30,6 +30,7 @@ mod bundle_extrinsics;
 mod wand_routes;
 mod lan_coord;
 mod ota_flash;
+#[cfg(windows)]
 mod uart_flash;
 mod udp_camera;
 mod usb_camera;
@@ -40,7 +41,10 @@ use usb_camera::{
     open_camera, wait_for_device, wait_for_device_absent, UsbCameraManager, UsbFormat,
 };
 
+#[cfg(windows)]
 const WIFI_BASE: &str = "192.168.137";
+#[cfg(not(windows))]
+const WIFI_BASE: &str = ""; // Discover from UDP beacons; Linux AP subnets belong to the OS.
 const SERVER_ADDR: &str = "127.0.0.1:3001";
 
 fn collector_ip_for_node(node_ip: &str) -> Result<String, String> {
@@ -642,6 +646,8 @@ fn send_idempotent_cmd_with_retry(
  *   QVGA target 40 -> 39.6 fps, 5 skipped   (50 falls back to 18.8, 276 skipped)
  * Each sits just under its cliff: one step higher and the loop misses slots
  * and halves. */
+const MAX_VGA_TRACKING_FPS: u32 = 38;
+
 fn paced_tracking_fps(resolution: &str) -> u32 {
     match resolution {
         "qvga" => 40,
@@ -836,7 +842,7 @@ fn discover(state: &AppState) -> Vec<NodeDto> {
      * server look dead for tens of seconds. The registry swap below remains
      * independently serialized, while command transports retain their short
      * control gate to prevent two mode changes from interleaving. */
-    let found = NodeRegistry::discover(WIFI_BASE);
+    let found = NodeRegistry::discover(&std::env::var("MOCAP_WIFI_BASE").unwrap_or_else(|_| WIFI_BASE.into()));
     let nodes: Vec<NodeDto> = state
         .registry
         .lock()
@@ -4237,6 +4243,13 @@ async fn flash_uart(
     Query(query): Query<UartQuery>,
     body: Bytes,
 ) -> ApiResult<String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (state, query, body);
+        return Err(ApiError("UART flashing requires the Windows ESP-IDF bundle".into()));
+    }
+    #[cfg(windows)]
+    {
     state.preview_epoch.fetch_add(1, Ordering::SeqCst);
     *state
         .preview_config
@@ -4253,6 +4266,7 @@ async fn flash_uart(
         .await
         .map_err(|e| ApiError(format!("UART flash worker failed: {e}")))?
         .map_err(ApiError)
+    }
 }
 
 #[derive(Deserialize)]
@@ -5470,6 +5484,13 @@ async fn set_tracking(state: AppState, enabled: bool) -> ApiResult<String> {
 async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>, resolution: String, fps_override: Option<u32>) -> ApiResult<String> {
     if !matches!(resolution.as_str(), "qvga" | "vga" | "hd" | "sxga" | "fhd") {
         return Err(ApiError("tracking resolution must be qvga, vga, hd, sxga, or fhd".into()));
+    }
+    /* One FREX exposure per slot can't beat the sensor frame (VGA: VTS 984 x
+     * 25.75 us rows = 25.3 ms). Measured 2026-09-28: 36-38 fps held on all 4
+     * nodes; 39+ collapsed every node to <1 fps (98% capture_fail).
+     * ponytail: VGA only; measure qvga/hd before adding their ceilings. */
+    if resolution == "vga" && fps_override.is_some_and(|fps| fps > MAX_VGA_TRACKING_FPS) {
+        return Err(ApiError(format!("VGA tracking tops out at {MAX_VGA_TRACKING_FPS} fps (sensor frame is 25.3 ms)")));
     }
     let _transition = state.tracking_transition.lock().await;
     /* A background preview stop still sends `mode off`; let it land before
@@ -6763,6 +6784,8 @@ async fn main() {
                 .add_directive("studio_server=info".parse().unwrap()),
         )
         .init();
+    #[cfg(not(windows))]
+    tracing::info!("Linux AP/hotspot setup belongs to NetworkManager or the host OS; Studio only discovers nodes");
     /* Sized for per-packet detection events (cameras x fps) plus pose3d. */
     let (events, _) = broadcast::channel(4096);
     /* Publish the event channel to the diagnostics tap so node commands and
@@ -6812,13 +6835,16 @@ async fn main() {
         detector_knobs: Default::default(),
     };
     let shutdown = state.shutdown.clone();
-    start_background(state.clone());
+    if std::env::var_os("MOCAP_DISABLE_DISCOVERY").is_none() {
+        start_background(state.clone());
+    }
     tokio::spawn(status_publisher(state.clone()));
     let app = studio_router(state);
-    let listener = tokio::net::TcpListener::bind(SERVER_ADDR)
+    let addr = std::env::var("MOCAP_SERVER_ADDR").unwrap_or_else(|_| SERVER_ADDR.into());
+    let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .expect("bind Studio server");
-    tracing::info!("Mocap Studio backend listening on http://{SERVER_ADDR}");
+    tracing::info!("Mocap Studio backend listening on http://{addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.notified().await })
         .await

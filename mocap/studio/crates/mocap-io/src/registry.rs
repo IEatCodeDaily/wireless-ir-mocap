@@ -52,17 +52,13 @@ impl NodeRegistry {
     /// This is pure I/O — call it OUTSIDE any lock, then `update()` to swap.
     pub fn discover(wifi_base: &str) -> Vec<NodeState> {
         let usb = discover_usb();
-        let net = if wifi_base.is_empty() {
-            Vec::new()
+        let beacons = discover_udp(Duration::from_millis(700));
+        let net = if beacons.is_empty() {
+            if wifi_base.is_empty() { Vec::new() } else { discover_net_subnet(wifi_base) }
         } else {
-            let beacons = discover_udp(Duration::from_millis(700));
-            if beacons.is_empty() {
-                discover_net_subnet(wifi_base)
-            } else {
-                let hosts: Vec<String> =
-                    beacons.iter().filter_map(|node| node.ip.clone()).collect();
-                prefer_queried_status(beacons, discover_net(&hosts))
-            }
+            let hosts: Vec<String> =
+                beacons.iter().filter_map(|node| node.ip.clone()).collect();
+            prefer_queried_status(beacons, discover_net(&hosts))
         };
         merge(usb, net)
     }

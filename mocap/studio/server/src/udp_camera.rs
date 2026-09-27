@@ -161,8 +161,10 @@ impl UdpCameraHub {
     }
 
     pub fn bind() -> Result<Self, String> {
-        let socket = UdpSocket::bind(("0.0.0.0", PORT))
-            .map_err(|error| format!("bind synchronized camera UDP :{PORT}: {error}"))?;
+        let port = std::env::var("MOCAP_CAMERA_UDP_PORT")
+            .ok().and_then(|value| value.parse::<u16>().ok()).unwrap_or(PORT);
+        let socket = UdpSocket::bind(("0.0.0.0", port))
+            .map_err(|error| format!("bind synchronized camera UDP :{port}: {error}"))?;
         configure_receiver(&socket)
             .map_err(|error| format!("configure synchronized camera UDP: {error}"))?;
         let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
