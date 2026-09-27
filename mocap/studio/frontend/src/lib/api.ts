@@ -128,6 +128,7 @@ export interface CameraFrame {
 
 export interface TrackingStatus {
   running: boolean;
+  resolution: string;
   phase: "stopped" | "starting" | "running" | "stopping" | "degraded";
   generation: number;
   active_node_ids: number[];

@@ -6,10 +6,11 @@ import { Label } from "@/components/ui/label";
 import { SliderField } from "@/components/slider-field";
 import { Segmented } from "@/components/segmented";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { parseConstellation } from "./records";
 
 type Target = "checkerboard_magenta" | "checkerboard_ambiguous" | "ir_constellation";
 export type Board = { cols: number; rows: number; squareMm: number; target: Target; constellation: string };
-export const boardValid = (b: Board) => b.target === "ir_constellation" || (b.cols >= 3 && b.cols <= 20 && b.rows >= 3 && b.rows <= 16 && Number.isFinite(b.squareMm) && b.squareMm >= 1 && b.squareMm <= 500);
+export const boardValid = (b: Board) => b.target === "ir_constellation" ? !parseConstellation(b.constellation).error : (b.cols >= 3 && b.cols <= 20 && b.rows >= 3 && b.rows <= 16 && Number.isFinite(b.squareMm) && b.squareMm >= 1 && b.squareMm <= 500);
 export function BoardConfigCard({ value, onChange, disabled = false, showTargetSelect = false }: { value: Board; onChange: (value: Board) => void; disabled?: boolean; showTargetSelect?: boolean }) {
   const [showPattern, setShowPattern] = useState(false);
   const host = useRef<HTMLDivElement>(null);
@@ -18,7 +19,7 @@ export function BoardConfigCard({ value, onChange, disabled = false, showTargetS
   const pattern = `/pattern?cols=${cols + 1}&rows=${rows + 1}&square_mm=${encodeURIComponent(squareMm)}`;
   return <Card><CardHeader><CardTitle>Pattern and physical measurement</CardTitle></CardHeader><CardContent className="space-y-4">
     {showTargetSelect && <div><Label htmlFor="board-target">Calibration target</Label><Select value={target} disabled={disabled} onValueChange={(v) => v && change({ target: v as Target })}><SelectTrigger id="board-target" className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="checkerboard_magenta">Checkerboard + magenta origin</SelectItem><SelectItem value="checkerboard_ambiguous">Plain checkerboard (ambiguous)</SelectItem><SelectItem value="ir_constellation">Custom IR constellation</SelectItem></SelectContent></Select></div>}
-    {target === "ir_constellation" ? <div><Label htmlFor="led-coordinates">LED coordinates (X,Y,Z mm; one per line)</Label><textarea id="led-coordinates" value={value.constellation} disabled={disabled} onChange={(e) => change({ constellation: e.target.value })} rows={5} className="w-full rounded-md border bg-background p-2 font-mono text-sm" /></div> : <>
+    {target === "ir_constellation" ? <div><Label htmlFor="led-coordinates">LED coordinates (X,Y,Z mm; one per line)</Label><textarea id="led-coordinates" value={value.constellation} disabled={disabled} onChange={(e) => change({ constellation: e.target.value })} rows={5} className="w-full rounded-md border bg-background p-2 font-mono text-sm" />{parseConstellation(value.constellation).error && <p className="text-xs text-destructive">{parseConstellation(value.constellation).error}</p>}</div> : <>
       <p className="text-xs text-muted-foreground">Measure one black/white square edge with a ruler, not the whole board. Print at 100% or resize the screen pattern to match the measured edge.</p>
       <div className="grid gap-3 sm:grid-cols-2"><div><Label htmlFor="board-cols">Inner corners across</Label><Input id="board-cols" type="number" min={3} max={20} disabled={disabled} value={cols} onChange={(e) => change({ cols: Number(e.target.value) })} /></div><div><Label htmlFor="board-rows">Inner corners down</Label><Input id="board-rows" type="number" min={3} max={16} disabled={disabled} value={rows} onChange={(e) => change({ rows: Number(e.target.value) })} /></div><div><Label htmlFor="board-square">Measured square edge (mm)</Label><Input id="board-square" type="number" min={1} max={500} step={0.1} disabled={disabled} value={squareMm} onChange={(e) => change({ squareMm: Number(e.target.value) })} /></div></div>
       <p className="font-mono text-xs">{cols} × {rows} inner corners → {cols + 1} × {rows + 1} squares, {((cols + 1) * squareMm).toFixed(1)} × {((rows + 1) * squareMm).toFixed(1)} mm</p>

@@ -78,7 +78,9 @@ export function visibleTracks(tracks: Tracks, now: number): Track[] {
 }
 
 /* Rigid-body poses from pose3d `bodies` (world = R * body + position). Kept
- * per name with its arrival time; a body not in the newest batch is "not seen". */
+ * per name with its arrival time. `bodies` is the server's full set per pose,
+ * so a body missing from the newest batch is dropped at once; BODY_DROP_MS only
+ * covers pose events that stop arriving altogether. */
 export interface BodyPose { name: string; position: Vec3; rotation: [number, number, number, number]; rms_mm: number; marker_track_ids: (number | null)[]; visible: number; points_mm: Vec3[]; lastMs: number }
 export type Bodies = Record<string, BodyPose>;
 export const BODY_DROP_MS = 500;
@@ -86,7 +88,7 @@ export const BODY_DROP_MS = 500;
 export function ingestBodies(bodies: Bodies, payload: unknown, now: number): Bodies {
   const items = (payload as { bodies?: unknown })?.bodies;
   if (!Array.isArray(items)) return bodies;
-  const next = { ...bodies };
+  const next: Bodies = {};
   for (const raw of items as Record<string, unknown>[]) {
     const position = vec(raw?.position);
     const q = raw?.rotation;

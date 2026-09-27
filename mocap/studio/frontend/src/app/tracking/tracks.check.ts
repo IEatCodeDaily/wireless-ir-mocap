@@ -4,7 +4,7 @@
  * legacy single-marker fallback, so a field rename cannot silently blank the list. */
 import assert from "node:assert/strict";
 
-import { ingest, visibleTracks } from "./tracks.ts";
+import { ingest, ingestBodies, visibleTracks } from "./tracks.ts";
 
 // Contract batch: server fields are taken verbatim.
 const batch = {
@@ -40,4 +40,12 @@ assert.ok(Math.abs(l.velocity![0] - 303) < 1, `derived velocity ${l.velocity}`);
 assert.equal(visibleTracks(legacy, 1000 + 4 * 33 + 300)[0].state, "coasting");
 assert.equal(visibleTracks(legacy, 1000 + 4 * 33 + 2100).length, 0);
 
-console.log("tracks OK: contract batch, full-set deletion, legacy fallback");
+// `bodies` is a full batch too: a body absent from the newest pose is gone at once.
+const body = (name: string) => ({ name, position: [0, 0, 0], rotation: [1, 0, 0, 0], points_mm: [], rms_mm: 0, marker_track_ids: [], visible: 3 });
+let bodies = ingestBodies({}, { bodies: [body("wand"), body("hat")] }, 1000);
+bodies = ingestBodies(bodies, { bodies: [body("hat")] }, 1033);
+assert.deepEqual(Object.keys(bodies), ["hat"]);
+assert.deepEqual(ingestBodies(bodies, { bodies: [] }, 1066), {});
+assert.equal(ingestBodies(bodies, { id: 1 }, 1066), bodies, "payload without bodies keeps the last set");
+
+console.log("tracks OK: contract batch, full-set deletion, body full-set, legacy fallback");

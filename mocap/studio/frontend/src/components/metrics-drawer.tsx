@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { PanelRightClose, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
-import type { NodeState } from "@/lib/api";
 import { STUDIO_EVENT, useStore } from "@/lib/store";
 
 /** One entry in the command/reply diagnostics stream. */
@@ -17,8 +17,10 @@ type DiagnosticsLine = {
 
 /* Per-node detail drawer.
  *
- * Reads the registry for link/sync state and polls `cam stats` + `cam tune`
- * over the existing raw-command endpoint, so it needs no new server routes.
+ * Link/sync state comes from the WS-pushed node list; `cam stats` + `cam tune`
+ * are polled over the existing raw-command endpoint while the Metrics tab is
+ * open. One query owns that loop: it never overlaps itself, stops when the
+ * drawer closes, and a result for an old node set cannot land on the new one.
  * `cam tune` now also reports the sensor's RESOLVED exposure and gain, which
  * is the only way to see what auto-exposure actually settled on. */
 
@@ -71,9 +73,7 @@ export function MetricsDrawer() {
   const open = useStore((s) => s.metricsOpen);
   const setOpen = useStore((s) => s.setMetricsOpen);
   const [tab, setTab] = useState<"metrics" | "diagnostics">("metrics");
-  const [nodes, setNodes] = useState<NodeState[]>([]);
-  const [details, setDetails] = useState<Record<string, NodeDetail>>({});
-  const [busy, setBusy] = useState(false);
+  const nodes = useStore((s) => s.nodes);
   const [lines, setLines] = useState<DiagnosticsLine[]>([]);
   const lineIdRef = useRef(0);
   /* Drawer width is dragged, not fixed: 320 px was too narrow to read a
@@ -141,52 +141,26 @@ export function MetricsDrawer() {
     };
   }, []);
 
-  const refresh = useCallback(async () => {
-    setBusy(true);
-    try {
-      const list = await api.getNodes();
-      setNodes(list);
-      const collected: Record<string, NodeDetail> = {};
-      /* Per-node reads are independent; run them together so the drawer does
-       * not pay node_count x round trip on every refresh. */
-      await Promise.all(
-        list
-          .filter((node) => node.node_id !== null && node.node_id !== undefined)
-          .map(async (node) => {
-            try {
-              const [stats, tune] = await Promise.all([
-                api.rawCommand(node.port, "cam stats"),
-                api.rawCommand(node.port, "cam tune"),
-              ]);
-              collected[node.port] = {
-                tune: parseKeyValues(tune, "tune:"),
-                live: parseKeyValues(tune, "live:"),
-                track: parseKeyValues(stats, "track:"),
-              };
-            } catch (error: unknown) {
-              collected[node.port] = {
-                tune: {},
-                live: {},
-                track: {},
-                error: error instanceof Error ? error.message : String(error),
-              };
-            }
-          }),
-      );
-      setDetails(collected);
-    } catch {
-      // Registry unavailable; keep the last good snapshot rather than blanking.
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!open || tab !== "metrics") return;
-    void refresh();
-    const timer = setInterval(() => void refresh(), 4000);
-    return () => clearInterval(timer);
-  }, [open, tab, refresh]);
+  const ports = nodes.filter((node) => node.node_id !== null && node.node_id !== undefined).map((node) => node.port);
+  const metrics = useQuery({
+    queryKey: ["node-metrics", ports],
+    enabled: open && tab === "metrics",
+    refetchInterval: 4000,
+    /* Per-node reads are independent; run them together so the drawer does
+     * not pay node_count x round trip on every refresh. */
+    queryFn: async () => Object.fromEntries(await Promise.all(ports.map(async (port): Promise<[string, NodeDetail]> => {
+      try {
+        const [stats, tune] = await Promise.all([api.rawCommand(port, "cam stats"), api.rawCommand(port, "cam tune")]);
+        return [port, { tune: parseKeyValues(tune, "tune:"), live: parseKeyValues(tune, "live:"), track: parseKeyValues(stats, "track:") }];
+      } catch (error: unknown) {
+        return [port, { tune: {}, live: {}, track: {}, error: error instanceof Error ? error.message : String(error) }];
+      }
+    }))),
+    // Keep the last good snapshot while the node set changes rather than blanking.
+    placeholderData: (previous) => previous,
+  });
+  const details: Record<string, NodeDetail> = metrics.data ?? {};
+  const busy = metrics.isFetching;
 
   /* Opened from the sidebar footer; no floating edge button over content. */
   if (!open) return null;
@@ -258,7 +232,7 @@ export function MetricsDrawer() {
             <button
               type="button"
               aria-label="Refresh node metrics"
-              onClick={() => void refresh()}
+              onClick={() => void metrics.refetch()}
               className="rounded p-1 text-muted-foreground hover:text-foreground"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />

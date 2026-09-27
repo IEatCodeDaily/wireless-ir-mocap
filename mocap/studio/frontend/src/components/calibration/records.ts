@@ -1,4 +1,4 @@
-import type { SavedCalibration } from "@/lib/api";
+import type { SavedCalibration, TrackingStatus } from "@/lib/api";
 
 type Intrinsic = SavedCalibration["intrinsics"][number];
 
@@ -27,4 +27,34 @@ export function readyIntrinsic(calibration: SavedCalibration | undefined, id: nu
   const real = cameraRecords(calibration, id).filter((entry) => entry.record?.resolution === resolution && !simulated(entry));
   if (real.length !== 1) return undefined;
   return Array.isArray(real[0].record?.solution?.k) && Array.isArray(real[0].record?.solution?.dist) ? real[0] : undefined;
+}
+
+export type Point3 = [number, number, number];
+
+/* LED coordinates, one "X,Y,Z" per line, checked by the same rules as the
+ * server's wand_routes.rs validate(): 1..16 finite points, never exactly 2,
+ * at least 1 mm apart. Pinned by records.check.ts. */
+export function parseConstellation(text: string): { points: Point3[]; error: string | null } {
+  const points: Point3[] = [];
+  for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const v = line.split(/[,\s]+/).filter(Boolean).map(Number);
+    if (v.length !== 3 || !v.every(Number.isFinite)) return { points: [], error: `Invalid marker point: ${line}` };
+    points.push(v as Point3);
+  }
+  const fail = (error: string) => ({ points: [], error });
+  if (!points.length || points.length > 16) return fail("Enter 1 to 16 LED points (X,Y,Z mm, one per line).");
+  if (points.length === 2) return fail("Two markers cannot be labelled from a single view; use one marker or at least three.");
+  if (points.some((a, i) => points.slice(0, i).some((b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < 1))) return fail("LED points must be at least 1 mm apart.");
+  return { points, error: null };
+}
+
+/* A running tracking session is reusable for wand/zero only if it matches the
+ * calibration's resolution and camera set; otherwise the solve would use the
+ * wrong intrinsics or fewer cameras than the readiness check promised. */
+export function trackingMismatch(status: Pick<TrackingStatus, "running" | "resolution" | "active_node_ids">, resolution: string, nodeIds: number[]): string | null {
+  if (!status.running) return null;
+  const active = [...status.active_node_ids].sort((a, b) => a - b).join(",");
+  const want = [...nodeIds].sort((a, b) => a - b).join(",");
+  if (status.resolution === resolution && active === want) return null;
+  return `Tracking is running at ${status.resolution.toUpperCase()} on nodes ${active || "none"}; this calibration needs ${resolution.toUpperCase()} on nodes ${want}. Stop tracking first.`;
 }

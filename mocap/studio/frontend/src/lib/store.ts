@@ -118,12 +118,12 @@ export function useWebSocket() {
     let flush: number | undefined;
     let opened = false;
 
-    // Seed the store eagerly: the Rust poll thread may have already emitted the
-    // first `nodes` event before our listen() registration lands, so pull the
-    // current state now instead of waiting up to 5s for the next poll.
+    /* Seed only until the WS connection snapshot (the server sends `nodes`
+     * first on every connect) lands; a slower GET must never overwrite it. */
+    let wsNodes = false;
     api.getNodes().then((nodes) => {
-      if (mounted) setNodes(nodes);
-    });
+      if (mounted && !wsNodes) setNodes(nodes);
+    }, () => undefined);
 
     const connect = () => {
       if (!mounted) return;
@@ -146,6 +146,7 @@ export function useWebSocket() {
         }
         if (event.event === "nodes") {
           const payload = event.payload as { nodes: NodeState[] };
+          wsNodes = true;
           setNodes(payload.nodes);
         } else if (event.event in PUSHED_QUERIES) {
           queryClient.setQueryData(PUSHED_QUERIES[event.event], event.payload);

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { WebViewer } from "@rerun-io/web-viewer";
-import { useSearch } from "@tanstack/react-router";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 
 import { blueprintFor } from "./blueprint-select";
 import { Button } from "@/components/ui/button";
@@ -65,6 +65,7 @@ export default function RecordingsPage() {
 
   /* `?open=<name>` (the record toggle's link) opens that file once it is listed. */
   const { open } = useSearch({ from: "/recordings" });
+  const navigate = useNavigate({ from: "/recordings" });
   useEffect(() => {
     const match = open && items.find((item) => item.name === open);
     if (match) setSelected((current) => current ?? match);
@@ -84,6 +85,7 @@ export default function RecordingsPage() {
         /* Clear the viewer if the open recording just went away, otherwise it
          * keeps showing a file that no longer exists. */
         if (selected?.name === item.name) setSelected(null);
+        if (open === item.name) void navigate({ search: {}, replace: true });
         await refresh();
         setErr("");
       } catch (error) {
@@ -92,7 +94,7 @@ export default function RecordingsPage() {
         setDeleting(null);
       }
     },
-    [refresh, selected],
+    [refresh, selected, open, navigate],
   );
 
   /* One viewer instance for the page; switching recordings swaps the loaded
@@ -107,7 +109,14 @@ export default function RecordingsPage() {
    * mismatched or missing file is ignored by the viewer rather than
    * breaking playback - hence loading it is best-effort. */
   useEffect(() => {
-    if (!selected || !host.current) return;
+    /* No selection (e.g. the open file was deleted): drop the viewer so it
+     * cannot keep playing a file that no longer exists. */
+    if (!selected) {
+      viewer.current?.stop();
+      viewer.current = null;
+      return;
+    }
+    if (!host.current) return;
     const url = new URL(selected.url, window.location.origin).href;
     const blueprint = new URL(
       `/blueprints/${blueprintFor(selected.source ?? "preview")}.rbl`,

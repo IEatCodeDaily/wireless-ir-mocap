@@ -96,22 +96,25 @@ function FramePreview({ node, session }: { node: NodeState; session: number | nu
 function CameraTile({ node, detection, previewSession, running, requestedFps }: { node: NodeState; detection?: Detection; previewSession: number | null; running: boolean; requestedFps: number }) {
   const age = detection ? Date.now() - detection.received_ms : Infinity;
   const quiet = running && age > 1500;
+  const connected = useStore((state) => state.wsConnected);
+  const lost = running && !connected && !SIM; // the ?sim source runs without a server
   return <Card className="min-h-20 flex-1 gap-0 overflow-hidden py-0">
     <div className="flex items-center justify-between gap-2 whitespace-nowrap px-2 py-1 text-xs">
       <strong>Node {node.node_id}</strong>
       <span className="flex min-w-0 items-center gap-2 tabular-nums">
         <span className="text-muted-foreground" title={detection ? `${Math.max(0, age)} ms since last packet` : "No packet yet"}>{detection?.marker_count ?? "—"} mk</span>
-        <span className={`font-semibold ${quiet || !detection?.fps ? "text-muted-foreground" : requestedFps > 0 && detection.fps < requestedFps * 0.9 ? "text-destructive" : "text-emerald-500"}`}>{running && !quiet && detection?.fps ? `${detection.fps.toFixed(1)} FPS` : "— FPS"}</span>
-        <Badge variant={quiet ? "destructive" : running ? "default" : "secondary"}>{quiet ? "Stale" : running ? "Live" : "Idle"}</Badge>
+        <span className={`font-semibold ${quiet || !detection?.fps ? "text-muted-foreground" : requestedFps > 0 && detection.fps < requestedFps * 0.9 ? "text-destructive" : "text-emerald-500"}`}>{running && !quiet && !lost && detection?.fps ? `${detection.fps.toFixed(1)} FPS` : "— FPS"}</span>
+        <Badge variant={lost || quiet ? "destructive" : running ? "default" : "secondary"}>{lost ? "Offline" : quiet ? "Stale" : running ? "Live" : "Idle"}</Badge>
       </span>
     </div>
     {previewSession !== null ? <FramePreview node={node} session={previewSession} /> :
       <div className="relative min-h-0 flex-1 bg-black">
-        {detection && detection.width > 0 && detection.height > 0 ?
+        {/* Centroids are drawn only while fresh: stale dots would read as live positions. */}
+        {detection && !quiet && !lost && detection.width > 0 && detection.height > 0 ?
           <svg className="h-full w-full" viewBox={`0 0 ${detection.width} ${detection.height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label={`Node ${node.node_id} centroid positions`}>
             {detection.markers.map(({ x, y, area, peak }, index) => <circle key={index} cx={x} cy={y}
               r={Math.max(3, Math.min(12, Math.sqrt(area)))} fill="#f8fafc" fillOpacity={Math.max(0.45, peak / 255)} stroke="#22d3ee" strokeWidth={1.5} />)}
-          </svg> : <p className="absolute inset-0 grid place-items-center text-xs text-white/70">Waiting for centroid packets</p>}
+          </svg> : <p className="absolute inset-0 grid place-items-center text-xs text-white/70">{lost ? "Studio connection lost" : quiet ? "No recent centroid packets" : "Waiting for centroid packets"}</p>}
         <span className="absolute bottom-0.5 left-0.5 bg-black/75 px-1 text-[10px] text-white">Centroids only · no pixels</span>
       </div>}
   </Card>;
@@ -151,6 +154,7 @@ export default function TrackingPage() {
   const calibration = useQuery({ queryKey: ["saved-calibration"], queryFn: api.savedCalibration });
   const running = !!status.data?.running;
   const feeding = running || SIM;
+  const wsConnected = useStore((state) => state.wsConnected);
   /* Centroids are pushed per packet over the WS (store.detections); only
    * this generation's packets count, so a stopped run cannot look live. */
   const allDetections = useStore((state) => state.detections);
@@ -271,7 +275,7 @@ export default function TrackingPage() {
   return <div className="-m-6 flex h-[calc(100%+3rem)] flex-col gap-2 overflow-hidden p-3">
     <Card className="shrink-0 gap-2 px-3 py-2">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-        <div><h1 className="text-lg font-semibold tracking-tight">Tracking</h1><p className="text-xs text-muted-foreground">{status.data?.phase ?? "loading"}{fps > 0 ? ` · ${fps} FPS requested` : ""}{SIM ? " · simulated source" : ""}</p></div>
+        <div><h1 className="text-lg font-semibold tracking-tight">Tracking</h1><p className="text-xs text-muted-foreground">{status.data?.phase ?? "loading"}{running && !wsConnected ? <Badge variant="destructive" className="ml-1">Studio offline · last known</Badge> : null}{fps > 0 ? ` · ${fps} FPS requested` : ""}{SIM ? " · simulated source" : ""}</p></div>
         <div className="flex gap-2"><Button disabled={running || mutation.isPending || status.isPending || status.data?.phase === "starting" || status.data?.phase === "stopping"} onClick={() => mutation.mutate("start")}><Play /> Start</Button>
           <Button variant="destructive" disabled={!running || mutation.isPending} onClick={() => mutation.mutate("stop")}><Square /> Stop</Button></div>
         <RecordToggle source="tracking" />

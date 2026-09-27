@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LivePreview } from "./live-preview";
 import { useStore } from "@/lib/store";
@@ -18,7 +18,16 @@ export default function IntrinsicPanel({ system, selectedId, onSaved }: { system
   const [selected, setSelected] = useState<number | null>(null);
   const [board, setBoard] = useState<Board>(initialBoard);
   const [capture, setCapture] = useState<Capture>(initialCapture);
-  const [localSession, setLocalSession] = useState<{ calibrationId: number; previewSession: number; targetFrames: number; routeKey: string; nodeId: number } | null>(null);
+  /* Bridges only the gap between the start response and the first pushed
+   * status that carries the session; `snapshot` is the status current when
+   * start returned. Any newer status without the session (dropped, saved,
+   * cancelled elsewhere) ends it; the server list stays the authority. */
+  const [localSession, setLocalSession] = useState<{ calibrationId: number; previewSession: number; targetFrames: number; routeKey: string; nodeId: number; snapshot?: SystemStatus } | null>(null);
+  const latestSystem = useRef(system);
+  latestSystem.current = system;
+  useEffect(() => {
+    if (localSession && system && system !== localSession.snapshot && !system.intrinsic.some((s) => s.calibration_id === localSession.calibrationId)) { setLocalSession(null); setLocalRecorded(0); }
+  }, [system, localSession]);
   const [localRecorded, setLocalRecorded] = useState(0);
   const [result, setResult] = useState<IntrinsicCalibrationSolution | null>(null);
   const [error, setError] = useState("");
@@ -41,7 +50,7 @@ export default function IntrinsicPanel({ system, selectedId, onSaved }: { system
         <div role="progressbar" aria-valuenow={recorded} aria-valuemin={0} aria-valuemax={session?.targetFrames ?? capture.targetFrames} className="h-2 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary" style={{ width: `${Math.min(100, recorded / (session?.targetFrames ?? capture.targetFrames) * 100)}%` }} /></div>
         <p className="font-mono text-sm">{recorded} / {session?.targetFrames ?? capture.targetFrames} minimum views</p>
         {serverSession && <AutoCaptureStatus session={serverSession} />}
-        {!session ? <Button disabled={!valid || mutation.isPending} onClick={() => run(async () => { if (node?.node_id == null) throw new Error("Select an online camera"); const started = await api.startIntrinsicCalibration(node.port, { cols: board.cols, rows: board.rows, square_size_mm: board.squareMm, resolution: capture.resolution, transport: capture.transport, capture_fps: capture.fps, target_frames: capture.targetFrames, hmirror: capture.hmirror, vflip: capture.vflip, jpeg_quality: capture.quality, exposure_lines: capture.exposure, gain: capture.gain }); setLocalSession({ calibrationId: started.calibration_id, previewSession: started.preview_session, targetFrames: started.target_frames, routeKey: node.port, nodeId: node.node_id }); setLocalRecorded(0); setResult(null); })}>Start recording session</Button> : <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={mutation.isPending || serverSession?.phase !== "capturing"} onClick={() => run(async () => { await api.setIntrinsicAuto(session.routeKey, session.calibrationId, !serverSession?.auto_enabled); })}>{serverSession?.auto_enabled ? "Pause automatic capture" : "Resume automatic capture"}</Button><Button disabled={mutation.isPending || recorded >= 200} onClick={() => run(async () => { const next = await api.recordIntrinsicFrame(session.routeKey, session.calibrationId); setLocalRecorded(next.recorded); })}>Record view</Button><Button variant="outline" disabled={mutation.isPending} onClick={() => run(async () => { await api.cancelIntrinsicCalibration(session.routeKey, session.calibrationId); setLocalSession(null); setLocalRecorded(0); setResult(null); })}>Discard session</Button></div>}
+        {!session ? <Button disabled={!valid || mutation.isPending} onClick={() => run(async () => { if (node?.node_id == null) throw new Error("Select an online camera"); const started = await api.startIntrinsicCalibration(node.port, { cols: board.cols, rows: board.rows, square_size_mm: board.squareMm, resolution: capture.resolution, transport: capture.transport, capture_fps: capture.fps, target_frames: capture.targetFrames, hmirror: capture.hmirror, vflip: capture.vflip, jpeg_quality: capture.quality, exposure_lines: capture.exposure, gain: capture.gain }); setLocalSession({ calibrationId: started.calibration_id, previewSession: started.preview_session, targetFrames: started.target_frames, routeKey: node.port, nodeId: node.node_id, snapshot: latestSystem.current }); setLocalRecorded(0); setResult(null); })}>Start recording session</Button> : <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={mutation.isPending || serverSession?.phase !== "capturing"} onClick={() => run(async () => { await api.setIntrinsicAuto(session.routeKey, session.calibrationId, !serverSession?.auto_enabled); })}>{serverSession?.auto_enabled ? "Pause automatic capture" : "Resume automatic capture"}</Button><Button disabled={mutation.isPending || recorded >= 200} onClick={() => run(async () => { const next = await api.recordIntrinsicFrame(session.routeKey, session.calibrationId); setLocalRecorded(next.recorded); })}>Record view</Button><Button variant="outline" disabled={mutation.isPending} onClick={() => run(async () => { await api.cancelIntrinsicCalibration(session.routeKey, session.calibrationId); setLocalSession(null); setLocalRecorded(0); setResult(null); })}>Discard session</Button></div>}
         {!valid && !session && <p className="text-xs text-destructive">Select an online camera and enter valid board and capture settings.</p>}
       </CardContent></Card>
       <Card><CardHeader><CardTitle>Solve and save</CardTitle></CardHeader><CardContent className="space-y-3">

@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { LoaderCircle } from "lucide-react";
-import { cameraRecords, readyIntrinsic, simulated } from "./records";
+import { cameraRecords, parseConstellation, readyIntrinsic, simulated, trackingMismatch } from "./records";
 import { DetectionView } from "@/components/detection-view";
 import { Input } from "@/components/ui/input";
 
@@ -71,15 +71,18 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
   const run = (op: () => Promise<void>) => mutation.mutate(op);
   const [wandSeconds, setWandSeconds] = useState(30);
   const [wandNotes, setWandNotes] = useState<string[]>([]);
-  const markers = () => board.constellation.trim().split(/\n+/).map((line) => {
-    const v = line.split(/[,\s]+/).filter(Boolean).map(Number);
-    if (v.length !== 3 || v.some((n) => !Number.isFinite(n))) throw new Error(`Invalid marker point: ${line}`);
-    return v as [number, number, number];
-  });
-  // Wand modes read the live centroid stream, so tracking must be running at the capture resolution.
+  const constellation = parseConstellation(board.constellation);
+  const markers = () => {
+    if (constellation.error) throw new Error(constellation.error);
+    return constellation.points;
+  };
+  // Wand modes read the live centroid stream, so tracking must be running at the capture resolution on exactly these cameras.
   const ensureTracking = async () => {
+    const ids = eligible.map((n) => n.node_id!);
     const status = await api.trackingStatus();
-    if (!status.running) await api.startTracking({ target_node_ids: eligible.map((n) => n.node_id!), resolution: capture.resolution });
+    const mismatch = trackingMismatch(status, capture.resolution, ids);
+    if (mismatch) throw new Error(mismatch);
+    if (!status.running) await api.startTracking({ target_node_ids: ids, resolution: capture.resolution });
     await client.invalidateQueries({ queryKey: ["system-status"] });
   };
   const saveObject = async () => {
@@ -109,11 +112,7 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
     if (!boardValid(board)) throw new Error("Correct the board dimensions before capture.");
     const fps = capture.fps || qualifiedFps || 15;
     if (fps < 1 || fps > 120 || capture.frames < 1 || capture.frames > 200) throw new Error("FPS must be 1–120 and frames per camera 1–200.");
-    const constellationPoints = board.target === "ir_constellation" ? board.constellation.trim().split(/\n+/).map((line) => {
-      const values = line.split(",").map(Number);
-      if (values.length !== 3 || values.some((n) => !Number.isFinite(n))) throw new Error(`Invalid constellation point: ${line}`);
-      return values as [number, number, number];
-    }) : [];
+    const constellationPoints = board.target === "ir_constellation" ? markers() : [];
     Object.values(urls.current).forEach((url) => URL.revokeObjectURL(url)); urls.current = {}; setFrames({}); setErrors({}); setBlobs({});
     // Configure resolution before capture; the solve endpoint does not accept a resolution.
     const { session } = await api.startCameraSession({ resolution: capture.resolution, transport: capture.transport, capture_fps: fps, synchronized: true, shutter_mode: capture.shutter, prefer_jpeg: true, jpeg_quality: capture.quality, exposure_lines: capture.exposure, gain: capture.gain, white_balance: 1, brightness: 0, contrast: 0, saturation: 0, sharpness: 0, target_node_ids: eligible.map((n) => n.node_id!) });
@@ -146,7 +145,7 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
     <div className="space-y-6"><Card><CardHeader><CardTitle>3D layout</CardTitle></CardHeader><CardContent><div className="h-[420px] rounded-md border bg-muted"><Canvas camera={{ position: [2, 1.5, 2], fov: 50 }}><Suspense fallback={null}><ambientLight intensity={0.5} /><pointLight position={[2, 2, 2]} intensity={0.5} /><gridHelper args={[4, 20, 0x333333, 0x222222]} />{poses.map((pose, i) => <CameraFrustum key={pose.camera_id} pose={pose} color={["#5b9dff", "#4ade80", "#fbbf24", "#f87171"][i % 4]} />)}{!poses.length && <Html center><div className="rounded bg-muted p-2 text-xs">Capture a shared static board and solve to place cameras here.</div></Html>}<OrbitControls makeDefault /></Suspense></Canvas></div></CardContent></Card>
       {board.target === "ir_constellation" && <Card><CardHeader><CardTitle>Live detection</CardTitle></CardHeader><CardContent className="space-y-3">
         <div className="flex gap-2"><Button disabled={detecting || !ready || mutation.isPending} onClick={() => run(ensureTracking)}>{detecting ? "Detecting" : "Start detection"}</Button><Button variant="destructive" disabled={!detecting || mutation.isPending} onClick={() => run(async () => { await api.stopTracking(); })}>Stop</Button></div>
-        {detecting ? <DetectionView nodeIds={eligible.map((n) => n.node_id!)} /> : <p className="text-xs text-muted-foreground">Start detection to see each camera's blobs before recording. Every camera must show exactly {(() => { try { return markers().length; } catch { return "N"; } })()} blobs for a tick to count.</p>}
+        {detecting ? <DetectionView nodeIds={eligible.map((n) => n.node_id!)} /> : <p className="text-xs text-muted-foreground">Start detection to see each camera's blobs before recording. Every camera must show exactly {constellation.points.length || "N"} blobs for a tick to count.</p>}
       </CardContent></Card>}
       <Card><CardHeader><CardTitle>Captured frames</CardTitle></CardHeader><CardContent>{Object.keys(frames).length || Object.keys(errors).length ? <div className="grid gap-4 sm:grid-cols-2">{eligible.map((n) => <div key={n.node_id}><p className="mb-2 font-mono text-xs">Node {n.node_id}</p><div className="relative flex aspect-[4/3] items-center justify-center rounded border bg-muted">{frames[n.node_id!] ? <><img src={frames[n.node_id!]} alt={`Node ${n.node_id} captured frame`} className="h-full w-full object-contain" />{blobs[n.node_id!] && <svg viewBox={`0 0 ${frameSize[0]} ${frameSize[1]}`} className="pointer-events-none absolute inset-0 h-full w-full" preserveAspectRatio="xMidYMid meet" aria-label={`${blobs[n.node_id!].length} detected points`}>{blobs[n.node_id!].map(([x, y], i) => <g key={i}><circle cx={x} cy={y} r={8} fill="none" stroke="#22d3ee" strokeWidth={2} /><text x={x + 10} y={y - 8} fill="#22d3ee" fontSize={14} fontFamily="monospace">{i + 1}</text></g>)}</svg>}</> : <span className="p-2 text-xs text-destructive">{errors[n.node_id!] ?? "Waiting…"}</span>}</div>{blobs[n.node_id!] && <p className="font-mono text-xs">{blobs[n.node_id!].length} point{blobs[n.node_id!].length === 1 ? "" : "s"} detected</p>}{poses.find((p) => p.camera_id === n.node_id) && <p className="font-mono text-xs">{poses.find((p) => p.camera_id === n.node_id)!.reproj_error.toFixed(2)} px</p>}</div>)}</div> : <p className="text-sm text-muted-foreground">No frames captured yet. Point every camera at the same static board, with the magenta origin visible.</p>}</CardContent></Card>
     </div><div className="space-y-6">
@@ -166,8 +165,8 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
       {board.target === "ir_constellation" && <Card><CardHeader><CardTitle>Wand calibration</CardTitle></CardHeader><CardContent className="space-y-3">
         <p className="text-xs text-muted-foreground">Uses the LED coordinates above; any number of markers (1 or more). Straight-line wands need unequal gaps so the ends can be told apart.</p>
         <div className="flex items-end gap-2"><div className="flex-1"><label htmlFor="wand-seconds" className="text-xs">Record for (s)</label><input id="wand-seconds" type="number" min={5} max={120} value={wandSeconds} onChange={(e) => setWandSeconds(Number(e.target.value) || 30)} disabled={mutation.isPending} className="w-full rounded-md border bg-background px-2 py-1 text-sm" /></div>
-          <Button className="flex-1" disabled={!ready || mutation.isPending} onClick={() => run(recordWand)}>{mutation.isPending && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}Record wand & solve</Button></div>
-        <Button variant="secondary" className="w-full" disabled={!ready || mutation.isPending} onClick={() => run(zeroWorld)}>Zero world coordinate</Button>
+          <Button className="flex-1" disabled={!ready || !boardValid(board) || mutation.isPending} onClick={() => run(recordWand)}>{mutation.isPending && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}Record wand & solve</Button></div>
+        <Button variant="secondary" className="w-full" disabled={!ready || !boardValid(board) || mutation.isPending} onClick={() => run(zeroWorld)}>Zero world coordinate</Button>
         <p className="text-xs text-muted-foreground">Record: wave the calibrator through the whole volume. Zero: place it where the world origin should be, hold it still, then press.</p>
         {wandNotes.map((n) => <p key={n} className="text-xs">{n}</p>)}
       </CardContent></Card>}

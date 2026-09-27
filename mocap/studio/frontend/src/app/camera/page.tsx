@@ -791,11 +791,16 @@ export default function CameraPage() {
   ].join(":");
   const appliedRef = useRef(applied);
   appliedRef.current = applied;
+  /* One scope serializes the tunes in send order, so an older slider value
+   * can never land after a newer one; failures stay visible until the next
+   * success. The server pushes the sensor readback (camera_tuning_state). */
+  const liveTune = useMutation({ mutationFn: api.tuneCameras, scope: { id: "camera-live-tune" } });
   useEffect(() => {
     if (!appliedRef.current) return;
     const timer = setTimeout(() => {
-      void api
-        .tuneCameras({
+      // Re-check at dispatch: the preview may have stopped during the debounce.
+      if (!appliedRef.current) return;
+      liveTune.mutate({
           jpeg_quality: draft.jpegQuality,
           exposure_lines: draft.exposureLines,
           gain: draft.gain,
@@ -804,8 +809,7 @@ export default function CameraPage() {
           contrast: draft.contrast,
           saturation: draft.saturation,
           sharpness: draft.sharpness,
-        })
-        .catch(() => undefined);
+        });
       /* Debounce so dragging a slider sends one command, not one per pixel. */
     }, 180);
     return () => clearTimeout(timer);
@@ -1078,6 +1082,8 @@ export default function CameraPage() {
             {running ? "Previews running" : trackingRunning ? "Detecting" : "Stopped"}
           </Badge>
           {dirty && <Badge variant="outline">Pending changes</Badge>}
+          {liveTune.isPending && <Badge variant="outline">Tuning…</Badge>}
+          {liveTune.isError && <Badge variant="destructive" title={String(liveTune.error)}>Tuning not applied</Badge>}
           {applyError && <span role="alert" className="text-destructive">Could not apply: {applyError}</span>}
           {settlingSession !== null && !applyError && (
             <span className="text-amber-400">
