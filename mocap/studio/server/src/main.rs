@@ -6013,8 +6013,13 @@ async fn start_tracking(State(s): State<AppState>, body: Option<Json<TrackingSta
         return Err(ApiError("min_area must be 1..4096 pixels".into()));
     }
     *s.detector_knobs.lock() = (spec.min_area, spec.threshold);
-    set_tracking_selected(s, true, spec.target_node_ids, spec.resolution.unwrap_or_else(|| "qvga".into()), spec.fps).await
+    /* fps 0 ("Auto") must mean the paced default, never `mode live 0` - that is
+     * free-running, unsynchronized capture: frames up to a period apart get
+     * triangulated together (jumping points) and a 0.5 s window drops every
+     * other group as late (triangulation at half the camera rate). */
+    set_tracking_selected(s, true, spec.target_node_ids, spec.resolution.unwrap_or_else(|| "qvga".into()), paced_override(spec.fps)).await
 }
+fn paced_override(fps: Option<u32>) -> Option<u32> { fps.filter(|&fps| fps > 0) }
 async fn stop_tracking(State(s): State<AppState>) -> ApiResult<String> {
     set_tracking(s, false).await
 }
@@ -6987,6 +6992,13 @@ mod response_tests {
     use tower::ServiceExt;
     use super::{detection_fps, pose_rate, CameraDetection, TrackingStatus};
 
+    #[test]
+    fn auto_fps_stays_paced() {
+        // ponytail: fps 0 once reached the nodes as free-running `mode live 0`.
+        assert_eq!(super::paced_override(Some(0)), None);
+        assert_eq!(super::paced_override(None), None);
+        assert_eq!(super::paced_override(Some(36)), Some(36));
+    }
     #[test]
     fn pose_rate_ema_and_gap_reset() {
         use std::time::Duration;
