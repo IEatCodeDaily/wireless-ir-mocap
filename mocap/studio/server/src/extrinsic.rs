@@ -503,7 +503,7 @@ fn solve_constellation_pose(camera_id: u8, image: &image::DynamicImage, points_m
     Ok(ExtrinsicEntry {
         camera_id,
         r: (0..3).map(|row| (0..3).map(|col| rotation[(row, col)]).collect()).collect(),
-        t: vec![t.x, t.y, t.z],
+        t: vec![t.x * 1000.0, t.y * 1000.0, t.z * 1000.0], // solve in m, saved rig is mm
         reproj_error: (squared_error / world.len() as f64).sqrt(),
     })
 }
@@ -576,7 +576,7 @@ fn solve_planar_pose(
         r: (0..3)
             .map(|row| (0..3).map(|col| rotation[(row, col)]).collect())
             .collect(),
-        t: vec![translation.x, translation.y, translation.z],
+        t: vec![translation.x * 1000.0, translation.y * 1000.0, translation.z * 1000.0], // solve in m, saved rig is mm
         reproj_error: (squared_error / pixels.len() as f64).sqrt(),
     })
 }
@@ -705,7 +705,7 @@ mod tests {
         let solved = solve_constellation_pose(2, &image::DynamicImage::ImageLuma8(img), &points, intrinsics).unwrap();
         assert!(solved.reproj_error < 0.5, "reprojection: {} t={:?} r={:?}", solved.reproj_error, solved.t, solved.r);
         for axis in 0..3 {
-            assert!((solved.t[axis] - pose.translation.vector[axis]).abs() < 0.01, "translation: {:?}", solved.t);
+            assert!((solved.t[axis] - 1000.0 * pose.translation.vector[axis]).abs() < 10.0, "translation (mm): {:?}", solved.t);
             for col in 0..3 {
                 let expected = pose.rotation.to_rotation_matrix().matrix()[(axis, col)];
                 assert!((solved.r[axis][col] - expected).abs() < 0.03, "rotation: {:?}", solved.r);
@@ -754,9 +754,10 @@ mod tests {
 
         let solved = solve_planar_pose(3, &pixels, cols, rows, square_size_mm, intrinsics).unwrap();
         assert!(solved.reproj_error < 1.0e-5, "{}", solved.reproj_error);
-        assert!((solved.t[0] - 0.08).abs() < 1.0e-5);
-        assert!((solved.t[1] + 0.04).abs() < 1.0e-5);
-        assert!((solved.t[2] - 0.9).abs() < 1.0e-5);
+        // Saved in mm, like every other writer of last-solution.json.
+        assert!((solved.t[0] - 80.0).abs() < 1.0e-2);
+        assert!((solved.t[1] + 40.0).abs() < 1.0e-2);
+        assert!((solved.t[2] - 900.0).abs() < 1.0e-2);
     }
 
     #[test]

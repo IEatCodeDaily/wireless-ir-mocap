@@ -37,6 +37,19 @@ fn validate(markers: &[[f64; 3]]) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Normalized image coords for one marker. Nodes undistort on-board and set flag 0x02
+/// (the same rule the tracker uses); only raw markers get the host undistort.
+fn normalize_marker(m: &serde_json::Value, k: extrinsic::SavedIntrinsics) -> Option<[f64; 2]> {
+    let px = Pt2::new(m["x"].as_f64()?, m["y"].as_f64()?);
+    let n = if m["flags"].as_u64().unwrap_or(0) & 0x02 != 0 {
+        let y = (px.y - k.k[1][2]) / k.k[1][1];
+        Pt2::new((px.x - k.k[0][2] - k.k[0][1] * y) / k.k[0][0], y)
+    } else {
+        extrinsic::undistort_pixel(px, k).ok()?
+    };
+    Some([n.x, n.y])
+}
+
 /// Collect `centroids` events for `seconds`, undistorting with saved intrinsics.
 async fn collect(state: &AppState, seconds: f64, resolution: &str) -> Result<(Vec<Packet>, HashMap<u8, f64>), ApiError> {
     if !state.tracking_status.lock().running {
@@ -63,11 +76,8 @@ async fn collect(state: &AppState, seconds: f64, resolution: &str) -> Result<(Ve
         if !intr.contains_key(&camera) {
             match extrinsic::parse_intrinsics(&saved, camera) { Ok(k) => { intr.insert(camera, k); } Err(_) => continue }
         }
-        let k = intr[&camera];
-        let points = p["markers"].as_array().into_iter().flatten().filter_map(|m| {
-            let px = Pt2::new(m["x"].as_f64()?, m["y"].as_f64()?);
-            extrinsic::undistort_pixel(px, k).ok().map(|n| [n.x, n.y])
-        }).collect();
+        let points = p["markers"].as_array().into_iter().flatten()
+            .filter_map(|m| normalize_marker(m, intr[&camera])).collect();
         packets.push(Packet { camera, capture_us, points });
     }
     let focal = intr.iter().map(|(c, k)| (*c, 0.5 * (k.k[0][0] + k.k[1][1]))).collect();
@@ -174,6 +184,14 @@ mod tests {
     }
 
     #[test]
+    fn corrected_markers_are_not_undistorted_twice() {
+        let k = extrinsic::SavedIntrinsics { k: [[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]], dist: [-0.3, 0.1, 0.0, 0.0, 0.0] };
+        let m = |flags| serde_json::json!({"x": 600.0, "y": 450.0, "flags": flags});
+        assert_eq!(normalize_marker(&m(2), k), Some([0.56, 0.42]), "corrected: pinhole only");
+        assert_ne!(normalize_marker(&m(0), k), Some([0.56, 0.42]), "raw: host undistorts");
+    }
+
+    #[test]
     #[ignore]
     fn replay_wand_recording() {
         let path = std::env::var("WAND_MCAP").expect("WAND_MCAP");
@@ -187,8 +205,7 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&m.unwrap().data).unwrap();
             let camera = v["camera_id"].as_u64().unwrap() as u8;
             let k = *intr.entry(camera).or_insert_with(|| extrinsic::parse_intrinsics(&saved, camera).unwrap());
-            let points = v["markers"].as_array().unwrap().iter()
-                .filter_map(|m| extrinsic::undistort_pixel(Pt2::new(m["x"].as_f64()?, m["y"].as_f64()?), k).ok().map(|n| [n.x, n.y])).collect();
+            let points = v["markers"].as_array().unwrap().iter().filter_map(|m| normalize_marker(m, k)).collect();
             packets.push(Packet { camera, capture_us: v["capture_us"].as_u64().unwrap(), points });
         }
         let focal: HashMap<u8, f64> = intr.iter().map(|(c, k)| (*c, 0.5 * (k.k[0][0] + k.k[1][1]))).collect();
