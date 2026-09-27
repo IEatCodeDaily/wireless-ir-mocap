@@ -5659,8 +5659,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
              * back-projects with the saved file's K: a mismatch bends every ray
              * silently. Warn; don't block a live session. */
             let result = result.map(|reply| {
-                // Just restored from the host file: the node holds the host's K/D
-                // (its crc also covers fields the host record does not keep).
+                // Just restored: host_crcs was read before the restore rewrote it.
                 if !enabled || restored { return reply; }
                 let node_crc = send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}")).ok()
                     .and_then(|r| r.split("crc=").nth(1).map(|s| s.chars().take(8).collect::<String>().to_ascii_lowercase()));
@@ -6300,7 +6299,10 @@ fn restore_missing_intrinsic(usb: &Option<String>, ip: &Option<String>, node_id:
     let pid = record["sensor_pid"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or("host intrinsic missing sensor_pid")?;
     let command = intrinsic_set_command(resolution, &solution, pid, record["hmirror"] == true, record["vflip"] == true)?;
     let saved = send_cmd_lockfree(usb, ip, &command)?;
-    verify_intrinsic_readback(&saved, &send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}"))?, solution.image_size, pid)?;
+    let crc = verify_intrinsic_readback(&saved, &send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}"))?, solution.image_size, pid)?;
+    /* The node's crc covers its write timestamp, so a restore can never match
+     * the old one: record the new crc the same way a fresh save does. */
+    calibration::persist_host_solution(node_id, pid, resolution, record["hmirror"] == true, record["vflip"] == true, &crc, &solution)?;
     tracing::warn!(node_id, resolution, "node had no stored intrinsic; restored the host calibration");
     Ok(true)
 }
