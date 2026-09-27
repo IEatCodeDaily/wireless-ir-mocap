@@ -267,6 +267,7 @@ pub struct RecordedTrack {
 /// in one place rather than several competing budgets.
 pub enum Sample {
     Frame(RecordedFrame),
+    GrayFrame(RecordedFrame),
     Centroids(RecordedCentroids),
     Pose(RecordedPose),
     Body(RecordedBody),
@@ -281,7 +282,7 @@ pub enum Sample {
 
 struct Inner {
     sender: SyncSender<Sample>,
-    writer: std::thread::JoinHandle<()>,
+    writer: std::thread::JoinHandle<Result<(), String>>,
     path: PathBuf,
     source: String,
 }
@@ -424,9 +425,11 @@ impl FrameRecorder {
                  * the instant of the packet that triggered the flush, whose
                  * centroids were enqueued just before them. */
                 let mut last_capture_us = 0u64;
+                let mut first_error = None;
                 while let Ok(sample) = receiver.recv() {
+                    let is_gray = matches!(sample, Sample::GrayFrame(_));
                     match sample {
-                        Sample::Frame(frame) => {
+                        Sample::Frame(frame) | Sample::GrayFrame(frame) => {
                             let base = *first_tick.get_or_insert(frame.tick_us);
                             /* Two timelines, deliberately:
                              *   `tick`    - seconds at the node's ACTUAL
@@ -463,9 +466,11 @@ impl FrameRecorder {
                             }
 
                             let entity = format!("camera/image/node{}", frame.node_id);
-                            let image =
-                                rerun::EncodedImage::from_file_contents(frame.jpeg.clone());
-                            let _ = stream.log(entity, &image);
+                            if is_gray {
+                                record_log_error(stream.log(entity.as_str(), &rerun::Image::from_l8(frame.jpeg.clone(), [frame.width, frame.height])), &mut first_error);
+                            } else {
+                                record_log_error(stream.log(entity.as_str(), &rerun::EncodedImage::from_file_contents(frame.jpeg.clone())), &mut first_error);
+                            }
 
                             /* Scalars are grouped by METRIC with the node as the
                              * leaf, not by node with the metric as the leaf.
@@ -485,18 +490,18 @@ impl FrameRecorder {
                              * carries the same value - so grouping rows by it
                              * yields the per-slot set of frames, which is what
                              * a framesync evaluation needs. */
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 format!("camera/tick_us/node{}", frame.node_id),
                                 &rerun::Scalars::single(frame.tick_us as f64),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 format!("camera/sequence/node{}", frame.node_id),
                                 &rerun::Scalars::single(frame.sequence as f64),
-                            );
+                            ), &mut first_error);
 
                             let bytes = rerun::Scalars::single(frame.jpeg.len() as f64);
-                            let _ = stream
-                                .log(format!("camera/bytes/node{}", frame.node_id), &bytes);
+                            record_log_error(stream
+                                .log(format!("camera/bytes/node{}", frame.node_id), &bytes), &mut first_error);
 
                             /* Framesync evidence. The trigger tick is the
                              * COMMANDED instant, capture_us is when this node's
@@ -506,15 +511,15 @@ impl FrameRecorder {
                              * Logging only the tick hides it completely: every
                              * node would sit on the same timeline point no
                              * matter how badly its sensor lagged. */
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 format!("camera/capture_us/node{}", frame.node_id),
                                 &rerun::Scalars::single(frame.capture_us as f64),
-                            );
+                            ), &mut first_error);
                             let skew_us = frame.capture_us as i64 - frame.tick_us as i64;
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 format!("camera/skew_us/node{}", frame.node_id),
                                 &rerun::Scalars::single(skew_us as f64),
-                            );
+                            ), &mut first_error);
                         }
                         Sample::Centroids(c) => {
                             /* Centroids must land on the SAME timeline point as
@@ -556,14 +561,14 @@ impl FrameRecorder {
                             let count = points.len() as f64;
                             /* Under the camera's Pinhole entity, so the 3D view
                              * draws them on that camera's image plane. */
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 format!("world/cameras/node{}/centroids", c.node_id),
                                 &rerun::Points2D::new(points),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 format!("camera/marker_count/node{}", c.node_id),
                                 &rerun::Scalars::single(count),
-                            );
+                            ), &mut first_error);
                             /* Same frame-identity scalars the camera path logs.
                              * Without these a tracking recording carried only
                              * relative timeline offsets, so a detection could
@@ -571,20 +576,20 @@ impl FrameRecorder {
                              * matching row in a camera recording. tick_us is
                              * the SHARED slot id across nodes; capture_us is
                              * this node's own sensor instant. */
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 format!("camera/tick_us/node{}", c.node_id),
                                 &rerun::Scalars::single(slot_us as f64),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 format!("camera/capture_us/node{}", c.node_id),
                                 &rerun::Scalars::single(c.capture_us as f64),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 format!("camera/skew_us/node{}", c.node_id),
                                 &rerun::Scalars::single(
                                     (c.capture_us as i64 - slot_us as i64) as f64,
                                 ),
-                            );
+                            ), &mut first_error);
                         }
                         Sample::Pose(p) => {
                             /* The pipeline's output on the same timeline as its
@@ -608,12 +613,12 @@ impl FrameRecorder {
                             /* One entity per estimator track id, so a track
                              * keeps its path (and colour) for its lifetime. */
                             let track = format!("world/tracks/{}", p.marker_id);
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 track.as_str(),
                                 &rerun::Points3D::new([p.position])
                                     .with_labels([format!("{} {}", p.marker_id, p.state)]),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 format!("{track}/velocity"),
                                 &rerun::Arrows3D::from_vectors([[
                                     p.velocity[0] * 0.05,
@@ -621,32 +626,32 @@ impl FrameRecorder {
                                     p.velocity[2] * 0.05,
                                 ]])
                                 .with_origins([p.position]),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 format!("tracks/quality/{}", p.marker_id),
                                 &rerun::Scalars::single(p.quality),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 format!("tracks/hits/{}", p.marker_id),
                                 &rerun::Scalars::single(p.hits as f64),
-                            );
+                            ), &mut first_error);
                             /* Absolute slot for the solved pose, logged as a
                              * scalar for the same reason frames and centroids
                              * carry one: a reader should be able to join a pose
                              * to the exact slot that produced it without
                              * reconstructing timeline offsets. */
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 format!("tracks/tick_us/{}", p.marker_id),
                                 &rerun::Scalars::single(p.capture_us as f64),
-                            );
+                            ), &mut first_error);
                             if let Some(q) = p.quorum_yield {
-                                let _ = stream
-                                    .log("estimator/quorum_yield", &rerun::Scalars::single(q));
+                                record_log_error(stream
+                                    .log("estimator/quorum_yield", &rerun::Scalars::single(q)), &mut first_error);
                             }
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 "estimator/late_observations",
                                 &rerun::Scalars::single(p.late_observations as f64),
-                            );
+                            ), &mut first_error);
                         }
                         Sample::Body(b) => {
                             /* Same timeline as its tracks (their Pose sample
@@ -655,18 +660,18 @@ impl FrameRecorder {
                             stream.set_time_sequence("trigger", b.capture_us as i64);
                             let entity = format!("world/bodies/{}", b.pose.name);
                             let q = b.pose.rotation.map(|v| v as f32);
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 entity.as_str(),
                                 &rerun::Transform3D::from_translation_rotation(
                                     b.pose.position.map(|v| v as f32),
                                     rerun::Quaternion::from_xyzw(q),
                                 ),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 format!("{entity}/markers"),
                                 &rerun::Points3D::new(b.pose.points_mm.iter().map(|p| p.map(|v| v as f32)))
                                     .with_labels([format!("{} {:.1} mm", b.pose.name, b.pose.rms_mm)]),
-                            );
+                            ), &mut first_error);
                         }
                         Sample::Rig(cameras) => {
                             /* Static: the rig does not change within a
@@ -686,11 +691,11 @@ impl FrameRecorder {
                                 let entity = format!("world/cameras/node{}", c.node_id);
                                 /* Mat3x3 From<[[f32;3];3]> takes COLUMNS; the
                                  * columns of R^T are the rows of R. */
-                                let _ = stream.log_static(
+                                record_log_error(stream.log_static(
                                     entity.as_str(),
                                     &rerun::Transform3D::from_translation_mat3x3(centre, r),
-                                );
-                                let _ = stream.log_static(
+                                ), &mut first_error);
+                                record_log_error(stream.log_static(
                                     entity.as_str(),
                                     &rerun::Pinhole::new([
                                         [c.fx, 0.0, 0.0],
@@ -700,7 +705,7 @@ impl FrameRecorder {
                                     .with_resolution([c.width as f32, c.height as f32])
                                     .with_camera_xyz(rerun::components::ViewCoordinates::RDF)
                                     .with_image_plane_distance(300.0),
-                                );
+                                ), &mut first_error);
                             }
                         }
                         Sample::Rays(mut r) => {
@@ -727,35 +732,35 @@ impl FrameRecorder {
                                         origin[2] + dir[2] * RAY_LEN_MM,
                                     ],
                                 };
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     format!("world/rays/camera{camera_id}"),
                                     &rerun::LineStrips3D::new([vec![*origin, end]]),
-                                );
+                                ), &mut first_error);
                             }
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 "estimator/ray_count",
                                 &rerun::Scalars::single(r.rays.len() as f64),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 "estimator/min_cameras",
                                 &rerun::Scalars::single(r.min_cameras as f64),
-                            );
-                            let _ = stream
-                                .log("estimator/gate_mm", &rerun::Scalars::single(r.gate_mm));
+                            ), &mut first_error);
+                            record_log_error(stream
+                                .log("estimator/gate_mm", &rerun::Scalars::single(r.gate_mm)), &mut first_error);
                             if let Some(residual) = r.max_residual_mm {
                                 /* Plotted against gate_mm: a near-miss is
                                  * invisible in the pose stream and obvious
                                  * here. */
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     "estimator/max_residual_mm",
                                     &rerun::Scalars::single(residual),
-                                );
+                                ), &mut first_error);
                             }
                             if let Some(point) = r.point {
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     "world/intersection",
                                     &rerun::Points3D::new([point]),
-                                );
+                                ), &mut first_error);
                             }
                             /* Encode the rejection reason as a number so it
                              * plots beside the geometry: 0 ok, 1 quorum,
@@ -766,10 +771,10 @@ impl FrameRecorder {
                                 "no_intersection" => 2.0,
                                 _ => 3.0,
                             };
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 "estimator/rejected",
                                 &rerun::Scalars::single(reason),
-                            );
+                            ), &mut first_error);
                         }
                         Sample::Track(mut t) => {
                             if t.capture_us == 0 { t.capture_us = last_capture_us; }
@@ -780,24 +785,24 @@ impl FrameRecorder {
                             );
                             stream.set_time_sequence("trigger", t.capture_us as i64);
 
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 "world/track/measured",
                                 &rerun::Points3D::new([t.measured]),
-                            );
-                            let _ = stream.log(
+                            ), &mut first_error);
+                            record_log_error(stream.log(
                                 "world/track/filtered",
                                 &rerun::Points3D::new([t.filtered]),
-                            );
-                            let _ = stream
-                                .log("track/jump_mm", &rerun::Scalars::single(t.jump_mm));
+                            ), &mut first_error);
+                            record_log_error(stream
+                                .log("track/jump_mm", &rerun::Scalars::single(t.jump_mm)), &mut first_error);
                             /* A reset means the track BROKE: the measurement
                              * was too far from the prediction to be the same
                              * marker. Invisible in smoothed output, and
                              * exactly what a jitter complaint is about. */
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 "track/reset",
                                 &rerun::Scalars::single(if t.reset { 1.0 } else { 0.0 }),
-                            );
+                            ), &mut first_error);
                         }
                         Sample::NodeState(n) => {
                             /* Settings and health share the timeline so a change
@@ -807,11 +812,11 @@ impl FrameRecorder {
                              * the camera scalars, so all nodes' exposure_rows
                              * or drift_ppm share one chart instead of one chart
                              * per node. */
-                            let scalar = |name: &str, value: f64| {
-                                let _ = stream.log(
+                            let mut scalar = |name: &str, value: f64| {
+                                record_log_error(stream.log(
                                     format!("node/{name}/node{node}"),
                                     &rerun::Scalars::single(value),
-                                );
+                                ), &mut first_error);
                             };
                             if let Some(v) = n.exposure_rows { scalar("exposure_rows", v as f64); }
                             if let Some(v) = n.gain { scalar("gain", v as f64); }
@@ -825,10 +830,10 @@ impl FrameRecorder {
                             if let Some(v) = n.free_internal { scalar("free_internal", v as f64); }
                         }
                         Sample::CalibrationMetadata(json) => {
-                            let _ = stream.log_static(
+                            record_log_error(stream.log_static(
                                 "calibration/session",
                                 &rerun::TextDocument::new(json).with_media_type("application/json"),
-                            );
+                            ), &mut first_error);
                         }
                         Sample::Calibration(c) => {
                             let entity = match c.node_id {
@@ -836,65 +841,66 @@ impl FrameRecorder {
                                 None => format!("calibration/{}", c.kind),
                             };
                             if let Some(reproj) = c.reproj_px {
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     format!("{entity}/reproj_px"),
                                     &rerun::Scalars::single(reproj),
-                                );
+                                ), &mut first_error);
                             }
                             if let Some(v) = c.fov_x_deg {
-                                let _ = stream
-                                    .log(format!("{entity}/fov_x_deg"), &rerun::Scalars::single(v));
+                                record_log_error(stream
+                                    .log(format!("{entity}/fov_x_deg"), &rerun::Scalars::single(v)), &mut first_error);
                             }
                             if let Some(v) = c.fov_y_deg {
-                                let _ = stream
-                                    .log(format!("{entity}/fov_y_deg"), &rerun::Scalars::single(v));
+                                record_log_error(stream
+                                    .log(format!("{entity}/fov_y_deg"), &rerun::Scalars::single(v)), &mut first_error);
                             }
                             if let Some(v) = c.n_images {
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     format!("{entity}/n_images"),
                                     &rerun::Scalars::single(v as f64),
-                                );
+                                ), &mut first_error);
                             }
                             if let (Some(w), Some(h)) = (c.image_width, c.image_height) {
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     format!("{entity}/image_size"),
                                     &rerun::Scalars::new(vec![w as f64, h as f64]),
-                                );
+                                ), &mut first_error);
                             }
                             if !c.per_image_errors.is_empty() {
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     format!("{entity}/per_image_errors"),
                                     &rerun::Scalars::new(c.per_image_errors),
-                                );
+                                ), &mut first_error);
                             }
                             if !c.accepted_indices.is_empty() {
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     format!("{entity}/accepted_indices"),
                                     &rerun::Scalars::new(
                                         c.accepted_indices.iter().map(|i| *i as f64).collect::<Vec<_>>(),
                                     ),
-                                );
+                                ), &mut first_error);
                             }
                             if !c.rejected_indices.is_empty() {
-                                let _ = stream.log(
+                                record_log_error(stream.log(
                                     format!("{entity}/rejected_indices"),
                                     &rerun::Scalars::new(
                                         c.rejected_indices.iter().map(|i| *i as f64).collect::<Vec<_>>(),
                                     ),
-                                );
+                                ), &mut first_error);
                             }
                             if !c.dist.is_empty() {
-                                let _ = stream
-                                    .log(format!("{entity}/dist"), &rerun::Scalars::new(c.dist));
+                                record_log_error(stream
+                                    .log(format!("{entity}/dist"), &rerun::Scalars::new(c.dist)), &mut first_error);
                             }
-                            let _ = stream.log(
+                            record_log_error(stream.log(
                                 format!("{entity}/values"),
                                 &rerun::Scalars::new(c.values),
-                            );
+                            ), &mut first_error);
                         }
                     }
                 }
-                stream.flush_blocking();
+                record_log_error(stream.flush_blocking(), &mut first_error);
+                first_error.map_or(Ok(()), Err)
             })
             .map_err(|e| format!("cannot spawn writer: {e}"))?;
 
@@ -921,7 +927,7 @@ impl FrameRecorder {
             return Err("not recording".into());
         };
         drop(sender);
-        let _ = writer.join();
+        writer.join().map_err(|_| "Rerun writer panicked".to_string())??;
         Ok(path)
     }
 
@@ -929,6 +935,10 @@ impl FrameRecorder {
     /// path for every frame from every camera.
     pub fn record(&self, frame: RecordedFrame) {
         self.submit(Sample::Frame(frame));
+    }
+
+    pub fn record_gray(&self, frame: RecordedFrame) {
+        self.submit(Sample::GrayFrame(frame));
     }
 
     /// Hand detected markers to the recorder. MUST stay cheap: this runs on the
@@ -1011,6 +1021,12 @@ impl FrameRecorder {
     }
 }
 
+fn record_log_error<T, E: std::fmt::Display>(result: Result<T, E>, first: &mut Option<String>) {
+    if let Err(error) = result {
+        first.get_or_insert_with(|| format!("Rerun log failed: {error}"));
+    }
+}
+
 pub type SharedRecorder = Arc<FrameRecorder>;
 
 #[cfg(test)]
@@ -1078,6 +1094,43 @@ mod tests {
             height: 240,
             jpeg: vec![0xFF, 0xD8, 0x00, 0x01],
         }
+    }
+
+    #[test]
+    fn raw_gray_and_jpeg_log_distinct_image_archetypes() {
+        let recorder = FrameRecorder::new();
+        let dir = std::env::temp_dir().join(format!("image-archetypes-{}", std::process::id()));
+        let path = recorder.start(&dir, "preview").unwrap();
+        let mut gray = frame(1, 1);
+        gray.width = 2;
+        gray.height = 2;
+        gray.jpeg = vec![1, 2, 3, 4];
+        recorder.record_gray(gray);
+        recorder.record(frame(2, 2));
+        recorder.stop().unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        let mut seen = std::collections::HashMap::<String, Vec<String>>::new();
+        for msg in re_log_encoding::DecoderApp::decode_lazy(std::io::BufReader::new(file)).flatten() {
+            let re_log_types::LogMsg::ArrowMsg(_, arrow) = msg else { continue };
+            let Ok(chunk) = re_chunk::Chunk::from_arrow_msg(&arrow) else { continue };
+            seen.entry(chunk.entity_path().to_string()).or_default()
+                .extend(chunk.components().keys().map(|component| component.to_string()));
+        }
+        assert!(seen["/camera/image/node1"].iter().any(|component| component.contains("Image:format")), "raw Y8 must carry image dimensions and grayscale format: {seen:?}");
+        assert!(seen["/camera/image/node2"].iter().any(|component| component.contains("EncodedImage")), "JPEG must stay encoded: {seen:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stop_reports_writer_panic() {
+        let recorder = FrameRecorder::new();
+        let (sender, receiver) = sync_channel(1);
+        let writer = std::thread::spawn(move || -> Result<(), String> { drop(receiver); panic!("test writer fault"); });
+        *recorder.inner.lock().unwrap() = Some(Inner { sender, writer, path: PathBuf::from("unused"), source: "test".into() });
+        assert!(recorder.stop().unwrap_err().contains("Rerun writer panicked"));
+        let mut first = None;
+        record_log_error(Err::<(), _>("disk error"), &mut first);
+        assert_eq!(first.as_deref(), Some("Rerun log failed: disk error"));
     }
 
     #[test]

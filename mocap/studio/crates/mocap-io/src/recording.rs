@@ -243,6 +243,23 @@ pub fn log_centroids(record: CentroidRecord) {
     }
 }
 
+fn enqueue_stop(tx: &SyncSender<RecMsg>, ack: mpsc::Sender<Result<(), String>>, deadline: Instant) -> anyhow::Result<()> {
+    let mut stop = RecMsg::Stop(ack);
+    loop {
+        match tx.try_send(stop) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => anyhow::bail!("MCAP writer stopped unexpectedly"),
+            Err(mpsc::TrySendError::Full(msg)) => {
+                if Instant::now() >= deadline {
+                    anyhow::bail!("timed out enqueueing MCAP stop");
+                }
+                stop = msg;
+                std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
+            }
+        }
+    }
+}
+
 /// Finish the file and wait for the writer's footer/index to reach disk.
 pub fn stop() -> anyhow::Result<RecordingStatus> {
     let active = ACTIVE
@@ -250,13 +267,11 @@ pub fn stop() -> anyhow::Result<RecordingStatus> {
         .unwrap()
         .take()
         .ok_or_else(|| anyhow::anyhow!("no recording in progress"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
     let (ack_tx, ack_rx) = mpsc::channel();
-    active
-        .tx
-        .send(RecMsg::Stop(ack_tx))
-        .map_err(|_| anyhow::anyhow!("MCAP writer stopped unexpectedly"))?;
+    enqueue_stop(&active.tx, ack_tx, deadline)?;
     ack_rx
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|error| anyhow::anyhow!("timed out finishing MCAP: {error}"))?
         .map_err(anyhow::Error::msg)?;
     let mut status = counter_snapshot(&active);
@@ -280,6 +295,20 @@ pub fn is_recording() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_queue_deadline_covers_full_queue() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        tx.try_send(RecMsg::Entry(CentroidRecord {
+            host_time_ns: 1, camera_id: 0, source_ip: String::new(), sequence: 0,
+            boot_nonce: 0, capture_us: 0, row_period_ns: 0, width: 0, height: 0,
+            frame_ready_us: 0, detection_us: 0, preprocess_us: 0, flags: 0,
+            clock_rev: 0, clock_uncertainty_us: 0, markers: vec![],
+        })).unwrap();
+        let (ack, _) = mpsc::channel();
+        let error = enqueue_stop(&tx, ack, Instant::now() + Duration::from_millis(30)).unwrap_err();
+        assert!(error.to_string().contains("timed out enqueueing MCAP stop"), "{error}");
+    }
 
     #[test]
     fn writes_a_complete_mcap_session() {

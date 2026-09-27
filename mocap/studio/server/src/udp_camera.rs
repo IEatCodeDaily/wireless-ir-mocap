@@ -25,6 +25,8 @@ const MAX_FRAME_LEN: usize = 256 * 1024;
 const ASSEMBLY_TTL: Duration = Duration::from_millis(600);
 const MAX_ASSEMBLIES_PER_STREAM: usize = 3;
 const MAX_ASSEMBLIES_TOTAL: usize = 12;
+const MAX_STREAMS: usize = 16;
+const STREAM_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct UdpCameraFrame {
@@ -67,10 +69,13 @@ pub(crate) struct Shared {
      * this lock, so the tap costs no extra synchronisation. */
     recorder: Option<Arc<crate::frame_recorder::FrameRecorder>>,
     sync_probe: Option<Arc<crate::sync_probe::SyncProbe>>,
+    admission: Option<Arc<dyn Fn(u8, IpAddr) -> bool + Send + Sync>>,
     latest: HashMap<StreamKey, UdpCameraFrame>,
     streams: HashMap<StreamKey, StreamStats>,
     generations: HashMap<StreamKey, u64>,
     stats: Stats,
+    #[cfg(test)]
+    received_fragments: u64,
 }
 
 #[derive(Clone)]
@@ -124,6 +129,11 @@ impl UdpCameraHub {
         if let Ok(mut shared) = self.shared.0.lock() {
             shared.sync_probe = Some(probe);
         }
+    }
+
+    /// Fail closed until the registry admission policy is installed.
+    pub fn set_admission(&self, admission: Arc<dyn Fn(u8, IpAddr) -> bool + Send + Sync>) {
+        self.shared.0.lock().unwrap().admission = Some(admission);
     }
 
     /// Receiver counters, independent of how often a browser requests frames.
@@ -294,6 +304,10 @@ impl UdpCameraHub {
             .lock()
             .map_err(|_| "synchronized camera UDP state unavailable".to_string())?;
         let key = (node_id, source);
+        if !state.admission.as_ref().is_some_and(|check| check(node_id, source)) {
+            return Err("unregistered camera source".into());
+        }
+        retain_stream(&mut state, key);
         let generation = state
             .generations
             .entry(key)
@@ -304,6 +318,24 @@ impl UdpCameraHub {
         state.streams.remove(&key);
         ready.notify_all();
         Ok(generation)
+    }
+}
+
+fn retain_stream(state: &mut Shared, key: StreamKey) {
+    let now = Instant::now();
+    let retired: Vec<_> = state.generations.keys().copied().filter(|k| {
+        *k != key && (!state.admission.as_ref().is_some_and(|check| check(k.0, k.1))
+            || state.streams.get(k).and_then(|s| s.last_arrival)
+                .is_some_and(|at| now.duration_since(at) > STREAM_TTL))
+    }).collect();
+    for k in retired {
+        state.generations.remove(&k); state.streams.remove(&k); state.latest.remove(&k);
+    }
+    if !state.generations.contains_key(&key) && state.generations.len() >= MAX_STREAMS {
+        let oldest = state.generations.keys().copied().min_by_key(|k| state.streams.get(k).and_then(|s| s.last_arrival));
+        if let Some(k) = oldest {
+            state.generations.remove(&k); state.streams.remove(&k); state.latest.remove(&k);
+        }
     }
 }
 
@@ -336,7 +368,7 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                     if let Ok(mut state) = shared.0.lock() {
                         state.stats.expired += expired_keys.len() as u64;
                         for (node_id, source, _, _) in expired_keys {
-                            state.streams.entry((node_id, source)).or_default().expired += 1;
+                            if let Some(stream) = state.streams.get_mut(&(node_id, source)) { stream.expired += 1; }
                         }
                     }
                 }
@@ -346,30 +378,19 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                     }
                     continue;
                 };
-                let Some(generation) = shared
-                    .0
-                    .lock()
-                    .ok()
-                    .map(|mut state| {
-                        /* Adopt an unseen sender instead of discarding it.
-                         *
-                         * Only the frame-fetch path used to create generation
-                         * entries, so a fleet started any other way streamed
-                         * into a void: nodes reported tx_sent climbing with
-                         * send_errors=0 while the hub showed streams: [] and
-                         * invalid: 0, because this arm dropped every datagram
-                         * silently. Registering on first sight keeps that
-                         * traffic observable; reset_stream() still bumps the
-                         * generation when a client (re)subscribes, which is
-                         * what actually fences stale senders. */
-                        *state
-                            .generations
-                            .entry((fragment.node_id, fragment.source))
-                            .or_insert(1)
-                    }) else { continue; };
+                let Some(generation) = shared.0.lock().ok().and_then(|mut state| {
+                    #[cfg(test)]
+                    { state.received_fragments += 1; shared.1.notify_all(); }
+                    let key = (fragment.node_id, fragment.source);
+                    if !state.admission.as_ref().is_some_and(|check| check(key.0, key.1)) { return None; }
+                    retain_stream(&mut state, key);
+                    Some(*state.generations.entry(key).or_insert(1))
+                }) else { continue; };
                 if let Some(frame) = accept_fragment(&mut assemblies, fragment, generation) {
                     let (lock, ready) = &*shared;
                     if let Ok(mut state) = lock.lock() {
+                        if !state.admission.as_ref().is_some_and(|check| check(frame.node_id, frame.source))
+                            || state.generations.get(&(frame.node_id, frame.source)) != Some(&frame.generation) { continue; }
                         /* Record at RECEIVE time, before publish_frame applies
                          * the generation and sequence gates.
                          *
@@ -387,7 +408,7 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                          * enqueue and return, drop-and-count on overflow. */
                         if let Some(recorder) = state.recorder.as_ref() {
                             if recorder.is_active() {
-                                recorder.record(crate::frame_recorder::RecordedFrame {
+                                let record = crate::frame_recorder::RecordedFrame {
                                     node_id: frame.node_id,
                                     tick_us: frame.tick_us,
                                     capture_us: frame.capture_us,
@@ -396,7 +417,9 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                                     width: frame.width as u32,
                                     height: frame.height as u32,
                                     jpeg: frame.data.clone(),
-                                });
+                                };
+                                if frame.is_gray { recorder.record_gray(record); }
+                                else { recorder.record(record); }
                             }
                         }
                         if publish_frame(&mut state, frame) {
@@ -418,7 +441,7 @@ fn receive_loop(socket: UdpSocket, shared: Arc<(Mutex<Shared>, Condvar)>) {
                     if let Ok(mut state) = shared.0.lock() {
                         state.stats.expired += expired_keys.len() as u64;
                         for (node_id, source, _, _) in expired_keys {
-                            state.streams.entry((node_id, source)).or_default().expired += 1;
+                            if let Some(stream) = state.streams.get_mut(&(node_id, source)) { stream.expired += 1; }
                         }
                     }
                 }
@@ -792,6 +815,29 @@ mod tests {
     }
 
     #[test]
+    fn bounds_and_evicts_retired_streams() {
+        let mut state = Shared::default();
+        state.admission = Some(Arc::new(|_, _| true));
+        for id in 1..=32u8 {
+            let key = (id, "127.0.0.1".parse().unwrap());
+            retain_stream(&mut state, key);
+            state.generations.insert(key, 1);
+            state.streams.insert(key, StreamStats::default());
+            state.latest.insert(key, UdpCameraFrame {
+                is_gray: true, source: key.1, node_id: id, sequence: 1,
+                tick_us: 1, capture_us: 1, width: 1, height: 1,
+                data: vec![1], arrival_unix_us: 1, generation: 1,
+            });
+        }
+        assert!(state.generations.len() <= MAX_STREAMS, "unbounded stream generations");
+        assert!(state.streams.len() <= MAX_STREAMS, "unbounded stream stats");
+        assert!(state.latest.len() <= MAX_STREAMS, "unbounded latest frames");
+        state.admission = Some(Arc::new(|node, _| node == 32));
+        retain_stream(&mut state, (32, "127.0.0.1".parse().unwrap()));
+        assert_eq!(state.generations.len(), 1, "retired registry pairs retained");
+    }
+
+    #[test]
     fn rejects_fragment_with_wrong_payload_length() {
         let mut datagram = vec![0; HEADER_LEN + 10];
         datagram[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -959,6 +1005,7 @@ mod tests {
         hub.shared.0.lock().unwrap().streams.get_mut(&key).unwrap().last_arrival =
             Some(Instant::now()-Duration::from_secs(1));
         assert!(hub.wait_next(1, source, Duration::ZERO, Some((3,41))).is_err());
+        hub.set_admission(Arc::new(|_, _| true));
         hub.reset_stream(1, source).unwrap();
         assert_eq!(hub.metrics()["streams"].as_array().unwrap().len(), 0);
         let mut restarted=frame(1, 3_000_000);
@@ -986,12 +1033,14 @@ mod tests {
         configure_receiver(&receiver).unwrap();
         let address = receiver.local_addr().unwrap();
         let hub = UdpCameraHub::test_hub();
+        hub.set_admission(Arc::new(|node, ip| node == 1 && ip.is_loopback()));
         let shared = hub.shared.clone();
         thread::spawn(move || receive_loop(receiver, shared));
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let source = sender.local_addr().unwrap().ip();
         let pixels = vec![77; 320 * 240];
         let send = |node: u8, sequence: u32| {
+            let before = hub.shared.0.lock().unwrap().received_fragments;
             for index in 0..pixels.len().div_ceil(PAYLOAD_LEN) {
                 let mut bytes = packet(FLAG_Y8 | FLAG_SYNCED, 320, 240, &pixels, index);
                 bytes[5] = node;
@@ -999,13 +1048,29 @@ mod tests {
                 bytes[12..20].copy_from_slice(&(sequence as u64 * 1_000).to_le_bytes());
                 bytes[20..28].copy_from_slice(&(sequence as u64 * 1_000 + 10).to_le_bytes());
                 sender.send_to(&bytes, address).unwrap();
+                // Pace the synthetic sender by receiver progress, not a guessed delay.
+                // A burst faster than the Windows UDP queue discards fragments.
+                let target = before + index as u64 + 1;
+                let (lock, ready) = &*hub.shared;
+                let state = lock.lock().unwrap();
+                let (state, wait) = ready.wait_timeout_while(state, Duration::from_secs(2),
+                    |state| state.received_fragments < target).unwrap();
+                assert!(!wait.timed_out() || state.received_fragments >= target,
+                    "receiver did not consume synthetic fragment {index}");
             }
         };
-        // No reset_stream subscription: the receive loop must adopt the sender.
+        // No reset_stream subscription: registry-approved senders still stream.
         for sequence in [10, 11, 13] { // 12 was lost in transit
-            send(1, sequence);
-            let after = (sequence != 10).then_some((1, if sequence == 11 { 10 } else { 11 }));
-            let frame = hub.wait_next(1, source, Duration::from_secs(2), after).unwrap();
+            // Retransmit the same frame until the receiver confirms completion.
+            // send_to success does not guarantee all fragments survived CPU contention.
+            let frame = (0..8).find_map(|_| {
+                send(1, sequence);
+                let (lock, ready) = &*hub.shared;
+                let state = lock.lock().unwrap();
+                let (state, _) = ready.wait_timeout_while(state, Duration::from_millis(500),
+                    |state| state.latest.get(&(1, source)).is_none_or(|frame| frame.sequence != sequence)).unwrap();
+                state.latest.get(&(1, source)).filter(|frame| frame.sequence == sequence).cloned()
+            }).expect("fake node frame did not complete after retransmission");
             assert_eq!((frame.sequence, frame.tick_us, frame.capture_us),
                 (sequence, sequence as u64 * 1_000, sequence as u64 * 1_000 + 10));
             assert_eq!(frame.data, pixels);
@@ -1013,9 +1078,10 @@ mod tests {
         send(1, 11); // replay must not move the latest frame backwards
         send(1, 13); // duplicate must not be delivered twice
         send(2, 1); // previously unknown node, same valid wire protocol
-        assert_eq!(hub.wait_next(2, source, Duration::from_secs(2), Some((0, 0))).unwrap().sequence, 1);
+        assert!(hub.wait_next(2, source, Duration::from_millis(150), Some((0, 0))).is_err());
         assert!(hub.wait_next(1, source, Duration::ZERO, Some((1, 13))).is_err());
-        assert_eq!(hub.snapshot_all().len(), 2);
+        assert_eq!(hub.snapshot_all().len(), 1);
+        assert!(!hub.shared.0.lock().unwrap().generations.contains_key(&(2, source)), "unknown sender created state");
         let metrics = hub.metrics();
         let streams = metrics["streams"].as_array().unwrap();
         let first = streams.iter().find(|s| s["node_id"] == 1).unwrap();

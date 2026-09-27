@@ -6773,9 +6773,18 @@ async fn main() {
     udp_camera.set_recorder(recorder.clone());
     let sync_probe = Arc::new(sync_probe::SyncProbe::default());
     udp_camera.set_sync_probe(sync_probe.clone());
+    let registry = Arc::new(Mutex::new(NodeRegistry::new()));
+    {
+        // Same admission rule as the centroid receiver: registered (node_id, IP) only.
+        let registry = registry.clone();
+        udp_camera.set_admission(Arc::new(move |node_id, source| {
+            registry.lock().snapshot().iter().any(|node| node.node_id == Some(node_id)
+                && node.ip.as_deref().and_then(|ip| ip.parse::<IpAddr>().ok()) == Some(source))
+        }));
+    }
     let state = AppState {
         recorder,
-        registry: Arc::new(Mutex::new(NodeRegistry::new())),
+        registry,
         discovery: Arc::new(Mutex::new(())),
         usb_cameras: Arc::new(Mutex::new(UsbCameraManager::new())),
         tcp_cameras: Arc::new(Mutex::new(HashMap::new())),
