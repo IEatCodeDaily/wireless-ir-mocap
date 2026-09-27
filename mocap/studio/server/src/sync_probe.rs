@@ -21,7 +21,22 @@
  * and call the difference "sync". */
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+// Above the longest supported sweep window (90 s * 2.2), bounded even on floods.
+const MAX_LIFETIME: Duration = Duration::from_secs(240);
+const MAX_OBSERVATIONS: usize = 65_536;
+
+pub struct Measurement<'a>(&'a SyncProbe, Instant);
+impl Measurement<'_> {
+    pub fn finish(self) -> Option<ProbeStats> { self.0.finish() }
+}
+impl Drop for Measurement<'_> {
+    fn drop(&mut self) {
+        let mut tally = self.0.inner.lock().expect("sync probe");
+        if tally.as_ref().is_some_and(|t| t.started == self.1) { tally.take(); }
+    }
+}
 
 /// How a slot identity is derived from an observation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +79,7 @@ struct Tally {
     slots: HashMap<u64, HashMap<u8, u64>>,
     per_node: HashMap<u8, NodeTally>,
     started: Instant,
+    observations: usize,
 }
 
 /// Per-node evidence for one trial. Reported even when a node contributes
@@ -116,14 +132,25 @@ fn percentile(sorted: &[u64], fraction: f64) -> Option<u64> {
 }
 
 impl SyncProbe {
+    pub fn measure(&self, cameras: &[u8], slot_source: SlotSource) -> Measurement<'_> {
+        let started = Instant::now();
+        self.start_at(cameras, slot_source, started);
+        Measurement(self, started)
+    }
+
     pub fn start(&self, cameras: &[u8], slot_source: SlotSource) {
+        self.start_at(cameras, slot_source, Instant::now());
+    }
+
+    fn start_at(&self, cameras: &[u8], slot_source: SlotSource, started: Instant) {
         let mut guard = self.inner.lock().expect("sync probe");
         *guard = Some(Tally {
             cameras: cameras.to_vec(),
             slot_source,
             slots: HashMap::new(),
             per_node: HashMap::new(),
-            started: Instant::now(),
+            started,
+            observations: 0,
         });
     }
 
@@ -131,6 +158,11 @@ impl SyncProbe {
     /// Does nothing at all unless a sweep armed it.
     pub fn observe(&self, observation: Observation) {
         let Ok(mut guard) = self.inner.lock() else { return };
+        if guard.as_ref().is_some_and(|t| t.started.elapsed() >= MAX_LIFETIME || t.observations >= MAX_OBSERVATIONS) {
+            // Discard rather than report a truncated measurement as complete.
+            *guard = None;
+            return;
+        }
         let Some(tally) = guard.as_mut() else { return };
         if !tally.cameras.contains(&observation.node_id) {
             return;
@@ -148,6 +180,7 @@ impl SyncProbe {
         if slot == 0 {
             return;
         }
+        tally.observations += 1;
         let node = tally.per_node.entry(observation.node_id).or_default();
         node.frames += 1;
         node.bytes_total += observation.bytes as u64;
@@ -182,6 +215,7 @@ impl SyncProbe {
     /// Stop measuring and summarise. Returns None if the probe was never armed.
     pub fn finish(&self) -> Option<ProbeStats> {
         let tally = self.inner.lock().expect("sync probe").take()?;
+        if tally.started.elapsed() >= MAX_LIFETIME { return None; }
         let elapsed_s = tally.started.elapsed().as_secs_f64().max(0.001);
         let camera_count = tally.cameras.len();
 
@@ -286,6 +320,32 @@ mod tests {
             width: 320,
             height: 240,
         });
+    }
+
+    #[tokio::test]
+    async fn review_probe_abort_and_bounds_disarm() {
+        let probe = std::sync::Arc::new(SyncProbe::default());
+        let worker = probe.clone();
+        let (ready, armed) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _measurement = worker.measure(&[0], SlotSource::TriggerTick);
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        armed.await.unwrap();
+        task.abort(); let _ = task.await;
+        assert!(probe.finish().is_none(), "aborted measurement remained armed");
+        let old = probe.measure(&[0], SlotSource::TriggerTick);
+        let new = probe.measure(&[1], SlotSource::TriggerTick);
+        drop(old);
+        assert!(new.finish().is_some(), "old guard disarmed a new measurement");
+        probe.start(&[0], SlotSource::TriggerTick);
+        for tick in 1..=MAX_OBSERVATIONS + 1 { observe(&probe, 0, tick as u64, tick as u64); }
+        assert!(probe.finish().is_none(), "probe exceeded observation cap");
+        probe.start(&[0], SlotSource::TriggerTick);
+        probe.inner.lock().unwrap().as_mut().unwrap().started = Instant::now() - MAX_LIFETIME;
+        observe(&probe, 0, 1, 1);
+        assert!(probe.finish().is_none(), "expired probe remained armed");
     }
 
     #[test]

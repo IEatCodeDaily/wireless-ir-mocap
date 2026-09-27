@@ -187,6 +187,55 @@ pub struct CalibrationSessionStatus {
     pub last_reject_reason: Option<String>,
 }
 
+pub struct CaptureSnapshot {
+    width: usize,
+    height: usize,
+    pub cols: i32,
+    pub rows: i32,
+    generation: u64,
+    directory: PathBuf,
+}
+
+pub struct PreparedCapture {
+    snapshot: CaptureSnapshot,
+    detection: Result<Vec<Pt2>, String>,
+    path: Option<PathBuf>,
+    hash: u64,
+    bytes: usize,
+}
+impl Drop for PreparedCapture {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path { let _ = fs::remove_file(path); }
+    }
+}
+impl CaptureSnapshot {
+    // Decoding, detection and disk I/O run without the manager lock.
+    pub fn analyze(self, pixels: &[u8], jpeg: bool) -> Result<PreparedCapture, String> {
+        if pixels.len() > MAX_FRAME_BYTES { return Err("calibration frame too large".into()); }
+        let gray = if jpeg {
+            if !pixels.starts_with(&[0xff, 0xd8]) || !pixels.ends_with(&[0xff, 0xd9]) { return Err("camera returned an incomplete JPEG".into()); }
+            image::load_from_memory_with_format(pixels, image::ImageFormat::Jpeg)
+                .map_err(|e| format!("decode calibration JPEG: {e}"))?.to_luma8()
+        } else {
+            image::GrayImage::from_raw(self.width as u32, self.height as u32, pixels.to_vec())
+                .ok_or_else(|| "gray frame size does not match calibration session".to_string())?
+        };
+        if gray.width() as usize != self.width || gray.height() as usize != self.height { return Err("calibration frame dimensions changed".into()); }
+        let detection = detect_exact_board(&gray, self.cols, self.rows);
+        let mut capture = PreparedCapture { snapshot: self, detection, path: None, hash: fnv1a64(pixels), bytes: pixels.len() };
+        if capture.detection.is_ok() {
+            let nonce = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
+            let extension = if jpeg { "jpg" } else { "pgm" };
+            let path = capture.snapshot.directory.join(format!("capture_{nonce}.{extension}"));
+            capture.path = Some(path.clone());
+            let mut bytes = if jpeg { Vec::new() } else { format!("P5\n{} {}\n255\n", capture.snapshot.width, capture.snapshot.height).into_bytes() };
+            bytes.extend_from_slice(pixels);
+            fs::write(path, bytes).map_err(|error| format!("record calibration frame: {error}"))?;
+        }
+        Ok(capture)
+    }
+}
+
 #[derive(Default)]
 pub struct CalibrationManager {
     next_id: u64,
@@ -312,48 +361,49 @@ impl CalibrationManager {
             && s.preview_session == epoch && s.auto_generation == generation && s.frames.len() < MAX_SESSION_FRAMES && s.bytes_stored < MAX_SESSION_BYTES)
     }
 
-    pub fn record_checked(&mut self, id: u64, key: &str, pixels: &[u8], jpeg: bool) -> Result<RecordResult, String> {
-        let (width, height, cols, rows) = {
-            let s = self.session(id, key)?;
-            if s.solving || s.solution.is_some() { return Err("calibration is not capturing".into()); }
-            (s.width, s.height, s.config.cols, s.config.rows)
-        };
-        let gray = if jpeg {
-            if !pixels.starts_with(&[0xff, 0xd8]) || !pixels.ends_with(&[0xff, 0xd9]) { return Err("camera returned an incomplete JPEG".into()); }
-            image::load_from_memory_with_format(pixels, image::ImageFormat::Jpeg)
-                .map_err(|e| format!("decode calibration JPEG: {e}"))?.to_luma8()
-        } else {
-            image::GrayImage::from_raw(width as u32, height as u32, pixels.to_vec())
-                .ok_or_else(|| "gray frame size does not match calibration session".to_string())?
-        };
-        if gray.width() as usize != width || gray.height() as usize != height { return Err("calibration frame dimensions changed".into()); }
-        let detection = detect_exact_board(&gray, cols, rows);
-        let corners = detection.as_ref().ok();
-        {
-            let s = self.sessions.get_mut(&id).unwrap();
-            if s.solving || s.solution.is_some() { return Err("calibration is not capturing".into()); }
-            if s.frames.len() >= MAX_SESSION_FRAMES || s.bytes_stored.saturating_add(pixels.len()) > MAX_SESSION_BYTES {
-                s.auto_enabled = false;
-                return Err("calibration recording limit reached".into());
-            }
-            s.attempts += 1;
-            if corners.is_some() { s.board_seen += 1; }
-            s.last_reject_reason = if corners.is_none() { Some(format!("board not fully detected: {} — keep the whole board in view with a margin", detection.as_ref().unwrap_err())) }
-                else if s.corners.iter().any(|old| near_duplicate(old, corners.as_ref().unwrap(), width, height)) { Some("too similar".into()) }
-                else if s.hashes.contains(&fnv1a64(pixels)) { Some("exact duplicate".into()) }
-                else { None };
-            if s.last_reject_reason.is_some() {
-                return Ok(RecordResult { calibration_id: id, recorded: s.frames.len(), target_frames: s.config.target_frames, duplicate: true, reject_reason: s.last_reject_reason.clone() });
-            }
+    pub fn capture_snapshot(&self, id: u64, key: &str) -> Result<CaptureSnapshot, String> {
+        let s = self.session(id, key)?;
+        if s.solving || s.solution.is_some() { return Err("calibration is not capturing".into()); }
+        Ok(CaptureSnapshot { width: s.width, height: s.height, cols: s.config.cols,
+            rows: s.config.rows, generation: s.generation, directory: s.directory.clone() })
+    }
+
+    pub fn commit_capture(&mut self, id: u64, key: &str, mut capture: PreparedCapture) -> Result<RecordResult, String> {
+        let s = self.session(id, key)?;
+        if s.solving || s.solution.is_some() || s.generation != capture.snapshot.generation
+            || s.directory != capture.snapshot.directory {
+            return Err("calibration changed during image analysis".into());
         }
-        let result = if jpeg { self.record_jpeg(id, key, pixels)? } else { self.record_gray(id, key, pixels)? };
-        if !result.duplicate {
-            let s = self.sessions.get_mut(&id).unwrap();
-            s.corners.push(detection.unwrap());
-            s.last_reject_reason = None;
+        let s = self.sessions.get_mut(&id).unwrap();
+        if s.frames.len() >= MAX_SESSION_FRAMES || s.bytes_stored.saturating_add(capture.bytes) > MAX_SESSION_BYTES {
+            s.auto_enabled = false;
+            return Err("calibration recording limit reached".into());
+        }
+        s.attempts += 1;
+        if capture.detection.is_ok() { s.board_seen += 1; }
+        s.last_reject_reason = match &capture.detection {
+            Err(error) => Some(format!("board not fully detected: {error} — keep the whole board in view with a margin")),
+            Ok(corners) if s.corners.iter().any(|old| near_duplicate(old, corners, s.width, s.height)) => Some("too similar".into()),
+            Ok(_) if s.hashes.contains(&capture.hash) => Some("exact duplicate".into()),
+            Ok(_) => None,
+        };
+        let duplicate = s.last_reject_reason.is_some();
+        if !duplicate {
+            s.frames.push(capture.path.take().expect("accepted image was written"));
+            s.corners.push(capture.detection.as_ref().unwrap().clone());
+            s.hashes.push(capture.hash);
+            s.bytes_stored += capture.bytes;
+            s.generation = s.generation.wrapping_add(1);
             if s.frames.len() >= MAX_SESSION_FRAMES || s.bytes_stored >= MAX_SESSION_BYTES { s.auto_enabled = false; }
         }
-        Ok(result)
+        Ok(RecordResult { calibration_id: id, recorded: s.frames.len(), target_frames: s.config.target_frames,
+            duplicate, reject_reason: s.last_reject_reason.clone() })
+    }
+
+    #[cfg(test)]
+    pub fn record_checked(&mut self, id: u64, key: &str, pixels: &[u8], jpeg: bool) -> Result<RecordResult, String> {
+        let capture = self.capture_snapshot(id, key)?.analyze(pixels, jpeg)?;
+        self.commit_capture(id, key, capture)
     }
 
     pub fn record_jpeg(&mut self, id: u64, key: &str, jpeg: &[u8]) -> Result<RecordResult, String> {
@@ -1025,6 +1075,21 @@ mod tests {
                 .unwrap()
                 .duplicate
         );
+    }
+
+    #[test]
+    fn review_capture_rejects_stale_analysis() {
+        let mut manager = CalibrationManager::default();
+        let config = StartCalibration {
+            cols: 7, rows: 5, square_size_mm: 25.0, resolution: "vga".into(), transport: "udp".into(),
+            capture_fps: 15, target_frames: 20, hmirror: true, vflip: true, jpeg_quality: 12, exposure_lines: -1, gain: -1,
+        };
+        let id = manager.start("node-0".into(), 0, 0x5640, 3, config, 64, 48).unwrap().calibration_id;
+        let snapshot = manager.capture_snapshot(id, "node-0").unwrap();
+        let prepared = snapshot.analyze(&vec![0; 64 * 48], false).unwrap();
+        manager.record_gray(id, "node-0", &vec![1; 64 * 48]).unwrap();
+        assert!(manager.commit_capture(id, "node-0", prepared).is_err(), "stale image analysis committed after session changed");
+        assert_eq!(manager.session(id, "node-0").unwrap().attempts, 0);
     }
 
     #[test]

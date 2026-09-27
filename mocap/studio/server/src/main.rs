@@ -932,16 +932,13 @@ async fn camera_off(State(state): State<AppState>, Path(key): Path<String>) -> A
     .await
 }
 async fn stop_previews(State(state): State<AppState>) -> ApiResult<String> {
-    /* User-visible cancellation must never wait for DirectShow, FFmpeg, or a
-     * slow node command. Invalidate the session first; teardown runs behind the
-     * transition lock so a later configure still serializes correctly. */
+    // Queue before returning: a later configure must wait behind this stop.
+    let transition = state.preview_transition.clone().lock_owned().await;
     state.preview_epoch.fetch_add(1, Ordering::SeqCst);
     let stopping_config = state.preview_config.lock().take().map(|(_, config)| config);
-    let cleanup_state = state.clone();
-    let transition = state.preview_transition.clone();
     tokio::spawn(async move {
-        let _transition = transition.lock().await;
-        cleanup_previews(cleanup_state, stopping_config).await;
+        let _transition = transition;
+        cleanup_previews(state, stopping_config).await;
     });
     Ok("camera preview stop accepted".into())
 }
@@ -1479,10 +1476,20 @@ async fn recording_delete(
     })))
 }
 
+async fn finalize_recording<T: Send + 'static>(stop: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(stop).await
+        .map_err(|error| format!("recording finalization worker failed: {error}"))?
+}
+
+async fn stop_frame_recording(state: &AppState) -> Result<std::path::PathBuf, String> {
+    let recorder = state.recorder.clone();
+    finalize_recording(move || recorder.stop()).await
+}
+
 async fn recording_stop(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let recorded = state.recorder.recorded();
     let dropped = state.recorder.dropped();
-    let path = state.recorder.stop().map_err(ApiError)?;
+    let path = stop_frame_recording(&state).await.map_err(ApiError)?;
     Ok(Json(serde_json::json!({
         "recording": false,
         "path": path.to_string_lossy().into_owned(),
@@ -2274,7 +2281,11 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
                  * run detection locally and emit IRP1 centroids. */
                 Ok(Json(PreviewSession { session: 0 }))
             } else {
-                configure_previews(State(state.clone()), Json(config)).await
+                let _transition = state.preview_transition.lock().await;
+                if !matches!(*state.control_mode.lock(), ControlMode::SyncSweep { .. }) {
+                    return Err(ApiError("sync sweep no longer owns the cameras".into()));
+                }
+                configure_previews_locked(state.clone(), config).await
             };
             let _session = match start {
                 Ok(Json(PreviewSession { session })) => session,
@@ -2398,9 +2409,9 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
                 /* Measure from the publish path, not by polling snapshots: a
                  * poller sees only each node's newest frame, so anything
                  * replaced between polls is invisible and the yield wanders. */
-                state.sync_probe.start(&cameras, slot_source);
+                let measurement = state.sync_probe.measure(&cameras, slot_source);
                 tokio::time::sleep(measure).await;
-                let stats = state.sync_probe.finish().unwrap_or_default();
+                let stats = measurement.finish().unwrap_or_default();
                 let run_yield = if stats.slots_seen == 0 {
                     0.0
                 } else {
@@ -2606,6 +2617,7 @@ async fn start_sync_qualification(
     const KEY: &str = "sync-qualification";
     // Validate before claiming the FSM: a `?` after the claim left Studio stuck busy.
     let stream_kind = sweep_stream_kind(&spec.stream)?;
+    let _transition = camera_transition(&state, CameraActivity::SyncSweep).await?;
     {
         let mut mode = state.control_mode.lock();
         if !matches!(*mode, ControlMode::Idle) {
@@ -2647,7 +2659,7 @@ async fn start_sync_qualification(
         let outcome = run_sync_sweep(worker_state.clone(), spec).await;
         /* Close the recording before writing history so the .rrd referenced by
          * the saved entry is complete on disk, not still being flushed. */
-        let saved_path = worker_state.recorder.stop().ok();
+        let saved_path = stop_frame_recording(&worker_state).await.ok();
         {
             let mut operations = worker_state.operations.lock();
             let Some(status) = operations.get_mut(KEY) else { return };
@@ -2670,8 +2682,8 @@ async fn start_sync_qualification(
             }
         }
         worker_state.operation_aborts.lock().remove(KEY);
+        let _ = stop_previews(State(worker_state.clone())).await;
         *worker_state.control_mode.lock() = ControlMode::Idle;
-        let _ = stop_previews(State(worker_state)).await;
     });
     state.operation_aborts.lock().insert(KEY.into(), task.abort_handle());
     Ok(Json(status))
@@ -2745,7 +2757,7 @@ fn paired_candidate(mut frames: Vec<(u8, u64, Option<Vec<u8>>)>, ids: &[u8], per
 }
 
 async fn start_full_calibration(State(state): State<AppState>, Json(mut body): Json<RigCalibrationStart>) -> ApiResult<Json<serde_json::Value>> {
-    reject_if_camera_busy(&state, CameraActivity::FullCalibration)?;
+    let _transition = camera_transition(&state, CameraActivity::FullCalibration).await?;
     body.calibration.validate().map_err(ApiError)?;
     let ids = &body.node_ids;
     if ids.len() < 2 || ids.len() > 16 || ids.iter().any(|id| ids.iter().filter(|other| *other == id).count() != 1) {
@@ -2789,7 +2801,7 @@ async fn start_full_calibration(State(state): State<AppState>, Json(mut body): J
         }).collect::<Result<Vec<_>, String>>()
     }).await.map_err(|e| ApiError(e.to_string()))?.map_err(ApiError)?;
     let fps = config.capture_fps.max(1);
-    let session = configure_previews(State(state.clone()), Json(config)).await?.0.session;
+    let session = configure_previews_locked(state.clone(), config).await?.0.session;
     let mut started = Vec::new();
     {
         let mut manager = state.calibrations.lock();
@@ -2801,7 +2813,7 @@ async fn start_full_calibration(State(state): State<AppState>, Json(mut body): J
     }
     state.full_candidates.lock().clear();
     *state.full_calibration.lock() = Some(serde_json::json!({"phase":"capturing", "selected_node_ids":ids, "preview_session":session, "extrinsic_candidates":0}));
-    if state.recorder.is_active() { let _ = state.recorder.stop(); }
+    if state.recorder.is_active() { let _ = stop_frame_recording(&state).await; }
     let _ = state.recorder.start(&recordings_root().join("rerun"), "full-calibration");
     state.recorder.record_calibration_metadata(serde_json::json!({"kind":"full-calibration", "node_ids":ids, "preview_session":session, "pattern":{"cols":request.cols,"rows":request.rows,"square_size_mm":request.square_size_mm}}));
     let worker = state.clone();
@@ -2897,7 +2909,7 @@ async fn solve_full_calibration(State(state): State<AppState>) -> ApiResult<Json
     *state.full_calibration.lock() = Some(result.clone());
     let _ = stop_previews(State(state.clone())).await;
     full_mode_off(&state, ids).await;
-    if state.recorder.current_source().is_some_and(|source| source.starts_with("full")) { let _ = state.recorder.stop(); }
+    if state.recorder.current_source().is_some_and(|source| source.starts_with("full")) { let _ = stop_frame_recording(&state).await; }
     Ok(Json(result))
 }
 
@@ -2936,8 +2948,7 @@ async fn update_full_calibration(
  * `starting` is the activity being requested; restarting the same kind is
  * allowed (the Camera page reconfigures its own session, re-running tracking
  * replaces tracking), except intrinsic on a different node.
- * ponytail: check-then-act, not atomic - two simultaneous starts can both
- * pass. Hold control_mode across the start if that ever happens in practice. */
+ * Ownership is checked by camera_transition after taking the shared gate. */
 #[derive(Clone, Copy, PartialEq)]
 enum CameraActivity { Tracking, Preview, Intrinsic(u8), SyncSweep, FullCalibration }
 
@@ -2973,6 +2984,12 @@ fn camera_busy_reason(state: &AppState, starting: CameraActivity) -> Option<Stri
         }
     }
     None
+}
+
+async fn camera_transition(state: &AppState, starting: CameraActivity) -> ApiResult<tokio::sync::OwnedMutexGuard<()>> {
+    let guard = state.preview_transition.clone().lock_owned().await;
+    reject_if_camera_busy(state, starting)?;
+    Ok(guard)
 }
 
 fn reject_if_camera_busy(state: &AppState, starting: CameraActivity) -> ApiResult<()> {
@@ -3036,7 +3053,7 @@ async fn stop_activity(State(state): State<AppState>, Path(kind): Path<String>) 
         "preview" => stop_previews(State(state)).await,
         "tracking" => stop_tracking(State(state)).await,
         "recording" => {
-            state.recorder.stop().map_err(ApiError)?;
+            stop_frame_recording(&state).await.map_err(ApiError)?;
             Ok("recording stopped".into())
         }
         "intrinsic" => {
@@ -3045,7 +3062,7 @@ async fn stop_activity(State(state): State<AppState>, Path(kind): Path<String>) 
             for (node_id, _) in sessions { state.usb_cameras.lock().stop_node(node_id); }
             let _ = stop_previews(State(state.clone())).await;
             full_mode_off(&state, ids).await;
-            if state.recorder.current_source().as_deref() == Some("intrinsic") { let _ = state.recorder.stop(); }
+            if state.recorder.current_source().as_deref() == Some("intrinsic") { let _ = stop_frame_recording(&state).await; }
             Ok("intrinsic calibration stopped".into())
         }
         "full-calibration" => {
@@ -3055,7 +3072,7 @@ async fn stop_activity(State(state): State<AppState>, Path(kind): Path<String>) 
             state.full_candidates.lock().clear();
             let _ = stop_previews(State(state.clone())).await;
             full_mode_off(&state, ids).await;
-            if state.recorder.current_source().is_some_and(|source| source.starts_with("full")) { let _ = state.recorder.stop(); }
+            if state.recorder.current_source().is_some_and(|source| source.starts_with("full")) { let _ = stop_frame_recording(&state).await; }
             Ok("full calibration stopped".into())
         }
         operation => {
@@ -3066,13 +3083,13 @@ async fn stop_activity(State(state): State<AppState>, Path(kind): Path<String>) 
                 status.updated_unix_ms = rays_capture_us() / 1000;
                 status.progress = serde_json::json!({ "message": "cancelled" });
             }
-            *state.control_mode.lock() = ControlMode::Idle;
             if operation == "sync-qualification" {
                 if state.recorder.current_source().is_some_and(|source| source.starts_with("sync-sweep")) {
-                    let _ = state.recorder.stop();
+                    let _ = stop_frame_recording(&state).await;
                 }
                 let _ = stop_previews(State(state.clone())).await;
             }
+            *state.control_mode.lock() = ControlMode::Idle;
             Ok(format!("{operation} stopped"))
         }
     }
@@ -3381,8 +3398,14 @@ async fn tune_cameras(
 
 async fn configure_previews(
     State(state): State<AppState>,
-    Json(mut config): Json<PreviewConfigSpec>,
+    Json(config): Json<PreviewConfigSpec>,
 ) -> ApiResult<Json<PreviewSession>> {
+    let _transition = camera_transition(&state, CameraActivity::Preview).await?;
+    configure_previews_locked(state, config).await
+}
+
+// Caller owns preview_transition, including internally owned sweep/calibration work.
+async fn configure_previews_locked(state: AppState, mut config: PreviewConfigSpec) -> ApiResult<Json<PreviewSession>> {
     config.resolution = config.resolution.to_ascii_lowercase();
     /* UDP stays the default video policy, but an explicit transport must be
      * honoured. Silently rewriting it made every TCP request stream over UDP,
@@ -3393,7 +3416,6 @@ async fn configure_previews(
     /* Tuning commands and the published epoch/config are one transaction.
      * Without this lease concurrent Apply/Stop requests could leave sensors
      * in one profile while the session advertised another. */
-    let _transition = state.preview_transition.lock().await;
     let shutter_command = shutter_mode_command(&config).map_err(ApiError)?;
     /* Tuning is sensor state shared by UVC, UDP preview, and native-Y8
      * tracking. Apply and persist it before starting a new session; changing
@@ -3558,6 +3580,7 @@ async fn start_intrinsic_calibration(
     }
     let (usb, ip, node_id) = node_channels(&state, &key)?;
     let node_id = node_id.ok_or_else(|| ApiError("calibration target has no node ID".into()))?;
+    let _transition = camera_transition(&state, CameraActivity::Intrinsic(node_id)).await?;
     let config = PreviewConfigSpec {
         target_node_ids: vec![node_id],
         /* Synchronized USB capture is MJPEG: UVC carries authoritative FREX
@@ -3683,7 +3706,7 @@ async fn start_intrinsic_calibration(
         .map_err(ApiError)?;
     if !state.recorder.current_source().is_some_and(|source| source.split('-').next() == Some("full")) {
         if state.recorder.is_active() {
-            let _ = state.recorder.stop();
+            let _ = stop_frame_recording(&state).await;
         }
         state.recorder.start(&recordings_root().join("rerun"), "intrinsic")
             .map_err(ApiError)?;
@@ -3823,21 +3846,27 @@ async fn capture_intrinsic_candidate(state: &AppState, key: &str, calibration_id
     let tick_us = u64::from_le_bytes(payload[9..17].try_into().expect("frame header"));
     let capture_us = u64::from_le_bytes(payload[17..25].try_into().expect("frame header"));
     let is_jpeg = matches!(payload[0], b'T' | b't' | b'U');
+    if !matches!(payload[0], b'T' | b't' | b'U' | b'G' | b'g' | b'V') {
+        return Err(ApiError(format!("unsupported calibration frame marker 0x{:02x}", payload[0])));
+    }
+    let analysis = state.calibrations.lock().capture_snapshot(calibration_id, key).map_err(ApiError)?;
+    let (prepared, candidate, payload) = tokio::task::spawn_blocking(move || {
+        let candidate = if is_jpeg && extrinsic::candidate_has_board_and_marker(&payload[25..], analysis.cols, analysis.rows) {
+            Some(payload[25..].to_vec())
+        } else { None };
+        analysis.analyze(&payload[25..], is_jpeg).map(|prepared| (prepared, candidate, payload))
+    }).await.map_err(|error| ApiError(format!("calibration analysis worker failed: {error}")))?.map_err(ApiError)?;
     let recorded = {
         let mut calibrations = state.calibrations.lock();
         if state.preview_epoch.load(Ordering::SeqCst) != preview_session {
             return Err(ApiError("calibration preview was superseded".into()));
         }
         if let Some(generation) = auto_generation {
-            if !calibrations.auto_ready(calibration_id, key, preview_session, generation)
-                || state.preview_epoch.load(Ordering::SeqCst) != preview_session {
+            if !calibrations.auto_ready(calibration_id, key, preview_session, generation) {
                 return Err(ApiError("automatic capture was stopped".into()));
             }
         }
-        match payload[0] {
-            b'T' | b't' | b'U' | b'G' | b'g' | b'V' => calibrations.record_checked(calibration_id, key, &payload[25..], is_jpeg),
-            marker => Err(format!("unsupported calibration frame marker 0x{marker:02x}")),
-        }.map_err(ApiError)?
+        calibrations.commit_capture(calibration_id, key, prepared).map_err(ApiError)?
     };
     /* Record the exact accepted source frame, not a concurrent preview sample.
      * This binds solve input to Rerun replay by node, shared FREX tick and
@@ -3870,16 +3899,6 @@ async fn capture_intrinsic_candidate(state: &AppState, key: &str, calibration_id
             "message": "view recorded",
         }),
     ); }
-    /* One lock, released before the detector runs: two lock() temporaries in
-     * one expression deadlocked this non-reentrant mutex. */
-    let (cols, rows) = {
-        let calibrations = state.calibrations.lock();
-        let config = &calibrations.session(calibration_id, key).map_err(ApiError)?.config;
-        (config.cols, config.rows)
-    };
-    let candidate = if is_jpeg && extrinsic::candidate_has_board_and_marker(&payload[25..], cols, rows) {
-        Some(payload[25..].to_vec())
-    } else { None };
     Ok((recorded, tick_us, candidate))
 }
 
@@ -4019,7 +4038,7 @@ async fn solve_intrinsic_calibration(
         "result": solution,
     }));
     if !state.recorder.current_source().is_some_and(|source| source.split('-').next() == Some("full")) {
-        let _ = state.recorder.stop();
+        let _ = stop_frame_recording(&state).await;
     }
     Ok(Json(solution))
 }
@@ -4034,7 +4053,7 @@ async fn cancel_intrinsic_calibration(
         .cancel(calibration_id, &key)
         .map_err(ApiError)?;
     if state.recorder.current_source().as_deref() == Some("intrinsic") {
-        let _ = state.recorder.stop();
+        let _ = stop_frame_recording(&state).await;
     }
     if state.preview_epoch.load(Ordering::SeqCst) == preview_session {
         state.preview_epoch.fetch_add(1, Ordering::SeqCst);
@@ -5455,7 +5474,11 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
     let _transition = state.tracking_transition.lock().await;
     /* A background preview stop still sends `mode off`; let it land before
      * this start so it cannot switch a verified node back off. */
-    let _preview = state.preview_transition.lock().await;
+    let _preview = if enabled {
+        camera_transition(&state, CameraActivity::Tracking).await?
+    } else {
+        state.preview_transition.clone().lock_owned().await
+    };
     if enabled && !targets.is_empty() {
         let registry = state.registry.lock();
         let known = registry.snapshot();
@@ -5693,7 +5716,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
     let mut recording = mocap_io::recording::status();
     if (enabled && outcome.is_err() && started_recording) || (!enabled && outcome.is_ok()) {
         if mocap_io::recording::is_recording() {
-            match mocap_io::recording::stop() {
+            match finalize_recording(|| mocap_io::recording::stop().map_err(|error| error.to_string())).await {
                 Ok(final_status) => recording = final_status,
                 Err(error) => {
                     let text = format!("MCAP recording finalization failed: {error}");
@@ -5913,6 +5936,7 @@ async fn status_publisher(state: AppState) {
  * round trip, and it is pushed after every tune instead. */
 fn status_snapshots(state: &AppState) -> Vec<String> {
     let mut events = vec![
+        ("nodes", serde_json::json!({"nodes":snapshot(state)})),
         ("system_status", system_status_value(state)),
         ("tracking_status", serde_json::to_value(tracking_status_value(state)).unwrap_or_default()),
     ];
@@ -6009,7 +6033,7 @@ async fn solve_extrinsics(
 ) -> ApiResult<Json<extrinsic::ExtrinsicSolution>> {
     if !state.recorder.current_source().is_some_and(|source| source.split('-').next() == Some("full")) {
         if state.recorder.is_active() {
-            let _ = state.recorder.stop();
+            let _ = stop_frame_recording(&state).await;
         }
         state.recorder.start(&recordings_root().join("rerun"), "extrinsic")
             .map_err(ApiError)?;
@@ -6114,7 +6138,7 @@ async fn solve_extrinsics(
         "result": solution,
     }));
     if !state.recorder.current_source().is_some_and(|source| source.split('-').next() == Some("full")) {
-        let _ = state.recorder.stop();
+        let _ = stop_frame_recording(&state).await;
     }
     Ok(Json(solution))
 }
@@ -6151,36 +6175,49 @@ async fn ws_upgrade(
     }
     ws.on_upgrade(move |socket| ws_client(socket, state)).into_response()
 }
-async fn ws_client(mut socket: WebSocket, state: AppState) {
-    let initial = serde_json::to_string(
-        &serde_json::json!({"event":"nodes","payload":{"nodes":snapshot(&state)}}),
-    )
-    .unwrap();
-    /* Subscribe before sending snapshots so no change can fall in between. */
-    let mut rx = state.events.subscribe();
-    for message in std::iter::once(initial).chain(status_snapshots(&state)) {
-        if socket.send(Message::Text(message.into())).await.is_err() {
-            return;
+async fn send_ws(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(tokio::time::timeout(Duration::from_secs(5), socket.send(message)).await, Ok(Ok(())))
+}
+
+async fn ws_messages(rx: &mut broadcast::Receiver<String>, state: &AppState) -> Option<Vec<String>> {
+    match rx.recv().await {
+        Ok(message) => Some(vec![message]),
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            // Discard old queued state before snapshotting; subscribe first so new
+            // changes cannot fall between the snapshot and the subscription.
+            *rx = state.events.subscribe();
+            let mut messages = vec![serde_json::json!({"event":"ws_lag", "payload":{"skipped":skipped}}).to_string()];
+            messages.extend(status_snapshots(state));
+            Some(messages)
         }
+        Err(broadcast::error::RecvError::Closed) => None,
+    }
+}
+
+async fn ws_client(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.events.subscribe();
+    for message in status_snapshots(&state) {
+        if !send_ws(&mut socket, Message::Text(message.into())).await { return; }
     }
     loop {
-        match rx.recv().await {
-            Ok(message) => {
-                if socket.send(Message::Text(message.into())).await.is_err() {
+        tokio::select! {
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) => {
+                    let _ = send_ws(&mut socket, Message::Close(None)).await;
                     break;
                 }
-            }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                let warning = serde_json::to_string(&serde_json::json!({
-                    "event": "ws_lag",
-                    "payload": { "skipped": skipped }
-                }))
-                .unwrap();
-                if socket.send(Message::Text(warning.into())).await.is_err() {
-                    break;
+                Some(Ok(Message::Ping(payload))) => {
+                    if !send_ws(&mut socket, Message::Pong(payload)).await { break; }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            },
+            messages = ws_messages(&mut rx, &state) => {
+                let Some(messages) = messages else { break };
+                for message in messages {
+                    if !send_ws(&mut socket, Message::Text(message.into())).await { return; }
                 }
             }
-            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -7942,6 +7979,97 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         let path = recorder.stop().expect("stop");
         assert!(path.exists(), "recording file must exist on disk");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use crate::{camera_transition, CameraActivity, stop_previews, ws_messages, ws_client, Ordering,
+        broadcast, Mutex, WebSocketUpgrade, Duration, State, Router, get};
+
+    #[tokio::test]
+    async fn review_transition_rechecks_owner_after_waiting() {
+        let state = test_state();
+        let held = state.preview_transition.clone().lock_owned().await;
+        let worker = state.clone();
+        let waiting = tokio::spawn(async move { camera_transition(&worker, CameraActivity::Preview).await });
+        tokio::task::yield_now().await;
+        state.tracking_status.lock().phase = "starting".into();
+        drop(held);
+        assert!(waiting.await.unwrap().is_err(), "preview admitted after tracking reserved cameras");
+        state.tracking_status.lock().phase = "idle".into();
+        *state.control_mode.lock() = ControlMode::SyncSweep { started_unix_ms: 1 };
+        assert!(camera_transition(&state, CameraActivity::Preview).await.is_err());
+        assert!(camera_transition(&state, CameraActivity::Tracking).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn review_stop_invalidates_session_published_by_inflight_start() {
+        let state = test_state();
+        let held = state.preview_transition.clone().lock_owned().await;
+        let worker = state.clone();
+        let stopping = tokio::spawn(async move { stop_previews(State(worker)).await });
+        tokio::task::yield_now().await;
+        let config: PreviewConfigSpec = serde_json::from_value(serde_json::json!({})).unwrap();
+        *state.preview_config.lock() = Some((42, config));
+        state.preview_epoch.store(42, Ordering::SeqCst);
+        drop(held);
+        stopping.await.unwrap().unwrap();
+        let _done = state.preview_transition.lock().await;
+        assert!(state.preview_config.lock().is_none(), "stop left the newly published preview alive");
+        assert_ne!(state.preview_epoch.load(Ordering::SeqCst), 42);
+    }
+
+    #[tokio::test]
+    async fn review_finalization_runs_off_executor() {
+        let executor = std::thread::current().id();
+        let writer = crate::finalize_recording(|| Ok(std::thread::current().id())).await.unwrap();
+        assert_ne!(executor, writer, "recording stop ran on async executor");
+    }
+
+    #[tokio::test]
+    async fn review_ws_lag_resync_discards_old_queue() {
+        let mut state = test_state();
+        state.events = broadcast::channel(2).0;
+        let mut rx = state.events.subscribe();
+        for _ in 0..5 { state.events.send("stale".into()).unwrap(); }
+        let messages = ws_messages(&mut rx, &state).await.unwrap();
+        let names: Vec<String> = messages.iter().map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()["event"].as_str().unwrap().to_owned()).collect();
+        assert!(names.contains(&"system_status".into()), "lag did not resynchronize status");
+        assert!(names.contains(&"nodes".into()));
+        assert!(names.contains(&"rigid_bodies".into()));
+        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)), "old queued state survived snapshot boundary");
+    }
+
+    #[tokio::test]
+    async fn review_ws_close_without_broadcast_exits() {
+        use std::io::{Read, Write};
+        let state = test_state();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done = Arc::new(Mutex::new(Some(done_tx)));
+        let app = Router::new().route("/ws", get(move |ws: WebSocketUpgrade| {
+            let state = state.clone(); let done = done.clone();
+            async move { ws.on_upgrade(move |socket| async move {
+                ws_client(socket, state).await;
+                if let Some(tx) = done.lock().take() { let _ = tx.send(()); }
+            }) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let client = tokio::task::spawn_blocking(move || {
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            socket.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+            let mut header = Vec::new(); let mut byte = [0];
+            while !header.ends_with(b"\r\n\r\n") { socket.read_exact(&mut byte).unwrap(); header.push(byte[0]); }
+            assert!(String::from_utf8_lossy(&header).contains("101"));
+            // Masked empty close; keep TCP open to prove it is the frame, not EOF.
+            socket.write_all(&[0x88, 0x80, 1, 2, 3, 4]).unwrap();
+            socket
+        });
+        let socket = client.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
+        server.abort();
+        drop(socket);
+        assert!(result.is_ok(), "quiet WebSocket did not process peer Close");
     }
 
     fn test_state() -> AppState {
