@@ -7620,6 +7620,7 @@ dependencies = [
  "chess-corners",
  "futures-util",
  "image",
+ "mcap",
  "mocap-io",
  "nalgebra 0.34.2",
  "parking_lot",

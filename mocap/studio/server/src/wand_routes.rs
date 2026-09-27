@@ -104,9 +104,9 @@ pub async fn solve_wand(State(state): State<AppState>, Json(req): Json<WandReque
     let markers = req.markers_mm.clone();
     let (solution, rms, notes, n_ticks) = tokio::task::spawn_blocking(move || {
         // 5 ms groups packets from one synchronized capture; 300 ticks keeps the solve ~tens of seconds.
-        let ticks = bundle_extrinsics::ticks_from_packets(packets, &markers, 5_000, 300);
+        let ticks = bundle_extrinsics::wand_ticks(packets, &markers, &focal, 5_000, 300)?;
         if ticks.len() < 20 {
-            return Err(format!("only {} usable synchronized ticks (need 20): every camera must see exactly {} blob(s) at once", ticks.len(), markers.len()));
+            return Err(format!("only {} usable synchronized ticks (need 20): 2+ cameras must see all {} marker(s) at once and label them", ticks.len(), markers.len()));
         }
         let solved = bundle_extrinsics::solve_bundle(&markers, &ticks, &focal, 0, req.baseline_mm)?;
         let extrinsics: Vec<ExtrinsicEntry> = solved.cameras.iter().map(|(c, p, e)| entry(*c, p, *e)).collect();
@@ -130,7 +130,11 @@ pub async fn zero_world(State(state): State<AppState>, Json(req): Json<WandReque
         let r = Mat3::from_fn(|i, j| e.r[i][j]);
         (e.camera_id, Pose { r, t: Vec3::new(e.t[0], e.t[1], e.t[2]) })
     }).collect();
-    let ticks = bundle_extrinsics::ticks_from_packets(packets, &req.markers_mm, 5_000, 1_000);
+    let ticks = {
+        // An L cannot be labelled from one view; the saved poses label it (straight wands ignore them).
+        let rough = poses.iter().map(|(c, p)| (*c, bundle_extrinsics::from_pose(p))).collect();
+        bundle_extrinsics::ticks_from_packets(packets, &req.markers_mm, 5_000, 1_000, Some(&rough))
+    };
     // Average each marker's triangulated position over the still capture.
     let mut sums = vec![(Vec3::zeros(), 0usize); req.markers_mm.len()];
     for tick in &ticks {
@@ -154,4 +158,37 @@ pub async fn zero_world(State(state): State<AppState>, Json(req): Json<WandReque
     save(&solution, &state)?;
     publish(&state, "calibration", serde_json::json!({ "phase": "world-zeroed", "message": "world origin set from calibrator" }));
     Ok(Json(serde_json::json!({ "solution": solution, "ticks": ticks.len(), "notes": note.into_iter().collect::<Vec<_>>() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Replays a real recording through the wand solve. Opt-in (needs the file):
+    /// WAND_MCAP=recordings/<file>.mcap WAND_MARKERS="0,0,0;150,0,0;0,200,0" cargo test --release replay_wand -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn replay_wand_recording() {
+        let path = std::env::var("WAND_MCAP").expect("WAND_MCAP");
+        let markers: Vec<[f64; 3]> = std::env::var("WAND_MARKERS").expect("WAND_MARKERS").split(';')
+            .map(|p| { let v: Vec<f64> = p.split(',').map(|x| x.trim().parse().unwrap()).collect(); [v[0], v[1], v[2]] }).collect();
+        let bytes = std::fs::read(studio_dir().join(&path)).unwrap();
+        let saved = extrinsic::load_saved_intrinsics_at_resolution(&studio_dir(), "vga").unwrap();
+        let mut intr = HashMap::new();
+        let mut packets = Vec::new();
+        for m in mcap::MessageStream::new(&bytes).unwrap() {
+            let v: serde_json::Value = serde_json::from_slice(&m.unwrap().data).unwrap();
+            let camera = v["camera_id"].as_u64().unwrap() as u8;
+            let k = *intr.entry(camera).or_insert_with(|| extrinsic::parse_intrinsics(&saved, camera).unwrap());
+            let points = v["markers"].as_array().unwrap().iter()
+                .filter_map(|m| extrinsic::undistort_pixel(Pt2::new(m["x"].as_f64()?, m["y"].as_f64()?), k).ok().map(|n| [n.x, n.y])).collect();
+            packets.push(Packet { camera, capture_us: v["capture_us"].as_u64().unwrap(), points });
+        }
+        let focal: HashMap<u8, f64> = intr.iter().map(|(c, k)| (*c, 0.5 * (k.k[0][0] + k.k[1][1]))).collect();
+        let ticks = bundle_extrinsics::wand_ticks(packets, &markers, &focal, 5_000, 300).unwrap();
+        let solved = bundle_extrinsics::solve_bundle(&markers, &ticks, &focal, 0, None).unwrap();
+        eprintln!("ticks {} rms {:.2} px notes {:?}", ticks.len(), solved.rms_px, solved.notes);
+        for (c, p, e) in &solved.cameras { eprintln!("cam {c}: centre {:?} m, {e:.2} px", p.center().as_slice()); }
+        assert!(ticks.len() >= 20 && solved.rms_px < 2.0);
+    }
 }

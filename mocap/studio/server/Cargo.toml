@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dev-dependencies]
+mcap = "0.25" # replay test reads tracking recordings; already in the lockfile via mocap-io
 # tower is already in the workspace lockfile via axum; exposed here so request
 # guards can be exercised with ServiceExt::oneshot in tests.
 tower = "0.5"
