@@ -4,7 +4,8 @@
  * and tracks. Three.js works in metres; the calibration is in millimetres. */
 import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { Canvas, useThree } from "@react-three/fiber";
-import { Html, Line, OrbitControls } from "@react-three/drei";
+import { Html, OrbitControls } from "@react-three/drei";
+import { Line } from "@/lib/fat-line";
 import * as THREE from "three";
 import type { SavedCalibration } from "@/lib/api";
 import type { Detection } from "@/lib/store";

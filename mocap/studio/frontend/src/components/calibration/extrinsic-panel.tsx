@@ -1,7 +1,8 @@
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Canvas } from "@react-three/fiber";
-import { OrbitControls, Html, Line } from "@react-three/drei";
+import { OrbitControls, Html } from "@react-three/drei";
+import { Line } from "@/lib/fat-line";
 import * as THREE from "three";
 import { useStore } from "@/lib/store";
 import { api } from "@/lib/api";
