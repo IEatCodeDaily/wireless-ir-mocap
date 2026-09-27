@@ -33,6 +33,7 @@ static const char *TAG = "cmd_server";
 #define CMD_BUF_LEN    768
 #define BACKLOG        4
 #define CLIENT_IDLE_TIMEOUT_MS 1000
+static atomic_bool s_client_active;
 #define VFS_PREFIX     "/cmdsock"
 
 /* The current client socket, used by the VFS write hook. -1 = not redirecting. */
@@ -176,6 +177,7 @@ static void server_task(void *arg)
             if (s_running) ESP_LOGW(TAG, "accept() failed");
             continue;
         }
+        atomic_store(&s_client_active, true);
         /* A connect-only probe or abandoned browser request must not occupy
          * the node's deliberately single-command stdout redirect for five
          * seconds. Real clients write their one-line command immediately;
@@ -210,6 +212,7 @@ static void server_task(void *arg)
             }
         }
         close(csock);
+        atomic_store(&s_client_active, false);
     }
     esp_vfs_unregister(VFS_PREFIX);
     close(listen_sock);
@@ -250,4 +253,5 @@ void cmd_server_stop(void)
 }
 
 bool cmd_server_running(void) { return s_running; }
+bool cmd_server_client_active(void) { return atomic_load(&s_client_active); }
 service_state_t cmd_server_state(void) { return (service_state_t)s_service_state; }

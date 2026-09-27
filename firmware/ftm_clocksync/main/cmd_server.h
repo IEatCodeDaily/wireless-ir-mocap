@@ -35,6 +35,8 @@ void cmd_server_stop(void);
 
 /* Whether the server task is currently running. */
 bool cmd_server_running(void);
+/* A client is being served: the single-client listener cannot answer a probe. */
+bool cmd_server_client_active(void);
 service_state_t cmd_server_state(void);
 
 #ifdef __cplusplus

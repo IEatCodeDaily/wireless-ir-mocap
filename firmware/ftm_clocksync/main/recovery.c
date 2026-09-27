@@ -46,7 +46,7 @@ static void control_probe(void *arg)
     unsigned failures=0;
     for(;;) {
         vTaskDelay(pdMS_TO_TICKS(10000));
-        if(!cmd_server_running() || ota_server_uploading() || command_busy()) continue;
+        if(!cmd_server_running() || cmd_server_client_active() || ota_server_uploading() || command_busy()) continue;
         uint32_t guard=recovery_begin(REC_CONTROL_PROBE,10000);
         int fd=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
         bool ok=false;
