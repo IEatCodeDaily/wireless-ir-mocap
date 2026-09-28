@@ -32,6 +32,7 @@
 #include "node_config.h"
 #include "task_cores.h"
 #include "wifi_setup.h"
+#include "mode_ctrl.h"
 
 static const char *TAG = "live_track";
 
@@ -192,6 +193,37 @@ static bool wait_next_slot(uint64_t period_ps, uint64_t *last_slot_index,
     return false;
 }
 
+/* A start can latch the DVP capture into cutting every ~3rd frame short
+ * (measured 2026-09-28: ~1 start in 6, trigger->VSYNC timing and all sensor
+ * registers identical to a good start). Re-applying LIVE_TRACK clears it
+ * every time (5/5, 0.4 s), so the node heals itself instead of streaming at
+ * 2/3 rate for the whole session.
+ * ponytail: rate-limited restart, not a root fix; find the latch to drop it. */
+/* Bad sessions fail 1-11 frames/s; good ones ~0 after the start handover. */
+#define HEAL_WINDOW 256U /* ~8.5 s at 30 fps */
+#define HEAL_FAILS 6U
+#define HEAL_MIN_GAP_US 10000000LL
+static int64_t s_last_heal_us;
+static uint32_t s_heals;
+static uint32_t s_heal_fps;
+static void heal_task(void *arg)
+{
+    /* A stop bumps the generation: never resurrect a session the host ended.
+     * ponytail: check-then-apply window is microseconds; the host's stop
+     * readback would still catch it. */
+    if ((uint32_t)(uintptr_t)arg != s_run_generation) { vTaskDelete(NULL); return; }
+    uint32_t fps = s_heal_fps;
+    ESP_LOGW(TAG, "capture failing; re-applying LIVE_TRACK (heal %" PRIu32 ")", s_heals);
+    if (!mode_ctrl_apply(STROBE_LIVE_TRACK, (uint16_t)fps))
+        ESP_LOGE(TAG, "self-heal restart failed");
+    vTaskDelete(NULL);
+}
+static bool heal_due(uint32_t attempts, uint32_t fails, int64_t now_us)
+{
+    return attempts >= HEAL_WINDOW && fails >= HEAL_FAILS &&
+        (!s_last_heal_us || now_us - s_last_heal_us > HEAL_MIN_GAP_US);
+}
+
 static void loop_task(void *arg)
 {
     const uint32_t generation = (uint32_t)(uintptr_t)arg;
@@ -204,6 +236,7 @@ static void loop_task(void *arg)
     uint64_t slot_local_us = 0;
     uint64_t last_capture_us = 0;
     live_track_stats_t stats = stats_snapshot();
+    uint32_t win_attempts = 0, win_fails = 0, win_index = 0; /* self-heal window */
 
     ESP_LOGI(TAG,
              "native Y8 loop: %ux%u threshold=%u cadence=%s core=%d",
@@ -227,6 +260,20 @@ static void loop_task(void *arg)
                 (stats.trigger_failures & 7U) == 0U) stats_publish(&stats);
             continue;
         }
+        if (win_attempts >= HEAL_WINDOW) {
+            int64_t now_us = esp_timer_get_time();
+            /* Window 0 holds the start handover rejects; never judge it. */
+            if (period_ps && win_index++ > 0 && heal_due(win_attempts, win_fails, now_us)) {
+                s_last_heal_us = now_us; ++s_heals;
+                s_heal_fps = s_fps;
+                if (xTaskCreatePinnedToCore(heal_task, "lt_heal", 8192,
+                        (void *)(uintptr_t)generation, 5, NULL, tskNO_AFFINITY) != pdPASS)
+                    ESP_LOGE(TAG, "self-heal task create failed");
+                /* Keep looping: the restart's stop ends this session. */
+            }
+            win_attempts = win_fails = 0;
+        }
+        win_attempts++;
         size_t gray_len = 0;
         int y_stride = 1;
         int64_t capture_us = 0;
@@ -255,6 +302,7 @@ static void loop_task(void *arg)
         if (!gray || gray_len != (size_t)width * height || y_stride != 1) {
             if (gray) camera_release(gray);
             stats.capture_failures++;
+            win_fails++;
             if (stats.capture_failures == 1 ||
                 (stats.capture_failures & 7U) == 0U) stats_publish(&stats);
             if (session_is_current(generation)) vTaskDelay(pdMS_TO_TICKS(1));
@@ -698,13 +746,13 @@ void live_track_print_stats(void)
            " capture_fail=%" PRIu32 " slots=%" PRIu32
            " skipped=%" PRIu32 " trigger_fail=%" PRIu32
            " detector_overflow=%" PRIu32 " truncated=%" PRIu32 " tx_drop=%" PRIu32 " peak=%u peak_last=%u"
-           " bright_frames=%" PRIu32 "/%" PRIu32 "\n",
+           " bright_frames=%" PRIu32 "/%" PRIu32 " heals=%" PRIu32 "\n",
            stats.running, stats.target_fps, measured_fps, stats.frames,
            stats.frames_acquired, stats.markers_total, stats.capture_failures, stats.cadence_slots,
            stats.cadence_skipped, stats.trigger_failures,
            stats.detector_overflows, stats.marker_truncations, stats.transport_drops,
            (unsigned)stats.frame_peak_luma, (unsigned)stats.frame_peak_last,
-           stats.frames_above_threshold, stats.frames_scanned);
+           stats.frames_above_threshold, stats.frames_scanned, s_heals);
     printf("track source: fps=%.2f interval=%" PRIu32 "/%" PRIu32 "/%" PRIu32
            " cadence_phase=%" PRIu32 "/%" PRIu32
            " us (last/min/max; phase last/max; timestamp is software capture-start, not exposure)\n",

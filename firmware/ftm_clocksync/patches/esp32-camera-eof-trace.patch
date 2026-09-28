@@ -183,7 +183,7 @@
  
  #if (ESP_IDF_VERSION_MAJOR >= 5)
  #include "driver/gpio.h"
-@@ -70,6 +71,37 @@
+@@ -70,6 +71,40 @@
      esp_rom_printf("  in_state             : %lu\n", GDMA.channel[cam->dma_num].in.state.in_state);
  }
  
@@ -193,8 +193,11 @@
 +                                  uint32_t copied_chunks, uint32_t copied_bytes)
 +{
 +    if (!ftmcs_camera_eof_trace_active || !cam || cam->jpeg_mode || cam->psram_mode ||
-+        cam->width != 320 || cam->height != 240 ||
++        /* any raw Y8 size: the VGA start fault needs it */
 +        cam->in_bytes_per_pixel != 1 || cam->fb_bytes_per_pixel != 1) return;
++    /* ponytail: VGA frames are ~80 records; timing kinds + EOF keep ~4 frames in the 96-slot ring */
++    if (cam->width != 320 && kind != FTMCS_TRACE_VSYNC_IRQ && kind != FTMCS_TRACE_START_ARM &&
++        kind != FTMCS_TRACE_TASK_VSYNC && kind != FTMCS_TRACE_SHORT_REJECT && kind != FTMCS_TRACE_TRIGGER && kind != FTMCS_TRACE_EOF_IRQ && kind != FTMCS_TRACE_SYNTH_BEGIN) return;
 +    ftmcs_eof_trace_record_t record = {0};
 +    record.cycles_begin = esp_cpu_get_cycle_count();
 +    record.epoch = ftmcs_camera_eof_trace_epoch;
@@ -221,7 +224,7 @@
  void ll_cam_dma_reset(cam_obj_t *cam)
  {
  
-@@ -106,6 +138,8 @@
+@@ -106,6 +141,8 @@
          return;
      }
  
@@ -230,7 +233,7 @@
      LCD_CAM.lc_dma_int_clr.val = status.val;
  
      if (status.cam_vsync_int_st) {
-@@ -128,6 +162,8 @@
+@@ -128,6 +165,8 @@
          return;
      }
  
@@ -239,7 +242,7 @@
      GDMA.channel[cam->dma_num].in.int_clr.val = status.val;
  
      if (status.in_suc_eof) {
-@@ -141,16 +177,19 @@
+@@ -141,16 +180,19 @@
  
  bool IRAM_ATTR ll_cam_stop(cam_obj_t *cam)
  {
@@ -259,7 +262,7 @@
      LCD_CAM.cam_ctrl1.cam_start = 0;
  
      if (cam->jpeg_mode || !cam->psram_mode) {
-@@ -173,6 +212,7 @@
+@@ -173,6 +215,7 @@
          GDMA.channel[cam->dma_num].in.link.addr = ((uint32_t)&cam->frames[frame_pos].dma[0]) & 0xfffff;
      }
  
@@ -267,7 +270,7 @@
      GDMA.channel[cam->dma_num].in.link.start = 1;
  
      LCD_CAM.cam_ctrl.cam_update = 1;
-@@ -447,9 +487,11 @@
+@@ -447,9 +490,11 @@
  
  void ll_cam_do_vsync(cam_obj_t *cam)
  {

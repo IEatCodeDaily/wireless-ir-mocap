@@ -17,17 +17,18 @@
  
  bool ftmcs_camera_eof_trace_arm(bool enabled)
  {
-@@ -272,7 +275,8 @@
+@@ -272,7 +275,9 @@
          s_eof_meta.chunk_bytes = chunk;
          s_eof_meta.node_bytes = node;
          s_eof_meta.ring_bytes = ring;
 -        if (record.kind == FTMCS_TRACE_SHORT_REJECT && record.copied_bytes < expected) {
 +        if (s_defer_enabled) ftmcs_deferred_irq(&s_defer,record.kind,record.serial,record.cycles_begin,record.core);
-+        if (!s_defer_enabled && record.kind == FTMCS_TRACE_SHORT_REJECT && record.copied_bytes < expected) {
++        if (!s_defer_enabled && record.kind == FTMCS_TRACE_SHORT_REJECT && record.copied_bytes < expected &&
++            ftmcs_camera_eof_trace_epoch >= 60) { /* ponytail: skip the free-run->FREX handover reject (~2 s at 30 fps) */
              s_eof_meta.frozen = true;
              ftmcs_camera_eof_trace_active = false;
          }
-@@ -404,6 +408,102 @@
+@@ -404,6 +409,102 @@
      }
  }
  
@@ -130,7 +131,7 @@
  //Copy frame from DMA dma_buffer to frame dma_buffer
  static void cam_task(void *arg)
  {
-@@ -415,6 +515,7 @@
+@@ -415,6 +516,7 @@
      xQueueReset(cam_obj->event_queue);
  
      while (!atomic_load_explicit(&s_copy_stopping, memory_order_acquire)) {
@@ -138,7 +139,7 @@
          if (xQueueReceive(cam_obj->event_queue, (void *)&cam_event, pdMS_TO_TICKS(100)) != pdTRUE) continue;
          if (atomic_load_explicit(&s_copy_stopping, memory_order_acquire)) break;
          FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_DEQUEUE, cam_event, (uint32_t)cnt,
-@@ -514,6 +615,24 @@
+@@ -514,6 +616,24 @@
                  } else if (cam_event == CAM_VSYNC_EVENT) {
                      //DBG_PIN_SET(1);
                      FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_TASK_VSYNC, cam_event, (uint32_t)cnt, frame_buffer_event->len);
@@ -163,7 +164,7 @@
                      ll_cam_stop(cam_obj);
  
                      if (cnt || !cam_obj->jpeg_mode || cam_obj->psram_mode) {
-@@ -582,8 +701,10 @@
+@@ -582,8 +702,10 @@
          }
          DBG_PIN_SET(0);
      }
@@ -183,7 +184,7 @@
      FTMCS_TRACE_START_BEFORE_RESET, FTMCS_TRACE_START_ARM,
 -    FTMCS_TRACE_SYNTH_BEGIN, FTMCS_TRACE_SYNTH_END, FTMCS_TRACE_SHORT_REJECT
 +    FTMCS_TRACE_SYNTH_BEGIN, FTMCS_TRACE_SYNTH_END, FTMCS_TRACE_SHORT_REJECT,
-+    FTMCS_TRACE_DEFER_BEGIN, FTMCS_TRACE_DEFER_END
++    FTMCS_TRACE_DEFER_BEGIN, FTMCS_TRACE_DEFER_END, FTMCS_TRACE_TRIGGER
  };
  typedef struct {
      uint32_t serial, epoch, eof_serial, flags;

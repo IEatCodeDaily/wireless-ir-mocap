@@ -1,6 +1,6 @@
 --- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
 +++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
-@@ -469,8 +469,29 @@
+@@ -469,8 +469,36 @@
      return false;
  }
  
@@ -14,14 +14,21 @@
 +#define VS_FRESH_US 300     /* ponytail: arm latency budget before image row 0; measured arm 15-80 us after the edge */
 +#define TRIG_IMAGE_MIN_US 1500   /* ponytail: between request VSYNC (+0.3 ms) and image VSYNC (+3.5 ms); re-measure if FREX delay regs change */
 +#define TRIG_IMAGE_MAX_US 12000  /* later VSYNCs are the sensor's autonomous, unsynced frames */
-+void cam_hal_set_trigger_us(int64_t us) { s_trig_us = us; }
++void cam_hal_set_trigger_us(int64_t us)
++{
++    s_trig_us = us;
++    if (us && cam_obj) FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_TRIGGER, 255, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
++}
 +static bool vsync_is_frame_start(void)
 +{
 +    if (cam_obj->jpeg_mode || cam_obj->psram_mode) return true;
 +    const int64_t at = s_vs_us, trig = s_trig_us;
-+    if (esp_timer_get_time() - at > VS_FRESH_US) return false;  /* stale: image already running */
-+    if (!trig) return true;
-+    return at - trig > TRIG_IMAGE_MIN_US && at - trig < TRIG_IMAGE_MAX_US;
++    const int64_t age = esp_timer_get_time() - at;
++    if (age > VS_FRESH_US) return false;  /* stale: image already running */
++    const bool ok = !trig || (at - trig > TRIG_IMAGE_MIN_US && at - trig < TRIG_IMAGE_MAX_US);
++    /* Trace: arm latency after the edge (bytes = us), same clock as the edge. */
++    if (ok) FTMCS_RAW_TRACE(cam_obj, FTMCS_TRACE_SYNTH_BEGIN, 1, (uint32_t)gpio_get_level(cam_obj->vsync_pin), (uint32_t)age);
++    return ok;
 +}
 +
  void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)
@@ -30,7 +37,7 @@
      FTMCS_RAW_TRACE(cam, FTMCS_TRACE_ENQUEUE_BEGIN, cam_event, FTMCS_EOF_TRACE_UNKNOWN, FTMCS_EOF_TRACE_UNKNOWN);
      cam_diag_inc(cam_event == CAM_IN_SUC_EOF_EVENT ? FTMCS_CAM_EOF : FTMCS_CAM_VSYNC);
      if (xQueueSendFromISR(cam->event_queue, (void *)&cam_event, HPTaskAwoken) != pdTRUE) {
-@@ -609,7 +630,7 @@
+@@ -609,7 +637,7 @@
          switch (cam_obj->state) {
  
              case CAM_STATE_IDLE: {
@@ -39,7 +46,7 @@
                      //DBG_PIN_SET(1);
                      if(cam_start_frame(&frame_pos, FTMCS_START_IDLE)){
                          cam_obj->frames[frame_pos].fb.len = 0;
-@@ -696,6 +717,10 @@
+@@ -696,6 +724,10 @@
                      }
  
                      cnt++;
@@ -50,7 +57,7 @@
  
                  } else if (cam_event == CAM_VSYNC_EVENT) {
                      //DBG_PIN_SET(1);
-@@ -720,7 +745,10 @@
+@@ -720,7 +752,10 @@
                          cnt=0;
                          continue;
                      }
@@ -61,7 +68,7 @@
  
                      if (cnt || !cam_obj->jpeg_mode || cam_obj->psram_mode) {
                          if (cam_obj->jpeg_mode) {
-@@ -776,7 +804,7 @@
+@@ -776,7 +811,7 @@
                          }
                      }
  
