@@ -200,12 +200,25 @@ static bool wait_next_slot(uint64_t period_ps, uint64_t *last_slot_index,
  * 2/3 rate for the whole session.
  * ponytail: rate-limited restart, not a root fix; find the latch to drop it. */
 /* Bad sessions fail 1-11 frames/s; good ones ~0 after the start handover. */
-#define HEAL_WINDOW 256U /* ~8.5 s at 30 fps */
-#define HEAL_FAILS 6U
+/* The latch is a random phase picked at each sensor stream start (1 start in
+ * ~8; a standby cycle at +1 s latched just as often, 10/120). Re-phasing with
+ * a 0x3008 software-standby cycle cured 7/7 bad sessions, no poke 0/4, so a
+ * bad window first re-phases in place (ms) and only falls back to a full
+ * LIVE_TRACK restart when the new phase is bad too. */
+#define HEAL_WINDOW 64U /* ~2 s at 30 fps; bad sessions fail 10-50 per 4 s */
+#define HEAL_FAILS 4U /* good sessions: 0 after the handover window */
 #define HEAL_MIN_GAP_US 10000000LL
 static int64_t s_last_heal_us;
 static uint32_t s_heals;
 static uint32_t s_heal_fps;
+static uint32_t s_rephases;
+static bool rephase_sensor(void)
+{
+    ++s_rephases;
+    bool ok = camera_sensor_register(true, 0x3008, 0x42) == 0;
+    vTaskDelay(pdMS_TO_TICKS(50));
+    return camera_sensor_register(true, 0x3008, 0x02) == 0 && ok;
+}
 static void heal_task(void *arg)
 {
     /* A stop bumps the generation: never resurrect a session the host ended.
@@ -237,6 +250,7 @@ static void loop_task(void *arg)
     uint64_t last_capture_us = 0;
     live_track_stats_t stats = stats_snapshot();
     uint32_t win_attempts = 0, win_fails = 0, win_index = 0; /* self-heal window */
+    bool rephased = false; /* last bad window already tried a re-phase */
 
     ESP_LOGI(TAG,
              "native Y8 loop: %ux%u threshold=%u cadence=%s core=%d",
@@ -263,7 +277,13 @@ static void loop_task(void *arg)
         if (win_attempts >= HEAL_WINDOW) {
             int64_t now_us = esp_timer_get_time();
             /* Window 0 holds the start handover rejects; never judge it. */
-            if (period_ps && win_index++ > 0 && heal_due(win_attempts, win_fails, now_us)) {
+            bool bad = period_ps && win_index++ > 0 && win_fails >= HEAL_FAILS;
+            if (bad && !rephased) {
+                rephased = true;
+                if (!rephase_sensor()) ESP_LOGE(TAG, "sensor re-phase failed");
+            } else if (!bad) {
+                rephased = false;
+            } else if (heal_due(win_attempts, win_fails, now_us)) {
                 s_last_heal_us = now_us; ++s_heals;
                 s_heal_fps = s_fps;
                 if (xTaskCreatePinnedToCore(heal_task, "lt_heal", 8192,
@@ -746,13 +766,13 @@ void live_track_print_stats(void)
            " capture_fail=%" PRIu32 " slots=%" PRIu32
            " skipped=%" PRIu32 " trigger_fail=%" PRIu32
            " detector_overflow=%" PRIu32 " truncated=%" PRIu32 " tx_drop=%" PRIu32 " peak=%u peak_last=%u"
-           " bright_frames=%" PRIu32 "/%" PRIu32 " heals=%" PRIu32 "\n",
+           " bright_frames=%" PRIu32 "/%" PRIu32 " heals=%" PRIu32 " rephases=%" PRIu32 "\n",
            stats.running, stats.target_fps, measured_fps, stats.frames,
            stats.frames_acquired, stats.markers_total, stats.capture_failures, stats.cadence_slots,
            stats.cadence_skipped, stats.trigger_failures,
            stats.detector_overflows, stats.marker_truncations, stats.transport_drops,
            (unsigned)stats.frame_peak_luma, (unsigned)stats.frame_peak_last,
-           stats.frames_above_threshold, stats.frames_scanned, s_heals);
+           stats.frames_above_threshold, stats.frames_scanned, s_heals, s_rephases);
     printf("track source: fps=%.2f interval=%" PRIu32 "/%" PRIu32 "/%" PRIu32
            " cadence_phase=%" PRIu32 "/%" PRIu32
            " us (last/min/max; phase last/max; timestamp is software capture-start, not exposure)\n",

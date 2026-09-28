@@ -26,6 +26,7 @@ static struct { int64_t deadline; uint32_t timeout_ms, kind, token; } leases[16]
 static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 static uint32_t next_token;
 static bool safe_boot;
+static uint32_t boot_fault; /* fault that caused THIS boot */
 
 static bool command_busy(void)
 {
@@ -101,7 +102,7 @@ void recovery_end(uint32_t token)
     portEXIT_CRITICAL(&lock);
 }
 uint32_t recovery_count(void) { return retained.count; }
-uint32_t recovery_last_fault(void) { return retained.fault; }
+uint32_t recovery_last_fault(void) { return boot_fault; }
 bool recovery_safe_boot(void) { return safe_boot; }
 
 static void supervisor(void *arg)
@@ -147,7 +148,7 @@ int recovery_command(int argc,char **argv)
         recovery_end(token);
     }
     printf("recovery count=%lu last_fault=%lu safe_boot=%d reset_reason=%d\n",
-           (unsigned long)retained.count,(unsigned long)retained.fault,safe_boot,esp_reset_reason());
+           (unsigned long)retained.count,(unsigned long)boot_fault,safe_boot,esp_reset_reason());
     return 0;
 }
 void recovery_init(void)
@@ -160,6 +161,9 @@ void recovery_init(void)
      * subsequent host commands can start it, while NVS boot preferences remain. */
     safe_boot=(retained.fault!=0 || reason==ESP_RST_BROWNOUT || reason==ESP_RST_PANIC ||
                reason==ESP_RST_TASK_WDT || reason==ESP_RST_INT_WDT || reason==ESP_RST_WDT);
+    /* Consume the fault: it guards the boot it caused, not every later OTA or
+     * deliberate restart (those stayed in safe boot forever before). */
+    boot_fault=retained.fault; retained.fault=0;
     configASSERT(xTaskCreatePinnedToCore(supervisor,"recovery",3072,NULL,6,NULL,0)==pdPASS);
     configASSERT(xTaskCreatePinnedToCore(control_probe,"control_probe",3072,NULL,2,NULL,0)==pdPASS);
     const esp_console_cmd_t cmd={.command="recovery",.help="status; test stall (reboots); test cancel",.func=recovery_command};
