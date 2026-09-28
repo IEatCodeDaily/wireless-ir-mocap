@@ -64,6 +64,8 @@ export interface NodeState {
   rtt_med_ns: number | null;
   /** ms since last successful clock-sync round; null on older firmware. */
   sync_age_ms?: number | null;
+  /** eFuse MAC, 12 lowercase hex; null on firmware before the status mac field. */
+  mac?: string | null;
   last_status_at: number | null;
   last_error: string | null;
 }

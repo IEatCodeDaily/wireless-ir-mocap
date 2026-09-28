@@ -47,6 +47,8 @@ pub struct StatusResponse {
     pub rtt_med_ns: Option<f64>,
     /// ms since the node's last successful FTM round (newer firmware only).
     pub sync_age_ms: Option<i64>,
+    /// eFuse MAC (lowercase hex, 12 chars): the board identity; node_id is only a slot.
+    pub mac: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -353,6 +355,7 @@ pub fn parse_status(text: &str) -> Option<StatusResponse> {
         r2: None,
         rtt_med_ns: None,
         sync_age_ms: None,
+        mac: Regex::new(r"\bmac=([0-9a-f]{12})\b").ok()?.captures(text).map(|c| c[1].to_string()),
     };
     for line in text.lines() {
         if let Some(c) = model_re.captures(line) {
@@ -394,5 +397,7 @@ mod sync_age_tests {
         assert!(!never.model_valid);
         let old_fw = parse_status(BASE).unwrap();
         assert!(old_fw.model_valid && old_fw.sync_age_ms.is_none(), "old firmware keeps old behaviour");
+        assert_eq!(parse_status(&BASE.replace("fw_proto=1", "fw_proto=1 mac=68ee8f4b628c")).unwrap().mac.as_deref(), Some("68ee8f4b628c"));
+        assert!(old_fw.mac.is_none());
     }
 }

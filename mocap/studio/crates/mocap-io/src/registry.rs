@@ -81,7 +81,7 @@ impl NodeRegistry {
 
         for node in &mut nodes {
             if let Some(id) = node.node_id {
-                if let Some(old) = self.nodes.iter().find(|old| old.node_id == Some(id)) {
+                if let Some(old) = self.nodes.iter().find(|old| old.node_id == Some(id) && !crate::node::different_boards(old, node)) {
                     if node.ip.is_none() {
                         node.ip = old.ip.clone();
                     }
@@ -225,6 +225,7 @@ mod tests {
                 r2: drift_ppm,
                 rtt_med_ns: drift_ppm,
                 sync_age_ms: None,
+                mac: None,
             }),
         }
     }

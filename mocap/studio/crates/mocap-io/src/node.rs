@@ -162,6 +162,7 @@ fn parse_discovery(payload: &[u8], ip: &str) -> Option<NodeState> {
             r2: None,
             rtt_med_ns: None,
             sync_age_ms: None,
+            mac: None,
         }),
     })
 }
@@ -228,10 +229,17 @@ pub fn discover_net_subnet(base: &str) -> Vec<NodeState> {
 
 /// Merge Wi-Fi nodes into the USB list by node_id. A node on both →
 /// Connection::Both, USB port name kept as the key, IP added.
+fn mac(n: &NodeState) -> Option<&str> { n.status.as_ref()?.mac.as_deref() }
+
+pub(crate) fn different_boards(a: &NodeState, b: &NodeState) -> bool {
+    matches!((mac(a), mac(b)), (Some(x), Some(y)) if x != y)
+}
+
 pub fn merge(mut usb: Vec<NodeState>, net: Vec<NodeState>) -> Vec<NodeState> {
     for n in net {
         if let Some(id) = n.node_id {
-            if let Some(u) = usb.iter_mut().find(|u| u.node_id == Some(id)) {
+            // Same slot but a different board (a spare still holding a used id) must stay its own row.
+            if let Some(u) = usb.iter_mut().find(|u| u.node_id == Some(id) && !different_boards(u, &n)) {
                 u.ip = n.ip.clone();
                 u.connection = Connection::Both;
                 if u.status.is_none() {
@@ -257,7 +265,25 @@ pub fn merge(mut usb: Vec<NodeState>, net: Vec<NodeState>) -> Vec<NodeState> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_discovery, usb_identity_node_id};
+    use super::{merge, parse_discovery, usb_identity_node_id, Connection, NodeState};
+
+    fn board(key: &str, id: u8, mac: Option<&str>, usb: bool) -> NodeState {
+        let mut status = crate::serial::parse_status("role=NODE node_id=0 leader_id=255 fw_proto=1").unwrap();
+        status.mac = mac.map(str::to_string);
+        NodeState { key: key.into(), role: "NODE".into(), node_id: Some(id), ip: (!usb).then(|| "192.168.137.43".into()),
+            usb_port: usb.then(|| key.into()), connection: if usb { Connection::Usb } else { Connection::Wifi }, status: Some(status) }
+    }
+
+    #[test]
+    fn spare_board_with_a_used_id_keeps_its_own_row() {
+        // ponytail: 628C on USB still holds node_id 0; the rig's node 0 is 3344 on Wi-Fi.
+        let rows = merge(vec![board("COM10", 0, Some("68ee8f4b628c"), true)], vec![board("net@192.168.137.43", 0, Some("aabbccdd3344"), false)]);
+        assert_eq!(rows.len(), 2);
+        let same = merge(vec![board("COM10", 0, Some("68ee8f4b628c"), true)], vec![board("net@192.168.137.43", 0, Some("68ee8f4b628c"), false)]);
+        assert!(same.len() == 1 && matches!(same[0].connection, Connection::Both));
+        let old_fw = merge(vec![board("COM10", 0, None, true)], vec![board("net@192.168.137.43", 0, Some("aabbccdd3344"), false)]);
+        assert_eq!(old_fw.len(), 1, "no MAC on one side: keep the old id pairing");
+    }
 
     #[test]
     fn parses_node_id_from_composite_usb_descriptors() {

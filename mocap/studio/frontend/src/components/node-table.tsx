@@ -197,6 +197,11 @@ export function NodeTable() {
                 </TableCell>
                 <TableCell className="font-mono">
                   {node.node_id ?? "—"}
+                  {/* The board name is its MAC suffix; the id is only a slot and can collide on spares. */}
+                  {node.mac && <div className="text-xs text-muted-foreground" title={node.mac}>{node.mac.slice(-4).toUpperCase()}</div>}
+                  {node.node_id != null && nodes.some((other) => other !== node && other.node_id === node.node_id && other.mac !== node.mac) && (
+                    <Badge variant="destructive" title="Two boards hold this id. Give the spare a free id before mounting it.">id clash</Badge>
+                  )}
                 </TableCell>
                 <TableCell>
                   <div className="flex flex-col items-start gap-1">

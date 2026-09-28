@@ -14,6 +14,7 @@
 #include "argtable3/argtable3.h"
 #include "esp_console.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_system.h"
 #include "nvs.h"
 
@@ -222,9 +223,12 @@ static int cmd_status(int argc, char **argv)
         printf("ERROR: node identity unavailable; check NVS and restart\n");
         return 1;
     }
-    printf("role=%s node_id=%u leader_id=%u fw_proto=%u\n",
+    uint8_t mac[6] = {0};
+    esp_efuse_mac_get_default(mac); /* board identity: Studio names and pairs rows by it */
+    printf("role=%s node_id=%u leader_id=%u fw_proto=%u mac=%02x%02x%02x%02x%02x%02x\n",
            node_config_get_ftm_role() == 1 ? "RESPONDER" : "NODE",
-           node_config_get_id(), 0xff, FTMCS_FIRMWARE_PROTOCOL);
+           node_config_get_id(), 0xff, FTMCS_FIRMWARE_PROTOCOL,
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     clock_model_t m = clock_model_get();
     printf("model: valid=%d rev=%u inliers=%lu/%lu drift_ppm=%.3f resid_ns_std=%.2f resid_ns_max=%.2f r2=%.6f rtt_med_ns=%.1f\n",
            m.valid, m.model_rev, (unsigned long)m.n_inlier, (unsigned long)m.n_total,
