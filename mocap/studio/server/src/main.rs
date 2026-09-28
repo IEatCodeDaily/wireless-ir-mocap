@@ -5819,8 +5819,10 @@ fn silent_nodes(active: &[u8], before: &[u64], after: &[u64]) -> Vec<u8> {
 
 fn spawn_silent_node_check(state: AppState, generation: u64, active: Vec<u8>) {
     let counts = |s: &AppState| s.metrics.centroid_received_by_node.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>();
-    let before = counts(&state);
     tokio::spawn(async move {
+        // Baseline after the start handover, so a node that streamed briefly then stopped counts too.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let before = counts(&state);
         tokio::time::sleep(Duration::from_secs(5)).await;
         let silent = silent_nodes(&active, &before, &counts(&state));
         let mut status = state.tracking_status.lock();
