@@ -10,7 +10,10 @@ metric with every node as a series, and only a blueprint expresses that.
 The layout is fixed, so this is generated once and served as a static file
 rather than rebuilt per recording. Re-run it if the stream set changes.
 
-    py -3.12 mocap/scripts/make_preview_blueprint.py
+    uv run --no-project --with rerun-sdk==0.38.1 --with 'numpy<2.3' python mocap/scripts/make_preview_blueprint.py
+
+(Must match the viewer's Rerun version; a numpy ABI mismatch silently drops
+view `contents` filters with only a RerunWarning.)
 """
 
 from pathlib import Path
@@ -87,23 +90,26 @@ def tracking_layout():
                    time_ranges=[rr.VisibleTimeRange("tick", start=rrb.TimeRangeBoundary.cursor_relative(seconds=-2.0),
                                                     end=rrb.TimeRangeBoundary.cursor_relative())]),
     )
-    cams = rrb.Grid(*[rrb.Spatial2DView(origin=f"/world/cameras/node{n}", name=f"cam {n}") for n in range(4)],
+    # Dark, fixed to the sensor frame (VGA; y down) so an empty frame reads as
+    # "no blobs" instead of a blank white tile that auto-zooms onto one dot.
+    cams = rrb.Grid(*[rrb.Spatial2DView(origin=f"/world/cameras/node{n}", name=f"cam {n}", background=[16, 18, 24],
+                                        visual_bounds=rrb.VisualBounds2D(x_range=[0, 640], y_range=[0, 480]))
+                      for n in range(4)],
                     grid_columns=2, name="Cameras")
-    health = rrb.Vertical(
+    health = rrb.Tabs(
         series("Blobs per camera", "/camera/marker_count/**"),
         # Residual vs its gate on one mm axis: a near-miss is visible before it becomes a reject.
         series("Ray miss vs gate (mm)", "/estimator/max_residual_mm", "/estimator/gate_mm", "/track/jump_mm"),
-        rrb.Tabs(
-            series("Quorum", "/estimator/quorum_yield", axis_y=rrb.ScalarAxis(range=(0.0, 1.05))),  # 0-1
-            series("Reject reason", "/estimator/rejected", "/track/reset"),  # 0 ok · 1 quorum · 2 no intersection · 3 gate
-            series("Rays", "/estimator/ray_count", "/estimator/min_cameras"),
-            series("Quality", "/tracks/quality/**"),
-            series("Late", "/estimator/late_observations"),
-        ),
-        name="Health",
+        series("Quorum", "/estimator/quorum_yield", axis_y=rrb.ScalarAxis(range=(0.0, 1.05))),  # 0-1
+        series("Reject reason", "/estimator/rejected", "/track/reset"),  # 0 ok · 1 quorum · 2 no intersection · 3 gate
+        series("Rays", "/estimator/ray_count", "/estimator/min_cameras"),
+        series("Quality", "/tracks/quality/**"),
+        series("Late", "/estimator/late_observations"),
+        series("Sync skew (us)", "/camera/skew_us/**"),
     )
-    # Right column tabs: health charts, or the 4 camera views big enough to read blobs.
-    return rrb.Horizontal(scene, rrb.Tabs(health, cams), column_shares=[3, 2])
+    # Everything at once: 3D left; right = 4 cameras over the charts (tabbed,
+    # so each chart gets the full width instead of an unreadable sliver).
+    return rrb.Horizontal(scene, rrb.Vertical(cams, health, row_shares=[3, 2]), column_shares=[3, 2])
 
 
 def build(source: str) -> rrb.Blueprint:

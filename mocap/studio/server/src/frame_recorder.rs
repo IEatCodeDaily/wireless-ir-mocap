@@ -563,7 +563,7 @@ impl FrameRecorder {
                              * draws them on that camera's image plane. */
                             record_log_error(stream.log(
                                 format!("world/cameras/node{}/centroids", c.node_id),
-                                &rerun::Points2D::new(points),
+                                &rerun::Points2D::new(points).with_radii([4.0]).with_colors([[255, 196, 64]]),
                             ), &mut first_error);
                             record_log_error(stream.log(
                                 format!("camera/marker_count/node{}", c.node_id),
@@ -618,7 +618,7 @@ impl FrameRecorder {
                                 /* 4 mm dot, label on hover only: the object's
                                  * pose, not the point cloud, is the answer. */
                                 &rerun::Points3D::new([p.position])
-                                    .with_radii([4.0])
+                                    .with_radii([rerun::components::Radius::new_ui_points(2.5)])
                                     .with_labels([format!("{} {}", p.marker_id, p.state)])
                                     .with_show_labels(false),
                             ), &mut first_error);
@@ -679,7 +679,7 @@ impl FrameRecorder {
                             ), &mut first_error);
                             record_log_error(stream.log(
                                 format!("{entity}/origin"),
-                                &rerun::Points3D::new([[0.0f32, 0.0, 0.0]]).with_radii([10.0])
+                                &rerun::Points3D::new([[0.0f32, 0.0, 0.0]]).with_radii([rerun::components::Radius::new_ui_points(6.0)]).with_colors([[248, 250, 252]])
                                     .with_labels([format!("{} {:.1} mm", b.pose.name, b.pose.rms_mm)]),
                             ), &mut first_error);
                             record_log_error(stream.log(
@@ -688,7 +688,7 @@ impl FrameRecorder {
                             ), &mut first_error);
                             record_log_error(stream.log(
                                 format!("{entity}/markers"),
-                                &rerun::Points3D::new(b.pose.points_mm.iter().map(|p| p.map(|v| v as f32))).with_radii([3.0]),
+                                &rerun::Points3D::new(b.pose.points_mm.iter().map(|p| p.map(|v| v as f32))).with_radii([rerun::components::Radius::new_ui_points(2.0)]),
                             ), &mut first_error);
                         }
                         Sample::Rig(cameras) => {
@@ -722,7 +722,10 @@ impl FrameRecorder {
                                     ])
                                     .with_resolution([c.width as f32, c.height as f32])
                                     .with_camera_xyz(rerun::components::ViewCoordinates::RDF)
-                                    .with_image_plane_distance(300.0),
+                                    .with_image_plane_distance(300.0)
+                                    // Bright frustum: the default grey vanishes on the dark 3D background.
+                                    .with_color([120, 200, 255])
+                                    .with_line_width(rerun::components::Radius::new_ui_points(1.5)),
                                 ), &mut first_error);
                             }
                         }
