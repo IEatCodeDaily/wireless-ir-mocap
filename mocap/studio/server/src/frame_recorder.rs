@@ -615,8 +615,12 @@ impl FrameRecorder {
                             let track = format!("world/tracks/{}", p.marker_id);
                             record_log_error(stream.log(
                                 track.as_str(),
+                                /* 4 mm dot, label on hover only: the object's
+                                 * pose, not the point cloud, is the answer. */
                                 &rerun::Points3D::new([p.position])
-                                    .with_labels([format!("{} {}", p.marker_id, p.state)]),
+                                    .with_radii([4.0])
+                                    .with_labels([format!("{} {}", p.marker_id, p.state)])
+                                    .with_show_labels(false),
                             ), &mut first_error);
                             record_log_error(stream.log(
                                 format!("{track}/velocity"),
@@ -667,10 +671,24 @@ impl FrameRecorder {
                                     rerun::Quaternion::from_xyzw(q),
                                 ),
                             ), &mut first_error);
+                            /* Object glyph in the body frame: axes, origin and
+                             * a +X heading arrow, so pose reads at a glance. */
+                            record_log_error(stream.log(
+                                entity.as_str(),
+                                &rerun::TransformAxes3D::new(120.0),
+                            ), &mut first_error);
+                            record_log_error(stream.log(
+                                format!("{entity}/origin"),
+                                &rerun::Points3D::new([[0.0f32, 0.0, 0.0]]).with_radii([10.0])
+                                    .with_labels([format!("{} {:.1} mm", b.pose.name, b.pose.rms_mm)]),
+                            ), &mut first_error);
+                            record_log_error(stream.log(
+                                format!("{entity}/heading"),
+                                &rerun::Arrows3D::from_vectors([[200.0f32, 0.0, 0.0]]).with_colors([[250, 204, 21]]),
+                            ), &mut first_error);
                             record_log_error(stream.log(
                                 format!("{entity}/markers"),
-                                &rerun::Points3D::new(b.pose.points_mm.iter().map(|p| p.map(|v| v as f32)))
-                                    .with_labels([format!("{} {:.1} mm", b.pose.name, b.pose.rms_mm)]),
+                                &rerun::Points3D::new(b.pose.points_mm.iter().map(|p| p.map(|v| v as f32))).with_radii([3.0]),
                             ), &mut first_error);
                         }
                         Sample::Rig(cameras) => {

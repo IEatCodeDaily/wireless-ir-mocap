@@ -146,6 +146,8 @@ struct TrackingDetect {
     late_observations: u64,
     /// False when the rig failed to load (e.g. no intrinsics at this resolution): 0 Hz is then not about markers.
     rig_ready: bool,
+    /// Learned per-camera centroid correction, px [dx, dy] (self-calibration).
+    pixel_bias: std::collections::BTreeMap<u8, [f64; 2]>,
 }
 
 impl Default for TrackingStatus {
@@ -5843,11 +5845,16 @@ fn tracking_status_value(state: &AppState) -> TrackingStatus {
     let mut status = state.tracking_status.lock().clone();
     if status.running {
         let (last, _, hz) = *state.pose_rate.lock();
+        /* One guard: a second `estimator.lock()` in the same struct literal
+         * would wait on the first (temporaries live to the end of the statement). */
+        let est = state.estimator.lock();
         status.detect = TrackingDetect {
             pose_hz: if last.is_some_and(|at| at.elapsed().as_secs_f64() <= 2.0) { hz } else { 0.0 },
             quorum_yield: state.metrics.quorum_yield_ppm.load(Ordering::Relaxed) as f64 / 1e6,
             late_observations: state.metrics.centroid_late.load(Ordering::Relaxed),
-            rig_ready: state.estimator.lock().is_some(),
+            rig_ready: est.is_some(),
+            pixel_bias: est.as_ref()
+                .map(|e| e.pixel_bias().iter().map(|(c, b)| (*c, [b.0, b.1])).collect()).unwrap_or_default(),
         };
     }
     status

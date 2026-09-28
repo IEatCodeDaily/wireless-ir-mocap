@@ -80,6 +80,8 @@ def tracking_layout():
     """
     scene = rrb.Tabs(
         world_view("Live"),
+        # Just the objects (axes, origin, heading) and the camera frustums.
+        world_view("Objects", contents=["/world/bodies/**", "/world/cameras/**", "- /world/cameras/*/centroids"]),
         # Tracks only, last 2 s on the capture timeline: where things went.
         world_view("Trails 2 s", contents=["/world/tracks/**", "/world/bodies/**", "/world/cameras/**"],
                    time_ranges=[rr.VisibleTimeRange("tick", start=rrb.TimeRangeBoundary.cursor_relative(seconds=-2.0),

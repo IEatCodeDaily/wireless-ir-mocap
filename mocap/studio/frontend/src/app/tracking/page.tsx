@@ -217,6 +217,7 @@ export default function TrackingPage() {
   const [showRays, setShowRays] = useState(true);
   const [showVolume, setShowVolume] = useState(false);
   const [showVelocity, setShowVelocity] = useState(false);
+  const [objectFocus, setObjectFocus] = useState(false);
   const [viewCam, setViewCam] = useState<number | null>(null);
   const extrinsics = calibration.data?.extrinsics?.extrinsics ?? [];
   const rig = useMemo(() => rigCameras(calibration.data?.extrinsics?.extrinsics ?? [], calibration.data, resolution), [calibration.data, resolution]);
@@ -320,11 +321,12 @@ export default function TrackingPage() {
         </p>}
         <div className="relative min-h-0 flex-1">
           {calibration.isPending ? <p className="p-4 text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="p-4 text-sm text-destructive">Could not load calibration.</p>
-            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} highlight={focus} viewCam={viewCam} now={now} volume={volume} slice={slice} />}
+            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} objectFocus={objectFocus} highlight={focus} viewCam={viewCam} now={now} volume={volume} slice={slice} />}
           {rig.length > 0 && <div className="absolute right-2 top-2 flex items-center gap-3 rounded-lg bg-black/60 px-2 py-1 text-xs text-white" aria-label="3D view options">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showRays} onChange={(event) => setShowRays(event.target.checked)} /> Rays</label>
             <label className="flex items-center gap-1.5" title="Region seen by ≥2 cameras, coloured by expected worst-axis 1σ at 0.3 px centroid noise"><input type="checkbox" checked={showVolume} onChange={(event) => setShowVolume(event.target.checked)} /> Volume</label>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showVelocity} onChange={(event) => setShowVelocity(event.target.checked)} /> Velocity</label>
+            <label className="flex items-center gap-1.5" title="Markers as small dots; rigid bodies show origin, axes and heading (+X)"><input type="checkbox" checked={objectFocus} onChange={(event) => setObjectFocus(event.target.checked)} /> Objects</label>
             <NativeSelect aria-label="3D viewpoint" className="h-7 text-xs" value={viewCam ?? ""} onChange={(event) => setViewCam(event.target.value === "" ? null : Number(event.target.value))}>
               <option value="">Orbit view</option>
               {rig.map((cam) => <option key={cam.id} value={cam.id} disabled={!cam.K}>Through cam {cam.id}</option>)}

@@ -288,6 +288,9 @@ impl KalmanMarker3D {
         let Some(chol) = s.cholesky() else { return false };
         let k = chol.solve(&(h * self.p)).transpose();
         let y = nalgebra::Vector2::new(pixel.0 - (intr.fx * x + intr.cx), pixel.1 - (intr.fy * y + intr.cy));
+        // Innovation gate (chi2, 2 dof, 99.9%): one wrong pixel with a tiny
+        // pixel_std otherwise yanks the state metres away and it runs off.
+        if y.dot(&chol.solve(&y)) > 13.8 { return false; }
         self.x += k * y;
         let ikh = Matrix6::identity() - k * h;
         self.p = ikh * self.p * ikh.transpose() + k * r * k.transpose();
@@ -439,6 +442,12 @@ pub struct TrackingConfig {
     pub body_tolerance_mm: f64,
     /// ...and max Kabsch RMS residual (mm) for a fit to be published.
     pub body_max_rms_mm: f64,
+    /// Online per-camera pixel correction: gain per leave-one-out residual
+    /// (0 = off) and the hard bound on the learned shift, px.
+    pub bias_learn_rate: f64,
+    pub bias_max_px: f64,
+    /// Only markers slower than this (mm/s) teach the correction.
+    pub bias_max_speed: f64,
 }
 
 impl Default for TrackingConfig {
@@ -447,15 +456,21 @@ impl Default for TrackingConfig {
             pair_gate_mm: 20.0,
             two_ray_gate_mm: 2.0,
             mahalanobis_gate: 16.27,
-            accel_std: 5000.0,
+            /* Replay of two live sessions (examples/replay_jitter.rs): 5000
+             * followed every centroid, 3.6 mm still-marker jitter (p90 30);
+             * 1500 gives 0.27 (p90 0.9) and keeps ID life. 500 lost fast moves. */
+            accel_std: 1500.0,
             pixel_std: 0.3,
             confirm_hits: 3,
             confirm_window: 5,
-            max_misses: 10,
-            max_coast_s: 0.3,
+            max_misses: 15,
+            max_coast_s: 0.5,
             pixel_updates: false,
             body_tolerance_mm: 8.0,
             body_max_rms_mm: 5.0,
+            bias_learn_rate: 0.01,
+            bias_max_px: 4.0,
+            bias_max_speed: 100.0,
         }
     }
 }
@@ -522,6 +537,8 @@ pub struct Estimator {
     /// Last accepted body-point -> track id assignment, per body name.
     body_tracks: std::collections::HashMap<String, Vec<Option<u64>>>,
     body_poses: Vec<BodyPose>,
+    /// Learned additive pixel correction per camera (see `learn_bias`).
+    pixel_bias: std::collections::BTreeMap<u8, (f64, f64)>,
 }
 
 impl Estimator {
@@ -549,6 +566,47 @@ impl Estimator {
             bodies: Vec::new(),
             body_tracks: Default::default(),
             body_poses: Vec::new(),
+            pixel_bias: Default::default(),
+        }
+    }
+
+    /// Learned pixel correction per camera, px (added to every centroid).
+    pub fn pixel_bias(&self) -> &std::collections::BTreeMap<u8, (f64, f64)> {
+        &self.pixel_bias
+    }
+
+    /// Self-calibration while tracking: for every marker seen by 3+ cameras,
+    /// triangulate it from the OTHER cameras, project into this one, and nudge
+    /// this camera's correction toward that consensus. Cameras that disagree
+    /// by a steady offset (small extrinsic error) converge in a few seconds,
+    /// so the triangulated point stops hopping when the camera subset changes.
+    /// A consistent rig gives zero residual, so nothing drifts.
+    /// ponytail: a constant image shift per camera models small ROTATION error
+    /// only; translation/focal error varies across the image. Online bundle
+    /// adjustment of R,t is the upgrade if residuals stay position-dependent.
+    fn learn_bias(&mut self, clusters: &[Cluster], still: &[bool], rays: &[(u8, Ray)], pix: &[(f64, f64)]) {
+        let (rate, max) = (self.cfg.bias_learn_rate, self.cfg.bias_max_px);
+        if rate <= 0.0 { return; }
+        for (c, _) in clusters.iter().zip(still).filter(|(c, &s)| s && c.members.len() >= 3) {
+            for &m in &c.members {
+                let others: Vec<Ray> = c.members.iter().filter(|&&k| k != m).map(|&k| rays[k].1).collect();
+                let cam = rays[m].0;
+                let (Some(p), Some(intr), Some(pose)) = (intersect_rays(&others), self.rig.intrinsics(cam), self.rig.pose(cam)) else { continue };
+                let Some(q) = project(intr, pose, &p) else { continue };
+                let (dx, dy) = (q.0 - pix[m].0, q.1 - pix[m].1);
+                if dx.hypot(dy) > max { continue; } // mis-association, not calibration
+                let b = self.pixel_bias.entry(cam).or_default();
+                b.0 = (b.0 + rate * dx).clamp(-max, max);
+                b.1 = (b.1 + rate * dy).clamp(-max, max);
+            }
+        }
+        /* A shift common to every camera moves the whole reconstruction
+         * without changing any disagreement (leave-one-out cannot see it), so
+         * it random-walks into the clamp. Pin the common mode to zero. */
+        let n = self.pixel_bias.len() as f64;
+        if n > 0.0 {
+            let (mx, my) = self.pixel_bias.values().fold((0.0, 0.0), |a, b| (a.0 + b.0 / n, a.1 + b.1 / n));
+            for b in self.pixel_bias.values_mut() { b.0 -= mx; b.1 -= my; }
         }
     }
 
@@ -669,7 +727,9 @@ impl Estimator {
         // (camera, ray) per windowed observation, plus its own capture instant.
         let mut rays: Vec<(u8, Ray)> = Vec::new();
         let mut obs: Vec<(f64, Observation)> = Vec::new();
-        for (t, o) in self.pending.drain(..) {
+        let mut pix: Vec<(f64, f64)> = Vec::new();
+        for (t, mut o) in self.pending.drain(..) {
+            if let Some(b) = self.pixel_bias.get(&o.camera_id) { o.pixel = (o.pixel.0 + b.0, o.pixel.1 + b.1); }
             if now_s < t || now_s - t > self.sync_window_s { continue; }
             let (Some(intr), Some(pose)) = (self.rig.intrinsics(o.camera_id), self.rig.pose(o.camera_id)) else { continue };
             let pixel = if !cfg.pixel_updates && o.t_offset_s.is_finite() {
@@ -688,6 +748,7 @@ impl Estimator {
                 }).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(o.pixel, |(_, pixel)| pixel)
             } else { o.pixel };
             rays.push((o.camera_id, backproject(intr, pose, pixel)));
+            pix.push(pixel);
             obs.push((t + o.t_offset_s, o));
         }
         /* Distinct cameras in the group: what triangulation depends on, not
@@ -733,6 +794,14 @@ impl Estimator {
         for (_, ti, ci) in pairs {
             if !hit[ti] && track_of[ci].is_none() { hit[ti] = true; track_of[ci] = Some(ti); }
         }
+        /* Learn only from confirmed, nearly still markers: a moving one
+         * disagrees across cameras by capture-time skew, which is not a
+         * calibration error and would be baked in as one. */
+        let still: Vec<bool> = track_of.iter().map(|t| t.is_some_and(|ti: usize| {
+            let tr = &self.tracks[ti];
+            tr.confirmed && tr.kalman.x.fixed_view::<3, 1>(3, 0).norm() < cfg.bias_max_speed
+        })).collect();
+        self.learn_bias(&clusters, &still, &rays, &pix);
 
         let window = (1u32 << cfg.confirm_window.min(31)) - 1;
         for (ci, c) in clusters.iter().enumerate() {
@@ -1065,6 +1134,43 @@ mod estimator_tests {
      * other's rate. Per-node fps and error counters both look survivable, but
      * half the sync windows then have only one camera and cannot triangulate.
      * A cadence tuner keyed on fps alone would not see this. */
+    /* Self-calibration: camera 3's centroids carry a planted +2/-1.5 px
+     * offset (a small rotation error). A still marker seen by all three must
+     * teach it back, leaving the consistent cameras near zero. */
+    #[test]
+    fn learns_back_a_planted_camera_offset() {
+        let mut rig = test_rig();
+        let mut third = rig.cameras[0].clone();
+        third.0 = 3;
+        let (r, c) = (third.2.r, nalgebra::Vector3::new(0.0, 500.0, 1000.0));
+        let z = (-c).normalize(); let x = nalgebra::Vector3::new(1.0, 0.0, 0.0).cross(&z).normalize(); let y = z.cross(&x);
+        third.2 = CameraPose { r: Matrix3::new(x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z), t: Vector3::zeros() };
+        third.2.t = -third.2.r * c;
+        let _ = r;
+        rig.cameras.push(third);
+        let truth = Vector3::new(20.0, -10.0, 30.0);
+        // Worst ray residual of the final group, with learning off vs on.
+        let run = |rate: f64| {
+            let mut est = Estimator::new(rig.clone());
+            est.cfg.bias_learn_rate = rate;
+            let last = std::sync::Arc::new(std::sync::Mutex::new(f64::NAN));
+            let l2 = last.clone();
+            est.set_debug_sink(Box::new(move |rays, _| { if let Some(r) = rays.max_residual_mm { *l2.lock().unwrap() = r; } }));
+            for i in 0..900 {
+                let obs: Vec<Observation> = rig.cameras.iter().map(|(id, intr, pose)| {
+                    let (u, v) = project(intr, pose, &truth).unwrap();
+                    let (du, dv) = if *id == 3 { (2.0, -1.5) } else { (0.0, 0.0) };
+                    Observation { camera_id: *id, pixel: (u + du, v + dv), t_offset_s: 0.0 }
+                }).collect();
+                est.ingest(i as f64 / 30.0, &obs);
+            }
+            let r = *last.lock().unwrap();
+            r
+        };
+        let (off, on) = (run(0.0), run(0.01));
+        assert!(off > 3.0 && on < off * 0.1, "residual off {off} mm, learned {on} mm");
+    }
+
     #[test]
     fn quorum_yield_falls_when_one_camera_halves_its_rate() {
         let obs = |cam: u8| Observation { camera_id: cam, pixel: (160.0, 120.0), t_offset_s: 0.0 };

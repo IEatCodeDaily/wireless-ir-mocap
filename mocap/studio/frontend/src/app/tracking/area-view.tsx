@@ -152,12 +152,18 @@ export function VolumeLegend({ children }: { children?: ReactNode }) {
   </div>;
 }
 
-function TrackGlyph({ track, highlighted, showVelocity }: { track: Track; highlighted: boolean; showVelocity: boolean }) {
+/* `minimal`: object focus - a marker is just a small dot (no trail, label or
+ * velocity), so the body pose reads without the point cloud in the way. */
+function TrackGlyph({ track, highlighted, showVelocity, minimal }: { track: Track; highlighted: boolean; showVelocity: boolean; minimal: boolean }) {
   const color = new THREE.Color(trackColor(track.id));
   const p = m(track.position);
   const dim = track.state === "tentative";
   const tail = color.clone().multiplyScalar(0.2); // oldest trail point: fades toward the dark background
   const trail = track.trail.map(({ p }) => m(p));
+  if (minimal && !highlighted) return <mesh position={p}>
+    <sphereGeometry args={[0.006, 8, 8]} />
+    <meshBasicMaterial color={color} transparent opacity={dim ? 0.3 : 0.7} />
+  </mesh>;
   return <group>
     {trail.length > 1 && <Line points={trail} lineWidth={highlighted ? 4 : 3} dashed={track.state === "coasting"} dashSize={0.01} gapSize={0.008}
       vertexColors={trail.map((_, i) => tail.clone().lerp(color, (i + 1) / trail.length).toArray() as [number, number, number])} transparent opacity={dim ? 0.4 : 1} />}
@@ -172,14 +178,21 @@ function TrackGlyph({ track, highlighted, showVelocity }: { track: Track; highli
   </group>;
 }
 
-/* Rigid body: axis triad (X red, Y green, Z blue, 50 mm) at its pose, marker
- * outline through its world points, name label. world = R * body + t. */
-function BodyGlyph({ body }: { body: BodyPose }) {
+/* Rigid body: axis triad (X red, Y green, Z blue) at its pose, marker
+ * outline through its world points, name label. world = R * body + t.
+ * `focus`: bigger triad, origin dot and a heading arrow along body +X. */
+function BodyGlyph({ body, focus }: { body: BodyPose; focus: boolean }) {
   const [x, y, z, w] = body.rotation;
   const q = new THREE.Quaternion(x, y, z, w);
   const world = body.points_mm.map((p) => m(p).applyQuaternion(q).add(m(body.position)));
+  const origin = m(body.position);
+  const heading = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
   return <group>
-    <group position={m(body.position)} quaternion={q}><axesHelper args={[0.05]} /></group>
+    <group position={origin} quaternion={q}><axesHelper args={[focus ? 0.12 : 0.05]} /></group>
+    {focus && <>
+      <mesh position={origin}><sphereGeometry args={[0.012, 16, 16]} /><meshBasicMaterial color="#f8fafc" /></mesh>
+      <arrowHelper args={[heading, origin, 0.2, 0xfacc15, 0.04, 0.025]} />
+    </>}
     {world.length > 1 && <Line points={[...world, world[0]]} color="#f8fafc" lineWidth={1.5} transparent opacity={0.8} />}
     <Html position={m(body.position)} style={{ pointerEvents: "none", transform: "translate(8px, -120%)" }}>
       <span className="whitespace-nowrap rounded bg-black/70 px-1 text-[11px] font-semibold text-white">{body.name}</span>
@@ -202,8 +215,8 @@ function CameraRig({ view, orbit }: { view: View | null; orbit: View }) {
   return null;
 }
 
-export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, highlight, viewCam, now, volume, slice }: {
-  volume?: { step: number; voxels: VolumeVoxel[] }; slice?: VolumeSlice | null; cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; highlight: number | null; viewCam: number | null; now: number;
+export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, objectFocus = false, highlight, viewCam, now, volume, slice }: {
+  volume?: { step: number; voxels: VolumeVoxel[] }; slice?: VolumeSlice | null; cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; objectFocus?: boolean; highlight: number | null; viewCam: number | null; now: number;
 }) {
   /* Frame the rig: orbit around the centre of the camera centres + world
    * origin, backed off so every camera fits in the 50° view. Memoised so a
@@ -236,8 +249,8 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
       {volume && volume.voxels.length > 0 && <VolumeCloud voxels={volume.voxels} step={volume.step} />}
       {volume && slice && <VolumeSliceMesh slice={slice} />}
       {showRays && <Rays cams={cams} detections={detections} now={now} />}
-      {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} />)}
-      {bodies.map((body) => <BodyGlyph key={body.name} body={body} />)}
+      {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} minimal={objectFocus} />)}
+      {bodies.map((body) => <BodyGlyph key={body.name} body={body} focus={objectFocus} />)}
       <OrbitControls makeDefault target={layout.target} />
       <CameraRig view={view} orbit={layout.orbit} />
     </Canvas>
