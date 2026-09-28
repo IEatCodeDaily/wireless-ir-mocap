@@ -151,7 +151,7 @@ fn load_intrinsics(studio: &Path, resolution: Option<&str>) -> Result<serde_json
     for entry in entries.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !name.starts_with("node-") || !name.ends_with(".json") {
+        if !crate::calibration::is_calibration_file(&path) {
             continue;
         }
         let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;

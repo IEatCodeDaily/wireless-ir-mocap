@@ -965,6 +965,7 @@ pub fn run_solver(manifest: &Path, _script: &Path) -> Result<CalibrationSolution
 
 pub fn persist_host_solution(
     node_id: u8,
+    mac: Option<&str>,
     sensor_pid: u16,
     resolution: &str,
     hmirror: bool,
@@ -978,13 +979,12 @@ pub fn persist_host_solution(
         .join("calibrations");
     fs::create_dir_all(&directory)
         .map_err(|error| format!("create host calibration directory: {error}"))?;
-    let path = directory.join(format!(
-        "node-{node_id}-sensor-{sensor_pid:04x}-{resolution}.json"
-    ));
+    let path = directory.join(calibration_file_name(node_id, mac, sensor_pid, resolution));
     let temporary = path.with_extension("json.tmp");
     let record = serde_json::json!({
         "schema": 1,
         "node_id": node_id,
+        "mac": mac,
         "sensor_pid": sensor_pid,
         "resolution": resolution,
         "profile": if resolution == "qvga" { "tracking-qvga-v1" } else { "stock-v1" },
@@ -1002,7 +1002,35 @@ pub fn persist_host_solution(
         fs::remove_file(&path).map_err(|error| format!("replace host calibration: {error}"))?;
     }
     fs::rename(&temporary, &path).map_err(|error| format!("commit host calibration: {error}"))?;
+    /* The new save supersedes any other real record for this node and
+     * resolution (e.g. the pre-MAC node-N file); two would make the extrinsic
+     * loader refuse the rig as ambiguous. */
+    for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+        let other = entry.path();
+        if other == path || !is_calibration_file(&other) { continue; }
+        let Some(v) = fs::read(&other).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
+        if v["node_id"] == node_id && v["resolution"] == resolution && v["source"] != "blender-sim" {
+            fs::remove_file(&other).map_err(|error| format!("remove superseded calibration: {error}"))?;
+        }
+    }
     Ok(path)
+}
+
+/// Named by the board MAC it was saved through, so a spare board holding the
+/// same node id never collides with it. Intrinsics describe the camera, not
+/// the board: `node_id` inside stays the lookup key, so a camera moved onto a
+/// new board keeps its calibration.
+pub fn calibration_file_name(node_id: u8, mac: Option<&str>, sensor_pid: u16, resolution: &str) -> String {
+    match mac {
+        Some(mac) => format!("board-{mac}-sensor-{sensor_pid:04x}-{resolution}.json"),
+        None => format!("node-{node_id}-sensor-{sensor_pid:04x}-{resolution}.json"),
+    }
+}
+
+/// Saved host intrinsic record (MAC-named or legacy node-named), never a `.tmp`.
+pub fn is_calibration_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    (name.starts_with("node-") || name.starts_with("board-")) && name.ends_with(".json")
 }
 
 // Kept in the manager contract so main.rs does not need an unrelated edit.
@@ -1019,6 +1047,14 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_files_are_named_by_board_mac() {
+        assert_eq!(calibration_file_name(1, Some("68ee8f4b628c"), 0x5640, "vga"), "board-68ee8f4b628c-sensor-5640-vga.json");
+        assert_eq!(calibration_file_name(1, None, 0x5640, "vga"), "node-1-sensor-5640-vga.json");
+        assert!(is_calibration_file(Path::new("board-68ee8f4b628c-sensor-5640-vga.json")));
+        assert!(!is_calibration_file(Path::new("board-x.json.tmp")));
+    }
 
     #[test]
     fn rejects_invalid_checkerboard_configuration() {

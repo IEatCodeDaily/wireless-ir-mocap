@@ -4142,8 +4142,12 @@ async fn save_intrinsic_calibration(
         .lock()
         .mark_saved(calibration_id, &key)
         .map_err(ApiError)?;
+    let mac = state.registry.lock().snapshot().iter()
+        .find(|n| n.node_id == Some(expected_node_id))
+        .and_then(|n| n.status.as_ref()?.mac.clone());
     calibration::persist_host_solution(
         expected_node_id,
+        mac.as_deref(),
         sensor_pid,
         &resolution,
         hmirror,
@@ -5931,7 +5935,7 @@ fn saved_calibration_value() -> Result<serde_json::Value, String> {
     if let Ok(entries) = std::fs::read_dir(studio.join("calibrations")) {
         for path in entries.flatten().map(|entry| entry.path()) {
             let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
-            if !name.starts_with("node-") || !name.ends_with(".json") {
+            if !calibration::is_calibration_file(&path) {
                 continue;
             }
             let record = std::fs::read(&path)
@@ -6297,7 +6301,7 @@ async fn ws_client(mut socket: WebSocket, state: AppState) {
 }
 
 /// Build the 3D estimator from the host calibration artifacts: saved
-/// intrinsics (calibrations/node-*.json) + the last extrinsic solve
+/// intrinsics (calibrations/board-*.json, legacy node-*.json) + the last extrinsic solve
 /// (extrinsic-frames/last-solution.json). Missing files mean "not calibrated
 /// yet" — the estimator stays off until both exist.
 /// node_id -> `node_crc` of each saved host intrinsic at this resolution.
@@ -6328,7 +6332,7 @@ fn restore_missing_intrinsic(usb: &Option<String>, ip: &Option<String>, node_id:
     let crc = verify_intrinsic_readback(&saved, &send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}"))?, solution.image_size, pid)?;
     /* The node's crc covers its write timestamp, so a restore can never match
      * the old one: record the new crc the same way a fresh save does. */
-    calibration::persist_host_solution(node_id, pid, resolution, record["hmirror"] == true, record["vflip"] == true, &crc, &solution)?;
+    calibration::persist_host_solution(node_id, record["mac"].as_str(), pid, resolution, record["hmirror"] == true, record["vflip"] == true, &crc, &solution)?;
     tracing::warn!(node_id, resolution, "node had no stored intrinsic; restored the host calibration");
     Ok(true)
 }
