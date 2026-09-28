@@ -55,6 +55,7 @@ static uint64_t s_epoch_mac_us;
 static uint32_t s_epoch_boot;
 static uint8_t s_epoch_bssid[6];
 static int64_t s_epoch_seen_us;
+static uint8_t s_lower_responder_seen = 0xff; /* responder vote */
 
 static uint16_t get_u16le(const uint8_t *p)
 {
@@ -185,6 +186,7 @@ static void receive_packet(const uint8_t *packet, size_t length)
         announce.channel = packet[26];
         announce.master_captures = packet[27];
         announce.master_node_id = sender;
+        if (sender < node_config_get_id()) s_lower_responder_seen = sender;
         announce.seq = seq;
         taskENTER_CRITICAL(&s_state_lock);
         s_last = announce;
@@ -253,6 +255,49 @@ bool lan_coord_get_clock_epoch(const uint8_t bssid[6], uint64_t *mac_us, uint32_
     return lan_coord_get_clock_epoch_diagnostic(bssid,mac_us,boot_nonce,NULL,NULL);
 }
 
+/* Responder vote, no host or AP needed: with no responder announce for
+ * VOTE_SILENCE_US, the lowest-id live node takes the role; a responder that
+ * hears a lower-id responder yields. Role changes persist and restart,
+ * because the AP netif exists only when the role is set at boot.
+ * ponytail: lowest-id rule; add a health score if a low id keeps flapping. */
+#define VOTE_SILENCE_US 30000000LL
+#define VOTE_BOOT_GRACE_US 60000000LL
+static bool vote_should_lead(uint8_t me, const int64_t seen[16], int64_t now)
+{
+    bool peer = false;  /* hearing nobody means our broadcast path is broken */
+    for (uint8_t id = 0; id < 16; id++) {
+        if (id == me || !seen[id]) continue;
+        /* A lower node restarting to take the role is silent ~5 s; only a
+         * full silence window counts as gone, else everyone votes at once. */
+        if (id < me && now - seen[id] <= VOTE_SILENCE_US) return false;
+        if (now - seen[id] <= MEMBER_TIMEOUT_US) peer = true;
+    }
+    return peer;
+}
+static void responder_vote(int64_t now)
+{
+    const uint8_t me = node_config_get_id();
+    if (me >= 16 || now < VOTE_BOOT_GRACE_US) return;
+    if (node_config_get_ftm_role() == 1) {
+        if (s_lower_responder_seen < me) {
+            ESP_LOGW(TAG, "responder vote: node %u is responder; yielding", s_lower_responder_seen);
+            node_config_set_ftm_role(0);
+            esp_restart();
+        }
+        return;
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    int64_t last = s_last_announce_us;
+    taskEXIT_CRITICAL(&s_state_lock);
+    if (last && now - last < VOTE_SILENCE_US) return;
+    if (!last && now < VOTE_BOOT_GRACE_US + VOTE_SILENCE_US) return;
+    if (!vote_should_lead(me, s_seen_us, now)) return;
+    ESP_LOGW(TAG, "responder vote: no responder for %lld s; node %u takes the role",
+             (long long)((now - (last ? last : 0)) / 1000000), me);
+    node_config_set_ftm_role(1);
+    esp_restart();
+}
+
 static void coord_task(void *arg)
 {
     (void)arg;
@@ -264,6 +309,7 @@ static void coord_task(void *arg)
             s_seen_us[node_config_get_id()] = now;
             send_presence();
             if (node_config_get_ftm_role() == 1) send_announce();
+            responder_vote(now);
             next_announce = now + CONFIG_FTMCS_LAN_COORD_ANNOUNCE_MS * 1000LL;
         }
 
