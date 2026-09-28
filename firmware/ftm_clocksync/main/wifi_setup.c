@@ -15,6 +15,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
 #include "esp_netif_defaults.h"
@@ -322,14 +323,25 @@ uint32_t wifi_rearm_count(void) { return s_rearm_count; }
  * (FTM_STATUS_NO_RESPONSE on every round) while still serving the others;
  * only a responder reboot cleared it. Re-arming the AP FTM responder is the
  * lightest reset of that driver state.
- * ponytail: guess at the stuck layer; escalate to esp_restart() if kicks
- * keep arriving after a re-arm (visible as rearm count climbing). */
+ * Measured 2026-09-28: re-arms alone did not clear it (rearms=51, every
+ * initiator reference_stale); a responder restart did. So escalate: 4 re-arms
+ * from 2+ nodes with no quiet 2 min in between restart the responder (~5 s outage
+ * vs a fleet with no clock). */
 void wifi_rearm_responder(uint8_t requester)
 {
     static int64_t s_last_rearm_us;
     if (node_config_get_ftm_role() != 1 || !wifi_responder_ready()) return;
     int64_t now = esp_timer_get_time();
     if (s_last_rearm_us && now - s_last_rearm_us < 30000000LL) return;
+    static uint32_t s_rearm_streak, s_streak_senders;
+    bool streak = s_last_rearm_us && now - s_last_rearm_us < 120000000LL;
+    s_rearm_streak = streak ? s_rearm_streak + 1 : 1;
+    s_streak_senders = (streak ? s_streak_senders : 0) | (1UL << (requester & 31));
+    /* One node with a bad radio must not take the whole fleet's clock down. */
+    if (s_rearm_streak > 4 && (s_streak_senders & (s_streak_senders - 1))) {
+        ESP_LOGE(TAG, "FTM responder still stuck after %lu re-arms; restarting", (unsigned long)(s_rearm_streak - 1));
+        esp_restart();
+    }
     s_last_rearm_us = now;
     wifi_config_t ap = {0};
     if (esp_wifi_get_config(WIFI_IF_AP, &ap) != ESP_OK) return;

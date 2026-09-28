@@ -5769,6 +5769,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
     status.recording = recording;
     match outcome {
         Ok((active, total, warnings)) => {
+            if enabled { spawn_silent_node_check(status_state.clone(), status.generation, active.clone()); }
             status.active_node_ids = active;
             status.running = enabled;
             status.phase = if enabled { "running" } else { "stopped" }.into();
@@ -5807,6 +5808,27 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
 
 async fn tracking_status(State(state): State<AppState>) -> ApiResult<Json<TrackingStatus>> {
     Ok(Json(tracking_status_value(&state)))
+}
+
+/* A node can accept `mode live` and still send nothing (seen: the FTM
+ * responder went stale, every node ran with frames=0 while the start said
+ * "started on 4 nodes"). Say so instead of a silent 0 Hz. */
+fn silent_nodes(active: &[u8], before: &[u64], after: &[u64]) -> Vec<u8> {
+    active.iter().copied().filter(|&id| after.get(usize::from(id)) <= before.get(usize::from(id))).collect()
+}
+
+fn spawn_silent_node_check(state: AppState, generation: u64, active: Vec<u8>) {
+    let counts = |s: &AppState| s.metrics.centroid_received_by_node.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>();
+    let before = counts(&state);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let silent = silent_nodes(&active, &before, &counts(&state));
+        let mut status = state.tracking_status.lock();
+        if silent.is_empty() || !status.running || status.generation != generation { return; }
+        let text = format!("no centroid packets from node(s) {silent:?} in 5 s: check camera stats / clock sync (FTM responder)");
+        tracing::warn!("{text}");
+        status.last_error = Some(match status.last_error.take() { Some(e) => format!("{e}\n{text}"), None => text });
+    });
 }
 
 fn tracking_status_value(state: &AppState) -> TrackingStatus {
@@ -7050,6 +7072,13 @@ mod response_tests {
     use axum::http::{Request, StatusCode as TestStatus};
     use tower::ServiceExt;
     use super::{detection_fps, pose_rate, CameraDetection, TrackingStatus};
+
+    #[test]
+    fn silent_nodes_flags_only_nodes_that_sent_nothing() {
+        // ponytail: node 2 sent nothing since start; node 9 is past the counter table.
+        assert_eq!(crate::silent_nodes(&[0, 2, 9], &[5, 0, 7], &[9, 0, 7]), vec![2, 9]);
+        assert!(crate::silent_nodes(&[0], &[5], &[6]).is_empty());
+    }
 
     #[test]
     fn intrinsic_missing_reads_the_right_resolution() {
