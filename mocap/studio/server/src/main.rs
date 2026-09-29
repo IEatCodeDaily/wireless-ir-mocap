@@ -5464,10 +5464,25 @@ fn recorder_sink(recorder: frame_recorder::SharedRecorder) -> mocap_io::tracking
     })
 }
 
+/// Studio data root (calibrations/, extrinsic-frames/, frontend/dist, recordings/).
+/// MOCAP_STUDIO_DIR wins; else the exe's folder when it is a portable bundle
+/// (has frontend/dist next to it); else the source tree it was built from.
+pub(crate) fn studio_dir() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(dir) = std::env::var_os("MOCAP_STUDIO_DIR") { return dir.into(); }
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
+        match exe_dir {
+            Some(dir) if dir.join("frontend").join("dist").join("index.html").is_file() => dir,
+            _ => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("studio dir").to_path_buf(),
+        }
+    }).clone()
+}
+
 fn recordings_root() -> std::path::PathBuf {
     std::env::var_os("MOCAP_RECORDING_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("recordings"))
+        .unwrap_or_else(|| studio_dir().join("recordings"))
 }
 
 fn next_recording_path() -> String {
@@ -5934,10 +5949,7 @@ async fn saved_calibration() -> ApiResult<Json<serde_json::Value>> {
 }
 
 fn saved_calibration_value() -> Result<serde_json::Value, String> {
-    let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or_else(|| "Studio directory is unavailable".to_string())?
-        .to_path_buf();
+    let studio = crate::studio_dir();
     let mut intrinsics = Vec::new();
     if let Ok(entries) = std::fs::read_dir(studio.join("calibrations")) {
         for path in entries.flatten().map(|entry| entry.path()) {
@@ -6169,10 +6181,7 @@ async fn solve_extrinsics(
     // was returned to the caller and dropped, so the 3D estimator could never
     // find a calibrated rig and quorum_yield stayed pinned at 0 no matter how
     // many successful calibrations ran.
-    let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or_else(|| ApiError("Studio directory is unavailable".to_string()))?
-        .to_path_buf();
+    let studio = crate::studio_dir();
     let frames_dir = studio.join("extrinsic-frames");
     if let Err(error) = std::fs::create_dir_all(&frames_dir) {
         return Err(ApiError(format!(
@@ -6313,7 +6322,7 @@ async fn ws_client(mut socket: WebSocket, state: AppState) {
 /// yet" — the estimator stays off until both exist.
 /// node_id -> `node_crc` of each saved host intrinsic at this resolution.
 fn saved_intrinsic_crcs(resolution: &str) -> std::collections::HashMap<u8, String> {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("calibrations");
+    let dir = crate::studio_dir().join("calibrations");
     std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
         .filter(|v| v["resolution"] == resolution && v["source"] != "blender-sim")
@@ -6327,7 +6336,7 @@ fn saved_intrinsic_crcs(resolution: &str) -> std::collections::HashMap<u8, Strin
 fn restore_missing_intrinsic(usb: &Option<String>, ip: &Option<String>, node_id: u8, resolution: &str) -> Result<bool, String> {
     let reply = send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}"))?;
     if !intrinsic_missing(&reply, resolution) { return Ok(false); }
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("calibrations");
+    let dir = crate::studio_dir().join("calibrations");
     let Some(record) = std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
         .find(|v| v["resolution"] == resolution && v["node_id"].as_u64() == Some(node_id.into()) && v["source"] != "blender-sim")
@@ -6357,10 +6366,7 @@ fn intrinsic_crc_warning(node_id: u8, host: Option<&str>, node: Option<&str>) ->
 }
 
 fn load_estimator(resolution: &str) -> Result<Estimator, String> {
-    let studio = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or_else(|| "Studio directory is unavailable".to_string())?
-        .to_path_buf();
+    let studio = crate::studio_dir();
     let intrinsics = extrinsic::load_saved_intrinsics_at_resolution(&studio, resolution)?;
     let extrinsics_path = studio.join("extrinsic-frames").join("last-solution.json");
     let bytes = std::fs::read(&extrinsics_path)
@@ -6381,7 +6387,7 @@ fn load_estimator(resolution: &str) -> Result<Estimator, String> {
 
         /// Rigid-body constellations, next to tracking.json. Absent file = none.
         fn rigid_bodies_path() -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("rigid_bodies.json")
+        crate::studio_dir().join("rigid_bodies.json")
         }
 
         fn load_rigid_bodies() -> Result<Vec<RigidBody>, String> {
@@ -6946,6 +6952,11 @@ async fn main() {
         .await
         .expect("bind Studio server");
     tracing::info!("Mocap Studio backend listening on http://{addr}");
+    // Double-click launch: open the UI. MOCAP_NO_BROWSER=1 for headless/service runs.
+    #[cfg(windows)]
+    if std::env::var_os("MOCAP_NO_BROWSER").is_none() {
+        let _ = std::process::Command::new("cmd").args(["/c", "start", "", &format!("http://{addr}")]).spawn();
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.notified().await })
         .await
@@ -6968,7 +6979,7 @@ fn studio_router(state: AppState) -> Router {
         ]);
     let frontend = std::env::var_os("MOCAP_FRONTEND_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frontend/dist"));
+        .unwrap_or_else(|| studio_dir().join("frontend").join("dist"));
     let static_files =
         ServeDir::new(&frontend).fallback(ServeFile::new(frontend.join("index.html")));
     let app = Router::new()
@@ -8927,7 +8938,8 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
     #[test]
     fn simulated_marker_triangulates_through_udp_path() {
         use mocap_io::tracking::{project, Estimator};
-        let rig = super::load_estimator("vga").map(|e| e.rig).unwrap_or_else(|_| sim_rig());
+        // Pinned rig: the live solution can be a partial (e.g. 2-camera) re-solve.
+        let rig = sim_rig();
         // Vector3 by value from the rig (the server has no direct nalgebra dep).
         let mut truth = rig.cameras[0].2.center();
         (truth.x, truth.y, truth.z) = (40.0, -30.0, -60.0);

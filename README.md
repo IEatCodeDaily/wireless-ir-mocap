@@ -19,6 +19,8 @@ The thesis notes, heavy simulation scenes and historical result corpus remain in
 
 ## Start Studio
 
+**Portable build (one exe, UI included):** `powershell -ExecutionPolicy Bypass -File mocap\studio\package-portable.ps1` produces `mocap/studio/target/portable/mocap-studio-windows.zip`; unzip anywhere and double-click `mocap-studio.exe` (opens the browser; data lives next to the exe, `MOCAP_STUDIO_DIR` overrides).
+
 From `mocap/studio/frontend`, run `pnpm install --frozen-lockfile` and `pnpm build`. From `mocap/studio`, run `cargo build -p studio-server`, then run the resulting `target/debug/studio-server.exe`. Open `http://127.0.0.1:3001`.
 
 For frontend development, run `pnpm dev` in `frontend`; port 3002 proxies API and WebSocket requests to the server on 3001. No FastAPI backend is used. Intrinsic/extrinsic solves still require Python with NumPy and OpenCV; set `MOCAP_PYTHON` to that interpreter if `python` does not resolve correctly.

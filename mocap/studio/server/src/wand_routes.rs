@@ -23,7 +23,7 @@ pub struct WandRequest {
 }
 
 fn studio_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("studio dir").to_path_buf()
+    crate::studio_dir()
 }
 
 fn validate(markers: &[[f64; 3]]) -> Result<(), ApiError> {

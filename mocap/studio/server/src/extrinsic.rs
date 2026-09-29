@@ -112,10 +112,7 @@ pub struct ExtrinsicSolution {
 /// Saved per-node intrinsics, in the shape persist_host_solution writes:
 /// { "node_id": N, "resolution": "vga", "solution": { "k": [[..]], "dist": [..] } }.
 fn load_saved_intrinsics() -> Result<serde_json::Value, String> {
-    let studio = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or_else(|| "Studio directory is unavailable".to_string())?
-        .to_path_buf();
+    let studio = crate::studio_dir();
     load_saved_intrinsics_for_tracking(&studio)
 }
 

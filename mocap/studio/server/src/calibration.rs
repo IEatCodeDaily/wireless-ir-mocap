@@ -973,10 +973,7 @@ pub fn persist_host_solution(
     node_crc: &str,
     solution: &CalibrationSolution,
 ) -> Result<PathBuf, String> {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or_else(|| "Studio directory is unavailable".to_string())?
-        .join("calibrations");
+    let directory = crate::studio_dir().join("calibrations");
     fs::create_dir_all(&directory)
         .map_err(|error| format!("create host calibration directory: {error}"))?;
     let path = directory.join(calibration_file_name(node_id, mac, sensor_pid, resolution));
