@@ -9,7 +9,20 @@ mcap = "0.25" # replay test reads tracking recordings; already in the lockfile v
 # guards can be exercised with ServiceExt::oneshot in tests.
 tower = "0.5"
 
+[features]
+default = ["desktop"]
+# Tauri window around the local server. Headless-only builds (Pi/Jetson/CI):
+# cargo build -p studio-server --no-default-features
+desktop = ["dep:tauri", "dep:tauri-build", "dep:windows-sys"]
+
+[build-dependencies]
+tauri-build = { version = "2.6", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"], optional = true }
+
 [dependencies]
+tauri = { version = "2.11", optional = true }
 # Reading recordings back for the framesync report; version-locked to rerun.
 re_log_encoding = { version = "0.38", features = ["decoder"] }
 re_log_types = "0.38"

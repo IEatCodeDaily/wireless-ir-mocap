@@ -31,7 +31,7 @@ jobs:
         run: cargo test -p mocap-io
         working-directory: mocap/studio
       - name: Tests (studio-server)
-        run: cargo test -p studio-server
+        run: cargo test -p studio-server --no-default-features # headless; desktop (Tauri) is built on Windows
         working-directory: mocap/studio
 
   frontend:

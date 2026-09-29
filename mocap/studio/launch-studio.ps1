@@ -73,7 +73,7 @@ if ($previous.Count -gt 0) {
     $previous | Where-Object { -not $_.HasExited } | Stop-Process -Force
 }
 
-$process = Start-Process -FilePath $server `
+$process = Start-Process -FilePath $server -ArgumentList "--headless" `
     -WorkingDirectory $studioRoot `
     -WindowStyle Hidden `
     -PassThru

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Mocap Studio",
+  "version": "0.1.0",
+  "identifier": "com.wirelessirmocap.studio.desktop",
+  "build": { "frontendDist": "http://127.0.0.1:3001" },
+  "app": { "windows": [], "security": { "csp": null } },
+  "bundle": { "active": false, "icon": ["../src-tauri/icons/icon.ico", "../src-tauri/icons/icon.png"] }
+}

@@ -19,7 +19,7 @@ The thesis notes, heavy simulation scenes and historical result corpus remain in
 
 ## Start Studio
 
-**Portable build (one exe, UI included):** `powershell -ExecutionPolicy Bypass -File mocap\studio\package-portable.ps1` produces `mocap/studio/target/portable/mocap-studio-windows.zip`; unzip anywhere and double-click `mocap-studio.exe` (opens the browser; data lives next to the exe, `MOCAP_STUDIO_DIR` overrides).
+**Desktop app (one exe, UI included):** `powershell -ExecutionPolicy Bypass -File mocap\\studio\\package-portable.ps1` produces `mocap/studio/target/portable/mocap-studio-windows.zip`. Unzip anywhere and run `mocap-studio.exe` for the Tauri desktop app, or `mocap-studio.exe --headless` for just the web server on http://127.0.0.1:3001. The package ships no calibration: calibrate each rig on site (intrinsics already stored on a camera are adopted automatically). Headless-only builds (Linux/Pi/Jetson): `cargo build -p studio-server --no-default-features`.
 
 From `mocap/studio/frontend`, run `pnpm install --frozen-lockfile` and `pnpm build`. From `mocap/studio`, run `cargo build -p studio-server`, then run the resulting `target/debug/studio-server.exe`. Open `http://127.0.0.1:3001`.
 

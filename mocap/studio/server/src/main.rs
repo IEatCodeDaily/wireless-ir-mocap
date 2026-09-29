@@ -5464,9 +5464,10 @@ fn recorder_sink(recorder: frame_recorder::SharedRecorder) -> mocap_io::tracking
     })
 }
 
-/// Studio data root (calibrations/, extrinsic-frames/, frontend/dist, recordings/).
-/// MOCAP_STUDIO_DIR wins; else the exe's folder when it is a portable bundle
-/// (has frontend/dist next to it); else the source tree it was built from.
+/// Studio data root (calibrations/, extrinsic-frames/, recordings/, frontend/dist).
+/// MOCAP_STUDIO_DIR wins; a packaged exe (frontend/dist beside it) uses its own
+/// folder, so an unzipped copy starts empty and the user calibrates it; a dev
+/// build uses the source tree it was built from.
 pub(crate) fn studio_dir() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
@@ -5589,6 +5590,18 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
             ));
         }
 
+        if enabled {
+            for (node_id, _, usb, ip) in &nodes {
+                let mac = state.registry.lock().snapshot().iter()
+                    .find(|n| n.node_id == Some(*node_id))
+                    .and_then(|n| n.status.as_ref()?.mac.clone());
+                match adopt_node_intrinsic(usb, ip, *node_id, mac.as_deref(), &resolution) {
+                    Ok(true) => tracing::info!(node_id, resolution, "adopted the camera's stored intrinsic"),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(node_id, "could not adopt the camera's intrinsic: {error}"),
+                }
+            }
+        }
         // Disk and calibration validation belong to session setup, never the
         // centroid receive loop (including the missing-calibration case).
         *state.estimator.lock() = if enabled {
@@ -6255,7 +6268,10 @@ async fn ws_upgrade(
                     "http://127.0.0.1:3002",
                     "http://localhost:3002",
                 ];
-                if !allowed.contains(&origin) {
+                // Same-origin (served by this server on any MOCAP_SERVER_ADDR port).
+                let same_origin = headers.get("host").and_then(|h| h.to_str().ok())
+                    .is_some_and(|host| origin == format!("http://{host}"));
+                if !same_origin && !allowed.contains(&origin) {
                     return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
                 }
             }
@@ -6333,13 +6349,63 @@ fn saved_intrinsic_crcs(resolution: &str) -> std::collections::HashMap<u8, Strin
 /* A node that lost its NVS intrinsic (UART flash, NVS wipe) sends raw pixels,
  * which the estimator must drop: every camera pair containing it silently
  * stops triangulating. Re-push the host's saved record for this resolution. */
+fn host_intrinsic_record(node_id: u8, resolution: &str) -> Option<serde_json::Value> {
+    std::fs::read_dir(crate::studio_dir().join("calibrations")).into_iter().flatten().flatten()
+        .filter(|e| calibration::is_calibration_file(&e.path()))
+        .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
+        .find(|v| v["resolution"] == resolution && v["node_id"].as_u64() == Some(node_id.into()) && v["source"] != "blender-sim")
+}
+
+/* Intrinsics live in the camera's NVS; the host file is a cache of them. A
+ * fresh install has no cache, so adopt the camera's record instead of making
+ * the user re-calibrate every camera. Never overwrites an existing host record. */
+fn adopt_node_intrinsic(usb: &Option<String>, ip: &Option<String>, node_id: u8, mac: Option<&str>, resolution: &str) -> Result<bool, String> {
+    if host_intrinsic_record(node_id, resolution).is_some() { return Ok(false); }
+    let reply = send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}"))?;
+    let Some(node) = parse_node_intrinsic(&reply) else { return Ok(false) };
+    calibration::persist_host_solution(node_id, mac, node.sensor_pid, resolution, node.hmirror, node.vflip, &node.crc, &node.solution)?;
+    Ok(true)
+}
+
+struct NodeIntrinsic { sensor_pid: u16, hmirror: bool, vflip: bool, crc: String, solution: CalibrationSolution }
+
+/// Parse firmware `intrinsic_print` output (intrinsic_store.c).
+fn parse_node_intrinsic(reply: &str) -> Option<NodeIntrinsic> {
+    let field = |key: &str| reply.split_whitespace().find_map(|t| t.strip_prefix(key));
+    let numbers = |tag: &str| -> Option<Vec<f64>> {
+        reply.split(tag).nth(1)?.split(']').next()?
+            .split(|c: char| c.is_whitespace() || c == ';').filter(|t| !t.is_empty())
+            .map(|t| t.parse().ok()).collect()
+    };
+    let (w, h) = reply.split("intrinsic: ").nth(1)?.split_whitespace().next()?.split_once('x')?;
+    let image_size = [w.parse().ok()?, h.parse().ok()?];
+    let k = numbers("K = [")?;
+    let mut dist = numbers("D = [")?;
+    if k.len() != 9 || dist.len() < 5 { return None; }
+    while dist.len() > 5 && dist.last() == Some(&0.0) { dist.pop(); }
+    let k = [[k[0], k[1], k[2]], [k[3], k[4], k[5]], [k[6], k[7], k[8]]];
+    let fov = |size: usize, f: f64| 2.0 * (size as f64 / (2.0 * f)).atan().to_degrees();
+    Some(NodeIntrinsic {
+        sensor_pid: u16::from_str_radix(field("sensor_pid=0x")?, 16).ok()?,
+        hmirror: field("hmirror=")? == "1",
+        vflip: field("vflip=")? == "1",
+        crc: field("crc=")?.to_ascii_lowercase(),
+        solution: CalibrationSolution {
+            rms: field("reproj=")?.trim_end_matches("px").parse().ok()?,
+            fov_x_deg: fov(image_size[0], k[0][0]),
+            fov_y_deg: fov(image_size[1], k[1][1]),
+            k, dist, image_size,
+            n_images: 0, per_image_errors: Vec::new(), accepted_indices: Vec::new(), rejected_indices: Vec::new(),
+            quality: calibration::CalibrationQuality { recorded: 0, detected: 0, diverse: 0, coverage_bins: 0, scale_ratio: 0.0, angle_span_deg: 0.0, outliers_rejected: 0 },
+            pushed_to_node: true, verified_on_node: true,
+        },
+    })
+}
+
 fn restore_missing_intrinsic(usb: &Option<String>, ip: &Option<String>, node_id: u8, resolution: &str) -> Result<bool, String> {
     let reply = send_cmd_lockfree(usb, ip, &format!("intrinsic get {resolution}"))?;
     if !intrinsic_missing(&reply, resolution) { return Ok(false); }
-    let dir = crate::studio_dir().join("calibrations");
-    let Some(record) = std::fs::read_dir(dir).into_iter().flatten().flatten()
-        .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
-        .find(|v| v["resolution"] == resolution && v["node_id"].as_u64() == Some(node_id.into()) && v["source"] != "blender-sim")
+    let Some(record) = host_intrinsic_record(node_id, resolution)
     else { return Err(format!("node {node_id} has no {resolution} intrinsic and the host has none saved; calibrate it")); };
     let solution: CalibrationSolution = serde_json::from_value(record["solution"].clone()).map_err(|e| format!("node {node_id} host intrinsic: {e}"))?;
     let pid = record["sensor_pid"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or("host intrinsic missing sensor_pid")?;
@@ -6882,8 +6948,62 @@ fn start_background(state: AppState) {
     });
 }
 
-#[tokio::main]
-async fn main() {
+/// `mocap-studio` opens the desktop app (Tauri window on the local server);
+/// `mocap-studio --headless` runs only the web server (Pi/Jetson/service).
+fn main() {
+    let headless = std::env::args().skip(1).any(|arg| arg == "--headless");
+    let runtime = tokio::runtime::Runtime::new().expect("start tokio runtime");
+    #[cfg(feature = "desktop")]
+    if !headless {
+        desktop::detach_own_console();
+        let (ready, started) = std::sync::mpsc::channel();
+        let handle = runtime.handle().clone();
+        std::thread::spawn(move || runtime.block_on(serve(Some(ready))));
+        let Ok((state, addr)) = started.recv() else { return };
+        desktop::run(&addr);
+        // Window closed: stop node streams, as /api/server/shutdown does.
+        if let Err(error) = handle.block_on(set_tracking(state, false)) {
+            tracing::warn!(error = %error.0, "tracking did not stop cleanly on exit");
+        }
+        return;
+    }
+    let _ = headless;
+    runtime.block_on(serve(None));
+}
+
+#[cfg(feature = "desktop")]
+mod desktop {
+    /// Explorer launches give the exe its own console; close it. A terminal
+    /// launch shares its console, which stays for the logs.
+    pub fn detach_own_console() {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+            let mut pids = [0u32; 2];
+            if GetConsoleProcessList(pids.as_mut_ptr(), 2) == 1 { FreeConsole(); }
+        }
+    }
+
+    /// Blocks until the window closes. The UI is the same server-hosted page
+    /// the browser gets, so the desktop and headless builds never diverge.
+    pub fn run(addr: &str) {
+        let url: tauri::Url = format!("http://{addr}/").parse().expect("studio url");
+        let app = tauri::Builder::default()
+            .setup(move |app| {
+                tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(url.clone()))
+                    .title("Mocap Studio")
+                    .inner_size(1600.0, 960.0)
+                    .maximized(true)
+                    .build()?;
+                Ok(())
+            })
+            .build(tauri::generate_context!())
+            .expect("build Mocap Studio desktop app");
+        app.run_return(|_, _| {});
+    }
+}
+
+async fn serve(ready: Option<std::sync::mpsc::Sender<(AppState, String)>>) {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
@@ -6946,17 +7066,14 @@ async fn main() {
         start_background(state.clone());
     }
     tokio::spawn(status_publisher(state.clone()));
+    let desktop_state = state.clone();
     let app = studio_router(state);
     let addr = std::env::var("MOCAP_SERVER_ADDR").unwrap_or_else(|_| SERVER_ADDR.into());
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .expect("bind Studio server");
     tracing::info!("Mocap Studio backend listening on http://{addr}");
-    // Double-click launch: open the UI. MOCAP_NO_BROWSER=1 for headless/service runs.
-    #[cfg(windows)]
-    if std::env::var_os("MOCAP_NO_BROWSER").is_none() {
-        let _ = std::process::Command::new("cmd").args(["/c", "start", "", &format!("http://{addr}")]).spawn();
-    }
+    if let Some(ready) = ready { let _ = ready.send((desktop_state, addr.clone())); }
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.notified().await })
         .await
@@ -7106,6 +7223,19 @@ mod response_tests {
         assert!(crate::silent_nodes(&[0], &[5], &[6]).is_empty());
     }
 
+    #[test]
+    fn node_intrinsic_reply_parses() {
+        // ponytail: exact intrinsic_print format (firmware intrinsic_store.c).
+        let reply = "VGA intrinsic: 640x480 sensor_pid=0x5640 profile=0 hmirror=0 vflip=1 reproj=0.3114px crc=0FE88345\n  K = [559.955 0.000 305.720 ; 0.000 558.949 249.667 ; 0.000 0.000 1.000]\n  D = [0.00627 0.13211 -0.00110 0.00050 -0.41000 0.00000 0.00000 0.00000]\n";
+        let n = super::parse_node_intrinsic(reply).expect("parses");
+        assert_eq!((n.sensor_pid, n.hmirror, n.vflip, n.crc.as_str()), (0x5640, false, true, "0fe88345"));
+        assert_eq!(n.solution.image_size, [640, 480]);
+        assert_eq!(n.solution.k[0][0], 559.955);
+        assert_eq!(n.solution.k[1][2], 249.667);
+        assert_eq!(n.solution.dist, vec![0.00627, 0.13211, -0.00110, 0.00050, -0.41]);
+        assert!((n.solution.rms - 0.3114).abs() < 1e-9);
+        assert!(super::parse_node_intrinsic("VGA: no intrinsic stored").is_none());
+    }
     #[test]
     fn intrinsic_missing_reads_the_right_resolution() {
         // ponytail: real node-1 reply after its NVS intrinsic was wiped.
@@ -8436,6 +8566,10 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             invalid.starts_with("HTTP/1.1 403"),
             "non-UTF8 Origin must be rejected with 403, got: {invalid}"
         );
+        // Same-origin on a non-default port (MOCAP_SERVER_ADDR / desktop test runs).
+        let own = format!("http://127.0.0.1:{port}");
+        let status = ws_status_for_origin(port, Some(&own)).await;
+        assert!(status.contains("101"), "same-origin {own} must be allowed, got: {status}");
         // Local dev origins and non-browser (no Origin header) must keep working.
         for origin in [
             None,

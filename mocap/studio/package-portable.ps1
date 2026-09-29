@@ -18,22 +18,20 @@ if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force (Join-Path $out "frontend") | Out-Null
 Copy-Item (Join-Path $studio "target\release\studio-server.exe") (Join-Path $out "mocap-studio.exe")
 Copy-Item -Recurse (Join-Path $studio "frontend\dist") (Join-Path $out "frontend\dist")
-# Calibration state is machine data (git-ignored); carry whatever this machine has.
-foreach ($item in "calibrations", "extrinsic-frames", "rigid_bodies.json", "tracking.json") {
-    $src = Join-Path $studio $item
-    if (Test-Path $src) { Copy-Item -Recurse $src (Join-Path $out $item) }
-}
+# No calibrations/extrinsics: each rig is calibrated on site; intrinsics are re-read from the cameras.
 
-# Smoke test: packaged exe must serve the UI and API from its own folder.
-$env:MOCAP_NO_BROWSER = "1"; $env:MOCAP_SERVER_ADDR = "127.0.0.1:3097"
-$p = Start-Process -FilePath (Join-Path $out "mocap-studio.exe") -WorkingDirectory $env:TEMP -PassThru -WindowStyle Hidden
+# Smoke test: packaged exe (--headless) must serve the UI and API from its own folder.
+$env:MOCAP_SERVER_ADDR = "127.0.0.1:3097"
+$p = Start-Process -FilePath (Join-Path $out "mocap-studio.exe") -ArgumentList "--headless" -WorkingDirectory $env:TEMP -PassThru -WindowStyle Hidden
 try {
     Start-Sleep 6
     $ui = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:3097/"
     $api = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:3097/api/health" -Headers @{ "x-mocap-studio" = "1" }
+    $cal = Invoke-RestMethod "http://127.0.0.1:3097/api/calibration" -Headers @{ "x-mocap-studio" = "1" }
     if ($ui.Content -notmatch "<div id=`"root`"" -or $api.StatusCode -ne 200) { throw "smoke test failed" }
+    if ($cal.intrinsics.Count -ne 0 -or $null -ne $cal.extrinsics) { throw "package leaked this machine's calibration" }
     Write-Host "smoke test ok: UI + API served from $out"
-} finally { Stop-Process -Id $p.Id -Force; Remove-Item Env:MOCAP_NO_BROWSER, Env:MOCAP_SERVER_ADDR }
+} finally { Stop-Process -Id $p.Id -Force; Remove-Item Env:MOCAP_SERVER_ADDR }
 
 $zip = Join-Path $studio "target\portable\mocap-studio-windows.zip"
 if (Test-Path $zip) { Remove-Item $zip }
