@@ -14,6 +14,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mocap/studio
+      # serialport -> libudev-sys needs the udev headers on Linux runners.
+      - name: System deps
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
       # server embeds firmware binaries via include_bytes!; CI has no build-lan
       # outputs, so generate placeholders to satisfy the compiler.
       - name: Stub firmware artifacts
@@ -27,8 +30,8 @@ jobs:
       - name: Tests (mocap-io)
         run: cargo test -p mocap-io
         working-directory: mocap/studio
-      - name: Check (studio-server)
-        run: cargo check -p studio-server
+      - name: Tests (studio-server)
+        run: cargo test -p studio-server
         working-directory: mocap/studio
 
   frontend:
@@ -62,3 +65,5 @@ jobs:
       - name: Triangulation regression
         run: python tests/test_triangulation_noneguard.py
         working-directory: mocap
+        env:
+          PYTHONPATH: .
