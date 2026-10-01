@@ -54,6 +54,7 @@
 #include "camera_server.h"
 #include "camera_udp.h"
 #include "centroid_packet.h"
+#include "telemetry.h"
 #include "lan_cmd.h"
 #include "mode_ctrl.h"
 #include "ota_server.h"
@@ -993,6 +994,7 @@ static int cmd_collector(int argc, char **argv)
     }
     centroid_packet_set_host(collector_args.ip->sval[0]);
     camera_udp_set_host(collector_args.ip->sval[0]);
+    telemetry_set_host(collector_args.ip->sval[0]);
     return 0;
 }
 

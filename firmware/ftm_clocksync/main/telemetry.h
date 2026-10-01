@@ -31,6 +31,9 @@ extern "C" {
  * is queried dynamically for every emitted row. */
 void telemetry_init(uint8_t node_id, const char *role_name);
 
+/* Point UDP model packets at the server (set by the `collector` command). */
+void telemetry_set_host(const char *ip);
+
 /* Emit a per-frame CSV row (serial only). Called from the FTM report handler. */
 void telemetry_frame(uint32_t session, uint32_t frame,
                      uint64_t t1, uint64_t t2, uint64_t t3, uint64_t t4,

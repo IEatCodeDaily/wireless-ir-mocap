@@ -62,7 +62,8 @@ void telemetry_init(uint8_t node_id, const char *role_name)
      * node appears, at which point it must be able to emit follower models. */
     s_udp_dst.sin_family = AF_INET;
     s_udp_dst.sin_port = htons(CONFIG_FTMCS_TELEMETRY_UDP_PORT);
-    s_udp_dst.sin_addr.s_addr = inet_addr(CONFIG_FTMCS_TELEMETRY_UDP_HOST);
+    if (s_udp_dst.sin_addr.s_addr == 0)   /* `collector` may have run first */
+        s_udp_dst.sin_addr.s_addr = inet_addr(CONFIG_FTMCS_TELEMETRY_UDP_HOST);
 
     s_udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s_udp_sock < 0) {
@@ -76,6 +77,13 @@ void telemetry_init(uint8_t node_id, const char *role_name)
                  CONFIG_FTMCS_TELEMETRY_UDP_PORT);
     }
 #endif
+}
+
+void telemetry_set_host(const char *ip)
+{
+    uint32_t address = ip ? inet_addr(ip) : INADDR_NONE;
+    if (address == INADDR_NONE) return;
+    s_udp_dst.sin_addr.s_addr = address;
 }
 
 void telemetry_frame(uint32_t session, uint32_t frame,
