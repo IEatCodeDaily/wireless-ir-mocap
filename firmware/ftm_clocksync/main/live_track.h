@@ -65,6 +65,13 @@ typedef struct {
     uint32_t cadence_phase_max_us;
     uint32_t capture_wait_us;
     uint32_t capture_wait_max_us;
+    /* FREX trigger: slot -> write start (scheduling) and write duration
+     * (sensor lock + SCCB). Exposure starts when the write lands. */
+    uint32_t trigger_start_late_max_us;
+    uint32_t trigger_start_late_250us;
+    uint32_t trigger_write_min_us;
+    uint32_t trigger_write_max_us;
+    uint32_t trigger_write_slow_250us;
     uint32_t detection_us;
     uint32_t detection_max_us;
     uint32_t correction_us;

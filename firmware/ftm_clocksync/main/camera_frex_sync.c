@@ -176,6 +176,9 @@ bool frex_sync_enable(uint16_t exposure_lines)
     return result;
 }
 
+/* sccb-ng.c (esp32-camera private API): one raw 16-bit-address write. */
+extern int SCCB_Write16(uint8_t slv_addr, uint16_t reg, uint8_t data);
+
 static bool frex_sync_trigger_ordinary_owned(void)
 {
     if (!s_enabled) return false;
@@ -183,10 +186,16 @@ static bool frex_sync_trigger_ordinary_owned(void)
      * completed. A repeated write of 1 has no edge and produces no exposure.
      * Clear the completed prior request immediately before asserting the next
      * one; never clear it immediately after assertion, which can cancel the
-     * in-flight exposure. */
-    if (!write_sensor_reg(REG_FREX_REQUEST, 0x00)) return false;
+     * in-flight exposure.
+     * Exposure starts when the set write lands, so these are raw writes:
+     * sensor_t::set_reg() reads each register back first, which doubled the
+     * SCCB traffic between the slot and the exposure (measured 2.3-4.75 ms
+     * slot->landed, jittering with the I2C driver). */
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s) return false;
+    if (SCCB_Write16(s->slv_addr, REG_FREX_REQUEST, 0x00) != 0) return false;
     esp_rom_delay_us(20);
-    if (!write_sensor_reg(REG_FREX_REQUEST, 0x01)) return false;
+    if (SCCB_Write16(s->slv_addr, REG_FREX_REQUEST, 0x01) != 0) return false;
     /* Logic-analyzer reference: pulse at the commanded exposure instant. */
     strobe_gpio_fire();
     return true;

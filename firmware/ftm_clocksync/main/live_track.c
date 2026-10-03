@@ -268,11 +268,26 @@ static void loop_task(void *arg)
          * synchronized dequeue. Trigger OV5640 FREX at the shared-clock slot;
          * the pulse emitted by frex_sync_trigger() now represents commanded
          * exposure instead of the later framebuffer handoff. */
+        uint64_t trig_start_us = period_ps ? (uint64_t)esp_timer_get_time() : 0;
         if (period_ps && !frex_sync_trigger()) {
             stats.trigger_failures++;
             if (stats.trigger_failures == 1 ||
                 (stats.trigger_failures & 7U) == 0U) stats_publish(&stats);
             continue;
+        }
+        if (period_ps) {
+            /* Exposure starts when the request write lands. Split its
+             * lateness into: reaching the write after the slot (scheduling)
+             * and the write itself (sensor lock + SCCB transfer). */
+            uint64_t now = (uint64_t)esp_timer_get_time();
+            uint32_t start = (uint32_t)(trig_start_us - slot_local_us);
+            uint32_t write = (uint32_t)(now - trig_start_us);
+            if (start > stats.trigger_start_late_max_us) stats.trigger_start_late_max_us = start;
+            if (start >= 250) stats.trigger_start_late_250us++;
+            if (!stats.trigger_write_min_us || write < stats.trigger_write_min_us)
+                stats.trigger_write_min_us = write;
+            if (write > stats.trigger_write_max_us) stats.trigger_write_max_us = write;
+            if (write >= stats.trigger_write_min_us + 250) stats.trigger_write_slow_250us++;
         }
         if (win_attempts >= HEAL_WINDOW) {
             int64_t now_us = esp_timer_get_time();
@@ -779,6 +794,11 @@ void live_track_print_stats(void)
            source_fps, stats.source_interval_us, stats.source_interval_min_us,
            stats.source_interval_max_us, stats.cadence_phase_us,
            stats.cadence_phase_max_us);
+    printf("track trigger us: start_late max=%" PRIu32 " >=250=%" PRIu32
+           " write min=%" PRIu32 " max=%" PRIu32 " >min+250=%" PRIu32 "\n",
+           stats.trigger_start_late_max_us, stats.trigger_start_late_250us,
+           stats.trigger_write_min_us, stats.trigger_write_max_us,
+           stats.trigger_write_slow_250us);
     printf("track timing us: grab=%" PRIu32 "/%" PRIu32
            " detect=%" PRIu32 "/%" PRIu32
            " correct=%" PRIu32 "/%" PRIu32

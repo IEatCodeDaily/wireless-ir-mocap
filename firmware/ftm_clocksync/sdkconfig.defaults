@@ -173,3 +173,10 @@ CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=128
 # window means five separate bursts per video frame, each paying its own
 # contention and ack round trip.
 CONFIG_ESP_WIFI_TX_BA_WIN=16
+
+# FREX trigger accuracy: exposure starts when the 0x3B08 write lands.
+# 400 kHz SCCB halves the write (OV5640 supports fast mode); lwIP pinned to
+# core 0 so network work never preempts the trigger on the camera core.
+# Bench 2026-10-03, 2 nodes, VGA 35 fps, 120 s: worst slot 7.6 ms -> 451 us.
+CONFIG_SCCB_CLK_FREQ=400000
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
