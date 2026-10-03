@@ -100,6 +100,7 @@ const PUSHED_QUERIES: Record<string, string[]> = {
   saved_calibration: ["saved-calibration"],
   camera_tuning_state: ["camera-tuning-state"],
   rigid_bodies: ["rigid-bodies"],
+  arm: ["arm"],
 };
 
 // Mounted once via the layout's <WebSocketProvider>.

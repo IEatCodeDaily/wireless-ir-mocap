@@ -4,7 +4,12 @@ import { WebSocketProvider } from "@/components/ws-provider";
 import { MetricsDrawer } from "@/components/metrics-drawer";
 import { ActivityDock } from "@/components/activity-dock";
 
+/* `?window=1`: a page popped out with window.open() (Tauri opens it as a
+ * real window on the same server) - page only, no app chrome. */
+const POPPED = new URLSearchParams(location.search).has("window");
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
+  if (POPPED) return <WebSocketProvider><main className="h-screen overflow-auto bg-background p-4 text-foreground">{children}</main></WebSocketProvider>;
   return (
     <WebSocketProvider>
       {/* h-screen, not min-h-screen: a page that wants to fill the window (the

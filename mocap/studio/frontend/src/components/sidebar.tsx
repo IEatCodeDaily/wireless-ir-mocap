@@ -1,7 +1,7 @@
 "use client";
 
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Cpu, Activity, Grid3x3, HardDriveUpload, PanelRightOpen, PlayCircle, Radar, Timer, TimerReset, Video } from "lucide-react";
+import { Bot, Cpu, Activity, Grid3x3, HardDriveUpload, PanelRightOpen, PlayCircle, Radar, Timer, TimerReset, Video } from "lucide-react";
 import { useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
@@ -12,6 +12,7 @@ const NAV = [
   { href: "/pattern", label: "Pattern", icon: Grid3x3 },
   { href: "/calibration", label: "Calibration", icon: Activity },
   { href: "/tracking", label: "Tracking", icon: Radar },
+  { href: "/arm", label: "Arm", icon: Bot },
   { href: "/sync-sweep", label: "Sync sweep", icon: Timer },
   { href: "/recordings", label: "Recordings", icon: PlayCircle },
   { href: "/stopwatch", label: "Stopwatch", icon: TimerReset },

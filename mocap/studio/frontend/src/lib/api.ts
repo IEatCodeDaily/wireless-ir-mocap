@@ -36,6 +36,30 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+/* Robot arm (server: arm_routes.rs). Robot-frame mm unless named _world. */
+export interface ArmConfig {
+  follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number };
+  workspace: { r_min_mm: number; r_max_mm: number; z_min_mm: number; z_max_mm: number; yaw_max_deg: number };
+  ee_body: string;
+  speed_pct: number;
+}
+export interface ArmStatus {
+  connected: string | null;
+  mode: "idle" | "calibrating" | "following";
+  pose: { xyz: [number, number, number]; joints: [number, number, number, number] } | null;
+  alarm: boolean;
+  error: string | null;
+  target: [number, number, number] | null;
+  target_id: number | null;
+  ee_ir: [number, number, number] | null;
+  drift_mm: [number, number, number];
+  follow: { desired_world: number[]; desired_robot: number[]; command_robot: number[] | null; distance_mm: number; error_mm: number; clamped: boolean } | null;
+  calibration: { rms_mm: number; max_mm: number; points: number; tool_offset_mm: number[] } | null;
+  calibration_progress: [number, number, number] | null;
+  config: ArmConfig;
+}
+export interface ArmPort { name: string; vid: number; pid: number; product: string | null; likely_dobot: boolean }
+
 /* Rigid-body constellation, body-frame millimetres (server: tracking::RigidBody). */
 export interface RigidBody { name: string; points_mm: [number, number, number][]; enabled: boolean }
 
@@ -804,6 +828,20 @@ export const api = {
       }[];
     }>;
   },
+  arm: () => getJson<ArmStatus>("/api/arm"),
+  armPorts: () => getJson<ArmPort[]>("/api/arm/ports"),
+  armConnect: (driver: "dobot" | "sim", port?: string) => postText("/api/arm/connect", { driver, port }),
+  armDisconnect: () => postText("/api/arm/disconnect"),
+  armStop: () => postText("/api/arm/stop"),
+  armHome: () => postText("/api/arm/home"),
+  armCalibrate: () => postText("/api/arm/calibrate"),
+  armFollow: (enabled: boolean) => postText("/api/arm/follow", { enabled }),
+  armMove: (xyz: [number, number, number]) => postText("/api/arm/move", { xyz }),
+  armConfig: async (config: ArmConfig) => JSON.parse(await responseText(await fetch("/api/arm/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
+    body: JSON.stringify(config),
+  }))) as ArmConfig,
   detectExtrinsicBlobs: async (frames: { camera_id: number; jpeg_base64: string }[]) => {
     const response = await fetch("/api/extrinsics/detect", {
       method: "POST",
