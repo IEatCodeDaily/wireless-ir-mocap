@@ -554,6 +554,11 @@ uint16_t camera_sensor_pid(void)
     return sensor ? sensor->id.PID : 0;
 }
 
+/* Last probed sensor PID; survives driver teardown (a lock-free read for
+ * /health, which must not take the sensor lock). 0 = never probed. */
+static volatile uint16_t s_detected_pid;
+uint16_t camera_detected_pid(void) { return s_detected_pid; }
+
 bool camera_get_effective_orientation(bool *hmirror, bool *vflip)
 {
     if (!s_effective_orientation_valid) return false;
@@ -750,6 +755,7 @@ static cam_detect_result_t camera_detect_ordinary_owned(void)
             strlcpy(detected_name, name, sizeof(detected_name));
             res.sensor_name = detected_name;
             res.pid = pid;
+            s_detected_pid = pid;
             s_inited = true;
             s_preset = i;
             ESP_LOGI(TAG, "DETECTED: sensor=%s pid=0x%04x preset=%d (%s)",

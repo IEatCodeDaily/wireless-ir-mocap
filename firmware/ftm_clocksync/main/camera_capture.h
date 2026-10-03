@@ -86,6 +86,8 @@ bool camera_set_exposure(int level);
 bool camera_set_orientation_override(bool hmirror, bool vflip);
 bool camera_clear_orientation_override(void);
 uint16_t camera_sensor_pid(void);
+/* Sensor PID from the last probe (0 = none yet); safe without the sensor lock. */
+uint16_t camera_detected_pid(void);
 bool camera_get_effective_orientation(bool *hmirror, bool *vflip);
 
 /* Apply a short, fixed exposure for high-rate illuminated-marker tracking. */

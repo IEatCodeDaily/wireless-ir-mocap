@@ -38,7 +38,16 @@ function nodeLabel(node: NodeState) {
   return `Node ${node.node_id ?? "?"}`;
 }
 
-type NodeHealth = { build_id?: string; version?: string; built?: string; partition?: string };
+type NodeHealth = { build_id?: string; version?: string; built?: string; partition?: string; sensor_pid?: number; frex?: boolean };
+
+const SENSOR_NAMES: Record<number, string> = { 0x5640: "OV5640", 0x3660: "OV3660", 0x2640: "OV2640" };
+
+/* No sensor_pid = firmware older than sensor reporting; 0 = not probed yet. */
+function sensorLabel(h: NodeHealth): string {
+  if (h.sensor_pid === undefined) return "—";
+  if (h.sensor_pid === 0) return "not probed";
+  return SENSOR_NAMES[h.sensor_pid] ?? `0x${h.sensor_pid.toString(16)}`;
+}
 
 /* The running image, read from the node itself (GET :8082/health). Firmware
  * before the version field still reports build_id, the ELF hash prefix. */
@@ -63,6 +72,15 @@ function RunningFirmware({ ip }: { ip: string }) {
       <dd className="truncate font-mono">{data ? data.built ?? "—" : "…"}</dd>
       <dt className="text-muted-foreground">Slot</dt>
       <dd className="truncate font-mono">{data ? data.partition ?? "—" : "…"}</dd>
+      <dt className="text-muted-foreground">Sensor</dt>
+      <dd className="flex items-center gap-1.5 truncate font-mono">
+        {data ? sensorLabel(data) : "…"}
+        {data?.frex === false && data.sensor_pid ? (
+          <Badge variant="outline" className="border-amber-500/40 px-1 py-0 text-[10px] text-amber-300">
+            no FREX sync
+          </Badge>
+        ) : null}
+      </dd>
     </dl>
   );
 }

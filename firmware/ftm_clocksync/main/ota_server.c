@@ -25,6 +25,7 @@
 #include "node_config.h"
 #include "firmware_protocol.h"
 #include "task_cores.h"
+#include "camera_capture.h"
 
 static const char *TAG = "ota_server";
 static httpd_handle_t s_server;
@@ -105,6 +106,7 @@ static esp_err_t health_handler(httpd_req_t *req)
                      "\"role\":\"%s\",\"fw_proto\":%u,\"partition\":\"%s\","
                      "\"build_id\":\"%s\",\"version\":\"%.32s\",\"built\":\"%.16s %.16s\","
                      "\"recovery_count\":%lu,\"last_fault\":%lu,"
+                     "\"sensor_pid\":%u,\"frex\":%s,"
                      "\"safe_boot\":%s,\"reset_reason\":%d,\"free_internal\":%u,\"min_internal\":%u,\"largest_internal\":%u,\"largest_dma\":%u,\"uptime_us\":%llu}",
                      node_config_get_id(), 0xff,
                      wifi_is_master() ? "RESPONDER" : "NODE",
@@ -112,6 +114,8 @@ static esp_err_t health_handler(httpd_req_t *req)
                      running ? running->label : "unknown", build_id,
                      desc->version, desc->date, desc->time,
                      (unsigned long)recovery_count(),(unsigned long)recovery_last_fault(),
+                     /* FREX (synced exposure) is OV5640-only: frex_sync_enable refuses others. */
+                     (unsigned)camera_detected_pid(), camera_detected_pid() == 0x5640 ? "true" : "false",
                      recovery_safe_boot() ? "true" : "false",esp_reset_reason(),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
