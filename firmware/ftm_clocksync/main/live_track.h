@@ -34,6 +34,10 @@ bool live_track_stop(void);
 
 /* Whether the loop is running. */
 bool live_track_running(void);
+/* Detect during frame readout: 0 off, 1 on (default), 2 on + verify against
+ * the full-frame detector. Volatile A/B knob. */
+void live_track_set_row_stream(unsigned mode);
+unsigned live_track_row_stream(void);
 
 typedef struct {
     bool running;
@@ -72,6 +76,12 @@ typedef struct {
     uint32_t trigger_write_min_us;
     uint32_t trigger_write_max_us;
     uint32_t trigger_write_slow_250us;
+    /* Row streaming: frames detected during readout / streams discarded
+     * because the grabbed frame was not the streamed one. */
+    uint32_t stream_frames;
+    uint32_t stream_fallbacks;
+    uint32_t stream_verified;
+    uint32_t stream_mismatches;
     uint32_t detection_us;
     uint32_t detection_max_us;
     uint32_t correction_us;

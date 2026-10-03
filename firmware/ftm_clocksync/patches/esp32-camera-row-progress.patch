@@ -1,0 +1,65 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -453,6 +453,46 @@
+ 
+ static void check_frame_guard_at(const cam_frame_t *frame, uint8_t site, uint32_t cnt);
+ static void check_all_guards(uint8_t site, uint32_t cnt);
++/* ftmcs row streaming: the raw frame being filled, published by cam_task so a
++ * consumer can process rows while the rest of the frame is still being read
++ * out. seq is a seqlock (odd while a new frame is being published) and changes
++ * whenever a buffer is (re)started, so a reader can tell a restarted buffer
++ * from the frame it began with. len only grows within one seq. */
++static DRAM_ATTR struct {
++    volatile uint32_t seq;
++    const uint8_t *volatile buf;
++    volatile int64_t start_us;
++    volatile size_t len;
++} s_prog;
++static inline void prog_start(const uint8_t *buf, int64_t start_us)
++{
++    s_prog.seq++;
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    s_prog.buf = buf;
++    s_prog.start_us = start_us;
++    s_prog.len = 0;
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    s_prog.seq++;
++}
++bool cam_hal_frame_progress(uint32_t *seq, const uint8_t **buf, size_t *len, int64_t *start_us)
++{
++    cam_obj_t *cam = cam_obj;
++    /* Copy mode only: there the CPU copies each DMA chunk into the frame in
++     * order, so bytes [0, len) are final. */
++    if (!cam || cam->jpeg_mode || cam->psram_mode ||
++        cam->in_bytes_per_pixel != 1 || cam->fb_bytes_per_pixel != 1) return false;
++    for (int tries = 0; tries < 4; tries++) {
++        uint32_t s1 = __atomic_load_n(&s_prog.seq, __ATOMIC_ACQUIRE);
++        const uint8_t *b = s_prog.buf;
++        int64_t t = s_prog.start_us;
++        size_t l = __atomic_load_n(&s_prog.len, __ATOMIC_ACQUIRE);
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        if ((s1 & 1U) || s1 != s_prog.seq) continue;
++        *seq = s1; *buf = b; *len = l; *start_us = t;
++        return true;
++    }
++    return false;
++}
+ static bool cam_start_frame(int * frame_pos, ftmcs_frame_start_reason_t reason)
+ {
+     if (cam_get_next_frame(frame_pos)) {
+@@ -463,6 +503,7 @@
+             uint64_t us = (uint64_t)esp_timer_get_time();
+             cam_obj->frames[*frame_pos].fb.timestamp.tv_sec = us / 1000000UL;
+             cam_obj->frames[*frame_pos].fb.timestamp.tv_usec = us % 1000000UL;
++            prog_start(cam_obj->frames[*frame_pos].fb.buf, (int64_t)us);
+             cam_diag_inc(FTMCS_CAM_STARTED);
+             return true;
+         }
+@@ -667,6 +708,7 @@
+                             &frame_buffer_event->buf[frame_buffer_event->len],
+                             &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
+                             cam_obj->dma_half_buffer_size);
++                        __atomic_store_n(&s_prog.len, frame_buffer_event->len, __ATOMIC_RELEASE);
+                         check_frame_guard_at(&cam_obj->frames[frame_pos], 1, (uint32_t)cnt);
+                     } else {
+                         // stop if the next DMA copy would exceed the framebuffer slot

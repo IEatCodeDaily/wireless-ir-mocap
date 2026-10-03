@@ -389,7 +389,7 @@ static int cmd_cam(int argc, char **argv)
      * be retuned in flight. Gating it here made every in-capture exposure
      * change a silent no-op - a sweep from 400 down to 25 moved measured
      * brightness by under one count because nothing was ever applied. */
-    if (strcmp(sub, "perf") == 0 || strcmp(sub, "tx") == 0 || strcmp(sub, "txpacer") == 0 || strcmp(sub, "txretry") == 0 || strcmp(sub, "diag") == 0 || strcmp(sub, "txbackoff") == 0 || strcmp(sub, "algo") == 0 || strcmp(sub, "jpegclock") == 0 || strcmp(sub, "rawclock") == 0 || strcmp(sub, "rawbuffers") == 0 || strcmp(sub, "qdiv") == 0 || strcmp(sub, "jpegbuffers") == 0 || strcmp(sub, "jpeghts") == 0 || strcmp(sub, "rawdma") == 0 || strcmp(sub, "hirate") == 0 || strcmp(sub, "rawhts") == 0 || strcmp(sub, "minarea") == 0 || strcmp(sub, "border") == 0 || strcmp(sub, "rawring") == 0 || strcmp(sub, "syncbufs") == 0 || strcmp(sub, "rawchunk") == 0 || strcmp(sub, "radiopower") == 0 || strcmp(sub, "copyprio") == 0) {
+    if (strcmp(sub, "perf") == 0 || strcmp(sub, "tx") == 0 || strcmp(sub, "txpacer") == 0 || strcmp(sub, "txretry") == 0 || strcmp(sub, "diag") == 0 || strcmp(sub, "txbackoff") == 0 || strcmp(sub, "algo") == 0 || strcmp(sub, "jpegclock") == 0 || strcmp(sub, "rawclock") == 0 || strcmp(sub, "rawbuffers") == 0 || strcmp(sub, "qdiv") == 0 || strcmp(sub, "jpegbuffers") == 0 || strcmp(sub, "jpeghts") == 0 || strcmp(sub, "rawdma") == 0 || strcmp(sub, "hirate") == 0 || strcmp(sub, "rawhts") == 0 || strcmp(sub, "minarea") == 0 || strcmp(sub, "border") == 0 || strcmp(sub, "rawring") == 0 || strcmp(sub, "syncbufs") == 0 || strcmp(sub, "rawchunk") == 0 || strcmp(sub, "radiopower") == 0 || strcmp(sub, "copyprio") == 0 || strcmp(sub, "rowstream") == 0) {
         if (strobe_gpio_get_mode() != STROBE_OFF) { printf("Error: stop capture before tuning performance\n"); return 1; }
         const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
         bool ok = false;
@@ -471,6 +471,11 @@ static int cmd_cam(int argc, char **argv)
         } else if (strcmp(sub, "tx") == 0) {
             unsigned kbps=0, burst=0; char extra;
             ok = sscanf(value, "%u,%u%c", &kbps, &burst, &extra) == 2 && camera_udp_set_pacing(kbps, burst);
+        } else if (strcmp(sub, "rowstream") == 0) {
+            unsigned mode = strcmp(value, "off") == 0 ? 0 : strcmp(value, "on") == 0 ? 1 :
+                            strcmp(value, "verify") == 0 ? 2 : 3;
+            ok = mode <= 2;
+            if (ok) live_track_set_row_stream(mode);
         } else {
             unsigned algorithm=0; char extra;
             ok = sscanf(value, "%u%c", &algorithm, &extra) == 1 && centroid_detector_set_algorithm(algorithm);

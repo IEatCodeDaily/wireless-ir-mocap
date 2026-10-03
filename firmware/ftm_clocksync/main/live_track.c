@@ -237,6 +237,74 @@ static bool heal_due(uint32_t attempts, uint32_t fails, int64_t now_us)
         (!s_last_heal_us || now_us - s_last_heal_us > HEAL_MIN_GAP_US);
 }
 
+/* Row streaming: detect while the sensor is still reading the frame out.
+ * cam_hal publishes how many rows of the frame being filled are final, so the
+ * detector runs under the ~27 ms readout instead of after it. The streamed
+ * result is used only when the grabbed frame is provably the one streamed
+ * (same buffer, same start stamp); anything else falls back to a full-frame
+ * detect on the grabbed pixels, so a mismatch costs time, never correctness. */
+extern bool cam_hal_frame_progress(uint32_t *seq, const uint8_t **buf,
+                                   size_t *len, int64_t *start_us);
+static volatile uint8_t s_row_stream = 1; /* 0 off, 1 on, 2 on + verify */
+void live_track_set_row_stream(unsigned mode) { if (mode <= 2) s_row_stream = (uint8_t)mode; }
+unsigned live_track_row_stream(void) { return s_row_stream; }
+
+typedef struct {
+    bool active, complete;
+    uint32_t seq;
+    const uint8_t *buf;
+    int64_t start_us;
+    uint16_t rows;
+    uint8_t peak;
+} row_stream_t;
+
+static void row_stream_abort(row_stream_t *rs)
+{
+    if (rs->active) centroid_stream_end(NULL, 0);
+    rs->active = rs->complete = false;
+}
+
+/* Feed every row that has landed. False: the buffer was restarted. */
+static bool row_stream_pump(row_stream_t *rs, uint16_t width, uint16_t height)
+{
+    uint32_t seq; const uint8_t *buf; size_t len; int64_t start;
+    if (!cam_hal_frame_progress(&seq, &buf, &len, &start)) return true;
+    if (seq != rs->seq || buf != rs->buf) return false;
+    size_t avail = len / width;
+    if (avail > height) avail = height;
+    while (rs->rows < avail) {
+        const uint8_t *row = rs->buf + (size_t)rs->rows * width;
+        if (!centroid_stream_row(rs->rows, row)) return false;
+        /* Same stride-4 brightness census the full-frame path takes, done
+         * here while the row is still cache-hot. */
+        for (uint16_t x = 0; x < width; x += 4)
+            if (row[x] > rs->peak) rs->peak = row[x];
+        rs->rows++;
+    }
+    rs->complete = rs->rows == height;
+    return true;
+}
+
+/* Stream the frame triggered at trig_us until it is complete or deadline_us
+ * (kept ahead of the next slot so the next trigger is never late). */
+static void row_stream_run(row_stream_t *rs, int64_t trig_us, int64_t deadline_us,
+                           uint16_t width, uint16_t height)
+{
+    while (esp_timer_get_time() < deadline_us) {
+        if (!rs->active) {
+            uint32_t seq; const uint8_t *buf; size_t len; int64_t start;
+            if (cam_hal_frame_progress(&seq, &buf, &len, &start) && start > trig_us &&
+                centroid_stream_begin(width, height, &s_cfg)) {
+                *rs = (row_stream_t){ .active = true, .seq = seq, .buf = buf,
+                                      .start_us = start };
+            } else { vTaskDelay(1); continue; }
+        }
+        if (!row_stream_pump(rs, width, height)) { row_stream_abort(rs); return; }
+        if (rs->complete) return;
+        vTaskDelay(1);
+    }
+}
+
 static void loop_task(void *arg)
 {
     const uint32_t generation = (uint32_t)(uintptr_t)arg;
@@ -251,6 +319,8 @@ static void loop_task(void *arg)
     live_track_stats_t stats = stats_snapshot();
     uint32_t win_attempts = 0, win_fails = 0, win_index = 0; /* self-heal window */
     bool rephased = false; /* last bad window already tried a re-phase */
+    row_stream_t rs = {0};
+    const int64_t period_us = (int64_t)(period_ps / 1000000ULL);
 
     ESP_LOGI(TAG,
              "native Y8 loop: %ux%u threshold=%u cadence=%s core=%d",
@@ -321,6 +391,15 @@ static void loop_task(void *arg)
              * measured on the same scene and settings, the ring path peaked at
              * 4-56 while this direct grab peaked at 255 and detected markers.
              * It was added for throughput and never validated for content. */
+            /* Finish streaming the previous trigger's frame: its last rows
+             * land just after this slot. Same bound as the grab below. */
+            if (rs.active) {
+                const int64_t until = (int64_t)trig_start_us + period_us / 2;
+                while (!rs.complete && esp_timer_get_time() < until) {
+                    if (!row_stream_pump(&rs, width, height)) { row_stream_abort(&rs); break; }
+                    if (!rs.complete) vTaskDelay(1);
+                }
+            }
             uint64_t grab_start_us = (uint64_t)esp_timer_get_time();
             /* Paced FREX is pipelined: this grab returns the previous trigger's
              * frame, which is ready within ~1 ms of the slot. If that frame was
@@ -334,6 +413,15 @@ static void loop_task(void *arg)
             capture_wait = (uint32_t)((uint64_t)esp_timer_get_time() - grab_start_us);
             frame_ready_us = (uint64_t)esp_timer_get_time();
         }
+        const bool streamed = rs.active && rs.complete && gray == rs.buf &&
+                              capture_us == rs.start_us &&
+                              gray_len == (size_t)width * height && y_stride == 1;
+        const uint8_t streamed_peak = rs.peak;
+        if (!streamed) {
+            if (rs.active) stats.stream_fallbacks++;
+            row_stream_abort(&rs);
+        }
+        rs.active = rs.complete = false;
         if (!gray || gray_len != (size_t)width * height || y_stride != 1) {
             if (gray) camera_release(gray);
             stats.capture_failures++;
@@ -371,16 +459,32 @@ static void loop_task(void *arg)
             }
         }
         if (!session_is_current(generation)) {
+            if (streamed) centroid_stream_end(NULL, 0);
             camera_release(gray);
             break;
         }
 
         /* Measure detector work only. In paced mode the selected completed
          * frame can wait in the ring until its cadence slot; that queue age is
-         * not centroid processing time. */
+         * not centroid processing time. Streamed: only the post-readout
+         * remainder (component merge) is left. */
         uint64_t detect_start_us = (uint64_t)esp_timer_get_time();
-        int count = centroid_detect(gray, width, height, &s_cfg,
-                                    centroids, IRP1_MAX_MARKERS);
+        int count = streamed
+            ? centroid_stream_end(centroids, IRP1_MAX_MARKERS)
+            : centroid_detect(gray, width, height, &s_cfg,
+                              centroids, IRP1_MAX_MARKERS);
+        if (streamed) stats.stream_frames++;
+        if (streamed && s_row_stream == 2) {
+            /* Verify: the full-frame detector on the same pixels must agree
+             * exactly. ponytail: doubles detect cost, A/B only. */
+            centroid_t ref[IRP1_MAX_MARKERS];
+            int ref_n = centroid_detect(gray, width, height, &s_cfg, ref, IRP1_MAX_MARKERS);
+            stats.stream_verified++;
+            if (ref_n != count || memcmp(ref, centroids, (size_t)count * sizeof(centroid_t)) != 0) {
+                stats.stream_mismatches++;
+                ESP_LOGW(TAG, "rowstream mismatch: streamed=%d full=%d", count, ref_n);
+            }
+        }
         /* Frame-content trace: detection can only find what the capture path
          * actually delivered, so record the brightest pixel the detector was
          * given. A bright marker in preview but a dark peak here means the
@@ -398,6 +502,8 @@ static void loop_task(void *arg)
                 for (int i = 0; i < count; i++) {
                     if (centroids[i].peak_luma > peak) peak = centroids[i].peak_luma;
                 }
+            } else if (streamed) {
+                peak = streamed_peak;
             } else {
                 /* Nothing detected: sample every 4th pixel instead of reading
                  * all 307,200 bytes back out of PSRAM. This runs on exactly
@@ -543,7 +649,13 @@ static void loop_task(void *arg)
 
         /* Maximum mode follows the camera driver's continuous latest queue. */
         if (!period_ps) taskYIELD();
+        /* Detect this slot's frame while it is read out; stop 2 ms before the
+         * next slot so its trigger is on time. */
+        else if (s_row_stream)
+            row_stream_run(&rs, (int64_t)trig_start_us,
+                           (int64_t)slot_local_us + period_us - 2000, width, height);
     }
+    row_stream_abort(&rs);
 
     if (generation == s_run_generation) {
         s_running = false;
@@ -799,6 +911,11 @@ void live_track_print_stats(void)
            stats.trigger_start_late_max_us, stats.trigger_start_late_250us,
            stats.trigger_write_min_us, stats.trigger_write_max_us,
            stats.trigger_write_slow_250us);
+    printf("track rowstream: %s streamed=%" PRIu32 " fallback=%" PRIu32
+           " verified=%" PRIu32 " mismatch=%" PRIu32 "\n",
+           s_row_stream == 2 ? "verify" : s_row_stream ? "on" : "off",
+           stats.stream_frames, stats.stream_fallbacks,
+           stats.stream_verified, stats.stream_mismatches);
     printf("track timing us: grab=%" PRIu32 "/%" PRIu32
            " detect=%" PRIu32 "/%" PRIu32
            " correct=%" PRIu32 "/%" PRIu32
