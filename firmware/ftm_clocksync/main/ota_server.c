@@ -103,12 +103,14 @@ static esp_err_t health_handler(httpd_req_t *req)
     int n = snprintf(body, sizeof(body),
                      "{\"ok\":true,\"node_id\":%u,\"leader_id\":%u,"
                      "\"role\":\"%s\",\"fw_proto\":%u,\"partition\":\"%s\","
-                     "\"build_id\":\"%s\",\"recovery_count\":%lu,\"last_fault\":%lu,"
+                     "\"build_id\":\"%s\",\"version\":\"%.32s\",\"built\":\"%.16s %.16s\","
+                     "\"recovery_count\":%lu,\"last_fault\":%lu,"
                      "\"safe_boot\":%s,\"reset_reason\":%d,\"free_internal\":%u,\"min_internal\":%u,\"largest_internal\":%u,\"largest_dma\":%u,\"uptime_us\":%llu}",
                      node_config_get_id(), 0xff,
                      wifi_is_master() ? "RESPONDER" : "NODE",
                      FTMCS_FIRMWARE_PROTOCOL,
                      running ? running->label : "unknown", build_id,
+                     desc->version, desc->date, desc->time,
                      (unsigned long)recovery_count(),(unsigned long)recovery_last_fault(),
                      recovery_safe_boot() ? "true" : "false",esp_reset_reason(),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),

@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Cable,
   CheckCircle2,
@@ -37,6 +38,35 @@ function nodeLabel(node: NodeState) {
   return `Node ${node.node_id ?? "?"}`;
 }
 
+type NodeHealth = { build_id?: string; version?: string; built?: string; partition?: string };
+
+/* The running image, read from the node itself (GET :8082/health). Firmware
+ * before the version field still reports build_id, the ELF hash prefix. */
+function RunningFirmware({ ip }: { ip: string }) {
+  const { data, isError } = useQuery({
+    queryKey: ["node-health", ip],
+    queryFn: async () => {
+      const response = await fetch(`http://${ip}:8082/health`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`health ${response.status}`);
+      return (await response.json()) as NodeHealth;
+    },
+    refetchInterval: 10_000,
+  });
+  if (isError) return <p className="mb-3 text-xs text-muted-foreground">Firmware: unreachable</p>;
+  return (
+    <dl className="mb-3 grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
+      <dt className="text-muted-foreground">Version</dt>
+      <dd className="truncate font-mono">{data ? data.version ?? "—" : "…"}</dd>
+      <dt className="text-muted-foreground">Build</dt>
+      <dd className="truncate font-mono">{data ? data.build_id ?? "—" : "…"}</dd>
+      <dt className="text-muted-foreground">Built</dt>
+      <dd className="truncate font-mono">{data ? data.built ?? "—" : "…"}</dd>
+      <dt className="text-muted-foreground">Slot</dt>
+      <dd className="truncate font-mono">{data ? data.partition ?? "—" : "…"}</dd>
+    </dl>
+  );
+}
+
 function Result({ state }: { state?: FlashState }) {
   if (!state) return null;
   const Icon = state.kind === "working" ? LoaderCircle : state.kind === "success" ? CheckCircle2 : CircleAlert;
@@ -62,6 +92,7 @@ export default function FirmwarePage() {
   const [token, setToken] = useState("");
   const [results, setResults] = useState<Record<string, FlashState>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const queryClient = useQueryClient();
 
   const wifiNodes = useMemo(
     () => nodes.filter((node) => node.online && node.ip_address && node.firmware_protocol === 1),
@@ -97,6 +128,7 @@ export default function FirmwarePage() {
       setResults((old) => ({ ...old, [key]: { kind: "error", message: errorMessage(error) } }));
     } finally {
       setBusy(null);
+      void queryClient.invalidateQueries({ queryKey: ["node-health", node.ip_address] });
     }
   }
 
@@ -201,6 +233,7 @@ export default function FirmwarePage() {
                     <CardDescription className="font-mono">{node.ip_address}</CardDescription>
                   </CardHeader>
                   <CardContent>
+                    {node.ip_address && <RunningFirmware ip={node.ip_address} />}
                     <Button className="w-full" variant="outline" disabled={!canStart || !token} onClick={() => ota(node)}>
                       {busy === key ? <LoaderCircle className="animate-spin" /> : <Radio />} Update this node
                     </Button>
