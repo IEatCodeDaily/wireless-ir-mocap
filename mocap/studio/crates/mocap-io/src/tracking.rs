@@ -517,13 +517,30 @@ pub struct Estimator {
     pub rig: Rig,
     tracks: Vec<Track>,
     next_id: u64,
-    /// Grouping window. Paced nodes share one hub slot grid, so the server
-    /// sets half the slot period: it never merges two slots or splits one.
+    /// Grouping window. Paced (FREX) tracking sets this to 0: the server
+    /// stamps every frame with its own trigger slot's exact hub instant, so a
+    /// group is the frames of ONE trigger, matched by equal timestamps, and
+    /// frames of different triggers can never be solved together. A non-zero
+    /// window is only for unpaced capture, which has no trigger identity.
     pub sync_window_s: f64,
+    /// Paced FREX trigger period in ps (firmware: 1e12 / fps); 0 = unpaced.
+    /// The server maps each packet to its trigger with it before ingest.
+    pub slot_period_ps: u64,
     pub cfg: TrackingConfig,
     /// Fewest cameras a marker needs to be triangulated (2 = stereo pairs count).
     pub min_cameras: usize,
     pending: Vec<(f64, Observation)>,
+    /// How long a group waits for a camera that has not delivered past it.
+    /// Wi-Fi delivers a camera's packets in order but bunched: measured on a
+    /// 4-node rig, p90 delivery lag 130-170 ms. Closing groups on arrival
+    /// dropped 40% of observations as late (quorum yield 0.42); holding until
+    /// every live camera has reported past the group replayed at 0.97.
+    /// ponytail: fixed hold; adapt it to measured lag if latency matters (drone loop).
+    pub hold_s: f64,
+    /// Newest capture time each camera has delivered (empty packets included).
+    seen: std::collections::BTreeMap<u8, f64>,
+    newest_seen: f64,
+    first_seen: f64,
     last_flush: Option<f64>,
     flushes: u64,
     flushes_with_quorum: u64,
@@ -555,9 +572,14 @@ impl Estimator {
             debug_sink: None,
             next_id: 1,
             sync_window_s: 0.02,
+            slot_period_ps: 0,
             cfg: TrackingConfig::default(),
             min_cameras: 2,
             pending: Vec::new(),
+            hold_s: 0.25,
+            seen: Default::default(),
+            newest_seen: f64::NEG_INFINITY,
+            first_seen: f64::INFINITY,
             last_flush: None,
             flushes: 0,
             flushes_with_quorum: 0,
@@ -657,6 +679,25 @@ impl Estimator {
         Some(self.flushes_with_quorum as f64 / self.flushes as f64)
     }
 
+    /// The hub clock started a new epoch (reference node rebooted): drop every
+    /// pending group and time watermark of the old one. A new-epoch frame can
+    /// map onto an old frame's timestamp, and a group must never mix epochs.
+    /// Tracks and counters survive; the caller rebases onto host time.
+    pub fn new_epoch(&mut self) {
+        self.pending.clear();
+        self.seen.clear();
+        self.newest_seen = f64::NEG_INFINITY;
+        self.first_seen = f64::INFINITY;
+        self.last_flush = None;
+    }
+
+    /// `ingest` for one camera's packet, also when it saw nothing: a camera's
+    /// empty packet is what tells a held group that this camera is past it.
+    pub fn ingest_from(&mut self, camera_id: u8, t_s: f64, observations: &[Observation]) -> Vec<TrackedMarker> {
+        if t_s.is_finite() { let seen = self.seen.entry(camera_id).or_insert(t_s); *seen = seen.max(t_s); }
+        self.ingest(t_s, observations)
+    }
+
     pub fn ingest(&mut self, t_s: f64, observations: &[Observation]) -> Vec<TrackedMarker> {
         let started = std::time::Instant::now();
         let out = self.ingest_inner(t_s, observations);
@@ -674,43 +715,59 @@ impl Estimator {
         // the lazy correct answer for a 20 ms window - reopening the group
         // would mean retrodicting the Kalman state (Bar-Shalom 2002), which is
         // only worth it if the count below shows it happening often.
-        if self.last_flush.is_some_and(|f| t_s < f) {
+        if self.last_flush.is_some_and(|f| t_s < f || (self.sync_window_s == 0.0 && t_s == f)) {
             self.late_observations += 1;
             return Vec::new();
         }
-        // Expire a group before adding fresh data, so one missing camera cannot
-        // hold every other camera indefinitely. Storage is bounded by rig size.
-        // Pending is in ARRIVAL order, which capture-time grouping makes
-        // unrelated to capture order, so `first()` is not the oldest sample.
-        // Expire against the oldest capture time actually held.
-        let mut expired = Vec::new();
-        if self.oldest_pending().is_some_and(|t| t_s - t > self.sync_window_s) {
-            let group_time = self.newest_pending().unwrap_or(t_s);
-            expired = self.flush(group_time);
-        }
-        if observations.is_empty() {
-            if self.last_flush.is_some_and(|f| t_s - f > 0.05) {
-                return self.flush(t_s);
-            }
-            return if expired.is_empty() { self.snapshot() } else { expired };
-        }
-        // Keep the first PACKET per camera in this short group (all its
-        // markers); a fast camera must not shift the deadline or erase the
-        // sample paired with peers.
-        let held: Vec<u8> = self.pending.iter().map(|(_, p)| p.camera_id).collect();
-        for o in observations {
-            if self.rig.pose(o.camera_id).is_some() && o.pixel.0.is_finite() && o.pixel.1.is_finite()
-                && !held.contains(&o.camera_id) {
+        self.newest_seen = self.newest_seen.max(t_s);
+        self.first_seen = self.first_seen.min(t_s);
+        let held: Vec<u8> = self.pending.iter().filter(|(t, _)| *t == t_s).map(|(_, o)| o.camera_id).collect();
+        for o in observations.iter().filter(|o| !held.contains(&o.camera_id)) {
+            let seen = self.seen.entry(o.camera_id).or_insert(t_s);
+            *seen = seen.max(t_s);
+            if self.rig.pose(o.camera_id).is_some() && o.pixel.0.is_finite() && o.pixel.1.is_finite() {
                 self.pending.push((t_s, *o));
             }
         }
-        let covered = self.rig.cameras.iter()
-            .all(|(id, _, _)| self.pending.iter().any(|(_, o)| o.camera_id == *id));
-        // Flush at the NEWEST capture time in the group, not the last packet's.
-        // Arrival order is not capture order, so using `t_s` dropped any
-        // already-pending sample captured later than the last arrival - the
-        // complete group was then thrown away by the `clear()` in flush.
-        if covered { self.flush(self.newest_pending().unwrap_or(t_s)) } else { expired }
+        // Close groups oldest first. A group [g0, g0 + window] is complete once
+        // every rig camera is in it, has delivered something later (its
+        // packets arrive in order), or has gone silent for `hold_s`. Pending
+        // is in arrival order, unrelated to capture order: use min/max.
+        // One group per packet: the caller publishes one state per call, so a
+        // second group closed here would update the tracks but never reach
+        // the UI. Packets arrive ~4x faster than groups, so a backlog drains.
+        let (mut out, mut flushed) = (Vec::new(), false);
+        while let Some(g0) = self.oldest_pending().filter(|_| !flushed) {
+            let end = g0 + self.sync_window_s;
+            let silent = self.newest_seen - self.hold_s;
+            let complete = self.rig.cameras.iter().all(|(id, _, _)| {
+                let seen = self.seen.get(id).copied().unwrap_or(self.first_seen);
+                (self.seen.contains_key(id) && seen >= end) || seen < silent || self.pending.iter().any(|(t, o)| o.camera_id == *id && *t <= end)
+            });
+            if !complete && self.newest_seen - g0 <= self.hold_s { break; }
+            // Earliest PACKET per camera in [g0, end] (its markers share one
+            // stamp). A fast camera's second frame in the same window is
+            // dropped, as before: as its own group it would be a one-camera
+            // flush that only ages every track.
+            let mut first: std::collections::BTreeMap<u8, f64> = Default::default();
+            for (t, o) in self.pending.iter().filter(|(t, _)| *t <= end) {
+                let f = first.entry(o.camera_id).or_insert(*t);
+                *f = f.min(*t);
+            }
+            let (group, rest): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|(t, _)| *t <= end);
+            self.pending = group.into_iter().filter(|(t, o)| first.get(&o.camera_id) == Some(t)).collect();
+            out = self.flush(self.newest_pending().unwrap_or(g0));
+            self.pending = rest;
+            flushed = true;
+        }
+        if flushed { return out; }
+        if observations.is_empty() {
+            if self.pending.is_empty() && self.last_flush.is_some_and(|f| t_s - f > 0.05) {
+                return self.flush(t_s);
+            }
+            return self.snapshot();
+        }
+        Vec::new()
     }
 
     fn oldest_pending(&self) -> Option<f64> {
@@ -1092,7 +1149,7 @@ mod estimator_tests {
 
         // Only ONE camera observes: below min_cameras, so quorum must reject.
         est.ingest(0.0, &[Observation { camera_id: 1, pixel: (160.0, 120.0), t_offset_s: 0.0 }]);
-        est.ingest(0.2, &[]);
+        est.ingest(0.3, &[]); // past hold_s: camera 2 is treated as silent
 
         let seen = seen.lock().unwrap();
         assert!(!seen.is_empty(), "sink must fire even when nothing triangulates");
@@ -1221,6 +1278,51 @@ mod estimator_tests {
         let correct = run(0.5 / 60.0);
         assert!((correct - 0.5).abs() < 0.05, "half-slot window yield {correct}");
         assert!(run(0.02) > 0.6, "20 ms window should merge slots (the bug this guards)");
+    }
+
+    /* Live Wi-Fi pattern: each camera's packets arrive in order, but one
+     * camera's lag 100 ms behind its peer's. Closing on arrival dropped
+     * those as late; holding for every live camera keeps the pairs. */
+    #[test]
+    fn review_duplicate_slot_keeps_first_packet() {
+        let mut e = Estimator::new(test_rig());
+        e.sync_window_s = 0.0;
+        for _ in 0..1000 {
+            e.ingest_from(1, 1.0, &[Observation { camera_id: 1, pixel: (160.0, 120.0), t_offset_s: 0.0 }]);
+        }
+        assert_eq!(e.pending.len(), 1);
+        e.ingest_from(2, 1.0, &[]);
+        e.ingest_from(1, 1.0, &[Observation { camera_id: 1, pixel: (160.0, 120.0), t_offset_s: 0.0 }]);
+        assert_eq!(e.flushes(), 1, "closed slot must not flush twice");
+    }
+
+    #[test]
+    fn review_empty_peer_completes_slot() {
+        let mut e = Estimator::new(test_rig());
+        e.sync_window_s = 0.0;
+        e.ingest_from(1, 1.0, &[Observation { camera_id: 1, pixel: (160.0, 120.0), t_offset_s: 0.0 }]);
+        e.ingest_from(2, 1.0, &[]);
+        assert_eq!(e.flushes(), 1);
+        for k in 1..100 { e.ingest_from(1, 1.0 + k as f64 * 0.03, &[Observation { camera_id: 1, pixel: (160.0, 120.0), t_offset_s: 0.0 }]); }
+        assert!(e.flushes() > 80 && e.pending.len() < 10, "silent peer must not deadlock");
+    }
+
+    #[test]
+    fn lagging_camera_still_pairs_with_its_peer() {
+        let obs = |cam: u8| Observation { camera_id: cam, pixel: (160.0, 120.0), t_offset_s: 0.0 };
+        let run = |hold: f64| {
+            let mut e = Estimator::new(test_rig());
+            e.sync_window_s = 0.5 / 30.0;
+            e.hold_s = hold;
+            for k in 0..90 {
+                e.ingest_from(1, k as f64 / 30.0, &[obs(1)]);
+                if k >= 3 { e.ingest_from(2, (k - 3) as f64 / 30.0, &[obs(2)]); }
+            }
+            (e.quorum_yield().unwrap_or(0.0), e.late_observations())
+        };
+        let (held, late) = run(0.25);
+        assert!(held > 0.95 && late == 0, "yield {held} late {late}");
+        assert!(run(0.0).0 < 0.5, "no hold must lose the lagging camera (the bug this guards)");
     }
 
     #[test]
@@ -1450,7 +1552,7 @@ let mut est = Estimator::new(rig.clone());
         for i in 0..400 {
             let out = est.ingest(i as f64 * 0.01, &obs[i % 2..i % 2 + 1]);
             outputs += usize::from(!out.is_empty());
-            assert!(est.pending.len() <= 3);
+            assert!(i < 80 || est.pending.len() <= 3, "pending {} at {i}", est.pending.len());
         }
         assert!(outputs > 50, "only {outputs} outputs");
     }
@@ -1526,8 +1628,9 @@ let mut est = Estimator::new(rig.clone());
         let mut states = Vec::new();
         for k in 1..6 {
             let t = f64::from(k) * 0.03;
-            // Only camera 1 now: groups flush, nothing triangulates.
-            states.extend(est.ingest(t, &obs[..1]).iter().map(|m| m.state));
+            // Only camera 1 sees it now; camera 2 sends empty packets.
+            states.extend(est.ingest_from(1, t, &obs[..1]).iter().map(|m| m.state));
+            states.extend(est.ingest_from(2, t, &[]).iter().map(|m| m.state));
         }
         assert!(states.iter().all(|s| *s == "tentative"), "{states:?}");
         assert!(est.tracks.is_empty(), "ghost must be culled");

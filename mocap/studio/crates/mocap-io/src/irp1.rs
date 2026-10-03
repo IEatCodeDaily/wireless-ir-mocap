@@ -72,6 +72,26 @@ impl Irp1Packet {
     pub fn marker_capture_us(&self, marker: &Irp1Marker) -> f64 {
         self.capture_us as f64 + f64::from(marker.y()) * f64::from(self.row_period_ns) / 1000.0
     }
+
+    /// The paced FREX trigger this frame answers, as that trigger's exact hub
+    /// instant in us. Nodes fire trigger k at hub time k * period_ps
+    /// (live_track.c, period_ps = 1e12 / fps), and the driver only starts a
+    /// frame on the image VSYNC 1.5-12 ms after its trigger (cam_hal.c
+    /// TRIG_IMAGE_MIN/MAX_US). Every camera's answer to trigger k therefore
+    /// maps to the SAME value, so the estimator groups by identity.
+    /// None: clock not valid, unpaced, or row 0 is outside that window - not
+    /// a FREX answer to any trigger, so it must not be solved with anything.
+    pub fn trigger_slot_us(&self, period_ps: u64) -> Option<f64> {
+        const IMAGE_MIN_US: u64 = 1_500;
+        const IMAGE_MAX_US: u64 = 12_000;
+        if period_ps == 0 || self.flags & 0x01 == 0 { return None; }
+        let capture_ps = u128::from(self.capture_us) * 1_000_000;
+        let period_ps = u128::from(period_ps);
+        let slot_ps = capture_ps / period_ps * period_ps;
+        let delay_ps = capture_ps - slot_ps;
+        (u128::from(IMAGE_MIN_US) * 1_000_000..=u128::from(IMAGE_MAX_US) * 1_000_000)
+            .contains(&delay_ps).then_some(slot_ps as f64 / 1.0e6)
+    }
 }
 
 /// Parse one IRP1 datagram. Returns None if too short or the magic mismatches.
@@ -131,6 +151,49 @@ mod tests {
         bytes[4] = IRP1_VERSION;
         bytes[7] = marker_count;
         bytes
+    }
+
+    #[test]
+    fn review_fractional_window_end_rejects_stray() {
+        let mut pkt = parse(&packet(0)).unwrap();
+        pkt.flags = 1;
+        pkt.capture_us = 40_572; // trigger = 28571.428571 us; delay > 12000 us
+        assert_eq!(pkt.trigger_slot_us(1_000_000_000_000 / 35), None);
+    }
+
+    #[test]
+    fn review_long_uptime_keeps_valid_trigger() {
+        let mut pkt = parse(&packet(0)).unwrap();
+        pkt.flags = 1;
+        pkt.capture_us = 20_000_000_003_000;
+        assert_eq!(pkt.trigger_slot_us(25_000_000_000), Some(20_000_000_000_000.0));
+    }
+
+    #[test]
+    fn frames_of_one_trigger_share_its_instant_and_strays_have_none() {
+        let period_ps = 1_000_000_000_000 / 35; // 28571.428571 us, as the firmware computes it
+        let slot = |k: u64| (k * period_ps) as f64 / 1e6;
+        let at = |capture_us: u64| {
+            let mut bytes = packet(0);
+            bytes[6] = 0x01; // clock valid
+            bytes[12..20].copy_from_slice(&capture_us.to_le_bytes());
+            parse(&bytes).unwrap().trigger_slot_us(period_ps)
+        };
+        let k = 210_000u64; // ~100 min into the hub epoch
+        let base = (k * period_ps / 1_000_000) as u64;
+        // Two cameras answering trigger k 0.7 ms apart: one identical instant.
+        assert_eq!(at(base + 3_200), Some(slot(k)));
+        assert_eq!(at(base + 3_900), Some(slot(k)));
+        // Row 0 18 ms after trigger k: an autonomous frame, not trigger k's
+        // (nor k+1's) answer. Windowing paired it with the next slot.
+        assert_eq!(at(base + 18_000), None);
+        assert_eq!(at(base + 500), None);
+        // Unpaced or clock-invalid: no trigger identity.
+        let mut bytes = packet(0);
+        bytes[12..20].copy_from_slice(&(base + 3_200).to_le_bytes());
+        assert_eq!(parse(&bytes).unwrap().trigger_slot_us(period_ps), None);
+        bytes[6] = 0x01;
+        assert_eq!(parse(&bytes).unwrap().trigger_slot_us(0), None);
     }
 
     #[test]

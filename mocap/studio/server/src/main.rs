@@ -2227,6 +2227,17 @@ async fn run_sync_sweep(state: AppState, spec: SyncSweepSpec) -> ApiResult<SyncS
     }
 
     let mut hardware = check_hardware(&state, camera_channels(&state, &cameras), 3).await;
+    /* Quarantine boards that fail the memory check: one corrupting board would
+     * otherwise fail every trial for the whole fleet (it stops answering
+     * `mode live`). Its FAIL stays in the report; the rest still get measured. */
+    let failed: Vec<u8> = hardware.iter().filter(|c| c.verdict == "FAIL").filter_map(|c| c.node_id).collect();
+    let cameras: Vec<u8> = cameras.into_iter().filter(|id| !failed.contains(id)).collect();
+    if cameras.len() < 2 {
+        return Err(ApiError(format!("hardware check failed on nodes {failed:?}; fewer than 2 healthy cameras left to sweep")));
+    }
+    for check in hardware.iter_mut().filter(|c| c.verdict == "FAIL") {
+        check.detail = format!("{}; excluded from the sweep", check.detail);
+    }
     let mut trials: Vec<SyncTrial> = Vec::new();
     for resolution in &resolutions {
         let ladder = if spec.candidates_fps.is_empty() {
@@ -5611,11 +5622,15 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                      * session setup, never in the receive loop. The sink only
                      * enqueues, and is a no-op while not recording. */
                     estimator.set_debug_sink(recorder_sink(state.recorder.clone()));
-                    /* Paced nodes share one hub slot grid: half a period never
-                     * merges two slots or splits one.
-                     * ponytail: one fps fleet-wide; per-node rates need max(period)/2. */
+                    /* Paced FREX: group by trigger identity. Every frame is
+                     * stamped with its own trigger's exact hub instant
+                     * (slot_period_ps = the firmware's 1e12 / fps), so a zero
+                     * window joins only frames of the SAME trigger and
+                     * cross-trigger triangulation cannot happen.
+                     * ponytail: one fps fleet-wide; per-node rates need a common grid. */
                     let fps = fps_override.unwrap_or_else(|| paced_tracking_fps(&resolution)).max(1);
-                    estimator.sync_window_s = 0.5 / f64::from(fps);
+                    estimator.slot_period_ps = 1_000_000_000_000 / u64::from(fps);
+                    estimator.sync_window_s = 0.0;
                     let (min_cameras, two_ray_gate_mm) = *state.tracker_knobs.lock();
                     if let Some(n) = min_cameras { estimator.min_cameras = n; }
                     if let Some(mm) = two_ray_gate_mm { estimator.cfg.two_ray_gate_mm = mm; }
@@ -6495,11 +6510,22 @@ fn estimator_input(
     pkt: &mocap_io::irp1::Irp1Packet,
     host_s: f64,
     hub_offset: &mut Option<f64>,
+    slot_period_ps: u64,
 ) -> (Option<f64>, Vec<Observation>) {
+    /* Paced FREX: the frame's time IS its trigger's hub instant, identical on
+     * every camera that answered that trigger, so the estimator groups frames
+     * by trigger identity and never across triggers. A frame that answers no
+     * trigger (row 0 outside the driver's image window) keeps its own time so
+     * it still tells the estimator this camera is past it, but contributes no
+     * rays: it is not simultaneous with anything. */
+    let paced = slot_period_ps > 0;
+    let slot_us = pkt.trigger_slot_us(slot_period_ps);
+    let stray = paced && slot_us.is_none();
+    let base_us = slot_us.unwrap_or(pkt.capture_us as f64);
     let capture_s = (pkt.flags & 0x01 != 0).then(|| {
-        // Group on row 0; each marker's own row offset rides in
-        // Observation::t_offset_s so the EKF applies it per pixel.
-        let capture = pkt.capture_us as f64 / 1.0e6;
+        // Group on row 0 (or its trigger); each marker's own row instant
+        // rides in Observation::t_offset_s so the EKF applies it per pixel.
+        let capture = base_us / 1.0e6;
         // Rebase the hub clock onto the host's own epoch so both bases share a
         // scale. Differences between nodes - the only thing grouping depends
         // on - survive unchanged. Re-derived when the two bases disagree by
@@ -6515,14 +6541,20 @@ fn estimator_input(
     let observations = pkt
         .markers
         .iter()
-        .filter(|_| intrinsic_corrected) // raw pixels cannot define a calibrated ray
+        .filter(|_| intrinsic_corrected && !stray) // raw pixels cannot define a calibrated ray
         .map(|m| Observation {
             camera_id: pkt.camera_id,
             pixel: (f64::from(m.x()), f64::from(m.y())),
-            t_offset_s: if capture_s.is_some() { (pkt.marker_capture_us(m) - pkt.capture_us as f64) / 1.0e6 } else { 0.0 },
+            t_offset_s: if capture_s.is_some() { (pkt.marker_capture_us(m) - base_us) / 1.0e6 } else { 0.0 },
         })
         .collect();
     (capture_s, observations)
+}
+
+/// estimator_input re-derived the hub offset: the hub clock started a new
+/// epoch, so the estimator must forget the old one (`Estimator::new_epoch`).
+fn new_hub_epoch(before: Option<f64>, after: Option<f64>) -> bool {
+    before.is_some() && before != after
 }
 
 /// Receive-loop state that outlives one datagram.
@@ -6698,7 +6730,10 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
     // Arrival time stays the fallback for a node whose clock
     // model is not valid: its capture_us is a raw boot-relative
     // stamp that cannot be compared with any other node's.
-        let (capture_s, observations) = estimator_input(&pkt, host_s, &mut rx.hub_offset);
+        let slot_period_ps = state.estimator.lock().as_ref().map_or(0, |e| e.slot_period_ps);
+        let epoch_before = rx.hub_offset;
+        let (capture_s, observations) = estimator_input(&pkt, host_s, &mut rx.hub_offset, slot_period_ps);
+        let rebased = new_hub_epoch(epoch_before, rx.hub_offset);
     // Every live track, only when a capture-time group actually closed
     // (ingest otherwise returns a snapshot that was already published).
     let mut bodies: Vec<BodyPose> = Vec::new();
@@ -6711,7 +6746,8 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
                     state.recorder.record_rig(recorded_rig(&est.rig, frame_width, frame_height));
                 }
                 let flushes = est.flushes();
-                let mut out = est.ingest(capture_s.unwrap_or(host_s), &observations);
+                if rebased { est.new_epoch(); }
+                let mut out = est.ingest_from(pkt.camera_id, capture_s.unwrap_or(host_s), &observations);
                 if est.flushes() == flushes { out.clear(); } else { bodies = est.body_poses().to_vec(); group_s = est.last_flush(); }
                 /* Quorum yield, not per-node fps, is what a
                  * capture cadence has to be tuned against: a
@@ -9011,6 +9047,38 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         assert_eq!(got, want);
     }
 
+    /* Replay a live tracking recording (MOCAP_REPLAY=<mcap>, rig from MOCAP_STUDIO_DIR)
+     * through the real estimator in arrival order and report quorum yield / late drops. */
+    #[test]
+    #[ignore]
+    fn replay_live_recording() {
+        let path = std::env::var("MOCAP_REPLAY").expect("MOCAP_REPLAY");
+        let bytes = std::fs::read(&path).unwrap();
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        // Live recordings may lack a footer (still being written): stop at the first bad record.
+        for m in mcap::MessageStream::new(&bytes).unwrap() {
+            let Ok(m) = m else { break };
+            if let Ok(v) = serde_json::from_slice(&m.data) { rows.push(v); }
+        }
+        rows.sort_by_key(|v| v["host_time_ns"].as_u64().unwrap_or(0));
+        let mut est = super::load_estimator("vga").expect("rig from MOCAP_STUDIO_DIR");
+        est.sync_window_s = 0.5 / 35.0;
+        let mut hub: Option<f64> = None;
+        let mut poses = 0usize;
+        for v in &rows {
+            let host_s = v["host_time_ns"].as_u64().unwrap() as f64 / 1e9;
+            let cam = v["camera_id"].as_u64().unwrap() as u8;
+            let cap = v["capture_us"].as_u64().unwrap() as f64 / 1e6;
+            let t = if v["flags"].as_u64().unwrap() & 1 != 0 { let o = *hub.get_or_insert(host_s - cap); cap + o } else { host_s };
+            let obs: Vec<_> = v["markers"].as_array().unwrap().iter().filter(|m| m["flags"].as_u64().unwrap_or(0) & 2 != 0)
+                .map(|m| mocap_io::tracking::Observation { camera_id: cam, pixel: (m["x"].as_f64().unwrap(), m["y"].as_f64().unwrap()), t_offset_s: 0.0 }).collect();
+            let f = est.flushes();
+            let out = est.ingest_from(cam, t, &obs);
+            if est.flushes() != f && !out.is_empty() { poses += 1; }
+        }
+        eprintln!("REPLAY {path}: packets {} flushes {} quorum_yield {:.3} late {} groups_with_3d {}", rows.len(), est.flushes(), est.quorum_yield().unwrap_or(0.0), est.late_observations(), poses);
+    }
+
     #[test]
     fn tracking_benchmark() {
         eprintln!("| markers | packets | parse us/pkt | handle us/pkt | ingest us/pkt | RMS mm | RMS clear mm | yield | ID switches (clear) | latency p50/p95 ms | poses | late obs |");
@@ -9091,8 +9159,8 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
                     if let Some((x, y)) = px { assert!((0.0..640.0).contains(&x) && (0.0..480.0).contains(&y), "cam {cam} off-sensor {x},{y}"); }
                     let pkt = datagram(*cam, frame, capture_us, px);
                     let host_s = capture_us as f64 / 1e6 + latency_s(frame);
-                    let (capture_s, obs) = super::estimator_input(&pkt, host_s, &mut hub_offset);
-                    if let Some(tm) = est.ingest(capture_s.unwrap_or(host_s), &obs).last() { last = Some(tm.position); }
+                    let (capture_s, obs) = super::estimator_input(&pkt, host_s, &mut hub_offset, 0);
+                    if let Some(tm) = est.ingest_from(pkt.camera_id, capture_s.unwrap_or(host_s), &obs).last() { last = Some(tm.position); }
                 }
             }
             (last.map(|p: [f64; 3]| ((p[0] - truth.x).powi(2) + (p[1] - truth.y).powi(2) + (p[2] - truth.z).powi(2)).sqrt()), est.quorum_yield().unwrap_or(0.0), est.late_observations())
@@ -9110,6 +9178,81 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         eprintln!("one blind camera: error {err:?} mm, yield {yield_frac}, late {late}");
         assert!(err.is_some_and(|e| e < 1.0), "error {err:?} mm");
         assert!(yield_frac > 0.9 && late == 0, "yield {yield_frac} late {late}");
+    }
+
+    /* Paced FREX groups by trigger identity. The half-slot window this
+     * replaced paired camera 2's autonomous frame (row 0 18 ms after trigger
+     * k) with camera 1's answer to trigger k+1, 10.6 ms later: two exposures
+     * solved as one. Now only frames of the same trigger meet. */
+    #[test]
+    fn review_paced_invalid_clock_has_no_rays() {
+        let mut pkt = mocap_io::irp1::parse(&irp1_bytes(0, 1, 28_000, &[(320.0, 240.0)])).unwrap();
+        pkt.flags &= !1;
+        assert!(super::estimator_input(&pkt, 1.0, &mut None, 25_000_000_000).1.is_empty());
+        assert_eq!(super::estimator_input(&pkt, 1.0, &mut None, 0).1.len(), 1);
+    }
+
+    #[test]
+    fn review_rebase_preserves_distinct_trigger_identity() {
+        let mut hub = None;
+        let mut stamps = Vec::new();
+        let mut est = mocap_io::tracking::Estimator::new(sim_rig());
+        est.sync_window_s = 0.0;
+        est.hold_s = 0.0;
+        for (cam, capture) in [(0, 10_003_000), (1, 28_000)] {
+            let mut pkt = mocap_io::irp1::parse(&irp1_bytes(cam, 1, capture, &[(320.0, 240.0)])).unwrap();
+            pkt.clock_rev = cam as u16;
+            let before = hub;
+            let (t, obs) = super::estimator_input(&pkt, 20.0, &mut hub, 25_000_000_000);
+            if super::new_hub_epoch(before, hub) { est.new_epoch(); }
+            stamps.push(t);
+            est.ingest_from(cam, t.unwrap(), &obs);
+        }
+        est.ingest_from(0, 20.3, &[]);
+        // Both frames map onto 20.0 (old epoch, then rebased new epoch):
+        // the old one must be gone, never paired with the new one.
+        assert_eq!(stamps[0], stamps[1], "precondition: epochs collide on one key");
+        assert_eq!(est.quorum_yield(), Some(0.0), "different triggers reached triangulation quorum");
+    }
+
+    #[test]
+    fn paced_frames_triangulate_only_with_their_own_trigger() {
+        use mocap_io::tracking::{project, Estimator};
+        let rig = sim_rig();
+        let mut truth = rig.cameras[0].2.center();
+        (truth.x, truth.y, truth.z) = (40.0, -30.0, -60.0);
+        let period_ps = 1_000_000_000_000u64 / 35;
+        let trigger_us = |k: u64| k * period_ps / 1_000_000;
+        // (camera, capture_us) per packet, every camera sees the marker.
+        let run = |frames: &[(u8, u64)]| {
+            let mut est = Estimator::new(rig.clone());
+            est.slot_period_ps = period_ps;
+            est.sync_window_s = 0.0;
+            let mut hub_offset = None;
+            for (seq, &(cam, capture_us)) in frames.iter().enumerate() {
+                let (_, intr, pose) = rig.cameras.iter().find(|c| c.0 == cam).unwrap();
+                let px = project(intr, pose, &truth).unwrap();
+                let pkt = mocap_io::irp1::parse(&irp1_bytes(cam, seq as u32, capture_us, &[px])).unwrap();
+                let (capture_s, obs) = super::estimator_input(&pkt, capture_us as f64 / 1e6 + 0.004, &mut hub_offset, period_ps);
+                est.ingest_from(cam, capture_s.unwrap(), &obs);
+            }
+            // Close whatever is held: every camera reports far past it.
+            let end = trigger_us(1_000) + 3_000;
+            for (cam, _, _) in &rig.cameras {
+                let pkt = mocap_io::irp1::parse(&irp1_bytes(*cam, 999, end, &[])).unwrap();
+                let (capture_s, obs) = super::estimator_input(&pkt, end as f64 / 1e6, &mut hub_offset, period_ps);
+                est.ingest_from(*cam, capture_s.unwrap(), &obs);
+            }
+            // Groups that reached quorum (empty trailing flushes don't count).
+            (est.quorum_yield().unwrap_or(0.0) * est.flushes() as f64).round() as u64
+        };
+        let k = 500u64;
+        // Same trigger, row 0 0.7 ms apart: one group, triangulated.
+        assert_eq!(run(&[(0, trigger_us(k) + 3_200), (1, trigger_us(k) + 3_900)]), 1, "same-trigger frames must form one group");
+        // Camera 1's stray (no trigger) next to camera 0's trigger k+1 answer.
+        assert_eq!(run(&[(1, trigger_us(k) + 18_000), (0, trigger_us(k + 1) + 3_200)]), 0, "a frame of another instant must never triangulate");
+        // Adjacent triggers, both answered: never merged into one group.
+        assert_eq!(run(&[(0, trigger_us(k) + 3_200), (1, trigger_us(k + 1) + 3_200)]), 0, "different triggers must never meet");
     }
 
 }
