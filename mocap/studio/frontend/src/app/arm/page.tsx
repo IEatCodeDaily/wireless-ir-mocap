@@ -6,7 +6,7 @@
  * docked in the main window or popped out into its own (`?window=1`). */
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ExternalLink, OctagonX } from "lucide-react";
+import { Circle, ExternalLink, OctagonX, Square } from "lucide-react";
 import { api, type ArmConfig, type ArmStatus } from "@/lib/api";
 import { useStore } from "@/lib/store";
 import { PageHeader } from "@/components/page-header";
@@ -27,7 +27,8 @@ export default function ArmPage() {
   const wsConnected = useStore((s) => s.wsConnected);
   const [port, setPort] = useState("");
   const [draft, setDraft] = useState<ArmConfig | null>(null);
-  const run = useMutation({ mutationFn: (f: () => Promise<unknown>) => f() });
+  const rec = useQuery({ queryKey: ["arm-recording"], queryFn: api.recordingStatus, refetchInterval: 1000 });
+  const run = useMutation({ mutationFn: (f: () => Promise<unknown>) => f(), onSettled: () => rec.refetch() });
   const s: ArmStatus | undefined = status.data;
   const cfg = draft ?? s?.config;
   const connected = !!s?.connected;
@@ -40,6 +41,9 @@ export default function ArmPage() {
   return <div className="flex flex-col gap-4">
     <PageHeader title="Arm" description="Robot arm driven by the IR rig: calibrate once, then the tool holds a fixed distance from a moving dot.">
       {!POPPED && <Button variant="outline" size="sm" onClick={() => window.open("/arm?window=1", "_blank", "width=1100,height=760")}><ExternalLink /> Open in window</Button>}
+      {rec.data?.recording
+        ? <Button variant="outline" size="sm" onClick={() => run.mutate(api.stopRecording)} title={rec.data.path ?? undefined}><Square className="text-red-500" /> Stop recording · {rec.data.recorded}</Button>
+        : <Button variant="outline" size="sm" onClick={() => run.mutate(() => api.startRecording("tracking", "arm"))} title="Arm joints, commanded and IR-measured tool, every link body, all IR tracks: one .rrd"><Circle className="fill-red-500 text-red-500" /> Record</Button>}
       <Button size="lg" className="bg-red-600 px-5 font-bold text-white hover:bg-red-500" onClick={() => run.mutate(api.armStop)} disabled={!connected} aria-label="Emergency stop"><OctagonX /> STOP</Button>
     </PageHeader>
 

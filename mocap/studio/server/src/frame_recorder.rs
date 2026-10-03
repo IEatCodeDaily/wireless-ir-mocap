@@ -161,6 +161,24 @@ pub struct RecordedBody {
     pub capture_us: u64,
 }
 
+/// One arm-worker tick: what the controller reports, and the same tool point
+/// as the IR rig sees it. Recorded beside the link bodies (world/bodies/*) so
+/// a session holds the arm's commanded, reported and measured pose together.
+pub struct RecordedArm {
+    pub unix_us: u64,
+    /// Controller-reported joints, degrees (J1 base, J2 rear arm, J3 forearm).
+    pub joints_deg: [f64; 3],
+    /// Controller-reported tool point, robot frame, mm.
+    pub robot_xyz: [f64; 3],
+    /// Last streamed/queued setpoint, robot frame, mm.
+    pub command_robot: Option<[f64; 3]>,
+    /// Reported tool mapped through the calibration (no drift correction:
+    /// the gap to `ir_tool` IS the error being validated).
+    pub reported_world: Option<[f64; 3]>,
+    /// Tool point measured by the IR rig via the end-effector body.
+    pub ir_tool: Option<[f64; 3]>,
+}
+
 /// One camera of the rig in use: K, resolution and world pose (OpenCV
 /// camera = R * world + t, millimetres). Logged once per recording so the
 /// viewer draws frustums and projects each camera's centroids through it.
@@ -271,6 +289,7 @@ pub enum Sample {
     Centroids(RecordedCentroids),
     Pose(RecordedPose),
     Body(RecordedBody),
+    Arm(RecordedArm),
     Rig(Vec<RecordedCamera>),
     Rays(RecordedRays),
     Track(RecordedTrack),
@@ -691,6 +710,39 @@ impl FrameRecorder {
                                 &rerun::Points3D::new(b.pose.points_mm.iter().map(|p| p.map(|v| v as f32))).with_radii([rerun::components::Radius::new_ui_points(2.0)]),
                             ), &mut first_error);
                         }
+                        Sample::Arm(a) => {
+                            /* Exact host time on `timestamp`. trigger/tick are
+                             * left at the newest IR capture, so each arm tick
+                             * also lines up with the frame it was computed on.
+                             * ponytail: host clock, not capture clock - off by
+                             * the serial round trip (~10 ms); stamp from the
+                             * controller if IK validation ever needs better. */
+                            stream.set_timestamp_nanos_since_epoch("timestamp", a.unix_us as i64 * 1_000);
+                            for (i, j) in a.joints_deg.iter().enumerate() {
+                                record_log_error(stream.log(format!("arm/joints/j{}", i + 1), &rerun::Scalars::single(*j)), &mut first_error);
+                            }
+                            for (axis, v) in ["x", "y", "z"].iter().zip(a.robot_xyz) {
+                                record_log_error(stream.log(format!("arm/tool_robot/{axis}"), &rerun::Scalars::single(v)), &mut first_error);
+                            }
+                            if let Some(c) = a.command_robot {
+                                for (axis, v) in ["x", "y", "z"].iter().zip(c) {
+                                    record_log_error(stream.log(format!("arm/command_robot/{axis}"), &rerun::Scalars::single(v)), &mut first_error);
+                                }
+                            }
+                            let f = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
+                            if let Some(p) = a.reported_world {
+                                record_log_error(stream.log("world/arm/reported", &rerun::Points3D::new([f(p)])
+                                    .with_radii([rerun::components::Radius::new_ui_points(5.0)]).with_colors([[96, 165, 250]])), &mut first_error);
+                            }
+                            if let Some(p) = a.ir_tool {
+                                record_log_error(stream.log("world/arm/ir_tool", &rerun::Points3D::new([f(p)])
+                                    .with_radii([rerun::components::Radius::new_ui_points(5.0)]).with_colors([[52, 211, 153]])), &mut first_error);
+                            }
+                            if let (Some(r), Some(m)) = (a.reported_world, a.ir_tool) {
+                                let e = ((r[0] - m[0]).powi(2) + (r[1] - m[1]).powi(2) + (r[2] - m[2]).powi(2)).sqrt();
+                                record_log_error(stream.log("arm/ir_error_mm", &rerun::Scalars::single(e)), &mut first_error);
+                            }
+                        }
                         Sample::Rig(cameras) => {
                             /* Static: the rig does not change within a
                              * session. Transform3D is camera-to-world
@@ -983,6 +1035,10 @@ impl FrameRecorder {
     /// Record the rig (K, resolution, pose per camera) the session tracks with.
     pub fn record_body(&self, body: RecordedBody) {
         self.submit(Sample::Body(body));
+    }
+
+    pub fn record_arm(&self, arm: RecordedArm) {
+        self.submit(Sample::Arm(arm));
     }
 
     pub fn record_rig(&self, cameras: Vec<RecordedCamera>) {

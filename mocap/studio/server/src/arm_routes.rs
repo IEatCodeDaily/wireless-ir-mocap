@@ -286,6 +286,14 @@ impl Worker {
             self.set(|s| s.calibration = Some(c));
             self.save();
         }
+        if self.state.recorder.is_active() {
+            let unix_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+            self.state.recorder.record_arm(crate::frame_recorder::RecordedArm {
+                unix_us, joints_deg: [pose.joints[0], pose.joints[1], pose.joints[2]], robot_xyz: pose.xyz,
+                command_robot: follow.as_ref().and_then(|f| f.command_robot),
+                reported_world: cal.as_ref().map(|c| c.to_world(xyz).into()), ir_tool: ee_tool.map(Into::into),
+            });
+        }
         let drift = self.drift.0;
         self.set(|s| {
             s.pose = Some(pose); s.alarm = alarm || (s.alarm && self.tick % 10 != 0); s.mode = mode_name; s.follow = follow;
@@ -358,7 +366,7 @@ mod tests {
         let tool = V3::new(20.0, 0.0, 0.0);
         let pts = vec![[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [0.0, 30.0, 0.0]];
         let mut w = Worker::new(state.clone());
-        let mut tick = |w: &mut Worker, dot: Option<V3>| {
+        let tick = |w: &mut Worker, dot: Option<V3>| {
             // Cameras see the end-effector body where the arm really is.
             if let Some(a) = w.arm.as_mut() {
                 let p = V3::from(a.pose().unwrap().xyz);
@@ -390,12 +398,19 @@ mod tests {
         assert!(dir.join("arm.json").is_file(), "calibration not persisted");
 
         w.handle(Cmd::Follow(true));
+        // Arm pose lands in the session recording while one is running.
+        state.recorder.start(&dir, "tracking").expect("start recording");
+        let before = state.recorder.recorded();
         // Dot wanders through the reachable volume, in world coordinates.
         for i in 0..400 {
             let s = f64::from(i) * 0.02;
             let dot = r * V3::new(140.0 + 40.0 * s.sin(), 30.0 * s.cos(), 40.0) + t;
             tick(&mut w, Some(dot));
         }
+        let recorded = state.recorder.recorded() - before;
+        let rrd = state.recorder.stop().expect("stop recording");
+        assert!(recorded >= 300, "arm ticks recorded: {recorded}");
+        assert!(std::fs::metadata(&rrd).map_or(0, |m| m.len()) > 10_000, "rrd too small");
         let st = state.arm.status.lock().clone();
         assert_eq!(st.mode, "following");
         let f = st.follow.expect("following produced no step");
