@@ -40,11 +40,13 @@ export default function CalibrationPage() {
   const solvedAt = saved.data?.extrinsics_solved_unix_ms;
   const solvedLabel = !solution ? "Never solved" : solvedAt == null ? "Solved (time unavailable)" : `Solved ${ago(solvedAt)}`;
   const switchTab = (next: "all" | "intrinsic" | "extrinsic") => void navigate({ search: { tab: next } });
-  return <div className="max-w-[1600px] space-y-6">
+  /* Extrinsic is a full-window workspace (3D + steps); the other tabs scroll. */
+  const fill = tab === "extrinsic";
+  return <div className={fill ? "flex h-full min-h-[560px] flex-col gap-4" : "max-w-[1600px] space-y-6"}>
     <PageHeader title="Calibration" description={`Calibrate each lens, then solve the rig geometry. ${calibrated}/${nodes.length} online cameras have real saved intrinsics.`} />
     {!wsConnected && <p role="status" className="rounded-lg border bg-muted p-2 text-xs">Live updates disconnected — reconnecting; values may be stale.</p>}
     {running && <div className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b bg-card/95 p-3 backdrop-blur" aria-live="polite"><span className="text-sm">{running.kind.replace(/-/g, " ")} · {String(running.progress.phase ?? "Running").replace(/_/g, " ")}</span><Button size="sm" variant="outline" disabled={cancel.isPending} onClick={() => cancel.mutate(running.kind)}>{cancel.isPending ? "Cancelling…" : "Cancel"}</Button></div>}
-    <Tabs value={tab} onValueChange={(value) => switchTab(value as "all" | "intrinsic" | "extrinsic")}><TabsList variant="line"><TabsTrigger value="all">All <Badge variant="outline">{calibrated}/{nodes.length}</Badge></TabsTrigger><TabsTrigger value="intrinsic">Intrinsic</TabsTrigger><TabsTrigger value="extrinsic">Extrinsic</TabsTrigger></TabsList>
+    <Tabs className={fill ? "flex min-h-0 flex-1 flex-col" : undefined} value={tab} onValueChange={(value) => switchTab(value as "all" | "intrinsic" | "extrinsic")}><TabsList variant="line"><TabsTrigger value="all">All <Badge variant="outline">{calibrated}/{nodes.length}</Badge></TabsTrigger><TabsTrigger value="intrinsic">Intrinsic</TabsTrigger><TabsTrigger value="extrinsic">Extrinsic</TabsTrigger></TabsList>
       <TabsContent value="all" keepMounted className="space-y-6 pt-5">
         <Card><CardHeader><CardTitle>Rig summary</CardTitle></CardHeader><CardContent className="space-y-4"><div className="grid gap-4 md:grid-cols-3"><Stat size="lg" label="Intrinsics" value={saved.isPending ? "Checking…" : `${calibrated}/${nodes.length}`} /><Stat size="lg" label="Extrinsics" value={saved.isPending ? "Checking…" : solvedLabel} /><Stat size="lg" label="Worst intrinsic RMS" value={worst == null ? "—" : `${worst.toFixed(2)} px`} /></div><div className="flex flex-wrap gap-2"><Button onClick={() => setGuided((value) => !value)}>{guided ? "Hide guided run" : "Run guided full calibration"}</Button><Button variant="outline" disabled={calibrated < 2} title={calibrated < 2 ? "Needs real intrinsics on at least two cameras" : undefined} onClick={() => switchTab("extrinsic")}>Re-solve extrinsics</Button></div>{saved.isError && <p role="alert" className="text-xs text-destructive">Could not load saved calibration records.</p>}</CardContent></Card>
         {guided && <GuidedPanel />}
@@ -56,7 +58,7 @@ export default function CalibrationPage() {
         })}</TableBody></Table> : <p className="text-sm text-muted-foreground">No cameras online. Power the nodes and join the studio Wi-Fi.</p>}</CardContent></Card>
       </TabsContent>
       <TabsContent value="intrinsic" keepMounted className="pt-5"><IntrinsicPanel system={status.data} selectedId={selectedId} onSaved={() => client.invalidateQueries({ queryKey: ["saved-calibration"] })} /></TabsContent>
-      <TabsContent value="extrinsic" keepMounted className="pt-5"><ExtrinsicPanel onCalibrate={(id) => { setSelectedId(id); switchTab("intrinsic"); }} /></TabsContent>
+      <TabsContent value="extrinsic" keepMounted className="min-h-0 flex-1 pt-3"><ExtrinsicPanel onCalibrate={(id) => { setSelectedId(id); switchTab("intrinsic"); }} /></TabsContent>
     </Tabs>
   </div>;
 }

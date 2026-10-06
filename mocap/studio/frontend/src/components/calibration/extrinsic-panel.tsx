@@ -17,8 +17,15 @@ type Pose = { camera_id: number; R: number[][]; t: number[]; reproj_error: numbe
 const initialBoard: Board = { cols: 9, rows: 7, squareMm: 30, target: "ir_constellation", constellation: "0,0,0\n100,0,0\n0,100,0\n0,0,100" };
 const initialCapture: Capture = { resolution: "vga", transport: "udp", fps: 0, frames: 30, shutter: "frex", quality: 12, exposure: 300, gain: 8, targetFrames: 20, hmirror: false, vflip: true };
 
-function Step({ number, title, help, children }: { number: number; title: string; help: string; children: ReactNode }) {
-  return <Card><CardHeader><CardTitle>{number}. {title}</CardTitle><p className="text-xs text-muted-foreground">{help}</p></CardHeader><CardContent className="space-y-3">{children}</CardContent></Card>;
+function Step({ number, title, summary, open, onOpen, children }: { number: number; title: string; summary?: ReactNode; open: boolean; onOpen: () => void; children: ReactNode }) {
+  return <Card size="sm" className="shrink-0 gap-0 py-0">
+    <button type="button" aria-expanded={open} onClick={onOpen} className="flex w-full items-center gap-2 px-3 py-2.5 text-left">
+      <span className={`grid size-5 shrink-0 place-items-center rounded-full text-[11px] font-semibold ${open ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground"}`}>{number}</span>
+      <span className="text-sm font-medium">{title}</span>
+      <span className="ml-auto min-w-0 truncate text-xs text-muted-foreground">{summary}</span>
+    </button>
+    {open && <CardContent className="space-y-3 border-t px-3 py-3">{children}</CardContent>}
+  </Card>;
 }
 
 function base64(bytes: Uint8Array) {
@@ -145,44 +152,54 @@ export default function ExtrinsicPanel({ onCalibrate }: { onCalibrate: (id: numb
     setSessionSolvedAt(Date.now());
     await client.invalidateQueries({ queryKey: ["saved-calibration"] });
   };
-  return <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
-    <div className="space-y-6"><Card><CardHeader><CardTitle>3D layout</CardTitle></CardHeader><CardContent><div className="h-[420px] overflow-hidden rounded-md border bg-muted">
-      {activePoses.length ? <AreaView cams={rigCameras(activePoses, saved.data, capture.resolution)} tracks={[]} bodies={[]} detections={[]} showRays={false} showVelocity={false} highlight={null} viewCam={null} now={Date.now()} /> : <p className="grid h-full place-items-center p-6 text-center text-sm text-muted-foreground">No saved solution yet. Calibrate to place the cameras.</p>}
-    </div></CardContent></Card></div><div className="space-y-6">
-      <Step number={1} title={`Cameras ready · ${calibrated.length} of ${nodes.length}`} help="At least two cameras need real intrinsics at the selected resolution.">{nodes.map((n) => {
+  const [step, setStep] = useState(5);
+  const ir = board.target === "ir_constellation";
+  const tuned = Object.values(nodeTuning).filter((t) => t.exposure_lines != null || t.gain != null).length;
+  const s = (n: number) => ({ number: n, open: step === n, onOpen: () => setStep(step === n ? 0 : n) });
+  /* Fills the window under the page header: the left pane (3D + live view)
+   * takes the spare width, the steps scroll in their own column. */
+  return <div className="flex h-full min-h-0 flex-col gap-4 xl:flex-row">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
+      <div className="relative min-h-[280px] flex-1 overflow-hidden rounded-xl border bg-muted">
+        {activePoses.length ? <AreaView cams={rigCameras(activePoses, saved.data, capture.resolution)} tracks={[]} bodies={[]} detections={[]} showRays={false} showVelocity={false} highlight={null} viewCam={null} now={Date.now()} /> : <p className="grid h-full place-items-center p-6 text-center text-sm text-muted-foreground">No saved solution yet. Calibrate to place the cameras.</p>}
+        <span className="pointer-events-none absolute left-3 top-2 text-xs font-medium text-muted-foreground">3D layout · {activePoses.length} camera{activePoses.length === 1 ? "" : "s"} posed</span>
+      </div>
+      {ir && detecting && <div className="max-h-[45%] shrink-0 overflow-auto rounded-xl border p-3"><DetectionView nodeIds={eligible.map((n) => n.node_id!)} /></div>}
+      {(Object.keys(frames).length > 0 || Object.keys(errors).length > 0) && <div className="max-h-[45%] shrink-0 overflow-auto rounded-xl border p-3"><div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{eligible.map((n) => <div key={n.node_id}><p className="text-xs">Node {n.node_id}</p><div className="relative flex aspect-[4/3] items-center justify-center rounded border bg-muted">{frames[n.node_id!] ? <><img src={frames[n.node_id!]} alt={`Node ${n.node_id} captured frame`} className="h-full w-full object-contain" />{blobs[n.node_id!] && <svg viewBox={`0 0 ${frameSize[0]} ${frameSize[1]}`} className="pointer-events-none absolute inset-0 h-full w-full" preserveAspectRatio="xMidYMid meet" aria-label={`${blobs[n.node_id!].length} detected points`}>{blobs[n.node_id!].map(([x, y], i) => <g key={i}><circle cx={x} cy={y} r={8} fill="none" stroke="#22d3ee" strokeWidth={2} /><text x={x + 10} y={y - 8} fill="#22d3ee" fontSize={14}>{i + 1}</text></g>)}</svg>}</> : <Badge variant="outline" className="text-amber-500">{errors[n.node_id!] ?? "Waiting"}</Badge>}</div></div>)}</div></div>}
+    </div>
+    <div className="flex min-h-0 w-full shrink-0 flex-col gap-2 overflow-y-auto pr-1 xl:w-[440px]">
+      <Step {...s(1)} title="Cameras" summary={`${calibrated.length}/${nodes.length} with intrinsics`}>{nodes.map((n) => {
         const matching = cameraRecords(saved.data, n.node_id!).filter((entry) => entry.record?.resolution === capture.resolution);
         const real = readyIntrinsic(saved.data, n.node_id!, capture.resolution);
         const reason = real ? n.ip_address ? `✓ Saved ${capture.resolution.toUpperCase()} intrinsics${typeof real.record?.solution.rms === "number" ? ` · ${real.record.solution.rms.toFixed(2)} px` : ""}` : "! No Wi-Fi IP" : matching.filter((entry) => !simulated(entry)).length > 1 ? `! Multiple real ${capture.resolution.toUpperCase()} records for this camera; delete one` : matching.length && matching.every(simulated) ? `! ${capture.resolution.toUpperCase()} intrinsic simulated — calibrate the real camera` : matching.length ? "! Invalid saved intrinsic record" : `! No saved ${capture.resolution.toUpperCase()} intrinsics`;
         return <div key={n.node_id} className="flex items-center justify-between gap-2 text-sm"><span>Node {n.node_id} · {saved.isPending ? "Checking saved records…" : saved.isError ? "Could not load saved calibrations" : reason}</span>{!real && <Button size="sm" variant="outline" onClick={() => onCalibrate(n.node_id!)}>Calibrate →</Button>}</div>;
       })}{!nodes.length && <Badge variant="outline">No cameras online</Badge>}</Step>
-      <Step number={2} title="Target" help="Choose a board or enter the measured IR marker coordinates.">
+      <Step {...s(2)} title="Target" summary={ir ? `IR · ${constellation.points.length} LEDs · ${objectName}` : `Board ${board.cols}×${board.rows} · ${board.squareMm} mm`}>
         <BoardConfigCard embedded value={board} onChange={setBoard} showTargetSelect disabled={mutation.isPending}>
-      {board.target === "ir_constellation" && <div className="space-y-2"><p className="text-sm font-medium">Calibrator object</p>
+      {ir && <div className="space-y-2"><p className="text-sm font-medium">Calibrator object</p>
         {!!bodies.data?.length && <div className="flex flex-wrap gap-1">{bodies.data.map((b) => <Button key={b.name} size="sm" variant={b.name === objectName ? "default" : "outline"} disabled={mutation.isPending} onClick={() => { setObjectName(b.name); setBoard({ ...board, constellation: b.points_mm.map((p) => p.join(",")).join("\n") }); }}>{b.name} · {b.points_mm.length}</Button>)}</div>}
         <div className="flex gap-2"><Input aria-label="Object name" value={objectName} onChange={(e) => setObjectName(e.target.value)} disabled={mutation.isPending} /><Button variant="outline" disabled={mutation.isPending} onClick={() => run(saveObject)}>Save as object</Button></div>
       </div>}
         </BoardConfigCard>
       </Step>
-      <Step number={3} title="Camera exposure" help="Fleet exposure and gain are defaults; only entered node values override them.">
-        <CaptureConfigCard embedded mode="extrinsic" value={capture} onChange={setCapture} nodeCount={eligible.length} qualifiedFps={qualifiedFps} disabled={mutation.isPending}>
-          <PerCameraTuning nodeIds={eligible.map((n) => n.node_id!)} value={nodeTuning} onChange={setNodeTuning} />
-        </CaptureConfigCard>
+      <Step {...s(3)} title="Capture setup" summary={`${capture.resolution.toUpperCase()} · ${capture.fps || qualifiedFps || "default"} fps · ${capture.shutter.toUpperCase()}`}>
+        <CaptureConfigCard embedded mode="extrinsic" value={capture} onChange={setCapture} nodeCount={eligible.length} qualifiedFps={qualifiedFps} disabled={mutation.isPending} />
       </Step>
-      <Step number={4} title="Check detection" help={board.target === "ir_constellation" ? "Check that each camera sees the IR markers before recording." : "Inspect captured frames after solving; keep the full board in view."}>
-        {board.target === "ir_constellation" && <><div className="flex flex-wrap items-center gap-2"><Button disabled={detecting || !!blocked} title={blocked ?? undefined} onClick={() => run(ensureTracking)}>Start detection</Button><Button variant="outline" disabled={!detecting || mutation.isPending} title={!detecting ? "Detection is not running" : undefined} onClick={() => run(async () => { await api.stopTracking(); })}>Stop detection</Button>{!detecting && blocked && <Badge variant="outline" className="text-amber-500">{blocked}</Badge>}</div>{detecting && <DetectionView nodeIds={eligible.map((n) => n.node_id!)} />}</>}
-        {Object.keys(frames).length || Object.keys(errors).length ? <div className="grid gap-3 sm:grid-cols-2">{eligible.map((n) => <div key={n.node_id}><p className="text-xs">Node {n.node_id}</p><div className="relative flex aspect-[4/3] items-center justify-center rounded border bg-muted">{frames[n.node_id!] ? <><img src={frames[n.node_id!]} alt={`Node ${n.node_id} captured frame`} className="h-full w-full object-contain" />{blobs[n.node_id!] && <svg viewBox={`0 0 ${frameSize[0]} ${frameSize[1]}`} className="pointer-events-none absolute inset-0 h-full w-full" preserveAspectRatio="xMidYMid meet" aria-label={`${blobs[n.node_id!].length} detected points`}>{blobs[n.node_id!].map(([x, y], i) => <g key={i}><circle cx={x} cy={y} r={8} fill="none" stroke="#22d3ee" strokeWidth={2} /><text x={x + 10} y={y - 8} fill="#22d3ee" fontSize={14}>{i + 1}</text></g>)}</svg>}</> : <Badge variant="outline" className="text-amber-500">{errors[n.node_id!] ?? "Waiting"}</Badge>}</div></div>)}</div> : board.target !== "ir_constellation" && <Badge variant="outline">No captured frames yet</Badge>}
+      <Step {...s(4)} title="Exposure per camera" summary={tuned ? `${tuned} camera${tuned === 1 ? "" : "s"} overridden` : "fleet default"}>
+        <PerCameraTuning nodeIds={eligible.map((n) => n.node_id!)} value={nodeTuning} onChange={setNodeTuning} />
       </Step>
-      <Step number={5} title="Calibrate" help={board.target === "ir_constellation" ? "Wave the calibrator through the volume; still capture needs at least four LEDs." : "Hold the board still and fully visible in every camera."}>
-        {board.target === "ir_constellation" && <div className="flex items-end gap-2"><div className="min-w-0 flex-1"><label htmlFor="wand-seconds" className="text-xs">Record for (s)</label><Input id="wand-seconds" type="number" min={5} max={120} value={wandSeconds} onChange={(e) => setWandSeconds(Number(e.target.value))} disabled={mutation.isPending} /></div><Button className="min-w-0 flex-1" disabled={!!blocked || wandSeconds < 5 || wandSeconds > 120} title={blocked ?? (wandSeconds < 5 || wandSeconds > 120 ? "Use 5–120 seconds" : undefined)} onClick={() => run(recordWand)}>{mutation.isPending && <LoaderCircle className="mr-2 size-4 shrink-0 animate-spin" />}Record wand & solve</Button></div>}
-        {(board.target !== "ir_constellation" || constellation.points.length >= 4) && <Button disabled={!!blocked} title={blocked ?? undefined} onClick={() => run(captureAndSolve)}>{mutation.isPending && <LoaderCircle className="mr-2 size-4 shrink-0 animate-spin" />}Capture & solve</Button>}
-        {(blocked || (board.target === "ir_constellation" && (wandSeconds < 5 || wandSeconds > 120))) && <Badge variant="outline" className="text-amber-500">{blocked ?? "Use 5–120 seconds"}</Badge>}
+      <Step {...s(5)} title={ir ? "Detect & record wand" : "Capture & solve"} summary={detecting ? <Badge variant="outline" className="text-emerald-400">detecting</Badge> : activePoses.length ? `${activePoses.length} posed` : undefined}>
+        {ir && <div className="flex flex-wrap items-center gap-2"><Button variant={detecting ? "outline" : "default"} disabled={!detecting && !!blocked} title={blocked ?? undefined} onClick={() => run(detecting ? async () => { await api.stopTracking(); } : ensureTracking)}>{detecting ? "Stop detection" : "Start detection"}</Button><span className="text-xs text-muted-foreground">Live blobs show on the left; every camera must see all {constellation.points.length} LEDs.</span></div>}
+        {ir && <div className="flex items-end gap-2"><div className="w-24"><label htmlFor="wand-seconds" className="text-xs">Record (s)</label><Input id="wand-seconds" type="number" min={5} max={120} value={wandSeconds} onChange={(e) => setWandSeconds(Number(e.target.value))} disabled={mutation.isPending} /></div><Button className="min-w-0 flex-1" disabled={!!blocked || wandSeconds < 5 || wandSeconds > 120} title={blocked ?? (wandSeconds < 5 || wandSeconds > 120 ? "Use 5–120 seconds" : undefined)} onClick={() => run(recordWand)}>{mutation.isPending && <LoaderCircle className="mr-2 size-4 shrink-0 animate-spin" />}Record wand & solve</Button></div>}
+        {(!ir || constellation.points.length >= 4) && <Button className="w-full" disabled={!!blocked} title={blocked ?? undefined} onClick={() => run(captureAndSolve)}>{mutation.isPending && <LoaderCircle className="mr-2 size-4 shrink-0 animate-spin" />}Capture & solve</Button>}
+        {(blocked || (ir && (wandSeconds < 5 || wandSeconds > 120))) && <Badge variant="outline" className="text-amber-500">{blocked ?? "Use 5–120 seconds"}</Badge>}
+        {ir && <div className="flex flex-wrap items-center gap-2 border-t pt-3"><Button variant="secondary" disabled={!!blocked || !activePoses.length} title={blocked ?? (!activePoses.length ? "Solve extrinsics first" : undefined)} onClick={() => run(zeroWorld)}>Zero world coordinate</Button><span className="text-xs text-muted-foreground">Hold the calibrator still at the origin.</span></div>}
         {wandNotes.map((n) => <p key={n} className="text-xs">{n}</p>)}
       </Step>
-      {board.target === "ir_constellation" && <Step number={6} title="Set world origin" help="Hold the calibrator still at the desired origin before zeroing."><div className="flex flex-wrap items-center gap-2"><Button variant="secondary" disabled={!!blocked || !activePoses.length} title={blocked ?? (!activePoses.length ? "Solve extrinsics first" : undefined)} onClick={() => run(zeroWorld)}>Zero world coordinate</Button>{!activePoses.length && <Badge variant="outline" className="text-amber-500">Solve extrinsics first</Badge>}</div></Step>}
-      <Step number={7} title="Result" help="Reprojection error per camera; lower is better.">
+      <Step {...s(6)} title="Result" summary={activePoses.length ? `worst ${Math.max(...activePoses.map((p) => p.reproj_error)).toFixed(2)} px` : "no solution"}>
         {activePoses.length ? activePoses.map((p) => <div key={p.camera_id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-2 text-xs"><span>cam {p.camera_id} · t=[{p.t.map((v) => v.toFixed(0)).join(", ")}] mm</span><Badge variant="outline">{p.reproj_error.toFixed(2)} px · {p.reproj_error < 0.5 ? "Good" : p.reproj_error <= 1 ? "Fair" : "Re-calibrate"}</Badge></div>) : <Badge variant="outline">No solution yet</Badge>}
       </Step>
-      {error && <Card className="border-destructive/50 bg-destructive/5"><CardContent role="alert" className="pt-6 text-sm text-destructive whitespace-pre-wrap">{error}</CardContent></Card>}
+      {error && <Card size="sm" className="shrink-0 border-destructive/50 bg-destructive/5"><CardContent role="alert" className="text-sm text-destructive whitespace-pre-wrap">{error}</CardContent></Card>}
     </div>
   </div>;
 }
