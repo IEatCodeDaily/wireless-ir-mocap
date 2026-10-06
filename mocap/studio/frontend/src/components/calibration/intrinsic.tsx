@@ -9,8 +9,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { LoaderCircle } from "lucide-react";
 
-const initialBoard: Board = { cols: 8, rows: 6, squareMm: 30, target: "checkerboard_magenta", constellation: "" };
-const initialCapture: Capture = { resolution: "vga", transport: "udp", fps: 15, frames: 30, shutter: "frex", quality: 12, exposure: 300, gain: 8, targetFrames: 20, hmirror: false, vflip: true };
+const initialBoard: Board = { cols: 8, rows: 6, squareMm: 30, target: "checkerboard_magenta" };
+const initialCapture: Capture = { resolution: "vga", transport: "udp", fps: 15, shutter: "frex", quality: 12, exposure: 300, gain: 8, targetFrames: 20, hmirror: false, vflip: true };
 
 export default function IntrinsicPanel({ system, selectedId, onSaved }: { system?: SystemStatus; selectedId?: number; onSaved: (id: number) => void }) {
   const nodes = useStore((s) => s.nodes).filter((n) => n.online && n.node_id != null);

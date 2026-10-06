@@ -41,7 +41,7 @@ function CameraFrustum({ cam, self }: { cam: RigCamera; self: boolean }) {
       <Line points={[corners[0], corners[1]]} color="#f8fafc" lineWidth={2.5} />
     </>}
     <mesh position={c}><sphereGeometry args={[0.008, 10, 10]} /><meshBasicMaterial color="#22d3ee" /></mesh>
-    {!self && <Html position={c} style={{ pointerEvents: "none", transform: "translate(-50%, -140%)" }}><span className="whitespace-nowrap rounded bg-black/70 px-1 text-xs text-white">cam {cam.id}</span></Html>}
+    {!self && <Html position={c} style={{ pointerEvents: "none", transform: "translate(-50%, -140%)" }}><span className="whitespace-nowrap rounded bg-black/70 px-1 text-xs text-white">Cam {cam.id}</span></Html>}
   </group>;
 }
 
@@ -203,15 +203,41 @@ function BodyGlyph({ body, focus }: { body: BodyPose; focus: boolean }) {
 type View = { position: THREE.Vector3; up: THREE.Vector3; look: THREE.Vector3; fov: number };
 
 // Orbit view by default; "view through camera N" pins the three.js camera to that camera's pose and fov_y.
-function CameraRig({ view, orbit }: { view: View | null; orbit: View }) {
-  const { camera, controls } = useThree();
+/* Orbit pose that frames every point (cameras, frustum tips, origin) inside
+ * BOTH fovs with a 30% margin for this viewport's aspect, looking at the
+ * centre of their projected extent (the 3D box centre leaves an empty band on
+ * one side). Keeps the orbit's viewing direction. */
+function fitView(orbit: View, points: THREE.Vector3[], aspect: number): View {
+  const back = orbit.position.clone().sub(orbit.look).normalize();
+  const right = new THREE.Vector3().crossVectors(back.clone().negate(), orbit.up).normalize();
+  const up = new THREE.Vector3().crossVectors(right, back.clone().negate());
+  const tanV = Math.tan(THREE.MathUtils.degToRad(orbit.fov / 2)) * 0.7, tanH = tanV * aspect; // 30% margin: camera labels sit beside their points
+  const fitDistance = (look: THREE.Vector3) => Math.max(0.3, ...points.map((p) => {
+    const rel = p.clone().sub(look);
+    return rel.dot(back) + Math.max(Math.abs(rel.dot(right)) / tanH, Math.abs(rel.dot(up)) / tanV);
+  }));
+  const look = orbit.look.clone();
+  let distance = fitDistance(look);
+  for (let pass = 0; pass < 4; pass++) { // re-centre on the projected extent; settles in a few passes
+    const eye = look.clone().addScaledVector(back, distance);
+    const ndc = points.map((p) => { const rel = p.clone().sub(eye), z = Math.max(1e-3, -rel.dot(back)); return [rel.dot(right) / z / tanH, rel.dot(up) / z / tanV]; });
+    const xs = ndc.map((n) => n[0]), ys = ndc.map((n) => n[1]);
+    look.addScaledVector(right, (Math.min(...xs) + Math.max(...xs)) / 2 * tanH * distance).addScaledVector(up, (Math.min(...ys) + Math.max(...ys)) / 2 * tanV * distance);
+    distance = fitDistance(look);
+  }
+  return { ...orbit, look, position: look.clone().addScaledVector(back, distance) };
+}
+
+function CameraRig({ view, orbit, points }: { view: View | null; orbit: View; points: THREE.Vector3[] }) {
+  const { camera, controls, size } = useThree();
+  const aspect = Math.round(size.width / Math.max(1, size.height) * 10) / 10; // stepped: dragging a splitter must not re-snap the orbit
   useEffect(() => {
     const cam = camera as THREE.PerspectiveCamera;
-    const pose = view ?? orbit;
+    const pose = view ?? fitView(orbit, points, aspect);
     cam.position.copy(pose.position); cam.up.copy(pose.up); cam.fov = pose.fov; cam.lookAt(pose.look); cam.updateProjectionMatrix();
     const orbitControls = controls as unknown as { enabled: boolean; target: THREE.Vector3; update(): void } | null;
-    if (orbitControls) { orbitControls.enabled = !view; if (!view) { orbitControls.target.copy(orbit.look); orbitControls.update(); } }
-  }, [view, orbit, camera, controls]);
+    if (orbitControls) { orbitControls.enabled = !view; if (!view) { orbitControls.target.copy(pose.look); orbitControls.update(); } }
+  }, [view, orbit, points, camera, controls, aspect]);
   return null;
 }
 
@@ -222,13 +248,16 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
    * origin, backed off so every camera fits in the 50° view. Memoised so a
    * re-render never snaps the orbit back. */
   const layout = useMemo(() => {
-    const box = new THREE.Box3().setFromPoints([new THREE.Vector3(), ...cams.map((cam) => m(cam.center))]);
+    // Cameras, their frustum tips and the origin: everything the view must show.
+    const points = [new THREE.Vector3(), ...cams.flatMap((cam) => [m(cam.center), ...(cam.K ? [m(backproject(cam.K, cam.R, cam.t, cam.width / 2, cam.height / 2, FRUSTUM_MM))] : [])])];
+    const box = new THREE.Box3().setFromPoints(points);
     const target = box.getCenter(new THREE.Vector3());
     const radius = Math.max(0.3, box.getBoundingSphere(new THREE.Sphere()).radius);
-    const size = box.getSize(new THREE.Vector3());
-    const gridSize = Math.max(0.5, Math.ceil(Math.max(size.x, size.y) * 1.4 * 10) / 10);
+    // Grid centred on the world origin (its centre lines ARE the X/Y axes), large enough to reach every camera.
+    const reach = Math.max(Math.abs(box.min.x), Math.abs(box.max.x), Math.abs(box.min.y), Math.abs(box.max.y));
+    const gridSize = Math.max(0.5, Math.ceil(reach * 2.2 * 10) / 10);
     const eye = target.clone().add(new THREE.Vector3(0, -1, 0.7).normalize() /* ~35° elevation: height reads as vertical offset */.multiplyScalar(1.15 * radius / Math.sin(THREE.MathUtils.degToRad(22)))); // 15% margin: labels clear the corner overlays
-    return { target, gridSize, orbit: { position: eye, up: new THREE.Vector3(0, 0, 1), look: target, fov: 50 } };
+    return { target, gridSize, points, orbit: { position: eye, up: new THREE.Vector3(0, 0, 1), look: target, fov: 50 } };
   }, [cams]);
   const view = useMemo<View | null>(() => {
     const cam = cams.find((c) => c.id === viewCam);
@@ -243,7 +272,7 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
       <ambientLight intensity={0.7} /><directionalLight position={[2, 3, 2]} />
       {/* Board frame: the checkerboard is the XY plane. */}
       {/* Demoted (slate, near background) so the data wins. */}
-      <gridHelper args={[layout.gridSize, Math.round(layout.gridSize * 10), "#475569", "#1e293b"]} position={[layout.target.x, layout.target.y, 0]} rotation={[Math.PI / 2, 0, 0]} />
+      <gridHelper args={[layout.gridSize, Math.round(layout.gridSize * 10), "#475569", "#1e293b"]} rotation={[Math.PI / 2, 0, 0]} />
       <axesHelper args={[0.25]} />
       {cams.map((cam) => <CameraFrustum key={cam.id} cam={cam} self={cam.id === viewCam && !!view} />)}
       {volume && volume.voxels.length > 0 && <VolumeCloud voxels={volume.voxels} step={volume.step} />}
@@ -251,8 +280,8 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
       {showRays && <Rays cams={cams} detections={detections} now={now} />}
       {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} minimal={objectFocus} />)}
       {bodies.map((body) => <BodyGlyph key={body.name} body={body} focus={objectFocus} />)}
-      <OrbitControls makeDefault target={layout.target} />
-      <CameraRig view={view} orbit={layout.orbit} />
+      <OrbitControls makeDefault /* target set by CameraRig: a prop would be re-applied every render and undo the fit */ />
+      <CameraRig view={view} orbit={layout.orbit} points={layout.points} />
     </Canvas>
   </div>;
 }

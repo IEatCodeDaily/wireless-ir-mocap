@@ -58,3 +58,35 @@ export function trackingMismatch(status: Pick<TrackingStatus, "running" | "resol
   if (status.resolution === resolution && active === want) return null;
   return `Tracking is running at ${status.resolution.toUpperCase()} on nodes ${active || "none"}; this calibration needs ${resolution.toUpperCase()} on nodes ${want}. Stop tracking first.`;
 }
+
+/* What one camera's CURRENT blob count means for a wand of `leds` LEDs: the
+ * pill on its tile (short fix included) and the full hint. Green only for an
+ * exact match; nothing seen is worse (red) than extra blobs (amber).
+ * ponytail: instantaneous count, not correspondence or sustained coverage;
+ * a 1 s "stays clean" window is the upgrade if doomed recordings recur. */
+export function blobReadiness(count: number | undefined, leds: number): { tone: "ok" | "warn" | "bad" | "idle"; label: string; fix: string; hint: string } {
+  if (count == null) return { tone: "idle", label: "no data", fix: "Waiting for detections", hint: "No recent centroid packet from this camera." };
+  if (count === leds) return { tone: "ok", label: `${leds}/${leds} LEDs`, fix: "Ready", hint: "Every LED is one blob right now." };
+  if (count > leds) return { tone: "warn", label: `${count} blobs`, fix: "Lower exposure or gain", hint: "Extra blobs: lower exposure or gain, or raise threshold / min blob." };
+  if (count > 0) return { tone: "warn", label: `${count}/${leds} LEDs`, fix: "Raise exposure or gain", hint: "LEDs missing: raise exposure or gain, or bring the whole wand into view." };
+  return { tone: "bad", label: "0 blobs", fix: "Not in view / too dark", hint: "Nothing seen: wand out of view, or exposure far too low." };
+}
+
+/* The ONE guard for every wand action that records from the live stream
+ * (Record, Record again, Set origin): null = go, else the reason to show. */
+export function wandActionBlocker(s: { blocked: string | null; busy: boolean; detecting: boolean; mismatch: string | null; knobsStale: boolean; ready: number; total: number; leds: number }): string | null {
+  if (s.blocked) return s.blocked;
+  if (s.busy) return "Another action is running";
+  if (!s.detecting) return "Start live view first";
+  if (s.mismatch) return "Live view runs with other settings: restart it";
+  if (s.knobsStale) return "Detector settings not applied: restart live view";
+  // The solver needs every LED in 2+ cameras; fewer ready cameras = a doomed recording.
+  if (s.ready < 2) return `${s.ready}/${s.total} cameras see all ${s.leds} LEDs · need 2`;
+  return null;
+}
+
+// "just now" / "5 min ago" / "3 h ago" / "4 d ago"
+export function ago(unixMs: number) {
+  const min = Math.max(0, Math.floor((Date.now() - unixMs) / 60000));
+  return min < 1 ? "just now" : min < 60 ? `${min} min ago` : min < 1440 ? `${Math.floor(min / 60)} h ago` : `${Math.floor(min / 1440)} d ago`;
+}

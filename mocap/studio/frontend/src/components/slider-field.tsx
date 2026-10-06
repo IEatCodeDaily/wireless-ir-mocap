@@ -25,7 +25,8 @@ export function SliderField({ label, value, min, max, step = 1, unit, hint, disa
   const id = useId();
   const set = (raw: string) => { const next = Number(raw); if (raw !== "" && Number.isFinite(next)) onChange(Math.min(max, Math.max(min, next))); };
   return <div className={cn("min-w-36 space-y-1", className)}>
-    <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+    {/* flex-wrap: in a narrow column the Auto/Manual pill + number box drop under the label instead of clipping. */}
+    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs font-medium text-muted-foreground">
       <label htmlFor={id} className="min-w-[4.5rem] truncate" title={label}>{label}{hint && <span className="font-normal"> · {hint}</span>}</label>
       <span className="flex shrink-0 items-center gap-1.5">
         {onAutoChange && <Segmented size="sm" label={`${label} mode`} value={auto ? "auto" : "manual"} disabled={disabled}

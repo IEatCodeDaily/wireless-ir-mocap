@@ -8,18 +8,13 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { cameraRecords, readyIntrinsic, simulated } from "@/components/calibration/records";
+import { ago, cameraRecords, readyIntrinsic, simulated } from "@/components/calibration/records";
 import IntrinsicPanel from "@/components/calibration/intrinsic";
 import ExtrinsicPanel from "@/components/calibration/extrinsic-panel";
 import GuidedPanel from "@/components/calibration/guided";
 import { PageHeader } from "@/components/page-header";
 import { Stat } from "@/components/stat";
 
-// "just now" / "5 min ago" / "3 h ago" / "4 d ago"
-function ago(unixMs: number) {
-  const min = Math.max(0, Math.floor((Date.now() - unixMs) / 60000));
-  return min < 1 ? "just now" : min < 60 ? `${min} min ago` : min < 1440 ? `${Math.floor(min / 60)} h ago` : `${Math.floor(min / 1440)} d ago`;
-}
 
 export default function CalibrationPage() {
   const { tab = "all" } = useSearch({ from: "/calibration" });

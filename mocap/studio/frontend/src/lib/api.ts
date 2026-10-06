@@ -621,8 +621,11 @@ export const api = {
   /* Per-node sensor tuning. Sent through the same /api/camera/tune endpoint as
    * the fleet-wide controls; absent nodes and absent fields fall back to the
    * global values, so this only overrides what the user actually set. */
-  tuneCamerasPerNode: (nodeTuning: Record<string, unknown>) =>
-    postText("/api/camera/tune", { node_tuning: nodeTuning }),
+  tuneCamerasPerNode: (nodeTuning: Record<string, unknown>, onlyNodes?: number[]) =>
+    /* onlyNodes: tune just these nodes' exposure/gain and keep each node's
+     * stored quality/WB. Without it the server re-tunes EVERY node and a node
+     * absent from node_tuning falls back to the fleet default (auto exposure). */
+    postText("/api/camera/tune", onlyNodes ? { node_tuning: nodeTuning, target_node_ids: onlyNodes, keep_other: true } : { node_tuning: nodeTuning }),
   /* Rerun recording. Records what the hub RECEIVES, independent of which
    * preview happens to be on screen. `dropped` is surfaced deliberately:
    * silently losing frames is the failure mode worth showing. */
