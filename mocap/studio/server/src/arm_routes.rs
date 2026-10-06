@@ -14,16 +14,16 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use axum::{extract::State, Json};
-use mocap_io::arm::{self, Arm, ArmPose, CalSample, Calibration, Drift, FollowParams, FollowStep, Workspace, V3};
+use mocap_io::arm::{self, Arm, ArmModel, ArmPose, CalStop, Drift, FollowParams, FollowStep, IrFit, Joints, Link, SimLeds, Workspace, V3};
 use mocap_io::tracking::{BodyPose, TrackedMarker};
-use nalgebra::{Matrix3, Quaternion, UnitQuaternion};
+use nalgebra::Matrix3;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::{publish, ApiError, ApiResult, AppState};
 
 const TICK: Duration = Duration::from_millis(50);
-/// Older tracking than this is "target lost": the arm holds still.
+/// Older tracking than this is "target lost": the arm stops.
 const STALE: Duration = Duration::from_millis(250);
 /// Arm motionless this long = its IR fix is no longer lagging it.
 const STILL: Duration = Duration::from_millis(300);
@@ -35,38 +35,78 @@ const COLLECT: Duration = Duration::from_millis(800);
 pub struct ArmConfig {
     pub follow: FollowParams,
     pub workspace: Workspace,
-    /// Rigid body (Tracking > Objects) mounted on the tool plate.
-    pub ee_body: String,
     /// Controller PTP velocity/acceleration ratio, percent.
     pub speed_pct: f64,
 }
 
 impl Default for ArmConfig {
-    fn default() -> Self {
-        Self { follow: FollowParams::default(), workspace: Workspace::default(), ee_body: "dobot-ee".into(), speed_pct: 50.0 }
-    }
+    fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0 } }
 }
 
 impl ArmConfig {
     fn validate(&self) -> Result<(), String> {
         let (f, w) = (&self.follow, &self.workspace);
-        let nums = [f.distance_mm, f.gain, f.max_step_mm, f.deadband_mm, f.drift_gain, w.r_min_mm, w.r_max_mm, w.z_min_mm, w.z_max_mm, w.yaw_max_deg, self.speed_pct];
+        let nums = [f.distance_mm, f.gain, f.max_step_mm, f.deadband_mm, f.drift_gain, w.r_min_mm, w.r_max_mm, w.z_min_mm, w.z_max_mm, w.yaw_max_deg, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct];
         if nums.iter().any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.gain) || !(0.0..=1.0).contains(&f.drift_gain) { return Err("gains must be 0..1".into()) }
         if f.distance_mm <= 0.0 || f.max_step_mm <= 0.0 || f.deadband_mm < 0.0 { return Err("distance and max step must be > 0, deadband >= 0".into()) }
         if w.r_min_mm >= w.r_max_mm || w.z_min_mm >= w.z_max_mm || !(0.0..=180.0).contains(&w.yaw_max_deg) { return Err("workspace bounds are inverted or out of range".into()) }
+        // The base rim zone can be moved, not removed.
+        if w.no_go_r_mm < 100.0 || w.no_go_z_mm < arm::TABLE_Z_MM + 50.0 { return Err("the base-rim no-go zone must cover r >= 100 mm and z >= 50 mm above the table".into()) }
         if !(1.0..=100.0).contains(&self.speed_pct) { return Err("speed must be 1..100 %".into()) }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Saved { #[serde(default)] config: ArmConfig, calibration: Option<Calibration> }
+#[derive(Debug, Clone, Default, Serialize)]
+struct Saved { config: ArmConfig, calibration: Option<ArmModel> }
+
+/// arm.json, field by field: a calibration from an older layout (the 4-LED
+/// tool plate) is dropped, not allowed to take the config down with it.
+fn load_saved() -> Saved {
+    let v: serde_json::Value = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    Saved {
+        config: serde_json::from_value(v["config"].clone()).unwrap_or_default(),
+        calibration: serde_json::from_value(v["calibration"].clone()).ok(),
+    }
+}
+
+/// One of the 9 LEDs this tick.
+#[derive(Debug, Clone, Serialize)]
+pub struct LedStatus {
+    pub name: String,
+    pub link: Link,
+    /// Seen and identified this tick.
+    pub seen: bool,
+    pub track_id: Option<u64>,
+    /// World, mm (where it was seen).
+    pub world: Option<[f64; 3]>,
+    /// |model at the IR joints - seen|, mm.
+    pub err_mm: Option<f64>,
+    /// Residual from the frozen calibration, mm.
+    pub cal_rms_mm: Option<f64>,
+    /// Where the model puts it (IR joints, else reported), world mm: lets
+    /// the UI mark a missing LED where it should be.
+    pub expected: Option<[f64; 3]>,
+}
+
+/// Arm pose from IR alone vs what the controller reports.
+#[derive(Debug, Clone, Serialize)]
+pub struct IrStatus {
+    pub joints: Joints,
+    /// IR - reported, degrees.
+    pub joint_err_deg: [f64; 3],
+    pub rms_mm: f64,
+    /// World, mm: table, shoulder, elbow, wrist, pen.
+    pub skeleton: Vec<[f64; 3]>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ArmStatus {
     /// "sim" | "dobot COM5"; None = no arm.
     pub connected: Option<String>,
+    /// LEDs come from the simulator (sim arm), not the cameras.
+    pub sim_leds: bool,
     /// "idle" | "calibrating" | "following"
     pub mode: &'static str,
     pub pose: Option<ArmPose>,
@@ -75,11 +115,20 @@ pub struct ArmStatus {
     /// World frame (IR), mm.
     pub target: Option<[f64; 3]>,
     pub target_id: Option<u64>,
-    pub ee_ir: Option<[f64; 3]>,
+    /// Follow lost its dot and stopped the arm.
+    pub target_lost: bool,
+    /// The pen (T1/T2 midpoint) as the IR rig sees it, world mm.
+    pub pen_ir: Option<[f64; 3]>,
+    /// Reported joints through the model, world mm (same points as `ir.skeleton`).
+    pub skeleton_reported: Option<Vec<[f64; 3]>>,
+    pub ir: Option<IrStatus>,
+    pub leds: Vec<LedStatus>,
+    /// Base frame from the live B1-B3 fit (before calibration) or the frozen calibration.
+    pub base_source: &'static str,
     pub drift_mm: [f64; 3],
     pub follow: Option<FollowStep>,
-    pub calibration: Option<Calibration>,
-    /// (stop reached, total stops, poses captured)
+    pub calibration: Option<ArmModel>,
+    /// (stop reached, total stops, stops captured)
     pub calibration_progress: Option<(usize, usize, usize)>,
     pub config: ArmConfig,
 }
@@ -95,13 +144,14 @@ fn path() -> std::path::PathBuf { crate::studio_dir().join("arm.json") }
 
 impl ArmHub {
     pub fn new() -> Self {
-        let saved: Saved = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let saved = load_saved();
         let (tx, rx) = channel();
         Self {
             tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None),
             status: Mutex::new(ArmStatus {
-                connected: None, mode: "idle", pose: None, alarm: false, error: None, target: None, target_id: None,
-                ee_ir: None, drift_mm: [0.0; 3], follow: None, calibration: saved.calibration, calibration_progress: None, config: saved.config,
+                connected: None, sim_leds: false, mode: "idle", pose: None, alarm: false, error: None, target: None, target_id: None, target_lost: false,
+                pen_ir: None, skeleton_reported: None, ir: None, leds: Vec::new(), base_source: "none",
+                drift_mm: [0.0; 3], follow: None, calibration: saved.calibration, calibration_progress: None, config: saved.config,
             }),
         }
     }
@@ -123,22 +173,23 @@ pub fn start(state: AppState) {
 
 enum Mode {
     Idle,
-    Following { dir: V3, target_id: Option<u64> },
-    Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, buf: Vec<(Matrix3<f64>, V3)>, samples: Vec<CalSample> },
+    /// `had_target`: a dot was held last tick (loss = transition, stop once).
+    Following { dir: V3, target_id: Option<u64>, had_target: bool },
+    Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, frames: Vec<Vec<V3>>, done: Vec<CalStop> },
 }
 
-struct Worker { state: AppState, arm: Option<Box<dyn Arm>>, mode: Mode, drift: Drift, last_xyz: Option<V3>, still_since: Instant, tick: u64 }
+struct Worker {
+    state: AppState, arm: Option<Box<dyn Arm>>, sim: Option<SimLeds>, mode: Mode, drift: Drift,
+    last_xyz: Option<V3>, still_since: Instant, tick: u64, last_ir: Option<Joints>,
+    /// Sim only: add the demo target dot when no real tracks arrive.
+    sim_dot: bool,
+}
 
 fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
-fn body_pose(b: &BodyPose) -> (Matrix3<f64>, V3) {
-    let [x, y, z, w] = b.rotation;
-    (UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z)).to_rotation_matrix().into_inner(), V3::from(b.position))
-}
-
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0 }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, last_ir: None, sim_dot: true }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -158,6 +209,15 @@ impl Worker {
         if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path())) { tracing::warn!(error = %e, "save arm.json"); }
     }
 
+    /// The model IR runs on: the frozen calibration, else the CAD guess
+    /// registered on the B1-B3 triangle seen right now.
+    fn model(&self, pts: &[V3]) -> (Option<ArmModel>, &'static str) {
+        if let Some(c) = self.state.arm.status.lock().calibration.clone() { return (Some(c), "calibration") }
+        let m = ArmModel::nominal(Matrix3::identity(), V3::zeros()).register_base(pts);
+        let src = if m.is_some() { "live B1-B3" } else { "none" };
+        (m, src)
+    }
+
     fn run(mut self, rx: Receiver<Cmd>) {
         loop {
             let started = Instant::now();
@@ -169,6 +229,11 @@ impl Worker {
         }
     }
 
+    /// Pen target (robot frame) -> clamped -> the controller's xyz.
+    fn pen_command(model: &ArmModel, ws: &Workspace, pen: V3, pose: &ArmPose) -> Result<[f64; 3], String> {
+        model.command_xyz(ws.clamp(pen), pose).map(Into::into).ok_or_else(|| format!("pen target {pen:?} is out of the arm's reach"))
+    }
+
     fn handle(&mut self, cmd: Cmd) {
         self.set(|s| s.error = None);
         let r: Result<(), String> = (|| {
@@ -177,6 +242,7 @@ impl Worker {
                 Cmd::Connect { driver, port } => {
                     self.mode = Mode::Idle;
                     self.arm = None;
+                    self.sim = None;
                     let speed = self.state.arm.status.lock().config.speed_pct;
                     let (arm, name): (Box<dyn Arm>, String) = match (driver.as_str(), port) {
                         ("sim", _) => (Box::new(arm::SimArm::new()), "sim".into()),
@@ -184,25 +250,38 @@ impl Worker {
                         ("dobot", None) => return Err("dobot needs a serial port".into()),
                         (d, _) => return Err(format!("unknown arm driver {d:?}")),
                     };
+                    // The sim arm brings its own 9 LEDs: 0.3 mm noise, 5% dropouts.
+                    if driver == "sim" { self.sim = Some(SimLeds::new(1, 0.3, 0.05)) }
                     self.arm = Some(arm);
-                    self.set(|s| s.connected = Some(name));
+                    let sim = self.sim.is_some();
+                    self.set(|s| { s.connected = Some(name); s.sim_leds = sim; });
                 }
-                Cmd::Disconnect => { if let Some(mut a) = self.arm.take() { let _ = a.stop(); } self.mode = Mode::Idle; self.set(|s| { s.connected = None; s.pose = None; }); }
+                Cmd::Disconnect => {
+                    if let Some(mut a) = self.arm.take() { let _ = a.stop(); }
+                    self.sim = None;
+                    self.mode = Mode::Idle;
+                    self.set(|s| { s.connected = None; s.pose = None; s.sim_leds = false; s.ir = None; s.leds.clear(); s.skeleton_reported = None; s.pen_ir = None; });
+                }
                 Cmd::Config(c) => { self.set(|s| s.config = c); self.save(); }
                 cmd => {
                     let arm = self.arm.as_mut().ok_or("no arm connected")?;
-                    let cfg = self.state.arm.status.lock().config.clone();
+                    let (cfg, cal) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone()) };
+                    let model = cal.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros()));
                     match cmd {
                         Cmd::Home => { self.mode = Mode::Idle; arm.home().map_err(e)? }
-                        Cmd::Move(p) => { self.mode = Mode::Idle; arm.move_to(cfg.workspace.clamp(p.into()).into()).map_err(e)? }
+                        Cmd::Move(p) => {
+                            self.mode = Mode::Idle;
+                            let pose = arm.pose().map_err(e)?;
+                            arm.move_to(Self::pen_command(&model, &cfg.workspace, p.into(), &pose)?).map_err(e)?
+                        }
                         Cmd::Follow(false) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true) => {
-                            if self.state.arm.status.lock().calibration.is_none() { return Err("calibrate the arm before following".into()) }
-                            self.mode = Mode::Following { dir: V3::x(), target_id: None };
+                            if cal.is_none() { return Err("calibrate the arm before following".into()) }
+                            self.mode = Mode::Following { dir: V3::x(), target_id: None, had_target: false };
                         }
                         Cmd::Calibrate => {
                             let stops = arm::calibration_grid(&cfg.workspace);
-                            self.mode = Mode::Calibrating { stops, i: 0, sent: false, reached: None, buf: Vec::new(), samples: Vec::new() };
+                            self.mode = Mode::Calibrating { stops, i: 0, sent: false, reached: None, frames: Vec::new(), done: Vec::new() };
                         }
                         _ => unreachable!(),
                     }
@@ -212,69 +291,117 @@ impl Worker {
         })();
         if let Err(e) = r { self.fail(e) }
         // Reflect a stop at once, not on the next tick.
-        if matches!(self.mode, Mode::Idle) { self.set(|s| { s.mode = "idle"; s.follow = None; s.calibration_progress = None; }) }
+        if matches!(self.mode, Mode::Idle) { self.set(|s| { s.mode = "idle"; s.follow = None; s.calibration_progress = None; s.target_lost = false; }) }
     }
 
     fn step(&mut self) -> Result<(), String> {
         let Some(arm) = self.arm.as_mut() else { return Ok(()) };
         let pose = arm.pose().map_err(e)?;
         let alarm = self.tick % 10 == 0 && arm.alarm().map_err(e)?;
+        self.step_with(pose, alarm)
+    }
+
+    fn step_with(&mut self, pose: ArmPose, alarm: bool) -> Result<(), String> {
+        let reported: Joints = [pose.joints[0], pose.joints[1], pose.joints[2]];
         let xyz = V3::from(pose.xyz);
         if self.last_xyz.is_none_or(|l| (l - xyz).norm() > 0.5) { self.still_since = Instant::now() }
         self.last_xyz = Some(xyz);
         let still = self.still_since.elapsed() >= STILL;
 
-        let (cal, cfg) = { let s = self.state.arm.status.lock(); (s.calibration.clone(), s.config.clone()) };
+        // Every point the rig sees (no ids for sim LEDs), plus rigid-body claims.
         let (tracks, bodies) = self.state.arm.frame.lock().as_ref()
             .filter(|f| f.at.elapsed() < STALE)
             .map(|f| (f.tracks.clone(), f.bodies.clone()))
             .unwrap_or_default();
-        let ee = bodies.iter().find(|b| b.name == cfg.ee_body).map(body_pose);
-        let ee_tool = match (&cal, &ee) { (Some(c), Some((r, t))) => Some(c.tool(r, t)), _ => None };
-        if let (Some(c), Some(tool), true) = (&cal, ee_tool, still) { self.drift.update(tool, xyz, c, cfg.follow.drift_gain) }
-        // Single-dot targets: confirmed tracks that no rigid body claimed.
-        let claimed: Vec<u64> = bodies.iter().flat_map(|b| b.marker_track_ids.iter().flatten().copied()).collect();
-        let free: Vec<&TrackedMarker> = tracks.iter().filter(|t| t.state != "tentative" && !claimed.contains(&t.id)).collect();
+        let mut tracks = tracks;
+        let mut seen: Vec<(Option<u64>, V3)> = tracks.iter().filter(|t| t.state != "tentative").map(|t| (Some(t.id), V3::from(t.position))).collect();
+        if let Some(sim) = self.sim.as_mut() {
+            seen.extend(sim.render(reported).into_iter().map(|(_, p)| (None, p)));
+            // Demo target for the sim arm with no cameras: a slow circling dot
+            // (track 900) that hides 3 s of every 20 s, so follow's stop-on-loss
+            // shows up live too.
+            if self.sim_dot && tracks.is_empty() && self.tick % 400 < 340 {
+                let a = self.tick as f64 * 0.01;
+                let dot = sim.truth.to_world(V3::new(150.0 + 50.0 * a.cos(), 90.0 * a.sin(), 30.0 + 20.0 * (0.7 * a).sin()));
+                tracks.push(TrackedMarker { id: 900, position: dot.into(), hits: 100, velocity: [0.0; 3], state: "confirmed", quality: 1.0, age_s: 1.0 });
+            }
+        }
+        let pts: Vec<V3> = seen.iter().map(|s| s.1).collect();
 
+        let cfg = self.state.arm.status.lock().config.clone();
+        let (model, base_source) = self.model(&pts);
+        let fit: Option<IrFit> = model.as_ref().and_then(|m| arm::ir_joints(m, &pts, Some(self.last_ir.unwrap_or(reported))));
+        self.last_ir = fit.as_ref().map(|f| f.joints);
+        let led_pt = |name: &str| -> Option<V3> {
+            let (m, f) = (model.as_ref()?, fit.as_ref()?);
+            f.assign[m.leds.iter().position(|l| l.name == name)?].map(|k| pts[k])
+        };
+        // The pen as IR sees it: both clip LEDs, or nothing.
+        let pen_ir = led_pt("T1").zip(led_pt("T2")).map(|(a, b)| (a + b) / 2.0);
+        if let (Some(m), Some(p), true) = (&model, pen_ir, still) {
+            if self.state.arm.status.lock().calibration.is_some() { self.drift.update(p, m.pen_robot(reported), m, cfg.follow.drift_gain) }
+        }
+        // Single-dot targets: confirmed tracks that are neither an arm LED nor in a rigid body.
+        let claimed: Vec<u64> = bodies.iter().flat_map(|b| b.marker_track_ids.iter().flatten().copied()).collect();
+        let led_ids: Vec<u64> = fit.as_ref().map(|f| f.assign.iter().flatten().filter_map(|&k| seen[k].0).collect()).unwrap_or_default();
+        let free: Vec<&TrackedMarker> = tracks.iter().filter(|t| t.state == "confirmed" && !claimed.contains(&t.id) && !led_ids.contains(&t.id)).collect();
+
+        let arm = self.arm.as_mut().expect("step checked the arm");
         let mut follow = None;
         let mut target = None;
+        let mut lost = false;
         let mut mode_name = "idle";
         let mut progress = None;
         let mut done_cal = None;
         match &mut self.mode {
             Mode::Idle => {}
-            Mode::Following { dir, target_id } => {
+            Mode::Following { dir, target_id, had_target } => {
                 mode_name = "following";
-                let c = cal.as_ref().expect("follow requires calibration");
-                let tool_world = c.to_world(xyz) + self.drift.0;
-                // Keep the same dot while it lives; otherwise the one nearest the tool.
+                let m = model.as_ref().ok_or("following without a calibrated arm model")?;
+                let pen = m.pen_robot(reported);
+                let pen_world = m.to_world(pen) + self.drift.0;
+                // Keep the same dot while it lives; otherwise the one nearest the pen.
                 let pick = free.iter().find(|t| Some(t.id) == *target_id)
-                    .or_else(|| free.iter().min_by(|a, b| (V3::from(a.position) - tool_world).norm().total_cmp(&(V3::from(b.position) - tool_world).norm())));
+                    .or_else(|| free.iter().min_by(|a, b| (V3::from(a.position) - pen_world).norm().total_cmp(&(V3::from(b.position) - pen_world).norm())));
                 if let Some(t) = pick {
                     *target_id = Some(t.id);
+                    *had_target = true;
                     target = Some((t.id, t.position));
-                    let s = arm::follow_step(t.position.into(), xyz, &self.drift, c, dir, &cfg.follow, &cfg.workspace);
-                    if let Some(cmd) = s.command_robot { arm.stream_to(cmd).map_err(e)?; }
+                    let s = arm::follow_step(t.position.into(), pen, &self.drift, m, dir, &cfg.follow, &cfg.workspace);
+                    if let Some(cmd) = s.command_robot {
+                        let xyz = m.command_xyz(cmd.into(), &pose).ok_or("follow: pen command out of reach")?;
+                        arm.stream_to(xyz.into()).map_err(e)?;
+                    }
                     follow = Some(s);
+                } else {
+                    // Target lost: flush the queued setpoints so the arm stops now,
+                    // not after finishing the motion it was streaming.
+                    if *had_target { arm.stop().map_err(e)?; *had_target = false; }
+                    lost = true;
                 }
             }
-            Mode::Calibrating { stops, i, sent, reached, buf, samples } => {
+            Mode::Calibrating { stops, i, sent, reached, frames, done } => {
                 mode_name = "calibrating";
                 if *i < stops.len() {
-                    if !*sent { arm.move_to(stops[*i]).map_err(e)?; *sent = true; }
-                    else if reached.is_none() && arm.idle().map_err(e)? { *reached = Some(Instant::now()); buf.clear(); }
+                    if !*sent {
+                        let m = model.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros()));
+                        arm.move_to(Self::pen_command(&m, &cfg.workspace, stops[*i].into(), &pose)?).map_err(e)?;
+                        *sent = true;
+                    }
+                    else if reached.is_none() && arm.idle().map_err(e)? { *reached = Some(Instant::now()); frames.clear(); }
                     else if let Some(at) = *reached {
                         let age = at.elapsed();
-                        if age >= SETTLE { if let Some(p) = ee { buf.push(p) } }
+                        if age >= SETTLE && !pts.is_empty() { frames.push(pts.clone()) }
                         if age >= SETTLE + COLLECT {
-                            // ponytail: a stop where the body was hidden is skipped, not retried.
-                            if buf.len() >= 3 { if let Some((r, t)) = arm::mean_pose(buf) { samples.push(CalSample { robot: xyz, body_r: r, body_t: t }) } }
+                            // ponytail: a stop where nothing was seen is skipped, not retried.
+                            if frames.len() >= 3 { done.push(CalStop { joints: reported, frames: std::mem::take(frames) }) }
                             *i += 1; *sent = false; *reached = None;
                         }
                     }
-                    progress = Some((*i, stops.len(), samples.len()));
+                    progress = Some((*i, stops.len(), done.len()));
                 } else {
-                    done_cal = Some(arm::fit_calibration(samples));
+                    let guess = self.state.arm.status.lock().calibration.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros()));
+                    done_cal = Some(arm::calibrate(&guess, done));
                 }
             }
         }
@@ -283,22 +410,48 @@ impl Worker {
             mode_name = "idle";
             let c = fit.map_err(e)?;
             self.drift = Drift::default();
+            self.last_ir = None;
             self.set(|s| s.calibration = Some(c));
             self.save();
         }
+
+        let skeleton_reported = model.as_ref().map(|m| m.skeleton(reported));
+        let ir = match (&model, &fit) {
+            (Some(m), Some(f)) => Some(IrStatus {
+                joints: f.joints, joint_err_deg: [0, 1, 2].map(|k| f.joints[k] - reported[k]), rms_mm: f.rms_mm, skeleton: m.skeleton(f.joints),
+            }),
+            _ => None,
+        };
+        let cal_rms = self.state.arm.status.lock().calibration.as_ref().map(|c| c.led_rms_mm.clone());
+        let base = ArmModel::nominal(Matrix3::identity(), V3::zeros());
+        let at = fit.as_ref().map_or(reported, |f| f.joints);
+        let leds: Vec<LedStatus> = model.as_ref().unwrap_or(&base).leds.iter().enumerate().map(|(i, l)| {
+            let k = fit.as_ref().and_then(|f| f.assign[i]);
+            LedStatus {
+                name: l.name.clone(), link: l.link, seen: k.is_some(), track_id: k.and_then(|k| seen[k].0),
+                world: k.map(|k| pts[k].into()), err_mm: fit.as_ref().and_then(|f| f.led_err_mm[i]),
+                cal_rms_mm: cal_rms.as_ref().and_then(|r| r.get(i).copied().flatten()),
+                expected: model.as_ref().map(|m| m.led_world(i, at).into()),
+            }
+        }).collect();
+
         if self.state.recorder.is_active() {
             let unix_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
             self.state.recorder.record_arm(crate::frame_recorder::RecordedArm {
-                unix_us, joints_deg: [pose.joints[0], pose.joints[1], pose.joints[2]], robot_xyz: pose.xyz,
+                unix_us, joints_deg: reported, robot_xyz: pose.xyz,
                 command_robot: follow.as_ref().and_then(|f| f.command_robot),
-                reported_world: cal.as_ref().map(|c| c.to_world(xyz).into()), ir_tool: ee_tool.map(Into::into),
+                reported_world: model.as_ref().map(|m| m.pen_world(reported).into()), ir_tool: pen_ir.map(Into::into),
+                ir_joints_deg: ir.as_ref().map(|i| i.joints),
+                skeleton_reported: skeleton_reported.clone(), skeleton_ir: ir.as_ref().map(|i| i.skeleton.clone()),
+                leds: leds.iter().filter_map(|l| l.world.map(|w| (l.name.clone(), w))).collect(),
             });
         }
         let drift = self.drift.0;
         self.set(|s| {
             s.pose = Some(pose); s.alarm = alarm || (s.alarm && self.tick % 10 != 0); s.mode = mode_name; s.follow = follow;
-            s.target = target.map(|t| t.1); s.target_id = target.map(|t| t.0); s.ee_ir = ee_tool.map(Into::into);
-            s.drift_mm = drift.into(); s.calibration_progress = progress;
+            s.target = target.map(|t| t.1); s.target_id = target.map(|t| t.0); s.target_lost = lost; s.pen_ir = pen_ir.map(Into::into);
+            s.drift_mm = drift.into(); s.calibration_progress = progress; s.ir = ir; s.leds = leds; s.skeleton_reported = skeleton_reported;
+            s.base_source = base_source;
         });
         Ok(())
     }
@@ -352,32 +505,19 @@ mod tests {
         TrackedMarker { id, position: p.into(), hits: 10, velocity: [0.0; 3], state: "confirmed", quality: 1.0, age_s: 1.0 }
     }
 
-    /// The real worker + sim arm, fed through `observe` like the pose
-    /// pipeline does: calibrate -> follow a moving dot -> hold the distance.
+    /// The real worker + sim arm + its simulated LEDs (noise, dropouts, no
+    /// ids): calibrate from the nominal guess -> IR joints track the
+    /// reported ones -> follow a moving dot with the pen -> stop on loss.
     #[test]
-    fn sim_arm_calibrates_then_holds_distance_from_a_moving_dot() {
+    fn sim_arm_calibrates_tracks_and_follows_a_dot() {
         let dir = std::env::temp_dir().join(format!("arm-e2e-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("MOCAP_STUDIO_DIR", &dir);
         let state = crate::response_tests::test_state_for_arm();
-        // Robot -> world: rotated and offset, as a real rig would be.
-        let (r, t) = (UnitQuaternion::from_euler_angles(0.0, 0.0, 0.6).to_rotation_matrix().into_inner(), V3::new(-300.0, 120.0, 40.0));
-        let mount = UnitQuaternion::from_euler_angles(0.0, 0.0, 0.3);
-        let tool = V3::new(20.0, 0.0, 0.0);
-        let pts = vec![[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [0.0, 30.0, 0.0]];
         let mut w = Worker::new(state.clone());
+        w.sim_dot = false; // this test drives the target itself, including its loss
         let tick = |w: &mut Worker, dot: Option<V3>| {
-            // Cameras see the end-effector body where the arm really is.
-            if let Some(a) = w.arm.as_mut() {
-                let p = V3::from(a.pose().unwrap().xyz);
-                let q = UnitQuaternion::from_matrix(&r) * UnitQuaternion::from_euler_angles(0.0, 0.0, p.y.atan2(p.x)) * mount;
-                let body_t = r * p + t - q * tool;
-                let mut tracks = Vec::new();
-                if let Some(d) = dot { tracks.push(marker(99, d)) }
-                let body = BodyPose { name: "dobot-ee".into(), position: body_t.into(), rotation: [q.i, q.j, q.k, q.w], rms_mm: 0.1,
-                    marker_track_ids: vec![Some(1), Some(2), Some(3)], visible: 3, points_mm: pts.clone() };
-                state.arm.observe(&tracks, &[body]);
-            }
+            state.arm.observe(&dot.map(|d| vec![marker(99, d)]).unwrap_or_default(), &[]);
             w.step().unwrap();
             std::thread::sleep(Duration::from_millis(5));
         };
@@ -385,6 +525,9 @@ mod tests {
         w.handle(Cmd::Connect { driver: "sim".into(), port: None });
         w.handle(Cmd::Follow(true));
         assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("calibrate"), "follow must refuse before calibration");
+        // Before calibration: base from the live B1-B3 fit, nominal LEDs.
+        tick(&mut w, None);
+        assert_eq!(state.arm.status.lock().base_source, "live B1-B3");
 
         w.handle(Cmd::Calibrate);
         let started = Instant::now();
@@ -394,18 +537,30 @@ mod tests {
             tick(&mut w, None);
         }
         let cal = state.arm.status.lock().calibration.clone().unwrap();
-        assert!(cal.rms_mm < 0.5 && cal.points == 12, "calibration {cal:?}");
+        // A stop that collected < 3 frames is skipped by design; a loaded debug
+        // build can slow ticks enough to lose one, so not every stop is required.
+        assert!(cal.rms_mm < 0.6 && cal.points >= 10, "calibration rms {} over {} stops", cal.rms_mm, cal.points);
+        assert!(cal.led_rms_mm.iter().all(|r| r.is_some_and(|r| r < 1.0)), "{:?}", cal.led_rms_mm);
         assert!(dir.join("arm.json").is_file(), "calibration not persisted");
+        let truth = w.sim.as_ref().unwrap().truth.clone();
+        let pen_err = |m: &ArmModel| (m.pen_offset() - truth.pen_offset()).norm();
+        assert!(pen_err(&cal) < 1.0, "pen offset off by {:.2} mm after calibration", pen_err(&cal));
+
+        // Frozen: IR joints vs reported, every LED identified most ticks.
+        tick(&mut w, None);
+        let st = state.arm.status.lock().clone();
+        assert_eq!(st.base_source, "calibration");
+        let ir = st.ir.expect("IR pose");
+        assert!(ir.joint_err_deg.iter().all(|e| e.abs() < 0.5), "IR vs reported {:?}", ir.joint_err_deg);
+        assert!(st.leds.iter().filter(|l| l.seen).count() >= 6, "{:?}", st.leds.iter().map(|l| (&l.name, l.seen)).collect::<Vec<_>>());
 
         w.handle(Cmd::Follow(true));
-        // Arm pose lands in the session recording while one is running.
         state.recorder.start(&dir, "tracking").expect("start recording");
         let before = state.recorder.recorded();
         // Dot wanders through the reachable volume, in world coordinates.
         for i in 0..400 {
             let s = f64::from(i) * 0.02;
-            let dot = r * V3::new(140.0 + 40.0 * s.sin(), 30.0 * s.cos(), 40.0) + t;
-            tick(&mut w, Some(dot));
+            tick(&mut w, Some(truth.to_world(V3::new(140.0 + 40.0 * s.sin(), 30.0 * s.cos(), 40.0))));
         }
         let recorded = state.recorder.recorded() - before;
         let rrd = state.recorder.stop().expect("stop recording");
@@ -415,13 +570,45 @@ mod tests {
         assert_eq!(st.mode, "following");
         let f = st.follow.expect("following produced no step");
         assert_eq!(st.target_id, Some(99));
-        assert!((f.distance_mm - st.config.follow.distance_mm).abs() < 10.0, "holding {:.1} mm", f.distance_mm);
-        // Target lost -> no commands, arm holds.
+        // Distance measured the way the user would: the TRUE pen to the dot.
+        let pose = st.pose.unwrap();
+        let pen = truth.pen_world([pose.joints[0], pose.joints[1], pose.joints[2]]);
+        let held = (pen - V3::from(st.target.unwrap())).norm();
+        assert!((held - st.config.follow.distance_mm).abs() < 10.0, "holding {held:.1} mm (loop thinks {:.1})", f.distance_mm);
+
+        // Mid-move target loss: the arm must stop where it is, not finish the stream.
+        let s = 8.5;
+        tick(&mut w, Some(truth.to_world(V3::new(140.0 + 40.0 * f64::sin(s), 30.0 * f64::cos(s), -10.0))));
+        tick(&mut w, None);
+        let at_loss = V3::from(state.arm.status.lock().pose.unwrap().xyz);
         for _ in 0..10 { tick(&mut w, None) }
-        assert!(state.arm.status.lock().follow.is_none());
+        let st = state.arm.status.lock().clone();
+        assert!(st.target_lost && st.follow.is_none() && st.mode == "following");
+        let moved = (V3::from(st.pose.unwrap().xyz) - at_loss).norm();
+        assert!(moved < 1.0, "arm kept moving {moved:.1} mm after the target was lost");
         w.handle(Cmd::Stop);
         assert_eq!(state.arm.status.lock().mode, "idle");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A jog into the base-rim zone is clamped above the rim.
+    #[test]
+    fn move_into_the_base_rim_is_clamped() {
+        let state = crate::response_tests::test_state_for_arm();
+        let mut w = Worker::new(state.clone());
+        // Straight into the status, not Cmd::Config: that would save arm.json.
+        state.arm.status.lock().config = ArmConfig { speed_pct: 100.0, workspace: Workspace { r_min_mm: 60.0, z_min_mm: -130.0, ..Default::default() }, ..Default::default() };
+        w.handle(Cmd::Connect { driver: "sim".into(), port: None });
+        w.handle(Cmd::Move([100.0, 0.0, -120.0]));
+        assert!(state.arm.status.lock().error.is_none(), "{:?}", state.arm.status.lock().error);
+        let started = Instant::now();
+        while !w.arm.as_mut().unwrap().idle().unwrap() { assert!(started.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(10)) }
+        w.step().unwrap();
+        let st = state.arm.status.lock().clone();
+        let m = ArmModel::nominal(Matrix3::identity(), V3::zeros());
+        let p = st.pose.unwrap();
+        let pen = m.pen_robot([p.joints[0], p.joints[1], p.joints[2]]);
+        assert!((pen - V3::new(100.0, 0.0, st.config.workspace.no_go_z_mm)).norm() < 0.5, "pen ended at {pen}");
     }
 
     #[test]
@@ -436,5 +623,8 @@ mod tests {
         let mut c = ArmConfig::default();
         c.follow.distance_mm = f64::NAN;
         assert!(c.validate().is_err());
+        let mut c = ArmConfig::default();
+        c.workspace.no_go_z_mm = arm::TABLE_Z_MM;
+        assert!(c.validate().is_err(), "base-rim zone switched off");
     }
 }

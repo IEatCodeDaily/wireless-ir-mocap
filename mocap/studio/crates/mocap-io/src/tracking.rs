@@ -1055,6 +1055,16 @@ impl BodyMatch<'_> {
     }
 }
 
+/// One constellation against loose points (same search the estimator runs
+/// for registered bodies): `assign[i]` = index into `pts` seen as model
+/// point i. Used by the arm for its fixed base triangle.
+pub fn match_constellation(model: &[Vector3<f64>], pts: &[(u64, Vector3<f64>)], prior: &[Option<u64>], tol: f64, max_rms: f64)
+    -> Option<(Vec<Option<usize>>, Matrix3<f64>, Vector3<f64>, f64)> {
+    let mut m = BodyMatch { model, pts, prior, tol, max_rms, cur: vec![None; model.len()], best: None };
+    m.search(0);
+    m.best.map(|b| (b.assign, b.r, b.t, b.rms))
+}
+
 /// Least-squares rigid fit world ~ R * model + t (Kabsch, reflection-safe).
 pub(crate) fn kabsch(model: &[Vector3<f64>], world: &[Vector3<f64>]) -> (Matrix3<f64>, Vector3<f64>, f64) {
     let n = model.len() as f64;

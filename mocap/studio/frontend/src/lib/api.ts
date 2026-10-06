@@ -39,22 +39,31 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
 /* Robot arm (server: arm_routes.rs). Robot-frame mm unless named _world. */
 export interface ArmConfig {
   follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number };
-  workspace: { r_min_mm: number; r_max_mm: number; z_min_mm: number; z_max_mm: number; yaw_max_deg: number };
-  ee_body: string;
+  workspace: { r_min_mm: number; r_max_mm: number; z_min_mm: number; z_max_mm: number; yaw_max_deg: number; no_go_r_mm: number; no_go_z_mm: number };
   speed_pct: number;
 }
+export type ArmLink = "base" | "upper" | "fore" | "tool";
+export interface ArmLed { name: string; link: ArmLink; seen: boolean; track_id: number | null; world: [number, number, number] | null; err_mm: number | null; cal_rms_mm: number | null; expected: [number, number, number] | null }
+export interface ArmModel { rms_mm: number; max_mm: number; points: number; led_rms_mm: (number | null)[]; leds: { name: string; link: ArmLink; local_mm: [number, number, number] }[] }
 export interface ArmStatus {
   connected: string | null;
+  sim_leds: boolean;
   mode: "idle" | "calibrating" | "following";
   pose: { xyz: [number, number, number]; joints: [number, number, number, number] } | null;
   alarm: boolean;
   error: string | null;
   target: [number, number, number] | null;
   target_id: number | null;
-  ee_ir: [number, number, number] | null;
+  target_lost: boolean;
+  pen_ir: [number, number, number] | null;
+  /* World mm: table, shoulder, elbow, wrist, pen. */
+  skeleton_reported: [number, number, number][] | null;
+  ir: { joints: [number, number, number]; joint_err_deg: [number, number, number]; rms_mm: number; skeleton: [number, number, number][] } | null;
+  leds: ArmLed[];
+  base_source: "calibration" | "live B1-B3" | "none";
   drift_mm: [number, number, number];
   follow: { desired_world: number[]; desired_robot: number[]; command_robot: number[] | null; distance_mm: number; error_mm: number; clamped: boolean } | null;
-  calibration: { rms_mm: number; max_mm: number; points: number; tool_offset_mm: number[] } | null;
+  calibration: ArmModel | null;
   calibration_progress: [number, number, number] | null;
   config: ArmConfig;
 }

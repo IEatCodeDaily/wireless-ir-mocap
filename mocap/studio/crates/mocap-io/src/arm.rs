@@ -4,13 +4,14 @@
 //! timing and persistence.
 //!
 //! Frames: "robot" = the arm's own base frame (mm, Dobot: x forward, y left,
-//! z up). "world" = the IR tracker's frame (mm). `Calibration` maps between.
+//! z up). "world" = the IR tracker's frame (mm). `ArmModel` maps between
+//! and carries the 9 LEDs on their links.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
-use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector3, Vector4};
+use nalgebra::{Matrix3, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
 pub type V3 = Vector3<f64>;
@@ -45,10 +46,14 @@ pub trait Arm: Send {
 // ---------------------------------------------------------------- simulator
 
 /// Point mass that slews toward its goal: lets the UI and the follow loop
-/// run without hardware. Not a dynamics model.
+/// run without hardware. Not a dynamics model. Reports Magician joints for
+/// its xyz, with the controller's tool at the suction-cup offset like a
+/// stock Magician, so the pen-vs-controller conversion is exercised.
 pub struct SimArm { pos: V3, goal: V3, at: Instant, speed_mm_s: f64 }
 
 const SIM_HOME: [f64; 3] = [200.0, 0.0, 50.0];
+/// Stock suction cup: 59.7 mm ahead of the wrist (GetPose at J 0/45/45 = 259.1, 0, -8.5).
+pub const SIM_TOOL: [f64; 3] = [59.7, 0.0, 0.0];
 
 impl SimArm {
     pub fn new() -> Self {
@@ -68,7 +73,8 @@ impl Arm for SimArm {
     fn pose(&mut self) -> Result<ArmPose> {
         self.advance();
         let p = self.pos;
-        Ok(ArmPose { xyz: p.into(), joints: [p.y.atan2(p.x).to_degrees(), 0.0, 0.0, 0.0] })
+        let j = joints_for(p, SIM_TOOL.into()).ok_or_else(|| anyhow!("sim: {p:?} out of reach"))?;
+        Ok(ArmPose { xyz: p.into(), joints: [j[0], j[1], j[2], 0.0] })
     }
     fn move_to(&mut self, xyz: [f64; 3]) -> Result<()> { self.advance(); self.goal = xyz.into(); Ok(()) }
     fn stream_to(&mut self, xyz: [f64; 3]) -> Result<bool> { self.move_to(xyz).map(|_| true) }
@@ -231,80 +237,285 @@ pub fn list_ports() -> Vec<ArmPort> {
     }).collect()
 }
 
-// --------------------------------------------------------------- calibration
+// ------------------------------------------------------- kinematics + LEDs
 
-/// world = r * robot + t. The tool point sits at `tool_offset_mm` in the
-/// end-effector rigid body's own frame.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Calibration {
-    pub r: [[f64; 3]; 3],
-    pub t: [f64; 3],
-    pub tool_offset_mm: [f64; 3],
-    /// Residual |IR tool point - mapped robot tool point| over the samples:
-    /// the IR system's accuracy measured against the arm.
-    pub rms_mm: f64,
-    pub max_mm: f64,
-    pub points: usize,
+/// Joint angles, degrees, as GetPose reports them: J1 base yaw, J2 rear arm
+/// from vertical, J3 forearm below horizontal (the parallelogram keeps the
+/// wrist level, so there is no J4 in the chain).
+pub type Joints = [f64; 3];
+
+/// Rear arm and forearm, mm (docs/dobot/kin.json pivots: 135.00 / 147.00).
+pub const L1: f64 = 135.0;
+pub const L2: f64 = 147.0;
+
+pub fn rz(deg: f64) -> Matrix3<f64> { let (s, c) = deg.to_radians().sin_cos(); Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0) }
+fn ry(deg: f64) -> Matrix3<f64> { let (s, c) = deg.to_radians().sin_cos(); Matrix3::new(c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c) }
+
+/// Elbow and wrist in the J1-yawed frame, origin at the J2 pivot (on the J1 axis).
+pub fn elbow(j: Joints) -> V3 { let (s, c) = j[1].to_radians().sin_cos(); V3::new(L1 * s, 0.0, L1 * c) }
+pub fn wrist(j: Joints) -> V3 { let (s, c) = j[2].to_radians().sin_cos(); elbow(j) + V3::new(L2 * c, 0.0, -L2 * s) }
+
+/// Robot-frame position of a point fixed at `off` from the wrist (the static
+/// wrist only yaws with J1): the tool point GetPose reports, or the pen.
+pub fn dobot_xyz(j: Joints, off: V3) -> V3 { rz(j[0]) * (wrist(j) + off) }
+
+/// Inverse of `dobot_xyz`, elbow up. None = out of reach.
+pub fn joints_for(p: V3, off: V3) -> Option<Joints> {
+    let r2 = p.x * p.x + p.y * p.y - off.y * off.y;
+    if r2 < 0.0 { return None }
+    let j1 = p.y.atan2(p.x) - off.y.atan2(r2.sqrt());
+    let (wx, wz) = (r2.sqrt() - off.x, p.z - off.z);
+    let d = wx.hypot(wz);
+    let c = (L1 * L1 + d * d - L2 * L2) / (2.0 * L1 * d);
+    if !(-1.0..=1.0).contains(&c) { return None }
+    let j2 = wx.atan2(wz) - c.acos();
+    let e = elbow([0.0, j2.to_degrees(), 0.0]);
+    let j3 = -(wz - e.z).atan2(wx - e.x);
+    Some([j1.to_degrees(), j2.to_degrees(), j3.to_degrees()])
 }
 
-impl Calibration {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Link { Base, Upper, Fore, Tool }
+
+/// One IR LED and where it sits on its link. Link frames: Base = robot
+/// frame; Upper = rear arm (rotates J1, then J2 about y, about the J2 pivot);
+/// Fore = forearm (J1, then J3 about the elbow); Tool = J1-yawed frame at
+/// the wrist (static wrist).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Led { pub name: String, pub link: Link, pub local_mm: [f64; 3] }
+
+impl Led {
+    pub fn robot(&self, j: Joints) -> V3 {
+        let l = V3::from(self.local_mm);
+        match self.link {
+            Link::Base => l,
+            Link::Upper => rz(j[0]) * ry(j[1]) * l,
+            Link::Fore => rz(j[0]) * (elbow(j) + ry(j[2]) * l),
+            Link::Tool => rz(j[0]) * (wrist(j) + l),
+        }
+    }
+    /// The link-frame point that lands on robot-frame `p` at joints `j`.
+    fn local_from(&self, j: Joints, p: V3) -> V3 {
+        match self.link {
+            Link::Base => p,
+            Link::Upper => ry(-j[1]) * rz(-j[0]) * p,
+            Link::Fore => ry(-j[2]) * (rz(-j[0]) * p - elbow(j)),
+            Link::Tool => rz(-j[0]) * p - wrist(j),
+        }
+    }
+}
+
+/// The arm as the IR rig sees it: robot base frame in world (world = r *
+/// robot + t, mm) and the 9 LEDs on their links. `nominal` is the CAD guess
+/// (docs/dobot/led_nominal.json); `calibrate` replaces every number in it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArmModel {
+    pub r: [[f64; 3]; 3],
+    pub t: [f64; 3],
+    pub leds: Vec<Led>,
+    /// Calibration residual |model LED - observed LED| over every stop: the
+    /// IR system's accuracy measured against the arm. 0 for `nominal`.
+    pub rms_mm: f64,
+    pub max_mm: f64,
+    /// Calibration stops used.
+    pub points: usize,
+    /// Per LED (same order as `leds`); None = never observed.
+    pub led_rms_mm: Vec<Option<f64>>,
+}
+
+fn mat(r: &Matrix3<f64>) -> [[f64; 3]; 3] { [[r[(0, 0)], r[(0, 1)], r[(0, 2)]], [r[(1, 0)], r[(1, 1)], r[(1, 2)]], [r[(2, 0)], r[(2, 1)], r[(2, 2)]]] }
+
+impl ArmModel {
+    /// LED positions from the printed mounts (CAD model frame converted to
+    /// each link frame at the model's pose J = 0 / 50.06 / 26.74). The pen
+    /// clip height is set by hand, so T1/T2 are a rough guess: T 24 mm either
+    /// side of a pen axis 61 mm ahead of the wrist, 40 mm below it.
+    pub fn nominal(r: Matrix3<f64>, t: V3) -> Self {
+        let led = |name: &str, link, p: [f64; 3]| Led { name: name.into(), link, local_mm: p };
+        let leds = vec![
+            led("B1", Link::Base, [-33.999, -89.67, -74.9]), led("B2", Link::Base, [82.171, -82.14, -74.9]), led("B3", Link::Base, [89.701, 54.03, -74.9]),
+            led("U1", Link::Upper, [-21.997, -40.07, 57.001]), led("U2", Link::Upper, [-21.999, -40.07, 102.0]),
+            led("F1", Link::Fore, [39.002, -35.07, 21.5]), led("F2", Link::Fore, [102.998, -35.07, 21.496]),
+            led("T1", Link::Tool, [37.0, 0.0, -40.0]), led("T2", Link::Tool, [85.0, 0.0, -40.0]),
+        ];
+        let n = leds.len();
+        Self { r: mat(&r), t: t.into(), leds, rms_mm: 0.0, max_mm: 0.0, points: 0, led_rms_mm: vec![None; n] }
+    }
     pub fn rot(&self) -> Matrix3<f64> { Matrix3::from_fn(|i, j| self.r[i][j]) }
     pub fn to_world(&self, robot: V3) -> V3 { self.rot() * robot + V3::from(self.t) }
     pub fn to_robot(&self, world: V3) -> V3 { self.rot().transpose() * (world - V3::from(self.t)) }
-    /// Tool point in world from the end-effector body's pose.
-    pub fn tool(&self, body_r: &Matrix3<f64>, body_t: &V3) -> V3 { body_r * V3::from(self.tool_offset_mm) + body_t }
-}
-
-/// Where the arm said its tool was, and the end-effector body pose the
-/// cameras saw there.
-#[derive(Debug, Clone, Copy)]
-pub struct CalSample { pub robot: V3, pub body_r: Matrix3<f64>, pub body_t: V3 }
-
-/// Solve (robot -> world transform, tool offset) by alternating Kabsch with
-/// the closed-form offset (each body_r is orthonormal, so the offset's least
-/// squares solve is a mean). With a static wrist the body only yaws with J1,
-/// so the offset along that axis is unobservable; it stays at the body
-/// origin's height and the transform absorbs it, which leaves the mapped
-/// tool point consistent.
-pub fn fit_calibration(samples: &[CalSample]) -> Result<Calibration> {
-    if samples.len() < 4 { bail!("calibration needs at least 4 poses with the end-effector body visible, got {}", samples.len()) }
-    let n = samples.len() as f64;
-    let robot: Vec<V3> = samples.iter().map(|s| s.robot).collect();
-    let (mut r, mut t, mut o) = (Matrix3::identity(), V3::zeros(), V3::zeros());
-    for _ in 0..2000 {
-        let world: Vec<V3> = samples.iter().map(|s| s.body_r * o + s.body_t).collect();
-        (r, t, _) = crate::tracking::kabsch(&robot, &world);
-        let next = samples.iter().map(|s| s.body_r.transpose() * (r * s.robot + t - s.body_t)).sum::<V3>() / n;
-        let done = (next - o).norm() < 1e-7;
-        o = next;
-        if done { break }
+    pub fn led_world(&self, i: usize, j: Joints) -> V3 { self.to_world(self.leds[i].robot(j)) }
+    /// The pen: midpoint of the clip LEDs, in the tool frame.
+    pub fn pen_offset(&self) -> V3 {
+        let t: Vec<V3> = self.leds.iter().filter(|l| l.link == Link::Tool).map(|l| V3::from(l.local_mm)).collect();
+        if t.is_empty() { V3::new(61.0, 0.0, -40.0) } else { t.iter().sum::<V3>() / t.len() as f64 }
     }
-    let res: Vec<f64> = samples.iter().map(|s| (r * s.robot + t - (s.body_r * o + s.body_t)).norm()).collect();
-    Ok(Calibration {
-        r: [[r[(0, 0)], r[(0, 1)], r[(0, 2)]], [r[(1, 0)], r[(1, 1)], r[(1, 2)]], [r[(2, 0)], r[(2, 1)], r[(2, 2)]]],
-        t: t.into(), tool_offset_mm: o.into(),
-        rms_mm: (res.iter().map(|e| e * e).sum::<f64>() / n).sqrt(),
-        max_mm: res.iter().copied().fold(0.0, f64::max),
-        points: samples.len(),
-    })
-}
-
-/// Mean of several body poses (sign-aligned quaternion mean): one sample
-/// per calibration stop, averaged over the settle window.
-pub fn mean_pose(poses: &[(Matrix3<f64>, V3)]) -> Option<(Matrix3<f64>, V3)> {
-    let first = UnitQuaternion::from_matrix(&poses.first()?.0).into_inner().coords;
-    let (mut q, mut t) = (Vector4::zeros(), V3::zeros());
-    for (r, p) in poses {
-        let c = UnitQuaternion::from_matrix(r).into_inner().coords;
-        q += if c.dot(&first) < 0.0 { -c } else { c };
-        t += p;
+    pub fn pen_robot(&self, j: Joints) -> V3 { dobot_xyz(j, self.pen_offset()) }
+    pub fn pen_world(&self, j: Joints) -> V3 { self.to_world(self.pen_robot(j)) }
+    /// Table under the J1 axis, shoulder, elbow, wrist, pen: world, for drawing.
+    pub fn skeleton(&self, j: Joints) -> Vec<[f64; 3]> {
+        let y = rz(j[0]);
+        [V3::new(0.0, 0.0, TABLE_Z_MM), V3::zeros(), y * elbow(j), y * wrist(j), self.pen_robot(j)].iter().map(|p| self.to_world(*p).into()).collect()
     }
-    let q = UnitQuaternion::from_quaternion(Quaternion::from(q));
-    Some((q.to_rotation_matrix().into_inner(), t / poses.len() as f64))
+    /// The controller's xyz that puts the pen at `pen` (robot frame). The
+    /// controller's own tool offset is read off its current pose (reported
+    /// xyz vs reported joints), so whatever end effector it is configured
+    /// for, the pen lands where asked.
+    pub fn command_xyz(&self, pen: V3, pose: &ArmPose) -> Option<V3> {
+        let j = [pose.joints[0], pose.joints[1], pose.joints[2]];
+        let own = rz(-j[0]) * V3::from(pose.xyz) - wrist(j);
+        joints_for(pen, self.pen_offset()).map(|t| dobot_xyz(t, own))
+    }
+    /// Robot base frame from the B1-B3 triangle (registered constellation).
+    pub fn register_base(&self, pts: &[V3]) -> Option<Self> {
+        let base: Vec<V3> = self.leds.iter().filter(|l| l.link == Link::Base).map(|l| V3::from(l.local_mm)).collect();
+        let tagged: Vec<(u64, V3)> = pts.iter().enumerate().map(|(i, p)| (i as u64, *p)).collect();
+        let (assign, r, t, _) = crate::tracking::match_constellation(&base, &tagged, &[], 8.0, 5.0)?;
+        if assign.iter().any(|a| a.is_none()) { return None }
+        Some(Self { r: mat(&r), t: t.into(), ..self.clone() })
+    }
 }
 
-/// 12 calibration stops spread through the workspace (3 yaws x 2 radii x 2
-/// heights), all inside `ws` so the arm never faults on a limit.
+/// Table height in the robot frame (model: table z = +51, J2 pivot z = -87, z down).
+pub const TABLE_Z_MM: f64 = -138.0;
+
+/// Gate for "this dot is that LED", mm.
+const LED_GATE_MM: f64 = 20.0;
+
+/// Which point is which LED at joints `j`: unique, nearest first, within `gate`.
+fn label(m: &ArmModel, j: Joints, pts: &[V3], gate: f64) -> Vec<Option<usize>> {
+    let mut pairs: Vec<(f64, usize, usize)> = (0..m.leds.len())
+        .flat_map(|i| { let p = m.led_world(i, j); pts.iter().enumerate().map(move |(k, q)| ((p - q).norm(), i, k)) })
+        .filter(|(d, _, _)| *d < gate).collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut assign = vec![None; m.leds.len()];
+    let mut used = vec![false; pts.len()];
+    for (_, i, k) in pairs { if assign[i].is_none() && !used[k] { assign[i] = Some(k); used[k] = true } }
+    assign
+}
+
+/// Arm pose from IR alone.
+#[derive(Debug, Clone, Serialize)]
+pub struct IrFit {
+    pub joints: Joints,
+    /// Per LED: index of the point seen as it.
+    pub assign: Vec<Option<usize>>,
+    /// Per LED: |model - seen|, mm.
+    pub led_err_mm: Vec<Option<f64>>,
+    /// Over the moving LEDs used for the fit.
+    pub rms_mm: f64,
+}
+
+/// J1-J3 by least squares of the model's moving LEDs against the seen points
+/// (base frame and LED offsets fixed, from calibration). Identity comes from
+/// the chain: each LED is the dot nearest where the model puts it, so track
+/// ids, dropouts and stray dots don't matter. `prior` seeds the search; None
+/// (or a prior that no longer fits) runs a coarse 5-degree sweep first.
+pub fn ir_joints(m: &ArmModel, pts: &[V3], prior: Option<Joints>) -> Option<IrFit> {
+    // Fewer than 2 points can't place a link: skip the sweep (tracking off).
+    if pts.len() < 2 { return None }
+    let moving: Vec<usize> = (0..m.leds.len()).filter(|&i| m.leds[i].link != Link::Base).collect();
+    let refine = |mut j: Joints| -> Option<(Joints, Vec<Option<usize>>, f64)> {
+        for _ in 0..30 {
+            let assign = label(m, j, pts, LED_GATE_MM * 2.0);
+            let obs: Vec<(usize, V3)> = moving.iter().filter_map(|&i| assign[i].map(|k| (i, pts[k]))).collect();
+            if obs.len() < 2 { return None }
+            let res = |j: Joints| obs.iter().flat_map(|(i, p)| { let e = m.led_world(*i, j) - p; [e.x, e.y, e.z] }).collect::<Vec<f64>>();
+            let r0 = res(j);
+            // Gauss-Newton, numeric Jacobian (3 columns).
+            let cols: Vec<Vec<f64>> = (0..3).map(|k| { let mut jj = j; jj[k] += 1e-4; res(jj).iter().zip(&r0).map(|(a, b)| (a - b) / 1e-4).collect() }).collect();
+            let h = Matrix3::from_fn(|a, b| cols[a].iter().zip(&cols[b]).map(|(x, y)| x * y).sum::<f64>() + if a == b { 1e-9 } else { 0.0 });
+            let g = V3::from_fn(|a, _| cols[a].iter().zip(&r0).map(|(x, y)| x * y).sum::<f64>());
+            let step = h.try_inverse()? * -g;
+            for k in 0..3 { j[k] += step[k].clamp(-10.0, 10.0) }
+            if step.norm() < 1e-7 { break }
+        }
+        let assign = label(m, j, pts, LED_GATE_MM);
+        let errs: Vec<f64> = moving.iter().filter_map(|&i| assign[i].map(|k| (m.led_world(i, j) - pts[k]).norm())).collect();
+        if errs.len() < 2 { return None }
+        Some((j, assign, (errs.iter().map(|e| e * e).sum::<f64>() / errs.len() as f64).sqrt()))
+    };
+    let coarse = || {
+        // Sum of clipped squared distances: a missing LED or a stray dot costs a bounded amount.
+        let cost = |j: Joints| moving.iter().map(|&i| { let p = m.led_world(i, j); pts.iter().map(|q| (p - q).norm_squared()).fold(1600.0, f64::min) }).sum::<f64>();
+        let mut best = ([0.0; 3], f64::INFINITY);
+        for a in (-27..=27).map(|k| k as f64 * 5.0) { for b in (-2..=18).map(|k| k as f64 * 5.0) { for c in (-4..=18).map(|k| k as f64 * 5.0) {
+            let v = cost([a, b, c]);
+            if v < best.1 { best = ([a, b, c], v) }
+        } } }
+        best.0
+    };
+    // A prior that still explains the LEDs within the gate wins; the sweep
+    // (~26k poses) only runs without one or after a jump (lost / re-acquired).
+    let fit = prior.and_then(|p| refine(p)).filter(|f| f.2 < LED_GATE_MM / 2.0).or_else(|| refine(coarse()))?;
+    let led_err_mm = (0..m.leds.len()).map(|i| fit.1[i].map(|k| (m.led_world(i, fit.0) - pts[k]).norm())).collect();
+    Some(IrFit { joints: fit.0, assign: fit.1, led_err_mm, rms_mm: fit.2 })
+}
+
+/// One calibration stop: the joints the arm reported, and every frame of
+/// unlabelled IR points seen while it held still there.
+#[derive(Debug, Clone)]
+pub struct CalStop { pub joints: Joints, pub frames: Vec<Vec<V3>> }
+
+/// Solve the base transform and all 9 LED offsets from stops, starting at
+/// `guess` (nominal is fine: the base comes from the B1-B3 triangle, the
+/// rest from alternating least squares). Points are labelled against the
+/// current model, then the fit re-labels with its own result.
+pub fn calibrate(guess: &ArmModel, stops: &[CalStop]) -> Result<ArmModel> {
+    let mut m = stops.iter().flat_map(|s| s.frames.iter()).find_map(|f| guess.register_base(f))
+        .ok_or_else(|| anyhow!("calibration: the base triangle B1-B3 was never seen ({} stops, {} frames)", stops.len(), stops.iter().map(|s| s.frames.len()).sum::<usize>()))?;
+    let n = m.leds.len();
+    let mut obs: Vec<(usize, usize, V3)> = Vec::new(); // (stop, led, mean world point)
+    for (round, gate) in [40.0, LED_GATE_MM, LED_GATE_MM].into_iter().enumerate() {
+        obs.clear();
+        for (s, stop) in stops.iter().enumerate() {
+            let mut sum = vec![(V3::zeros(), 0usize); n];
+            for f in &stop.frames {
+                for (i, a) in label(&m, stop.joints, f, gate).into_iter().enumerate() {
+                    if let Some(k) = a { sum[i].0 += f[k]; sum[i].1 += 1 }
+                }
+            }
+            // An LED counts at a stop only if seen in at least a third of its frames.
+            for (i, (p, c)) in sum.into_iter().enumerate() { if c > 0 && c * 3 >= stop.frames.len() { obs.push((s, i, p / c as f64)) } }
+        }
+        let moving_stops = stops.iter().enumerate().filter(|(s, _)| obs.iter().filter(|o| o.0 == *s && m.leds[o.1].link != Link::Base).count() >= 2).count();
+        if moving_stops < 4 { bail!("calibration needs at least 4 stops with 2+ arm LEDs seen, got {moving_stops} (round {round})") }
+        // Alternate: offsets given the base frame (closed form: each link
+        // transform is rigid, so the least-squares offset is a mean), then
+        // the base frame given the offsets (Kabsch).
+        for _ in 0..20000 {
+            let (r, t) = (m.rot(), V3::from(m.t));
+            let mut acc = vec![(V3::zeros(), 0usize); n];
+            for &(s, i, p) in &obs { acc[i].0 += m.leds[i].local_from(stops[s].joints, r.transpose() * (p - t)); acc[i].1 += 1 }
+            let mut moved = 0.0f64;
+            for (i, (sum, c)) in acc.into_iter().enumerate() {
+                if c == 0 { continue }
+                let next = sum / c as f64;
+                moved = moved.max((next - V3::from(m.leds[i].local_mm)).norm());
+                m.leds[i].local_mm = next.into();
+            }
+            let model: Vec<V3> = obs.iter().map(|&(s, i, _)| m.leds[i].robot(stops[s].joints)).collect();
+            let world: Vec<V3> = obs.iter().map(|o| o.2).collect();
+            let (r, t, _) = crate::tracking::kabsch(&model, &world);
+            moved = moved.max((t - V3::from(m.t)).norm()).max((r - m.rot()).norm() * 1000.0);
+            m.r = mat(&r); m.t = t.into();
+            if moved < 1e-9 { break }
+        }
+    }
+    let res: Vec<(usize, f64)> = obs.iter().map(|&(s, i, p)| (i, (m.led_world(i, stops[s].joints) - p).norm())).collect();
+    m.rms_mm = (res.iter().map(|r| r.1 * r.1).sum::<f64>() / res.len() as f64).sqrt();
+    m.max_mm = res.iter().map(|r| r.1).fold(0.0, f64::max);
+    m.points = stops.len();
+    m.led_rms_mm = (0..n).map(|i| {
+        let e: Vec<f64> = res.iter().filter(|r| r.0 == i).map(|r| r.1).collect();
+        (!e.is_empty()).then(|| (e.iter().map(|x| x * x).sum::<f64>() / e.len() as f64).sqrt())
+    }).collect();
+    Ok(m)
+}
+
+/// 12 calibration stops for the pen spread through the workspace (3 yaws x
+/// 2 radii x 2 heights), all inside `ws` so the arm never faults on a limit.
 pub fn calibration_grid(ws: &Workspace) -> Vec<[f64; 3]> {
     let yaw = ws.yaw_max_deg.min(35.0);
     let mut out = Vec::new();
@@ -319,23 +530,76 @@ pub fn calibration_grid(ws: &Workspace) -> Vec<[f64; 3]> {
     out
 }
 
+// --------------------------------------------------------- simulated LEDs
+
+/// Tiny deterministic RNG (xorshift64*): sim noise and tests, no new crate.
+#[derive(Debug, Clone)]
+pub struct Rng(pub u64);
+impl Rng {
+    pub fn next(&mut self) -> f64 {
+        self.0 ^= self.0 >> 12; self.0 ^= self.0 << 25; self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+    }
+    /// Standard normal (Box-Muller).
+    pub fn gauss(&mut self) -> f64 { (-2.0 * self.next().max(1e-12).ln()).sqrt() * (std::f64::consts::TAU * self.next()).cos() }
+}
+
+/// The 9 LEDs as the IR rig would report them for a `SimArm`: a "true" arm
+/// (nominal LEDs moved a few mm, the pen clip up to ~25 mm, base placed and
+/// turned in the world), plus per-axis noise and random dropouts, in a
+/// shuffled order with no ids, like real tracks.
+pub struct SimLeds { pub truth: ArmModel, rng: Rng, noise_mm: f64, dropout: f64 }
+
+impl SimLeds {
+    pub fn new(seed: u64, noise_mm: f64, dropout: f64) -> Self {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let r = UnitQuaternion::from_euler_angles(0.02, -0.015, 0.45).to_rotation_matrix().into_inner();
+        let mut truth = ArmModel::nominal(r, V3::new(420.0, -260.0, -TABLE_Z_MM));
+        for l in &mut truth.leds {
+            let s = match l.link { Link::Base => 2.0, Link::Upper | Link::Fore => 4.0, Link::Tool => 14.0 };
+            for v in &mut l.local_mm { *v += s * (2.0 * rng.next() - 1.0) }
+        }
+        Self { truth, rng, noise_mm, dropout }
+    }
+    pub fn render(&mut self, j: Joints) -> Vec<(usize, V3)> {
+        let mut out = Vec::new();
+        for i in 0..self.truth.leds.len() {
+            if self.rng.next() < self.dropout { continue }
+            let n = V3::new(self.rng.gauss(), self.rng.gauss(), self.rng.gauss()) * self.noise_mm;
+            out.push((i, self.truth.led_world(i, j) + n));
+        }
+        for k in (1..out.len()).rev() { out.swap(k, (self.rng.next() * (k + 1) as f64) as usize % (k + 1)) }
+        out
+    }
+}
+
 // -------------------------------------------------------------------- follow
 
-/// Reachable box in the robot frame. Defaults are conservative Magician
-/// limits; widen per arm after checking the real envelope.
+/// Reachable region for the pen, robot frame. Defaults are conservative
+/// Magician limits; widen per arm after checking the real envelope. The
+/// no-go zone is the printed base rim: within `no_go_r_mm` of the J1 axis
+/// the pen never goes below `no_go_z_mm`, whatever the other limits say.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Workspace { pub r_min_mm: f64, pub r_max_mm: f64, pub z_min_mm: f64, pub z_max_mm: f64, pub yaw_max_deg: f64 }
+pub struct Workspace { pub r_min_mm: f64, pub r_max_mm: f64, pub z_min_mm: f64, pub z_max_mm: f64, pub yaw_max_deg: f64, pub no_go_r_mm: f64, pub no_go_z_mm: f64 }
 
 impl Default for Workspace {
-    fn default() -> Self { Self { r_min_mm: 150.0, r_max_mm: 300.0, z_min_mm: -30.0, z_max_mm: 130.0, yaw_max_deg: 90.0 } }
+    fn default() -> Self {
+        Self { r_min_mm: 150.0, r_max_mm: 300.0, z_min_mm: -30.0, z_max_mm: 130.0, yaw_max_deg: 90.0, no_go_r_mm: 120.0, no_go_z_mm: TABLE_Z_MM + 55.0 }
+    }
 }
 
 impl Workspace {
+    /// ponytail: clamps the target, not the path; PTP (MOVJ) and CP paths
+    /// between two allowed points can still dip. Fine while both ends are
+    /// outside the rim radius or above rim height (the defaults); a path
+    /// check is the upgrade if the floor is ever opened up near the base.
     pub fn clamp(&self, p: V3) -> V3 {
         let yaw = p.y.atan2(p.x).clamp(-self.yaw_max_deg.to_radians(), self.yaw_max_deg.to_radians());
         let r = p.x.hypot(p.y).clamp(self.r_min_mm, self.r_max_mm);
-        V3::new(r * yaw.cos(), r * yaw.sin(), p.z.clamp(self.z_min_mm, self.z_max_mm))
+        let mut z = p.z.clamp(self.z_min_mm, self.z_max_mm);
+        if r <= self.no_go_r_mm { z = z.max(self.no_go_z_mm) }
+        V3::new(r * yaw.cos(), r * yaw.sin(), z)
     }
 }
 
@@ -383,15 +647,17 @@ pub struct FollowStep {
 pub struct Drift(pub V3);
 
 impl Drift {
-    pub fn update(&mut self, ee_ir: V3, robot_xyz: V3, cal: &Calibration, gain: f64) {
+    pub fn update(&mut self, ee_ir: V3, robot_xyz: V3, cal: &ArmModel, gain: f64) {
         self.0 += (ee_ir - cal.to_world(robot_xyz) - self.0) * gain.clamp(0.0, 1.0);
     }
 }
 
-/// One control tick. Goal: the tool on the ray from the target through the
-/// tool, `distance_mm` out. `dir` carries the last direction across ticks
-/// where tool and target coincide.
-pub fn follow_step(target: V3, robot_xyz: V3, drift: &Drift, cal: &Calibration, dir: &mut V3, p: &FollowParams, ws: &Workspace) -> FollowStep {
+/// One control tick on the pen (robot frame: where the reported joints put
+/// it). Goal: the pen on the ray from the target through the pen,
+/// `distance_mm` out. `dir` carries the last direction across ticks where
+/// pen and target coincide. The command is a pen position; the caller turns
+/// it into the controller's xyz (`ArmModel::command_xyz`).
+pub fn follow_step(target: V3, robot_xyz: V3, drift: &Drift, cal: &ArmModel, dir: &mut V3, p: &FollowParams, ws: &Workspace) -> FollowStep {
     let ee = cal.to_world(robot_xyz) + drift.0;
     let away = ee - target;
     if away.norm() > 1.0 { *dir = away.normalize() }
@@ -420,9 +686,102 @@ mod tests {
             * UnitQuaternion::from_euler_angles(0.0, 0.0, yaw_deg.to_radians())).to_rotation_matrix().into_inner()
     }
 
-    fn cal(r: Matrix3<f64>, t: V3) -> Calibration {
-        Calibration { r: [[r[(0, 0)], r[(0, 1)], r[(0, 2)]], [r[(1, 0)], r[(1, 1)], r[(1, 2)]], [r[(2, 0)], r[(2, 1)], r[(2, 2)]]],
-            t: t.into(), tool_offset_mm: [0.0; 3], rms_mm: 0.0, max_mm: 0.0, points: 0 }
+    fn frame(r: Matrix3<f64>, t: V3) -> ArmModel { ArmModel::nominal(r, t) }
+
+    /// Joint sets spread over the Magician's envelope, off the coarse
+    /// search's 5-degree grid so the refinement has to do the work.
+    fn poses() -> Vec<Joints> {
+        let mut out = Vec::new();
+        for j1 in [-61.3, -18.7, 16.2, 53.9] { for j2 in [1.7, 26.4, 48.1] { for j3 in [-6.2, 21.3, 43.8] { out.push([j1, j2, j3]) } } }
+        out
+    }
+
+    #[test]
+    fn kinematics_match_the_magician() {
+        // GetPose at J = (0, 45, 45) with the suction cup reads (259.1, 0, -8.5): wrist + 59.7 mm.
+        let p = dobot_xyz([0.0, 45.0, 45.0], V3::new(59.7, 0.0, 0.0));
+        assert!((p - V3::new(259.1, 0.0, -8.5)).norm() < 0.1, "{p}");
+        // The CAD model's pose: J2 = 50.06 deg from vertical, J3 = 26.74 deg below horizontal,
+        // and every nominal LED lands back on its CAD position (led_nominal.json, robot frame).
+        let j = [0.0, 50.0596, 26.7417];
+        let cad = [("U1", [29.581, -40.07, 53.46]), ("U2", [64.081, -40.07, 82.35]), ("F2", [205.161, -35.07, 59.52])];
+        let m = frame(Matrix3::identity(), V3::zeros());
+        for (name, want) in cad {
+            let i = m.leds.iter().position(|l| l.name == name).unwrap();
+            assert!((m.leds[i].robot(j) - V3::from(want)).norm() < 0.05, "{name}: {} vs {want:?}", m.leds[i].robot(j));
+        }
+        // IK inverts FK (elbow up) for any offset.
+        for j in poses() {
+            let off = V3::new(61.0, -8.0, -30.0);
+            let back = joints_for(rz(j[0]) * (wrist(j) + off), off).unwrap();
+            assert!((0..3).all(|k| (back[k] - j[k]).abs() < 1e-6), "{j:?} -> {back:?}");
+        }
+    }
+
+    /// (a) IR alone recovers the joints from the six moving LEDs.
+    #[test]
+    fn joints_from_leds() {
+        let m = frame(rot(30.0, 3.0), V3::new(-300.0, 120.0, 40.0));
+        let moving: Vec<usize> = (0..m.leds.len()).filter(|&i| m.leds[i].link != Link::Base).collect();
+        assert_eq!(moving.len(), 6);
+        let mut noise = Rng(7);
+        let (mut worst_exact, mut sq, mut worst_noisy, mut n) = (0.0f64, 0.0, 0.0f64, 0.0);
+        for j in poses() {
+            let truth: Vec<V3> = moving.iter().map(|&i| m.led_world(i, j)).collect();
+            // No prior: the coarse search has to find the arm on its own.
+            let fit = ir_joints(&m, &truth, None).expect("exact fit");
+            worst_exact = (0..3).map(|k| (fit.joints[k] - j[k]).abs()).fold(worst_exact, f64::max);
+            for _ in 0..10 {
+                let noisy: Vec<V3> = truth.iter().map(|p| p + V3::new(noise.gauss(), noise.gauss(), noise.gauss())).collect();
+                let fit = ir_joints(&m, &noisy, Some(j)).expect("noisy fit");
+                for k in 0..3 { let e = fit.joints[k] - j[k]; sq += e * e; n += 1.0; worst_noisy = worst_noisy.max(e.abs()) }
+            }
+        }
+        let rms = (sq / n).sqrt();
+        eprintln!("IK from LEDs: exact worst {worst_exact:.2e} deg; 1 mm noise rms {rms:.2} deg, worst {worst_noisy:.2} deg");
+        assert!(worst_exact < 0.5, "noise-free worst {worst_exact} deg");
+        assert!(rms < 0.6 && worst_noisy < 2.0, "1 mm noise: rms {rms:.2}, worst {worst_noisy:.2} deg");
+    }
+
+    /// (a') With a second marker cluttering the scene and LEDs dropping out,
+    /// identity still comes from the chain, not from track ids.
+    #[test]
+    fn joints_from_leds_with_dropouts_and_a_stray_dot() {
+        let m = frame(rot(-15.0, 0.0), V3::new(80.0, -40.0, 0.0));
+        let j = [25.0, 30.0, 10.0];
+        let mut pts: Vec<V3> = (0..m.leds.len()).filter(|&i| !matches!(m.leds[i].name.as_str(), "U1" | "F2" | "B2")).map(|i| m.led_world(i, j)).collect();
+        pts.push(m.to_world(V3::new(250.0, 90.0, 30.0)));
+        let fit = ir_joints(&m, &pts, None).unwrap();
+        assert!((0..3).all(|k| (fit.joints[k] - j[k]).abs() < 0.01), "{:?}", fit.joints);
+        // B1, B3, U2, F1, T1, T2 labelled; the stray dot (last point) is nobody's.
+        assert_eq!(fit.assign.iter().filter(|a| a.is_some()).count(), 6);
+        assert!(!fit.assign.contains(&Some(pts.len() - 1)));
+    }
+
+    /// (b) Calibration recovers the base transform and every LED offset from
+    /// a nominal guess that is wrong by up to ~25 mm (the pen clip).
+    #[test]
+    fn calibration_recovers_offsets_and_base() {
+        let mut sim = SimLeds::new(3, 0.0, 0.0);
+        let truth = sim.truth.clone();
+        let stops: Vec<CalStop> = calibration_grid(&Workspace::default()).iter().map(|&p| {
+            let j = joints_for(V3::from(p), V3::new(59.7, 0.0, 0.0)).unwrap();
+            CalStop { joints: j, frames: (0..5).map(|_| sim.render(j).into_iter().map(|(_, p)| p).collect()).collect() }
+        }).collect();
+        let fit = calibrate(&ArmModel::nominal(Matrix3::identity(), V3::zeros()), &stops).unwrap();
+        assert!(fit.rms_mm < 1e-3, "rms {}", fit.rms_mm);
+        assert!((fit.rot() - truth.rot()).norm() < 1e-5 && (V3::from(fit.t) - V3::from(truth.t)).norm() < 1e-3, "base {:?}", fit.t);
+        for (a, b) in fit.leds.iter().zip(&truth.leds) {
+            assert!((V3::from(a.local_mm) - V3::from(b.local_mm)).norm() < 1e-2, "{}: {:?} vs {:?}", a.name, a.local_mm, b.local_mm);
+        }
+        // With noise and dropouts: residual near the noise, offsets within a millimetre.
+        let mut sim = SimLeds::new(3, 0.5, 0.1);
+        let stops: Vec<CalStop> = stops.iter().map(|s| CalStop { joints: s.joints, frames: (0..16).map(|_| sim.render(s.joints).into_iter().map(|(_, p)| p).collect()).collect() }).collect();
+        let fit = calibrate(&ArmModel::nominal(Matrix3::identity(), V3::zeros()), &stops).unwrap();
+        let worst = fit.leds.iter().zip(&truth.leds).map(|(a, b)| (V3::from(a.local_mm) - V3::from(b.local_mm)).norm()).fold(0.0, f64::max);
+        eprintln!("calibration, 0.5 mm noise + 10% dropout: rms {:.3} mm, worst LED offset error {worst:.2} mm", fit.rms_mm);
+        assert!(fit.rms_mm < 0.5 && worst < 1.0, "rms {} worst {worst}", fit.rms_mm);
+        assert!(fit.led_rms_mm.iter().all(|r| r.is_some()), "every LED gets a residual");
     }
 
     #[test]
@@ -440,42 +799,24 @@ mod tests {
         assert_eq!(floats(&params)[..3], [200.0, -10.0, 50.0]);
     }
 
-    #[test]
-    fn calibration_recovers_transform_and_tool_offset() {
-        let (r_true, t_true) = (rot(30.0, 4.0), V3::new(-400.0, 250.0, 80.0));
-        let mount = rot(10.0, 0.0);
-        let tool = V3::new(35.0, -12.0, 0.0); // body frame; z (yaw axis) unobservable by design
-        let samples: Vec<CalSample> = calibration_grid(&Workspace::default()).iter().map(|&p| {
-            let p = V3::from(p);
-            // Static wrist: the end-effector body yaws with J1 only.
-            let body_r = r_true * rot(p.y.atan2(p.x).to_degrees(), 0.0) * mount;
-            CalSample { robot: p, body_r, body_t: r_true * p + t_true - body_r * tool }
-        }).collect();
-        let c = fit_calibration(&samples).unwrap();
-        // Alternation converges linearly: micron-level is far below IR noise.
-        assert!(c.rms_mm < 1e-3, "rms {}", c.rms_mm);
-        assert!((c.rot() - r_true).norm() < 1e-5);
-        // Along the yaw axis the offset is unobservable (absorbed by t); in-plane it is exact.
-        assert!((c.tool_offset_mm[0] - tool.x).hypot(c.tool_offset_mm[1] - tool.y) < 1e-3, "{:?}", c.tool_offset_mm);
-        let s = samples[4];
-        assert!((c.to_world(s.robot) - c.tool(&s.body_r, &s.body_t)).norm() < 1e-3);
-    }
-
+    /// Follow holds the distance from the PEN (T1/T2 midpoint), and IR
+    /// drift absorbs a biased base registration.
     #[test]
     fn follow_holds_distance_despite_calibration_bias() {
-        let (r, t) = (rot(-20.0, 0.0), V3::new(100.0, -50.0, 0.0));
-        let truth = cal(r, t);
-        let biased = cal(r, t + V3::new(15.0, -10.0, 5.0)); // 19 mm wrong
+        let truth = frame(rot(-20.0, 0.0), V3::new(100.0, -50.0, 0.0));
+        let mut biased = truth.clone();
+        biased.t = (V3::from(truth.t) + V3::new(15.0, -10.0, 5.0)).into(); // 19 mm wrong
         let (p, ws) = (FollowParams::default(), Workspace::default());
         let target = truth.to_world(V3::new(210.0, 30.0, 40.0));
+        let pen = |m: &ArmModel, robot: V3| m.pen_world(joints_for(robot, m.pen_offset()).unwrap());
         let run = |use_ir: bool| {
             let (mut robot, mut dir, mut drift) = (V3::new(200.0, -80.0, 60.0), V3::x(), Drift::default());
             for _ in 0..150 {
                 // Ideal arm: settles on each command within a tick, so every tick is "still".
-                if use_ir { drift.update(truth.to_world(robot), robot, &biased, p.drift_gain) }
+                if use_ir { drift.update(pen(&truth, robot), robot, &biased, p.drift_gain) }
                 if let Some(c) = follow_step(target, robot, &drift, &biased, &mut dir, &p, &ws).command_robot { robot = c.into() }
             }
-            ((truth.to_world(robot) - target).norm(), drift.0.norm())
+            ((pen(&truth, robot) - target).norm(), drift.0.norm())
         };
         let (held, drift) = run(true);
         assert!((held - p.distance_mm).abs() <= p.deadband_mm + 0.5, "held {held:.2} mm");
@@ -487,7 +828,7 @@ mod tests {
 
     #[test]
     fn commands_stay_inside_the_workspace() {
-        let (id, ws) = (cal(Matrix3::identity(), V3::zeros()), Workspace::default());
+        let (id, ws) = (frame(Matrix3::identity(), V3::zeros()), Workspace::default());
         let p = FollowParams { max_step_mm: 1000.0, gain: 1.0, ..Default::default() };
         let mut dir = V3::x();
         // Target beside the base: the hold point falls inside r_min.
@@ -495,5 +836,23 @@ mod tests {
         let c = V3::from(s.command_robot.unwrap());
         assert!(s.clamped);
         assert!(c.x.hypot(c.y) >= ws.r_min_mm - 1e-9 && c.z <= ws.z_max_mm + 1e-9);
+    }
+
+    /// (c) The printed base rim: never below rim height within its radius,
+    /// whatever the radial limits are set to; outside the radius the floor
+    /// is the normal z_min.
+    #[test]
+    fn no_go_zone_keeps_the_pen_off_the_base_rim() {
+        // Limits opened up so only the zone stands between the pen and the rim.
+        let ws = Workspace { r_min_mm: 60.0, z_min_mm: -130.0, ..Default::default() };
+        let rim_z = ws.no_go_z_mm;
+        for p in [V3::new(90.0, 20.0, -100.0), V3::new(0.0, 0.0, -200.0), V3::new(-50.0, 70.0, -30.0 + rim_z), V3::new(60.0, 0.0, rim_z - 0.1)] {
+            let c = ws.clamp(p);
+            assert!(c.x.hypot(c.y) > ws.no_go_r_mm || c.z >= rim_z - 1e-9, "{p} -> {c}: inside the rim zone below rim height");
+        }
+        // Outside the zone: only the workspace floor applies.
+        for p in [V3::new(200.0, 0.0, -25.0), V3::new(200.0, 0.0, -120.0)] {
+            assert!((ws.clamp(p) - p).norm() < 1e-9, "{p} moved");
+        }
     }
 }
