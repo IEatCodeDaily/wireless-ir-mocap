@@ -113,19 +113,46 @@ export function volumeStats({ step, voxels }: { step: number; voxels: VolumeVoxe
   };
 }
 
-/** "Tracking is good here": the axis-aligned box around voxels with >= minCams
- * and sigma <= maxSigma, trimmed to the 5th..95th percentile on each axis so a
- * few stray good voxels far out don't inflate it. Corners in mm; null if none.
- * ponytail: percentile-trimmed AABB, not the largest box fully inside the good
- * set; switch to an inscribed box if users read it as a guarantee. */
+/** "Tracking is good here": the largest axis-aligned box in which EVERY voxel
+ * has >= minCams and sigma <= maxSigma (a bounding box of that set is mostly
+ * padding: 39% of it failed on the 4-cam rig). For each z range, AND the layers
+ * and take the largest rectangle (histogram stack); keep the biggest volume.
+ * Corners in mm; null if nothing qualifies. */
 export function goodBox(voxels: VolumeVoxel[], step: number, minCams = 3, maxSigma = 1): { min: Vec3; max: Vec3; count: number } | null {
   const good = voxels.filter((v) => v.cams >= minCams && v.sigma_mm <= maxSigma);
   if (good.length < 8) return null;
-  const q = (xs: number[], p: number) => xs.sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(p * xs.length))];
-  const axis = (k: "x" | "y" | "z") => good.map((v) => v[k]);
-  const lo = (["x", "y", "z"] as const).map((k) => q(axis(k), 0.05) - step / 2);
-  const hi = (["x", "y", "z"] as const).map((k) => q(axis(k), 0.95) + step / 2);
-  return { min: [lo[0], lo[1], Math.max(0, lo[2])] as Vec3, max: hi as Vec3, count: good.length };
+  const o = (["x", "y", "z"] as const).map((k) => Math.min(...good.map((v) => v[k])));
+  const ix = (v: VolumeVoxel) => (["x", "y", "z"] as const).map((k, i) => Math.round((v[k] - o[i]) / step));
+  const idx = good.map(ix);
+  const [nx, ny, nz] = [0, 1, 2].map((a) => Math.max(...idx.map((p) => p[a])) + 1);
+  const layers = Array.from({ length: nz }, () => new Uint8Array(nx * ny));
+  for (const [i, j, k] of idx) layers[k][j * nx + i] = 1;
+  let best = { vol: 0, box: [0, 0, 0, 0, 0, 0] };
+  for (let z0 = 0; z0 < nz; z0++) {
+    const m = layers[z0].slice();
+    for (let z1 = z0; z1 < nz; z1++) {
+      if (z1 > z0) for (let c = 0; c < m.length; c++) m[c] &= layers[z1][c];
+      const h = new Array(nx).fill(0);
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) h[i] = m[j * nx + i] ? h[i] + 1 : 0;
+        const st: number[] = [];
+        for (let i = 0; i <= nx; i++) {
+          const hi = i < nx ? h[i] : 0;
+          while (st.length && h[st[st.length - 1]] >= hi) {
+            const top = st.pop()!, left = st.length ? st[st.length - 1] + 1 : 0;
+            const vol = h[top] * (i - left) * (z1 - z0 + 1);
+            if (vol > best.vol) best = { vol, box: [left, j - h[top] + 1, z0, i - 1, j, z1] };
+          }
+          st.push(i);
+        }
+      }
+    }
+  }
+  if (best.vol < 8) return null;
+  const b = best.box;
+  const min = [0, 1, 2].map((a) => o[a] + b[a] * step - step / 2) as Vec3;
+  const max = [0, 1, 2].map((a) => o[a] + b[a + 3] * step + step / 2) as Vec3;
+  return { min: [min[0], min[1], Math.max(0, min[2])], max, count: best.vol };
 }
 
 export type VolumeSlice = { x0: number; y0: number; step: number; nx: number; ny: number; z: number; cams: Uint8Array; sigma: Float32Array };

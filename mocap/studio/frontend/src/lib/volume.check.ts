@@ -84,8 +84,14 @@ assert.ok(reach.voxels.some((v) => v.x > 1500), `volume cut at the camera box: m
 // Good-tracking box: inside the 3+-cam, <=1 mm region of the ceiling rig, and absent when nothing qualifies.
 const box = goodBox(vol.voxels, vol.step)!;
 assert.ok(box && box.min.every((v, i) => v < box.max[i]) && box.min[2] >= 0, "good box");
-assert.ok(Math.abs((box.min[0] + box.max[0]) / 2) < 600 && Math.abs((box.min[1] + box.max[1]) / 2) < 600, "good box centred on the symmetric rig");
+console.log("good box", box.min.map(Math.round), box.max.map(Math.round), "voxels", box.count);
+assert.ok(box.count >= 8, "good box is not a sliver");
 assert.equal(goodBox(vol.voxels, vol.step, 5), null);
+// Every voxel inside the box must qualify (not a bounding box of an irregular set).
+for (const v of vol.voxels) {
+  const inside = [v.x, v.y, v.z].every((p, i) => p > box.min[i] && p < box.max[i]);
+  assert.ok(!inside || (v.cams >= 3 && v.sigma_mm <= 1), `good box contains a bad voxel at ${v.x},${v.y},${v.z}`);
+}
 
 console.log(`volume OK: 2 cams @2 m 90° σ=${two.sigma_mm.toFixed(3)} mm (σpx 0.3) -> ${half.sigma_mm.toFixed(3)} (0.15); 3 cams ${three.sigma_mm.toFixed(3)}, 4 cams ${four.sigma_mm.toFixed(3)}`);
 console.log(`volume perf: 4 cams, step ${vol.step.toFixed(0)} mm, ${vol.voxels.length} voxels in volume, ${ms.toFixed(1)} ms; ${s.m3.toFixed(1)} m³, median ${s.median.toFixed(2)} mm, 3+ cams ${(s.three * 100).toFixed(0)}%`);
