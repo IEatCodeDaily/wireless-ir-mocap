@@ -12,7 +12,7 @@
 + * VSYNC starts a frame. */
 +static DRAM_ATTR volatile int64_t s_vs_us, s_trig_us;
 +#define VS_FRESH_US 300     /* ponytail: arm latency budget before image row 0; measured arm 15-80 us after the edge */
-+#define TRIG_IMAGE_MIN_US 1500   /* ponytail: between request VSYNC (+0.3 ms) and image VSYNC (+3.5 ms); re-measure if FREX delay regs change */
++#define TRIG_IMAGE_MIN_US 300    /* ponytail: the image VSYNC lands trigger + SCCB write (0.4-0.9 ms) + a delay that SHRINKS with exposure (rawtrace: +1.6 ms at 400 rows, +1.2 ms at 236); 1500 rejected every short-exposure frame. Nothing image-related can precede the write landing. */
 +#define TRIG_IMAGE_MAX_US 12000  /* later VSYNCs are the sensor's autonomous, unsynced frames */
 +void cam_hal_set_trigger_us(int64_t us)
 +{

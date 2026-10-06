@@ -102,13 +102,21 @@ static inline void moments_add_run(moments_t *m, second_moments_t *second,
     if (row) {
         /* Weight by luma above the threshold pedestal. +1 keeps a pixel
          * exactly at the threshold from contributing zero weight, which would
-         * silently drop the blob's outer ring from the estimate. */
+         * silently drop the blob's outer ring from the estimate.
+         * Per-run sums in 32 bits, folded into the 64-bit totals once per
+         * run: 64-bit multiply-adds per pixel made a blown-out VGA frame cost
+         * ~30 ms, past the 28.6 ms slot, halving the paced rate. Exact:
+         * w <= 256, x < 4096, run <= 4096 px -> sum_wx <= 4,293,918,720 <
+         * UINT32_MAX; sum_wy = y * sum_w. */
+        uint32_t sw = 0, swx = 0;
         for (int x = x0; x <= x1; x++) {
-            int64_t w = (int64_t)row[x] - (int64_t)threshold + 1;
-            m->sum_w  += w;
-            m->sum_wx += w * x;
-            m->sum_wy += w * y;
+            uint32_t w = (uint32_t)row[x] - threshold + 1U;
+            sw  += w;
+            swx += w * (uint32_t)x;
         }
+        m->sum_w  += sw;
+        m->sum_wx += swx;
+        m->sum_wy += (int64_t)sw * y;
     } else {
         /* Binary fallback: count*(x0+x1) is always even, so /2 is exact. */
         m->sum_w  += count;
