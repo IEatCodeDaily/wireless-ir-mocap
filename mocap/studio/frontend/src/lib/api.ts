@@ -1,3 +1,5 @@
+import type { NodeTuning } from "@/components/per-camera-tuning";
+
 // Typed HTTP client for the standalone Rust Studio server. In development,
 // Vite proxies /api and /ws; production can use the same-origin paths.
 
@@ -560,6 +562,7 @@ export const api = {
   },
   startCameraSession: async (config: {
     target_node_ids?: number[];
+    node_tuning?: Record<string, NodeTuning>;
     prefer_jpeg: boolean;
     resolution: string;
     transport: CameraTransport;
