@@ -57,19 +57,37 @@ export function voxelAccuracy(cams: VolumeCamera[], X: Vec3, opts: VolumeOptions
   return { cams: n, sigma_mm: Math.sqrt(maxEig(cov)) };
 }
 
-/** Grid extent: camera bounding box +500 mm in xy, floor to top camera + 200 mm. */
-function bounds(cams: VolumeCamera[]) {
-  const centers = cams.map((c) => cameraCenter(c.R, c.t));
-  const lo = [0, 1].map((i) => Math.min(...centers.map((p) => p[i])) - 500);
-  const hi = [0, 1].map((i) => Math.max(...centers.map((p) => p[i])) + 500);
-  return { lo, hi, top: Math.max(...centers.map((p) => p[2])) + 200 };
+/** Grid extent: where any camera's view can reach, not just around the camera
+ * centres. Cameras look inward and down, so coverage extends well past them;
+ * the old "centres + 500 mm" box cut the volume flat on that side (measured on
+ * the 4-cam rig: 1,329 of 3,358 >=2-cam voxels lay outside it). xy = camera
+ * centres plus each frame corner's ray hitting the floor (or maxRange, if it
+ * points up); z = floor to top camera + 200 mm. */
+function bounds(cams: VolumeCamera[], maxRange = 6000) {
+  const pts: number[][] = [];
+  for (const c of cams) {
+    const C = cameraCenter(c.R, c.t);
+    pts.push(C);
+    if (!c.K) continue;
+    const [[fx, s, cx], [, fy, cy]] = c.K;
+    for (const [u, v] of [[0, 0], [c.width, 0], [c.width, c.height], [0, c.height]]) {
+      const yc = (v - cy) / fy, xc = (u - cx - s * yc) / fx; // camera-frame ray (x, y, 1)
+      const d = [0, 1, 2].map((i) => c.R[0][i] * xc + c.R[1][i] * yc + c.R[2][i]); // world = Rᵀ·ray
+      const len = Math.hypot(d[0], d[1], d[2]);
+      const k = d[2] < -1e-6 ? Math.min(-C[2] / d[2], maxRange / len) : maxRange / len;
+      pts.push([C[0] + k * d[0], C[1] + k * d[1]]);
+    }
+  }
+  const lo = [0, 1].map((i) => Math.min(...pts.map((p) => p[i])));
+  const hi = [0, 1].map((i) => Math.max(...pts.map((p) => p[i])));
+  return { lo, hi, top: Math.max(...cams.map((c) => cameraCenter(c.R, c.t)[2])) + 200 };
 }
 
 /** Voxels seen by ≥ 2 cameras over the camera bounding box (+500 mm in xy, floor to top camera + 200 mm). */
 export function computeVolume(cams: VolumeCamera[], opts: VolumeOptions = {}): { step: number; voxels: VolumeVoxel[] } {
   const withK = cams.filter((c) => c.K);
   if (withK.length < 2) return { step: opts.step ?? 150, voxels: [] };
-  const { lo, hi, top } = bounds(withK);
+  const { lo, hi, top } = bounds(withK, opts.maxRange);
   const span = [hi[0] - lo[0], hi[1] - lo[1], Math.max(top, 1)];
   // Grow the step until the grid fits the voxel budget.
   let step = opts.step ?? 150;
@@ -95,6 +113,21 @@ export function volumeStats({ step, voxels }: { step: number; voxels: VolumeVoxe
   };
 }
 
+/** "Tracking is good here": the axis-aligned box around voxels with >= minCams
+ * and sigma <= maxSigma, trimmed to the 5th..95th percentile on each axis so a
+ * few stray good voxels far out don't inflate it. Corners in mm; null if none.
+ * ponytail: percentile-trimmed AABB, not the largest box fully inside the good
+ * set; switch to an inscribed box if users read it as a guarantee. */
+export function goodBox(voxels: VolumeVoxel[], step: number, minCams = 3, maxSigma = 1): { min: Vec3; max: Vec3; count: number } | null {
+  const good = voxels.filter((v) => v.cams >= minCams && v.sigma_mm <= maxSigma);
+  if (good.length < 8) return null;
+  const q = (xs: number[], p: number) => xs.sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(p * xs.length))];
+  const axis = (k: "x" | "y" | "z") => good.map((v) => v[k]);
+  const lo = (["x", "y", "z"] as const).map((k) => q(axis(k), 0.05) - step / 2);
+  const hi = (["x", "y", "z"] as const).map((k) => q(axis(k), 0.95) + step / 2);
+  return { min: [lo[0], lo[1], Math.max(0, lo[2])] as Vec3, max: hi as Vec3, count: good.length };
+}
+
 export type VolumeSlice = { x0: number; y0: number; step: number; nx: number; ny: number; z: number; cams: Uint8Array; sigma: Float32Array };
 
 /** One horizontal slice at height z on a fine xy grid (cells row-major, y rows, x columns; cell centre
@@ -102,7 +135,7 @@ export type VolumeSlice = { x0: number; y0: number; step: number; nx: number; ny
 export function volumeSlice(cams: VolumeCamera[], z: number, opts: VolumeOptions = {}): VolumeSlice | null {
   const withK = cams.filter((c) => c.K);
   if (withK.length < 2) return null;
-  const { lo, hi } = bounds(withK);
+  const { lo, hi } = bounds(withK, opts.maxRange);
   const step = Math.max(opts.step ?? 25, Math.max(hi[0] - lo[0], hi[1] - lo[1]) / 100);
   const nx = Math.ceil((hi[0] - lo[0]) / step), ny = Math.ceil((hi[1] - lo[1]) / step);
   const out = { x0: lo[0], y0: lo[1], step, nx, ny, z, cams: new Uint8Array(nx * ny), sigma: new Float32Array(nx * ny) };

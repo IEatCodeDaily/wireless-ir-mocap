@@ -10,7 +10,7 @@ import * as THREE from "three";
 import type { SavedCalibration } from "@/lib/api";
 import type { Detection } from "@/lib/store";
 import { backproject, cameraCenter, scaleK, throughCamera, type Mat3, type Vec3 } from "@/lib/pinhole";
-import { RAMP, sigmaRgb, sigmaT, type VolumeSlice, type VolumeVoxel } from "@/lib/volume";
+import { goodBox, RAMP, sigmaRgb, sigmaT, type VolumeSlice, type VolumeVoxel } from "@/lib/volume";
 import { effectiveIntrinsic } from "@/components/calibration/records";
 import { trackColor, type BodyPose, type Track } from "./tracks";
 
@@ -132,6 +132,25 @@ function VolumeSliceMesh({ slice }: { slice: VolumeSlice }) {
     <Line points={rim} color="#94a3b8" lineWidth={1} transparent opacity={0.5} />
     <Html position={rim[1]} style={{ pointerEvents: "none", transform: "translate(6px, -50%)" }}>
       <span className="whitespace-nowrap rounded bg-black/70 px-1 font-mono text-[11px] text-slate-200">z {Math.round(z)} mm</span>
+    </Html>
+  </group>;
+}
+
+/* "Tracking is good here": a plain box around the 3+-camera, <=1 mm region,
+ * with its size in metres. Simpler to read than the voxel cloud. */
+function GoodBox({ voxels, step }: { voxels: VolumeVoxel[]; step: number }) {
+  const box = useMemo(() => goodBox(voxels, step), [voxels, step]);
+  if (!box) return null;
+  const [x0, y0, z0] = box.min, [x1, y1, z1] = box.max;
+  const c = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+  const ring = (z: number) => c.map(([x, y]) => m([x, y, z]));
+  const size = [x1 - x0, y1 - y0, z1 - z0].map((v) => (v / 1000).toFixed(1)).join(" × ");
+  return <group>
+    <Line points={ring(z0)} color="#4ade80" lineWidth={2} />
+    <Line points={ring(z1)} color="#4ade80" lineWidth={2} />
+    <Line points={c.slice(0, 4).flatMap(([x, y]) => [m([x, y, z0]), m([x, y, z1])])} segments color="#4ade80" lineWidth={2} />
+    <Html position={m([x1, y0, z1])} style={{ pointerEvents: "none", transform: "translate(6px, -100%)" }}>
+      <span className="whitespace-nowrap rounded bg-black/70 px-1 font-mono text-[11px] text-emerald-300">good tracking · {size} m</span>
     </Html>
   </group>;
 }
@@ -277,6 +296,7 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
       {cams.map((cam) => <CameraFrustum key={cam.id} cam={cam} self={cam.id === viewCam && !!view} />)}
       {volume && volume.voxels.length > 0 && <VolumeCloud voxels={volume.voxels} step={volume.step} />}
       {volume && slice && <VolumeSliceMesh slice={slice} />}
+      {volume && <GoodBox voxels={volume.voxels} step={volume.step} />}
       {showRays && <Rays cams={cams} detections={detections} now={now} />}
       {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} minimal={objectFocus} />)}
       {bodies.map((body) => <BodyGlyph key={body.name} body={body} focus={objectFocus} />)}

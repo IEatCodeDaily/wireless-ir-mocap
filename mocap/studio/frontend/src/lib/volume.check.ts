@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 
 import type { Mat3, Vec3 } from "./pinhole.ts";
-import { computeVolume, densestZ, sigmaRgb, sigmaT, volumeSlice, volumeStats, voxelAccuracy, type VolumeCamera } from "./volume.ts";
+import { computeVolume, densestZ, goodBox, sigmaRgb, sigmaT, volumeSlice, volumeStats, voxelAccuracy, type VolumeCamera } from "./volume.ts";
 
 const K: Mat3 = [[559.95, 0, 320], [0, 558.95, 240], [0, 0, 1]]; // node-0 VGA-like
 
@@ -74,6 +74,18 @@ assert.equal(densestZ([
 // Ramp: clamped log scale, endpoints are the ramp ends (good = yellow #fde725).
 assert.equal(sigmaT(0.01), 0); assert.equal(sigmaT(99), 1); assert.ok(Math.abs(sigmaT(Math.sqrt(0.5)) - 0.5) < 1e-12);
 assert.deepEqual(sigmaRgb(0.1).map((v) => Math.round(v * 255)), [0xfd, 0xe7, 0x25]);
+
+// Bounds reach where the cameras LOOK, not just around them: a pair of cameras
+// on one side looking across must still see the far side. The old centres+500
+// box cut this volume flat at x = 500.
+const across = [lookAt([0, -800, 2000], [2500, 0, 800]), lookAt([0, 800, 2000], [2500, 0, 800])];
+const reach = computeVolume(across);
+assert.ok(reach.voxels.some((v) => v.x > 1500), `volume cut at the camera box: max x ${Math.max(...reach.voxels.map((v) => v.x))}`);
+// Good-tracking box: inside the 3+-cam, <=1 mm region of the ceiling rig, and absent when nothing qualifies.
+const box = goodBox(vol.voxels, vol.step)!;
+assert.ok(box && box.min.every((v, i) => v < box.max[i]) && box.min[2] >= 0, "good box");
+assert.ok(Math.abs((box.min[0] + box.max[0]) / 2) < 600 && Math.abs((box.min[1] + box.max[1]) / 2) < 600, "good box centred on the symmetric rig");
+assert.equal(goodBox(vol.voxels, vol.step, 5), null);
 
 console.log(`volume OK: 2 cams @2 m 90° σ=${two.sigma_mm.toFixed(3)} mm (σpx 0.3) -> ${half.sigma_mm.toFixed(3)} (0.15); 3 cams ${three.sigma_mm.toFixed(3)}, 4 cams ${four.sigma_mm.toFixed(3)}`);
 console.log(`volume perf: 4 cams, step ${vol.step.toFixed(0)} mm, ${vol.voxels.length} voxels in volume, ${ms.toFixed(1)} ms; ${s.m3.toFixed(1)} m³, median ${s.median.toFixed(2)} mm, 3+ cams ${(s.three * 100).toFixed(0)}%`);
