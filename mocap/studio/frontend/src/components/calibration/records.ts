@@ -77,9 +77,9 @@ export function blobReadiness(count: number | undefined, leds: number): { tone: 
 export function wandActionBlocker(s: { blocked: string | null; busy: boolean; detecting: boolean; mismatch: string | null; knobsStale: boolean; ready: number; total: number; leds: number }): string | null {
   if (s.blocked) return s.blocked;
   if (s.busy) return "Another action is running";
-  if (!s.detecting) return "Start live view first";
-  if (s.mismatch) return "Live view runs with other settings: restart it";
-  if (s.knobsStale) return "Detector settings not applied: restart live view";
+  if (!s.detecting) return "Start detection first";
+  if (s.mismatch) return "Detection runs with other settings: restart it";
+  if (s.knobsStale) return "Blob settings not applied: restart detection";
   // The solver needs every LED in 2+ cameras; fewer ready cameras = a doomed recording.
   if (s.ready < 2) return `${s.ready}/${s.total} cameras see all ${s.leds} LEDs · need 2`;
   return null;
@@ -89,4 +89,20 @@ export function wandActionBlocker(s: { blocked: string | null; busy: boolean; de
 export function ago(unixMs: number) {
   const min = Math.max(0, Math.floor((Date.now() - unixMs) / 60000));
   return min < 1 ? "just now" : min < 60 ? `${min} min ago` : min < 1440 ? `${Math.floor(min / 60)} h ago` : `${Math.floor(min / 1440)} d ago`;
+}
+
+/* Columns for the camera block: the smallest divisor of n that is >= sqrt(n),
+ * so every row is full and the grid is as square as possible, landscape-first
+ * (4 -> 2x2, 6 -> 3x2, 3 -> 3x1, 5 -> 5x1). Never an orphan row or an L.
+ * Pinned by records.check.ts. */
+export function cameraColumns(n: number): number {
+  let c = Math.max(1, Math.ceil(Math.sqrt(n)));
+  while (n % c) c++;
+  return c;
+}
+
+/* After a tune write, drop a camera's draft only if it still equals what was
+ * sent: a value typed while the write was in flight must survive. */
+export function settleDrafts<T extends { exposure_lines?: number; gain?: number }>(drafts: Record<string, T>, sent: Record<string, { exposure_lines: number; gain: number }>): Record<string, T> {
+  return Object.fromEntries(Object.entries(drafts).filter(([id, d]) => !(id in sent) || d.exposure_lines !== sent[id].exposure_lines || d.gain !== sent[id].gain));
 }
