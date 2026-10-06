@@ -180,11 +180,14 @@ static bool wait_next_slot(uint64_t period_ps, uint64_t *last_slot_index,
                 (uint32_t)(slot_index - *last_slot_index - 1ULL);
         }
         *last_slot_index = slot_index;
-        if (wait_us > 2000) {
-            vTaskDelay(pdMS_TO_TICKS((wait_us - 1500) / 1000));
+        /* Hardware-timed trigger: arrive its lead early; the alarm fires at
+         * the slot itself. */
+        const int64_t lead_us = frex_sync_lead_us();
+        if (wait_us > 2000 + lead_us) {
+            vTaskDelay(pdMS_TO_TICKS((wait_us - 1500 - lead_us) / 1000));
         }
         while (session_is_current(generation) &&
-               (int64_t)slot_local_us - esp_timer_get_time() > 0) { }
+               (int64_t)slot_local_us - esp_timer_get_time() > lead_us) { }
         if (!session_is_current(generation)) return false;
         stats->cadence_slots++;
         *slot_local_out = slot_local_us;
@@ -338,8 +341,10 @@ static void loop_task(void *arg)
          * synchronized dequeue. Trigger OV5640 FREX at the shared-clock slot;
          * the pulse emitted by frex_sync_trigger() now represents commanded
          * exposure instead of the later framebuffer handoff. */
-        uint64_t trig_start_us = period_ps ? (uint64_t)esp_timer_get_time() : 0;
-        if (period_ps && !frex_sync_trigger()) {
+        const bool hw_trigger = period_ps && frex_sync_lead_us() > 0;
+        uint64_t trig_start_us = !period_ps ? 0
+            : hw_trigger ? slot_local_us : (uint64_t)esp_timer_get_time();
+        if (period_ps && !frex_sync_trigger_at((int64_t)slot_local_us)) {
             stats.trigger_failures++;
             if (stats.trigger_failures == 1 ||
                 (stats.trigger_failures & 7U) == 0U) stats_publish(&stats);

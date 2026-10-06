@@ -55,6 +55,9 @@ void camera_stop(void);
 /* Whether the camera is currently running. */
 bool camera_running(void);
 
+/* VSYNC GPIO of the detected board pinout, -1 before detection. */
+int camera_vsync_pin(void);
+
 /* Current frame size as width/height; valid while running. */
 void camera_get_framesize(uint16_t *w, uint16_t *h);
 

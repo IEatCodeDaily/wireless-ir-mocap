@@ -21,7 +21,8 @@ $patchPaths = @(
     (Join-Path $projectRoot "patches\esp32-camera-dma-before-start.patch"),
     (Join-Path $projectRoot "patches\esp32-camera-real-vsync-start.patch"),
     (Join-Path $projectRoot "patches\esp32-camera-guard-diag.patch"),
-    (Join-Path $projectRoot "patches\esp32-camera-row-progress.patch")
+    (Join-Path $projectRoot "patches\esp32-camera-row-progress.patch"),
+    (Join-Path $projectRoot "patches\esp32-camera-vsync-hw-stamp.patch")
 )
 
 # Validate overlapping layers in a temporary copy before writing any source.

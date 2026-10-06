@@ -61,6 +61,21 @@ bool frex_sync_active(void);
  * -1 as "not confirmed synchronized"; it is not a synonym for 0. */
 int frex_sync_request_pending(void);
 
+/* Trigger at esp_timer instant `deadline_us`. With `cam hwtrig on` the
+ * request write is started by a GPTimer alarm; the caller must reach here
+ * frex_sync_lead_us() before the deadline. Off: frex_sync_trigger() now. */
+bool frex_sync_trigger_at(int64_t deadline_us);
+int64_t frex_sync_lead_us(void);
+
+typedef struct {
+    uint32_t ok, late, nack, timeout, busy;
+    int32_t fire_min_us, fire_max_us;   /* alarm interrupt - deadline */
+    int32_t done_min_us, done_max_us;   /* request write complete - deadline */
+} frex_hw_stats_t;
+void frex_sync_hw_set(bool on);
+bool frex_sync_hw_get(void);
+void frex_sync_hw_stats(frex_hw_stats_t *out, bool reset);
+
 /* Disable FREX Mode 2: restore normal autonomous streaming. */
 void frex_sync_disable(void);
 

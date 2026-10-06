@@ -359,6 +359,11 @@ static unsigned       s_jpeg_buffer_count = 0; /* 0: QVGA 4, larger 2 */
 static bool           s_profile_dirty = false;
 static unsigned       s_driver_buffer_count = 0;
 static int            s_preset = 0;        /* 1-based, 0 = not yet detected */
+
+int camera_vsync_pin(void)
+{
+    return s_preset >= 1 && s_preset <= PRESET_COUNT ? PRESETS[s_preset]->cfg.pin_vsync : -1;
+}
 static cam_res_t      s_res = CAM_RES_VGA;
 static uint16_t       s_w = 0, s_h = 0;
 static bool           s_is_gray = false;   /* native Y8 (true) vs JPEG (false) */

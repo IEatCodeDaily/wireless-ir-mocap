@@ -473,8 +473,9 @@ static void scheduler_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(half_ms));
             continue;
         }
-        if (wait_us > 2000) vTaskDelay(pdMS_TO_TICKS((wait_us - 1500) / 1000));
-        while ((int64_t)next_local_us - esp_timer_get_time() > 0) { /* spin */ }
+        const int64_t lead_us = frex_ok ? frex_sync_lead_us() : 0;
+        if (wait_us > 2000 + lead_us) vTaskDelay(pdMS_TO_TICKS((wait_us - 1500 - lead_us) / 1000));
+        while ((int64_t)next_local_us - esp_timer_get_time() > lead_us) { /* spin */ }
 
         /* tick_us is the shared hotspot TSF cadence instant and is directly
          * comparable across nodes, including across leader re-election. */
@@ -488,7 +489,7 @@ static void scheduler_task(void *arg)
          * negative latency (stale). Only emit the FREX frames to keep the
          * serial data clean. */
         bool trigger_ok = true;
-        if (frex_ok && !frex_sync_trigger()) {
+        if (frex_ok && !frex_sync_trigger_at(next_local_us)) {
             s_stats_trigger_failures++;
             consecutive_bad++;
             trigger_ok = false;

@@ -51,6 +51,7 @@
 
 #include "camera_capture.h"
 #include "camera_frex_sync.h"
+#include "vsync_stamp.h"
 #include "camera_server.h"
 #include "camera_udp.h"
 #include "centroid_packet.h"
@@ -363,6 +364,42 @@ static int cmd_cam(int argc, char **argv)
         }
         unsigned mode, num, dummy; int cur = psram_timing_current(&mode, &num, &dummy);
         printf("psramtiming: idx=%d din_mode=%u din_num=%u extra_dummy=%u\n", cur, mode, num, dummy);
+        return 0;
+    }
+    if (strcmp(sub, "hwstamp") == 0 || strcmp(sub, "hwtrig") == 0) {
+        /* Capture-path timing A/B, safe while capture runs:
+         *   hwstamp: frame timestamp = MCPWM-latched VSYNC edge, not cam_task.
+         *   hwtrig:  FREX request write started by a GPTimer alarm at the slot.
+         * `stats` prints and resets the counters. */
+        const bool stamp = sub[2] == 's';
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        const bool on = strcmp(value, "on") == 0, off = strcmp(value, "off") == 0;
+        if (on || off) {
+            bool ok = true;
+            if (stamp) ok = vsync_stamp_set(on); else frex_sync_hw_set(on);
+            printf("cam %s %s: %s\n", sub, value, ok ? "OK" : "FAILED");
+            return ok ? 0 : 1;
+        }
+        if (strcmp(value, "stats") != 0) {
+            printf("usage: cam %s <on|off|stats>\n", sub);
+            return 1;
+        }
+        if (stamp) {
+            vsync_stamp_stats_t s;
+            vsync_stamp_stats(&s, true);
+            printf("hwstamp on=%d hits=%lu misses=%lu rise=%lu fall=%lu sw_lag_us=%ld..%ld mean=%lld isr_lag_us=%ld..%ld\n",
+                   s.on, (unsigned long)s.hits, (unsigned long)s.misses, (unsigned long)s.rise,
+                   (unsigned long)s.fall, (long)s.sw_lag_min_us, (long)s.sw_lag_max_us,
+                   (long long)(s.hits ? s.sw_lag_sum_us / s.hits : 0),
+                   (long)s.isr_lag_min_us, (long)s.isr_lag_max_us);
+        } else {
+            frex_hw_stats_t s;
+            frex_sync_hw_stats(&s, true);
+            printf("hwtrig on=%d ok=%lu late=%lu nack=%lu timeout=%lu busy=%lu fire_us=%ld..%ld done_us=%ld..%ld\n",
+                   frex_sync_hw_get(), (unsigned long)s.ok, (unsigned long)s.late, (unsigned long)s.nack,
+                   (unsigned long)s.timeout, (unsigned long)s.busy, (long)s.fire_min_us,
+                   (long)s.fire_max_us, (long)s.done_min_us, (long)s.done_max_us);
+        }
         return 0;
     }
     if (strcmp(sub, "syncfrex") == 0) {

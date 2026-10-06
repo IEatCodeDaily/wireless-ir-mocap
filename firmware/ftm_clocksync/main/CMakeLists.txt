@@ -22,6 +22,7 @@ idf_component_register(
         "camera_server.c"
         "camera_udp.c"
         "camera_frex_sync.c"
+        "vsync_stamp.c"
         "camera_cmd.c"
         "intrinsic_store.c"
         "cmd_server.c"
