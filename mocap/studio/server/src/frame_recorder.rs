@@ -175,16 +175,13 @@ pub struct RecordedArm {
     /// Reported tool mapped through the calibration (no drift correction:
     /// the gap to `ir_tool` IS the error being validated).
     pub reported_world: Option<[f64; 3]>,
-    /// Pen tip from the pen marker (T1-T4) pose, measured by the IR rig.
+    /// Tool point measured by the IR rig (end-effector body + calibrated offset).
     pub ir_tool: Option<[f64; 3]>,
-    /// J1-J3 solved from the arm LEDs alone, degrees.
-    pub ir_joints_deg: Option<[f64; 3]>,
-    /// World skeletons (table, shoulder, elbow, wrist, pen): from the
-    /// reported joints and from the IR joints.
-    pub skeleton_reported: Option<Vec<[f64; 3]>>,
-    pub skeleton_ir: Option<Vec<[f64; 3]>>,
-    /// The identified LEDs (B1..T2) where they were seen, world mm.
-    pub leds: Vec<(String, [f64; 3])>,
+    /// The followed dot, world mm.
+    pub target: Option<[f64; 3]>,
+    /// World skeleton from the reported joints (table, shoulder, elbow,
+    /// wrist, tool); None before calibration.
+    pub skeleton: Option<Vec<[f64; 3]>>,
 }
 
 /// One camera of the rig in use: K, resolution and world pose (OpenCV
@@ -750,22 +747,17 @@ impl FrameRecorder {
                                 let e = ((r[0] - m[0]).powi(2) + (r[1] - m[1]).powi(2) + (r[2] - m[2]).powi(2)).sqrt();
                                 record_log_error(stream.log("arm/ir_error_mm", &rerun::Scalars::single(e)), &mut first_error);
                             }
-                            if let Some(ir) = a.ir_joints_deg {
-                                for (i, (j, r)) in ir.iter().zip(a.joints_deg).enumerate() {
-                                    record_log_error(stream.log(format!("arm/ir_joints/j{}", i + 1), &rerun::Scalars::single(*j)), &mut first_error);
-                                    record_log_error(stream.log(format!("arm/joint_error_deg/j{}", i + 1), &rerun::Scalars::single(*j - r)), &mut first_error);
+                            if let Some(p) = a.target {
+                                record_log_error(stream.log("world/arm/target", &rerun::Points3D::new([f(p)])
+                                    .with_radii([rerun::components::Radius::new_ui_points(6.0)]).with_colors([[244, 114, 182]])), &mut first_error);
+                                if let Some(t) = a.ir_tool.or(a.reported_world) {
+                                    let d = ((t[0] - p[0]).powi(2) + (t[1] - p[1]).powi(2) + (t[2] - p[2]).powi(2)).sqrt();
+                                    record_log_error(stream.log("arm/target_distance_mm", &rerun::Scalars::single(d)), &mut first_error);
                                 }
                             }
-                            for (name, skel, color) in [("reported", &a.skeleton_reported, [96, 165, 250]), ("ir", &a.skeleton_ir, [52, 211, 153])] {
-                                if let Some(sk) = skel {
-                                    record_log_error(stream.log(format!("world/arm/skeleton_{name}"),
-                                        &rerun::LineStrips3D::new([sk.iter().map(|p| f(*p)).collect::<Vec<_>>()]).with_colors([color])), &mut first_error);
-                                }
-                            }
-                            if !a.leds.is_empty() {
-                                record_log_error(stream.log("world/arm/leds", &rerun::Points3D::new(a.leds.iter().map(|l| f(l.1)))
-                                    .with_labels(a.leds.iter().map(|l| l.0.clone())).with_radii([rerun::components::Radius::new_ui_points(3.0)])
-                                    .with_colors([[250, 204, 21]])), &mut first_error);
+                            if let Some(sk) = &a.skeleton {
+                                record_log_error(stream.log("world/arm/skeleton",
+                                    &rerun::LineStrips3D::new([sk.iter().map(|p| f(*p)).collect::<Vec<_>>()]).with_colors([[96, 165, 250]])), &mut first_error);
                             }
                         }
                         Sample::Rig(cameras) => {

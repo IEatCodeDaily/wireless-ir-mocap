@@ -1,14 +1,15 @@
 "use client";
 
-/* Robot arm: connect, calibrate the LED model against the IR rig, watch the
- * arm's pose from IR beside what the controller reports, then hold a fixed
- * pen distance from a single tracked dot. All state is server-side (`arm` WS
- * event); this page renders it and posts commands, so it works the same
- * docked or popped out (`?window=1`). */
+/* Robot arm control: connect, move the tool anywhere it can reach (jog or
+ * typed point, robot or IR-world frame), calibrate it against the
+ * end-effector body the cameras track, then hold a fixed distance from a
+ * chosen dot. All state is server-side (`arm` WS event); this page renders
+ * it and posts commands, so it works the same docked or popped out
+ * (`?window=1`). */
 import { lazy, Suspense, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Circle, ExternalLink, OctagonX, Square } from "lucide-react";
-import { api, type ArmConfig, type ArmStatus } from "@/lib/api";
+import { Circle, ExternalLink, House, OctagonX, Square } from "lucide-react";
+import { api, type ArmConfig, type ArmStatus, type V3 } from "@/lib/api";
 import { useStore } from "@/lib/store";
 import { PageHeader } from "@/components/page-header";
 import { Card } from "@/components/ui/card";
@@ -16,17 +17,18 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Input } from "@/components/ui/input";
+import { Segmented } from "@/components/segmented";
 import { Stat } from "@/components/stat";
 import { SliderField } from "@/components/slider-field";
 import { residualColor } from "./arm-scene";
+import { reachable, toolOffset } from "./reach";
 
 const ArmScene = lazy(() => import("./arm-scene").then((x) => ({ default: x.ArmScene })));
 const mm = (v: number | null | undefined, d = 1) => (v == null || !Number.isFinite(v) ? "—" : `${v.toFixed(d)} mm`);
 const xyz = (p: number[] | null | undefined) => (p ? p.map((v) => v.toFixed(0)).join(", ") : "—");
 const POPPED = new URLSearchParams(location.search).has("window");
-/** Joint error colour: green < 0.5°, amber < 2°, red beyond. */
-const degColor = (d: number | null | undefined) => d == null ? "text-muted-foreground" : Math.abs(d) < 0.5 ? "text-emerald-400" : Math.abs(d) < 2 ? "text-amber-400" : "text-red-400";
-const LINK_LABEL = { base: "base", upper: "upper arm", fore: "forearm", tool: "pen marker" } as const;
+const TABLE_Z = -138; // robot frame, mm (arm.rs TABLE_Z_MM)
+const STEPS = [1, 5, 20] as const;
 
 export default function ArmPage() {
   const status = useQuery({ queryKey: ["arm"], queryFn: api.arm, staleTime: Infinity });
@@ -34,42 +36,57 @@ export default function ArmPage() {
   const wsConnected = useStore((s) => s.wsConnected);
   const [port, setPort] = useState("");
   const [draft, setDraft] = useState<ArmConfig | null>(null);
+  const [step, setStep] = useState<(typeof STEPS)[number]>(5);
+  const [frame, setFrame] = useState<"robot" | "world">("robot");
+  const [goal, setGoal] = useState<string[] | null>(null);
+  const [pick, setPick] = useState<number | null>(null);
   const rec = useQuery({ queryKey: ["arm-recording"], queryFn: api.recordingStatus, refetchInterval: 1000 });
   const run = useMutation({ mutationFn: (f: () => Promise<unknown>) => f(), onSettled: () => rec.refetch() });
   const s: ArmStatus | undefined = status.data;
   const cfg = draft ?? s?.config;
   const connected = !!s?.connected;
-  const busy = s?.mode !== "idle";
+  const busy = s?.mode === "calibrating" || s?.mode === "following";
   const chosen = port || ports.data?.find((p) => p.likely_dobot)?.name || ports.data?.[0]?.name || "";
   const f = s?.follow;
   const cal = s?.calibration;
   const setFollow = (k: keyof ArmConfig["follow"], v: number) => cfg && setDraft({ ...cfg, follow: { ...cfg.follow, [k]: v } });
   const holdErr = f && cfg ? f.distance_mm - cfg.follow.distance_mm : null;
-  const seen = s?.leds.filter((l) => l.seen).length ?? 0;
-  const total = s?.leds.length ?? 0;
-  const [editLeds, setEditLeds] = useState(false);
-  const setLeds = (leds: ArmConfig["leds"]) => cfg && setDraft({ ...cfg, leds });
   const progress = s?.calibration_progress;
+  const tool = toolOffset(s?.pose ?? null);
+  // Typed goal: starts at the current tool point in the chosen frame.
+  const here = frame === "world" ? s?.ee_reported_world : s?.pose?.xyz;
+  const fields = goal ?? (here ? here.map((v) => v.toFixed(0)) : ["", "", ""]);
+  const goalP = fields.map(Number) as V3;
+  const goalOk = fields.every((v) => v !== "" && Number.isFinite(Number(v)));
+  const why = !goalOk ? "enter x, y, z" : frame === "robot" && cfg ? reachable(goalP, cfg.workspace, tool) : null;
+  const jog = (axis: number, sign: number) => {
+    if (!s?.pose) return;
+    const p = [...s.pose.xyz] as V3;
+    p[axis] += sign * step;
+    run.mutate(() => api.armMove(p));
+  };
+  const picked = pick != null && s?.candidates.some((c) => c.id === pick) ? pick : null;
 
-  return <div className="flex flex-col gap-3 xl:h-full xl:min-h-0">
-    <PageHeader title="Arm" description="Dobot Magician tracked by IR: base triangle, link LEDs and the 4-LED pen marker. Calibrate once, compare the IR pose with the controller's, then the pen holds a fixed distance from a moving dot.">
+  return <div className="flex flex-col gap-3 2xl:h-full 2xl:min-h-0">
+    <PageHeader title="Arm" description="Dobot Magician: move the tool anywhere it can reach, calibrate it against the end-effector body the cameras track, then hold a fixed distance from a chosen dot.">
       {!POPPED && <Button variant="outline" size="sm" onClick={() => window.open("/arm?window=1", "_blank", "width=1400,height=900")}><ExternalLink /> Open in window</Button>}
       {rec.data?.recording
         ? <Button variant="outline" size="sm" onClick={() => run.mutate(api.stopRecording)} title={rec.data.path ?? undefined}><Square className="text-red-500" /> Stop recording · {rec.data.recorded}</Button>
-        : <Button variant="outline" size="sm" onClick={() => run.mutate(() => api.startRecording("tracking", "arm"))} title="Reported and IR joints, both skeletons, every LED, pen tip, commands, all IR tracks: one .rrd"><Circle className="fill-red-500 text-red-500" /> Record</Button>}
+        : <Button variant="outline" size="sm" onClick={() => run.mutate(() => api.startRecording("tracking", "arm"))} title="Reported joints and tool, IR tool, target and distance, commands, all IR tracks: one .rrd"><Circle className="fill-red-500 text-red-500" /> Record</Button>}
       <Button size="lg" className="bg-red-600 px-5 font-bold text-white hover:bg-red-500" onClick={() => run.mutate(api.armStop)} disabled={!connected} aria-label="Emergency stop"><OctagonX /> STOP</Button>
     </PageHeader>
 
     {(s?.error || run.error) && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{s?.error ?? String(run.error)}</p>}
     {!wsConnected && <p className="text-sm text-amber-400">Server connection lost — status is stale.</p>}
 
-    <div className="grid gap-3 lg:grid-cols-2 xl:min-h-0 xl:flex-1 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)_minmax(0,1fr)]">
-      {/* Column 1: connection, pose, joints IR vs reported */}
-      <div className="flex min-h-0 min-w-0 flex-col gap-3 xl:overflow-y-auto">
+    {/* < 2xl: controls stacked left, 3D spanning both rows right. 2xl: three columns, one screen. */}
+    <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] 2xl:min-h-0 2xl:flex-1 2xl:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)_minmax(0,1fr)]">
+      {/* Column 1: connection, move */}
+      <div className="flex min-h-0 min-w-0 flex-col gap-3 2xl:overflow-y-auto">
         <Card className="shrink-0 gap-3 p-4">
           <div className="flex items-center justify-between gap-2">
             <p className="text-sm font-semibold">Connection</p>
-            {s?.sim_leds && <Badge variant="outline" className="border-amber-400/40 text-amber-400" title="LEDs rendered from the simulated arm (noise + dropouts), not seen by the cameras">simulated LEDs</Badge>}
+            {s?.sim_ee && <Badge variant="outline" className="border-amber-400/40 text-amber-400" title="End-effector body and the demo dot come from the simulator, not the cameras">simulated IR</Badge>}
           </div>
           {connected
             ? <div className="flex items-center justify-between"><Badge variant="secondary">{s?.connected}</Badge>
@@ -83,126 +100,128 @@ export default function ArmPage() {
                 <Button size="sm" variant="ghost" onClick={() => ports.refetch()}>Rescan</Button>
               </div>}
           <div className="grid grid-cols-2 gap-3">
-            <Stat label="Mode" value={s?.mode ?? "—"} warning={s?.alarm ? "controller alarm" : null} />
-            <Stat label="Controller xyz (mm)" value={xyz(s?.pose?.xyz)} />
-            <Stat label="Base frame" value={s?.base_source ?? "—"} className={s?.base_source === "calibration" ? "text-emerald-400" : s?.base_source === "none" ? "text-red-400" : "text-amber-400"} />
-            <Stat label="IR drift (pen)" value={mm(Math.hypot(...(s?.drift_mm ?? [NaN])))} />
+            <Stat label="Mode" value={s?.mode ?? "—"} warning={s?.alarm ? "controller alarm" : null} className={s?.mode === "moving" ? "text-amber-300" : undefined} />
+            <Stat label="Tool xyz, robot (mm)" value={xyz(s?.pose?.xyz)} />
+            <Stat label="Joints J1 / J2 / J3 (°)" value={s?.pose ? s.pose.joints.slice(0, 3).map((v) => v.toFixed(1)).join(" / ") : "—"} />
+            <Stat label="Tool xyz, world (mm)" value={xyz(s?.ee_reported_world)} />
           </div>
-          <Button size="sm" variant="outline" className="self-start" disabled={!connected || busy} onClick={() => run.mutate(api.armHome)}>Home</Button>
-        </Card>
-
-        <Card className="shrink-0 gap-2 p-4">
-          <div className="flex items-baseline justify-between"><p className="text-sm font-semibold">Joints</p><span className="text-xs text-muted-foreground">IR fit rms {mm(s?.ir?.rms_mm, 2)}</span></div>
-          <table className="w-full text-sm tabular-nums">
-            <thead><tr className="text-xs text-muted-foreground"><th className="text-left font-normal">joint</th><th className="text-right font-normal">reported °</th><th className="text-right font-normal">IR °</th><th className="text-right font-normal">IR − rep °</th></tr></thead>
-            <tbody>{["J1 base", "J2 upper", "J3 fore"].map((label, k) => {
-              const err = s?.ir?.joint_err_deg[k];
-              return <tr key={label} className="border-t border-border/40">
-                <td className="py-1 text-xs text-muted-foreground">{label}</td>
-                <td className="text-right">{s?.pose ? s.pose.joints[k].toFixed(2) : "—"}</td>
-                <td className="text-right">{s?.ir ? s.ir.joints[k].toFixed(2) : "—"}</td>
-                <td className={`text-right font-semibold ${degColor(err)}`}>{err == null ? "—" : `${err >= 0 ? "+" : ""}${err.toFixed(2)}`}</td>
-              </tr>;
-            })}</tbody>
-          </table>
-          <p className="text-xs text-muted-foreground">IR joints: link LEDs + pen marker alone, fitted along the J1-J3 chain · <span className="whitespace-nowrap"><span className="text-emerald-400">&lt;0.5°</span> / <span className="text-amber-400">&lt;2°</span> / <span className="text-red-400">≥2°</span></span></p>
         </Card>
 
         <Card className="shrink-0 gap-3 p-4">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-sm font-semibold">Calibration <span className="font-normal text-muted-foreground">base, LED offsets, pen marker</span></p>
-            <Button size="sm" disabled={!connected || busy} onClick={() => run.mutate(api.armCalibrate)}>{cal ? "Recalibrate" : "Calibrate"}</Button>
+            <p className="text-sm font-semibold">Move</p>
+            <Button size="sm" variant="outline" disabled={!connected || busy} onClick={() => run.mutate(api.armHome)}><House /> Home</Button>
           </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-muted-foreground">Jog step</span>
+            <Segmented label="Jog step" size="sm" value={String(step)} onChange={(v) => setStep(Number(v) as (typeof STEPS)[number])} options={STEPS.map((v) => ({ value: String(v), label: `${v} mm` }))} />
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {(["X", "Y", "Z"] as const).map((a, k) => <div key={a} className="flex items-center gap-1">
+              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy} onClick={() => jog(k, -1)} aria-label={`${a} minus ${step} mm`}>−{a}</Button>
+              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy} onClick={() => jog(k, 1)} aria-label={`${a} plus ${step} mm`}>+{a}</Button>
+            </div>)}
+          </div>
+          <div className="space-y-1.5 border-t border-border/50 pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">Go to point</span>
+              <Segmented label="Frame" size="sm" value={frame} onChange={(v) => { setFrame(v as "robot" | "world"); setGoal(null); }}
+                options={[{ value: "robot", label: "robot" }, { value: "world", label: "IR world", disabled: !cal }]} />
+            </div>
+            <div className="grid grid-cols-[repeat(3,minmax(0,1fr))_auto] gap-1.5">
+              {["x", "y", "z"].map((a, k) => <Input key={a} type="number" step="1" aria-label={`${frame} ${a} mm`} className="h-8 px-2 tabular-nums" value={fields[k]}
+                onChange={(e) => setGoal(fields.map((v, i) => (i === k ? e.target.value : v)))} />)}
+              <Button size="sm" className="h-8" disabled={!connected || busy || !goalOk || !!why} onClick={() => run.mutate(() => api.armMove(goalP, frame).then(() => setGoal(null)))}>Go</Button>
+            </div>
+            <p className={`text-xs ${why ? "text-amber-400" : "text-muted-foreground"}`}>
+              {why ?? (frame === "world" ? "IR world frame: the server converts through the calibration and refuses it if out of reach." : "Reachable. Robot frame: x forward, y left, z up, mm.")}
+              {goal && <button className="ml-2 underline" onClick={() => setGoal(null)}>reset to here</button>}
+            </p>
+          </div>
+          {cfg && <div className="border-t border-border/50 pt-3">
+            <SliderField label="Speed" unit="%" min={5} max={100} step={5} value={cfg.speed_pct} onChange={(v) => setDraft({ ...cfg, speed_pct: v })} hint="next connect" />
+          </div>}
+          {cfg && <p className="text-xs text-muted-foreground">Reach: radius {cfg.workspace.r_min_mm}–{cfg.workspace.r_max_mm} mm, z {cfg.workspace.z_min_mm}–{cfg.workspace.z_max_mm} mm, yaw ±{cfg.workspace.yaw_max_deg}°, joint limits; no-go: ≥ {(cfg.workspace.no_go_z_mm - TABLE_Z).toFixed(0)} mm above the table within {cfg.workspace.no_go_r_mm} mm of J1.</p>}
+        </Card>
+      </div>
+
+      {/* Column 2: 3D */}
+      <Card className="relative min-h-[520px] gap-0 overflow-hidden p-0 lg:sticky lg:top-3 lg:row-span-2 lg:h-[calc(100dvh-11rem)] lg:min-h-0 lg:self-start 2xl:relative 2xl:top-0 2xl:row-span-1 2xl:h-full">
+        <div className="pointer-events-none absolute inset-x-3 top-2 z-10 flex flex-wrap gap-x-3 gap-y-0.5 text-xs">
+          <span className="text-blue-400">▬ arm (reported)</span>
+          {s?.ee_ir && <span style={{ color: residualColor(s.ee_error_mm) }}>◇ tool by IR</span>}
+          {s?.goal_view && <span className="text-yellow-400">○ move goal</span>}
+          {cal && <span className="text-slate-300">● dots · click to pick</span>}
+          {s?.target && <span className="text-pink-400">◌ held distance</span>}
+          <span className="text-red-400">┅ no-go</span>
+          {!cal && <span className="text-muted-foreground">robot frame until calibrated</span>}
+        </div>
+        <div className="absolute inset-0">{s && <Suspense fallback={null}><ArmScene s={s} pick={picked} onPick={setPick} /></Suspense>}</div>
+      </Card>
+
+      {/* Column 3: calibration, follow */}
+      <div className="flex min-h-0 min-w-0 flex-col gap-3 2xl:overflow-y-auto">
+        <Card className="shrink-0 gap-3 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm font-semibold">Calibration</p>
+            <Button size="sm" disabled={!connected || busy || s?.mode === "moving"} onClick={() => run.mutate(api.armCalibrate)}>{cal ? "Recalibrate" : "Calibrate"}</Button>
+          </div>
+          {cfg && <label className="flex items-center gap-2 text-xs text-muted-foreground">End-effector body
+            <Input className="h-7 flex-1 px-2 text-xs" value={cfg.ee_body} disabled={s?.sim_ee} onChange={(e) => setDraft({ ...cfg, ee_body: e.target.value })} title="Rigid body name from the Tracking page" />
+            <span className={`whitespace-nowrap font-semibold ${s?.ee_seen ? "text-emerald-400" : "text-red-400"}`}>{s?.ee_seen ? "● seen" : "○ not seen"}</span>
+          </label>}
           <ol className="grid grid-cols-3 gap-1 text-center text-xs">
-            {([["1 Base", s?.base_source !== "none", false], ["2 Stops", !!cal && !progress, !!progress], ["3 Solve", !!cal && !progress, false]] as const).map(([label, done, active], i) =>
+            {([["1 Stops", !!cal && !progress, !!progress], ["2 Solve", !!cal && !progress, false], ["3 Touch tip", !!cal?.tip_set, false]] as const).map(([label, done, active], i) =>
               <li key={i} className={`whitespace-nowrap rounded px-1 py-1 ${active ? "bg-blue-500/25 font-semibold text-blue-200 ring-1 ring-blue-400/50" : done ? "bg-emerald-500/15 text-emerald-300" : "bg-muted text-muted-foreground"}`}>{done && !active ? "✓ " : ""}{label}</li>)}
           </ol>
           {progress
             ? <div className="space-y-1">
                 <div className="h-2 overflow-hidden rounded bg-muted"><div className="h-full bg-blue-500 transition-all" style={{ width: `${(100 * progress[0]) / progress[1]}%` }} /></div>
-                <p className="text-xs tabular-nums text-muted-foreground">stop {progress[0]}/{progress[1]} · {progress[2]} captured · LEDs now {seen}/9</p>
+                <p className="text-xs tabular-nums text-muted-foreground">stop {progress[0]}/{progress[1]} · {progress[2]} captured · body {s?.ee_seen ? "seen" : "not seen"}</p>
               </div>
             : <div className="grid grid-cols-3 gap-3">
                 <Stat label="RMS" value={mm(cal?.rms_mm, 2)} className={cal ? (cal.rms_mm < 2 ? "text-emerald-400" : cal.rms_mm < 5 ? "text-amber-400" : "text-red-400") : undefined} />
-                <Stat label="Max" value={mm(cal?.max_mm, 2)} className={cal ? (cal.max_mm < 2 ? "text-emerald-400" : cal.max_mm < 5 ? "text-amber-400" : "text-red-400") : undefined} />
-                <Stat label="Stops" value={cal ? `${cal.points}/12` : "—"} className={cal && cal.points < 12 ? "text-amber-400" : undefined} />
+                <Stat label="IR vs reported" value={mm(s?.ee_error_mm, 1)} className={s?.ee_error_mm != null ? (s.ee_error_mm < 2 ? "text-emerald-400" : s.ee_error_mm < 5 ? "text-amber-400" : "text-red-400") : undefined} />
+                <Stat label="Stops" value={cal ? String(cal.points) : "—"} />
               </div>}
-          <p className="text-xs text-muted-foreground">{progress ? "Recording stops: the arm moves on its own. STOP aborts; the previous calibration stays until this one solves." : cal ? `Frozen: IR tracking uses these offsets until you recalibrate.${cal.points < 12 ? ` ${12 - cal.points} stop(s) saw too few frames and were skipped.` : ""}` : "Needs B1-B3 in view. The arm visits 12 stops; at each it averages the LEDs, then solves the base frame, every link LED, where the marker sits on the pen, and the pen tip."}</p>
-        </Card>
-
-      </div>
-
-      {/* Column 2: 3D */}
-      <Card className="relative min-h-[520px] gap-0 overflow-hidden p-0 lg:col-span-2 xl:col-span-1 xl:min-h-0">
-        <div className="pointer-events-none absolute inset-x-3 top-2 z-10 flex flex-wrap gap-x-3 gap-y-0.5 text-xs">
-          <span className="text-blue-400">▬ reported joints</span><span className="text-emerald-400">━ IR joints</span><span className="text-emerald-400">■ LED seen</span><span className="text-red-400">○ LED missing</span>
-          {s?.pen_ir && <span className="text-fuchsia-400">◇ pen</span>}{s?.target && <span className="text-pink-400">● target</span>}
-          {cfg && <span className="text-red-400">┅ no-go: pen ≥ {(cfg.workspace.no_go_z_mm + 138).toFixed(0)} mm within {cfg.workspace.no_go_r_mm.toFixed(0)} mm of J1</span>}
-        </div>
-        <div className="absolute inset-0">{s && <Suspense fallback={null}><ArmScene s={s} /></Suspense>}</div>
-      </Card>
-
-      {/* Column 3: LEDs, follow */}
-      <div className="flex min-h-0 min-w-0 flex-col gap-3 xl:overflow-y-auto">
-        <Card className="shrink-0 gap-2 p-4">
-          <div className="flex items-baseline justify-between"><p className="text-sm font-semibold">LEDs</p>
-            <span className="flex items-baseline gap-2">
-              <span className={`text-sm font-semibold tabular-nums ${total && seen === total ? "text-emerald-400" : seen >= total - 2 ? "text-amber-400" : "text-red-400"}`}>{seen}/{total} seen</span>
-              <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" disabled={busy} onClick={() => setEditLeds(!editLeds)}>{editLeds ? "Done" : "Edit layout"}</Button>
-            </span></div>
-          {editLeds && cfg && <div className="space-y-1 rounded-md border border-border/60 p-2">
-            <p className="text-xs text-muted-foreground">Base and link LEDs, STEP-model frame (mm, z down). Nominal only: calibration solves the real positions. Any count per link; base needs 3. T1-T4 are the fixed pen marker. Applying a different layout drops the calibration.</p>
-            {cfg.leds.map((l, i) => <div key={i} className="grid grid-cols-[3rem_6.5rem_repeat(3,minmax(0,1fr))_1.5rem] items-center gap-1">
-              <Input className="h-7 px-1.5 text-xs" value={l.name} onChange={(e) => setLeds(cfg.leds.map((x, k) => k === i ? { ...x, name: e.target.value } : x))} />
-              <NativeSelect className="h-7 text-xs" value={l.link} onChange={(e) => setLeds(cfg.leds.map((x, k) => k === i ? { ...x, link: e.target.value as typeof l.link } : x))}>
-                <option value="base">base</option><option value="upper">upper arm</option><option value="fore">forearm</option>
-              </NativeSelect>
-              {l.cad_mm.map((v, a) => <Input key={a} type="number" step="0.1" className="h-7 px-1.5 text-xs tabular-nums" aria-label={`${l.name} ${"xyz"[a]}`} value={v}
-                onChange={(e) => setLeds(cfg.leds.map((x, k) => k === i ? { ...x, cad_mm: x.cad_mm.map((c, b) => b === a ? Number(e.target.value) : c) as [number, number, number] } : x))} />)}
-              <button className="text-xs text-muted-foreground hover:text-red-400" aria-label={`remove ${l.name}`} onClick={() => setLeds(cfg.leds.filter((_, k) => k !== i))}>✕</button>
-            </div>)}
-            <div className="flex gap-2 pt-1">
-              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setLeds([...cfg.leds, { name: `L${cfg.leds.length + 1}`, link: "upper", cad_mm: [0, 0, 0] }])}>+ LED</Button>
-              {draft && <Button size="sm" className="h-7 text-xs" onClick={() => run.mutate(() => api.armConfig(draft).then(() => setDraft(null)))}>Apply</Button>}
-              {draft && <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setDraft(null)}>Discard</Button>}
-            </div>
+          {cal && !progress && <div className="flex items-center gap-2 border-t border-border/50 pt-3">
+            <Button size="sm" variant={cal.tip_set ? "outline" : "default"} disabled={!connected || busy || picked == null} onClick={() => picked != null && run.mutate(() => api.armTouch(picked))}>{picked == null ? "Tip is on a dot" : `Tip is on #${picked}`}</Button>
+            <span className="text-xs text-muted-foreground">{picked == null ? "Pick a dot in the 3D view, jog the tool tip onto it, then press." : `Jog the tool tip onto #${picked}, then press: pins the tip height.`}</span>
           </div>}
-          <table className="w-full text-sm tabular-nums">
-            <thead><tr className="text-xs text-muted-foreground"><th className="text-left font-normal">LED</th><th className="text-left font-normal">link</th>{!s?.sim_leds && <th className="text-right font-normal">track</th>}<th className="text-right font-normal">now mm</th><th className="text-right font-normal">cal mm</th></tr></thead>
-            <tbody>{(s?.leds ?? []).map((l) => <tr key={l.name} className="border-t border-border/40">
-              <td className="py-0.5"><span className={`mr-1.5 inline-block size-2 rounded-full ${l.seen ? "bg-emerald-400" : "bg-red-500"}`} />{l.name}{!l.seen && <span className="ml-1 text-xs text-red-400">missing</span>}</td>
-              <td className="text-xs text-muted-foreground">{LINK_LABEL[l.link]}</td>
-              {!s?.sim_leds && <td className="text-right text-xs text-muted-foreground">{l.track_id != null ? `#${l.track_id}` : "—"}</td>}
-              <td className="text-right font-semibold" style={{ color: residualColor(l.err_mm) }}>{l.err_mm == null ? "—" : l.err_mm.toFixed(2)}</td>
-              <td className="text-right" style={{ color: residualColor(l.cal_rms_mm) }}>{l.cal_rms_mm == null ? "—" : l.cal_rms_mm.toFixed(2)}</td>
-            </tr>)}</tbody>
-          </table>
-          <p className="text-xs text-muted-foreground">now = |model − seen| this frame · cal = calibration RMS · <span className="whitespace-nowrap"><span className="text-emerald-400">&lt;2</span> / <span className="text-amber-400">&lt;5</span> / <span className="text-red-400">≥5</span> mm</span></p>
+          <p className="text-xs text-muted-foreground">{progress ? "The arm visits the stops on its own. STOP aborts; the previous calibration stays until this one solves." : cal ? (cal.tip_set ? "Calibrated and tip pinned. IR keeps trimming drift while the arm is still." : "Calibrated. Touch the tip to a dot once: the stops can't see how far the tip sits below the tracked body.") : "Needs the end-effector body in view. The arm visits up to 12 stops in its workspace and solves arm → IR world and the tool point on the body."}</p>
         </Card>
 
         <Card className="shrink-0 gap-3 p-4">
           <div className="flex items-center justify-between">
-            <p className="text-sm font-semibold">Follow <span className="font-normal text-muted-foreground">pen tip from the T1-T4 marker</span></p>
+            <p className="text-sm font-semibold">Keep distance</p>
             {s?.mode === "following"
-              ? <Button size="sm" variant="secondary" onClick={() => run.mutate(() => api.armFollow(false))}>Stop following</Button>
-              : <Button size="sm" disabled={!connected || !cal || busy} title={s?.pen_ir ? undefined : "Pen marker not seen by IR right now (needs 3 of T1-T4): following still runs on the reported joints, IR drift correction pauses"} onClick={() => run.mutate(() => api.armFollow(true))}>Start following</Button>}
+              ? <Button size="sm" variant="secondary" onClick={() => run.mutate(() => api.armFollow(false))}>Stop</Button>
+              : <Button size="sm" disabled={!connected || !cal || busy} onClick={() => run.mutate(() => api.armFollow(true, picked ?? undefined))}>{picked != null ? `Follow #${picked}` : "Follow nearest"}</Button>}
           </div>
-          {s?.mode !== "following" && <p className="text-xs text-muted-foreground">{cal ? "Idle. Start to hold the pen at the set distance from the nearest free dot; it stops if the dot is lost." : "Calibrate first."}</p>}
+          <div className="space-y-1">
+            <p className="text-xs text-muted-foreground">Dots (confirmed tracks not in a rigid body){!cal && " — calibrate to see them in the arm's frame"}</p>
+            <div className="flex flex-wrap gap-1.5">
+              {s?.candidates.length ? s.candidates.map((c) => <button key={c.id} onClick={() => setPick(c.id === picked ? null : c.id)}
+                className={`rounded-full px-2 py-0.5 text-xs tabular-nums ring-1 ${c.id === (s.target_id ?? picked) ? "bg-pink-500/20 text-pink-300 ring-pink-400/60" : "text-muted-foreground ring-border hover:text-foreground"}`}>
+                #{c.id}{c.distance_mm != null && ` · ${c.distance_mm.toFixed(0)} mm`}</button>)
+                : <span className="text-xs text-muted-foreground">none in view</span>}
+            </div>
+          </div>
           <div className="grid grid-cols-3 gap-3">
-            <Stat label="Target dot" value={s?.target_id != null ? `#${s.target_id}` : s?.target_lost ? "lost · stopped" : "—"} className={s?.target_lost ? "text-red-400" : undefined} />
-            <Stat label="Distance" value={mm(f?.distance_mm)} warning={f?.clamped ? "clamped" : null} />
+            <Stat label="Target" value={s?.target_id != null ? `#${s.target_id}` : s?.target_lost ? "lost · stopped" : "—"} className={s?.target_lost ? "text-red-400" : undefined} />
+            <Stat label="Distance" value={mm(f?.distance_mm)} warning={f?.clamped ? "reach limit" : null} />
             <Stat label="Hold error" value={holdErr == null ? "—" : `${holdErr >= 0 ? "+" : ""}${holdErr.toFixed(1)} mm`} className={holdErr == null ? undefined : Math.abs(holdErr) > 10 ? "text-amber-400" : "text-emerald-400"} />
           </div>
+          <p className="text-xs text-muted-foreground">{s?.mode === "following" ? "Holding the tool on the line from the dot through the tool, at the set distance. The arm stops the moment the dot is lost; it never switches to another dot." : cal ? "The tool keeps the set distance from the dot, along the line from the dot to the tool. Out-of-reach holds are skipped, not forced." : "Calibrate first."}</p>
           {cfg && <div className="space-y-2">
             <SliderField label="Hold distance" unit="mm" min={40} max={250} step={5} value={cfg.follow.distance_mm} onChange={(v) => setFollow("distance_mm", v)} />
             <SliderField label="Max step / tick" unit="mm" min={2} max={40} step={1} value={cfg.follow.max_step_mm} onChange={(v) => setFollow("max_step_mm", v)} />
             <SliderField label="Gain" min={0.1} max={1} step={0.05} value={cfg.follow.gain} onChange={(v) => setFollow("gain", v)} />
-            {draft && <div className="flex gap-2">
-              <Button size="sm" onClick={() => run.mutate(() => api.armConfig(draft).then(() => setDraft(null)))}>Apply</Button>
-              <Button size="sm" variant="ghost" onClick={() => setDraft(null)}>Discard</Button>
-            </div>}
           </div>}
-          {cfg && <p className="text-xs text-muted-foreground">No-go: pen stays ≥ {(cfg.workspace.no_go_z_mm + 138).toFixed(0)} mm above the table within {cfg.workspace.no_go_r_mm.toFixed(0)} mm of J1 (base rim).</p>}
+          {draft && <div className="flex gap-2">
+            <Button size="sm" onClick={() => run.mutate(() => api.armConfig(draft).then(() => setDraft(null)))}>Apply</Button>
+            <Button size="sm" variant="ghost" onClick={() => setDraft(null)}>Discard</Button>
+          </div>}
         </Card>
       </div>
     </div>

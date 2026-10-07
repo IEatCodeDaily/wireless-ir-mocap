@@ -36,36 +36,39 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-/* Robot arm (server: arm_routes.rs). Robot-frame mm unless named _world. */
+/* Robot arm (server: arm_routes.rs). Robot-frame mm unless named _world / world. */
+export type V3 = [number, number, number];
 export interface ArmConfig {
   follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number };
   workspace: { r_min_mm: number; r_max_mm: number; z_min_mm: number; z_max_mm: number; yaw_max_deg: number; no_go_r_mm: number; no_go_z_mm: number };
   speed_pct: number;
-  /* Base + link LEDs, STEP-model frame mm (nominal; calibration solves the real ones). The pen marker T1-T4 is fixed and not listed. */
-  leds: { name: string; link: "base" | "upper" | "fore"; cad_mm: [number, number, number] }[];
+  /* Tracked rigid body on the end effector (Tracking page name). */
+  ee_body: string;
 }
-export type ArmLink = "base" | "upper" | "fore" | "tool";
-export interface ArmLed { name: string; link: ArmLink; seen: boolean; track_id: number | null; world: [number, number, number] | null; err_mm: number | null; cal_rms_mm: number | null; expected: [number, number, number] | null }
-export interface ArmModel { pen_mm: [number, number, number]; rms_mm: number; max_mm: number; points: number; led_rms_mm: (number | null)[]; leds: { name: string; link: ArmLink; local_mm: [number, number, number] }[] }
+export interface ArmCalibration { tool_offset_mm: V3; rms_mm: number; max_mm: number; points: number; body: string; tip_set: boolean }
 export interface ArmStatus {
   connected: string | null;
-  sim_leds: boolean;
-  mode: "idle" | "calibrating" | "following";
-  pose: { xyz: [number, number, number]; joints: [number, number, number, number] } | null;
+  sim_ee: boolean;
+  mode: "idle" | "moving" | "calibrating" | "following";
+  pose: { xyz: V3; joints: [number, number, number, number] } | null;
   alarm: boolean;
   error: string | null;
-  target: [number, number, number] | null;
+  ee_ir: V3 | null;
+  ee_seen: boolean;
+  ee_reported_world: V3 | null;
+  ee_error_mm: number | null;
+  /* Table, shoulder, elbow, wrist, tool: world mm once calibrated, robot frame before. */
+  skeleton: V3[] | null;
+  candidates: { id: number; position: V3; distance_mm: number | null }[];
+  target: V3 | null;
   target_id: number | null;
   target_lost: boolean;
-  pen_ir: [number, number, number] | null;
-  /* World mm: table, shoulder, elbow, wrist, pen. */
-  skeleton_reported: [number, number, number][] | null;
-  ir: { joints: [number, number, number]; joint_err_deg: [number, number, number]; rms_mm: number; skeleton: [number, number, number][] } | null;
-  leds: ArmLed[];
-  base_source: "calibration" | "live B1-B3" | "none";
-  drift_mm: [number, number, number];
-  follow: { desired_world: number[]; desired_robot: number[]; command_robot: number[] | null; distance_mm: number; error_mm: number; clamped: boolean } | null;
-  calibration: ArmModel | null;
+  drift_mm: V3;
+  follow: { desired_world: V3; desired_robot: V3; command_robot: V3 | null; distance_mm: number; error_mm: number; clamped: boolean } | null;
+  /* Move in flight: robot frame, and in the drawing frame of `skeleton`. */
+  goal: V3 | null;
+  goal_view: V3 | null;
+  calibration: ArmCalibration | null;
   calibration_progress: [number, number, number] | null;
   config: ArmConfig;
 }
@@ -846,8 +849,9 @@ export const api = {
   armStop: () => postText("/api/arm/stop"),
   armHome: () => postText("/api/arm/home"),
   armCalibrate: () => postText("/api/arm/calibrate"),
-  armFollow: (enabled: boolean) => postText("/api/arm/follow", { enabled }),
-  armMove: (xyz: [number, number, number]) => postText("/api/arm/move", { xyz }),
+  armFollow: (enabled: boolean, target_id?: number) => postText("/api/arm/follow", { enabled, target_id }),
+  armMove: (xyz: [number, number, number], frame: "robot" | "world" = "robot") => postText("/api/arm/move", { xyz, frame }),
+  armTouch: (target_id: number) => postText("/api/arm/touch", { target_id }),
   armConfig: async (config: ArmConfig) => JSON.parse(await responseText(await fetch("/api/arm/config", {
     method: "PUT",
     headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
