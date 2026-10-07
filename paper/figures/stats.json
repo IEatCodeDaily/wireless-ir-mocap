@@ -216,7 +216,21 @@
   "WhNtwoHi": "1602",
   "WhYield": "83",
   "WhYieldLogged": "91",
-  "WhErr": "12"
+  "WhErr": "12",
+  "LatReady": "27.9",
+  "LatDet": "0.12",
+  "LatSend": "28.3",
+  "LatWifiMed": "15",
+  "LatWifiPn": "29",
+  "LatWifiPnn": "56",
+  "LatSlotMed": "3.3",
+  "LatSlotPn": "15",
+  "LatTotMed": "46",
+  "LatTotPn": "64",
+  "LatTotPnn": "99",
+  "LatReadyTwenty": "49",
+  "LatRttLo": "1",
+  "LatRttHi": "15"
  },
  "follower_means": {
   "20260909-065110-campaign/00-00-mcpwm-ftm|0": 0.08118333303201257,
@@ -327,12 +341,12 @@
   }
  },
  "nosync_drift_us_per_s": [
-  0.37932312736324997,
-  6.019834743869181,
-  5.80516354516716,
   0.39007730976032523,
   6.050304600288335,
-  5.7681870134715965
+  5.7681870134715965,
+  0.37932312736324997,
+  6.019834743869181,
+  5.80516354516716
  ],
  "short_mcpwm_max": 2.375000001109129
 }
