@@ -14,7 +14,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use axum::{extract::State, Json};
-use mocap_io::arm::{self, Arm, ArmModel, ArmPose, CalStop, Drift, FollowParams, FollowStep, IrFit, Joints, Link, SimLeds, Workspace, V3};
+use mocap_io::arm::{self, Arm, ArmModel, ArmPose, CalStop, Drift, FollowParams, FollowStep, IrFit, Joints, LedSpec, Link, SimLeds, Workspace, V3};
 use mocap_io::tracking::{BodyPose, TrackedMarker};
 use nalgebra::Matrix3;
 use parking_lot::Mutex;
@@ -37,10 +37,14 @@ pub struct ArmConfig {
     pub workspace: Workspace,
     /// Controller PTP velocity/acceleration ratio, percent.
     pub speed_pct: f64,
+    /// Base and link LEDs (STEP model frame, nominal). Link holders are
+    /// still being designed: any count per link, 0 included. The pen marker
+    /// T1-T4 is fixed (`arm::TOOL_MARKER`) and not listed here.
+    pub leds: Vec<LedSpec>,
 }
 
 impl Default for ArmConfig {
-    fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0 } }
+    fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0, leds: arm::default_leds() } }
 }
 
 impl ArmConfig {
@@ -54,6 +58,11 @@ impl ArmConfig {
         // The base rim zone can be moved, not removed.
         if w.no_go_r_mm < 100.0 || w.no_go_z_mm < arm::TABLE_Z_MM + 50.0 { return Err("the base-rim no-go zone must cover r >= 100 mm and z >= 50 mm above the table".into()) }
         if !(1.0..=100.0).contains(&self.speed_pct) { return Err("speed must be 1..100 %".into()) }
+        let names: std::collections::HashSet<&str> = self.leds.iter().map(|l| l.name.as_str()).chain(arm::TOOL_MARKER.iter().map(|t| t.0)).collect();
+        if names.len() != self.leds.len() + arm::TOOL_MARKER.len() || self.leds.iter().any(|l| l.name.trim().is_empty()) { return Err("LED names must be unique, non-empty and not T1-T4 (the pen marker)".into()) }
+        if self.leds.iter().any(|l| l.link == Link::Tool) { return Err("tool LEDs are the fixed pen marker T1-T4; list base, upper and fore LEDs only".into()) }
+        if self.leds.iter().filter(|l| l.link == Link::Base).count() < 3 { return Err("the base needs at least 3 LEDs (it is registered as a rigid body)".into()) }
+        if self.leds.iter().flat_map(|l| l.cad_mm).any(|v| !v.is_finite()) { return Err("LED positions must be finite".into()) }
         Ok(())
     }
 }
@@ -61,14 +70,14 @@ impl ArmConfig {
 #[derive(Debug, Clone, Default, Serialize)]
 struct Saved { config: ArmConfig, calibration: Option<ArmModel> }
 
-/// arm.json, field by field: a calibration from an older layout (the 4-LED
-/// tool plate) is dropped, not allowed to take the config down with it.
+/// arm.json, field by field: a calibration from another LED layout (older
+/// tool, different link holders) is dropped, not allowed to take the config
+/// down with it.
 fn load_saved() -> Saved {
     let v: serde_json::Value = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    Saved {
-        config: serde_json::from_value(v["config"].clone()).unwrap_or_default(),
-        calibration: serde_json::from_value(v["calibration"].clone()).ok(),
-    }
+    let config: ArmConfig = serde_json::from_value(v["config"].clone()).unwrap_or_default();
+    let calibration = serde_json::from_value::<ArmModel>(v["calibration"].clone()).ok().filter(|c| c.layout_matches(&config.leds));
+    Saved { config, calibration }
 }
 
 /// One of the 9 LEDs this tick.
@@ -117,7 +126,7 @@ pub struct ArmStatus {
     pub target_id: Option<u64>,
     /// Follow lost its dot and stopped the arm.
     pub target_lost: bool,
-    /// The pen (T1/T2 midpoint) as the IR rig sees it, world mm.
+    /// The pen tip from the pen marker's pose (IR alone), world mm.
     pub pen_ir: Option<[f64; 3]>,
     /// Reported joints through the model, world mm (same points as `ir.skeleton`).
     pub skeleton_reported: Option<Vec<[f64; 3]>>,
@@ -210,10 +219,10 @@ impl Worker {
     }
 
     /// The model IR runs on: the frozen calibration, else the CAD guess
-    /// registered on the B1-B3 triangle seen right now.
-    fn model(&self, pts: &[V3]) -> (Option<ArmModel>, &'static str) {
+    /// registered on the base triangle seen right now.
+    fn model(&self, pts: &[V3], leds: &[LedSpec]) -> (Option<ArmModel>, &'static str) {
         if let Some(c) = self.state.arm.status.lock().calibration.clone() { return (Some(c), "calibration") }
-        let m = ArmModel::nominal(Matrix3::identity(), V3::zeros()).register_base(pts);
+        let m = ArmModel::nominal(Matrix3::identity(), V3::zeros(), leds).register_base(pts);
         let src = if m.is_some() { "live B1-B3" } else { "none" };
         (m, src)
     }
@@ -250,8 +259,8 @@ impl Worker {
                         ("dobot", None) => return Err("dobot needs a serial port".into()),
                         (d, _) => return Err(format!("unknown arm driver {d:?}")),
                     };
-                    // The sim arm brings its own 9 LEDs: 0.3 mm noise, 5% dropouts.
-                    if driver == "sim" { self.sim = Some(SimLeds::new(1, 0.3, 0.05)) }
+                    // The sim arm brings its own LEDs (as configured): 0.3 mm noise, 5% dropouts.
+                    if driver == "sim" { self.sim = Some(SimLeds::new(1, 0.3, 0.05, &self.state.arm.status.lock().config.leds)) }
                     self.arm = Some(arm);
                     let sim = self.sim.is_some();
                     self.set(|s| { s.connected = Some(name); s.sim_leds = sim; });
@@ -262,11 +271,15 @@ impl Worker {
                     self.mode = Mode::Idle;
                     self.set(|s| { s.connected = None; s.pose = None; s.sim_leds = false; s.ir = None; s.leds.clear(); s.skeleton_reported = None; s.pen_ir = None; });
                 }
-                Cmd::Config(c) => { self.set(|s| s.config = c); self.save(); }
+                Cmd::Config(c) => {
+                    // A calibration of another LED layout is meaningless: drop it.
+                    self.set(|s| { if s.calibration.as_ref().is_some_and(|m| !m.layout_matches(&c.leds)) { s.calibration = None } s.config = c; });
+                    self.save();
+                }
                 cmd => {
                     let arm = self.arm.as_mut().ok_or("no arm connected")?;
                     let (cfg, cal) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone()) };
-                    let model = cal.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros()));
+                    let model = cal.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros(), &cfg.leds));
                     match cmd {
                         Cmd::Home => { self.mode = Mode::Idle; arm.home().map_err(e)? }
                         Cmd::Move(p) => {
@@ -329,15 +342,11 @@ impl Worker {
         let pts: Vec<V3> = seen.iter().map(|s| s.1).collect();
 
         let cfg = self.state.arm.status.lock().config.clone();
-        let (model, base_source) = self.model(&pts);
+        let (model, base_source) = self.model(&pts, &cfg.leds);
         let fit: Option<IrFit> = model.as_ref().and_then(|m| arm::ir_joints(m, &pts, Some(self.last_ir.unwrap_or(reported))));
         self.last_ir = fit.as_ref().map(|f| f.joints);
-        let led_pt = |name: &str| -> Option<V3> {
-            let (m, f) = (model.as_ref()?, fit.as_ref()?);
-            f.assign[m.leds.iter().position(|l| l.name == name)?].map(|k| pts[k])
-        };
-        // The pen as IR sees it: both clip LEDs, or nothing.
-        let pen_ir = led_pt("T1").zip(led_pt("T2")).map(|(a, b)| (a + b) / 2.0);
+        // The pen tip from the marker's own pose (3+ of T1-T4 seen), or nothing.
+        let pen_ir: Option<V3> = fit.as_ref().and_then(|f| f.pen_world).map(Into::into);
         if let (Some(m), Some(p), true) = (&model, pen_ir, still) {
             if self.state.arm.status.lock().calibration.is_some() { self.drift.update(p, m.pen_robot(reported), m, cfg.follow.drift_gain) }
         }
@@ -384,7 +393,7 @@ impl Worker {
                 mode_name = "calibrating";
                 if *i < stops.len() {
                     if !*sent {
-                        let m = model.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros()));
+                        let m = model.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros(), &cfg.leds));
                         arm.move_to(Self::pen_command(&m, &cfg.workspace, stops[*i].into(), &pose)?).map_err(e)?;
                         *sent = true;
                     }
@@ -394,13 +403,13 @@ impl Worker {
                         if age >= SETTLE && !pts.is_empty() { frames.push(pts.clone()) }
                         if age >= SETTLE + COLLECT {
                             // ponytail: a stop where nothing was seen is skipped, not retried.
-                            if frames.len() >= 3 { done.push(CalStop { joints: reported, frames: std::mem::take(frames) }) }
+                            if frames.len() >= 3 { done.push(CalStop { joints: reported, xyz: pose.xyz, frames: std::mem::take(frames) }) }
                             *i += 1; *sent = false; *reached = None;
                         }
                     }
                     progress = Some((*i, stops.len(), done.len()));
                 } else {
-                    let guess = self.state.arm.status.lock().calibration.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros()));
+                    let guess = self.state.arm.status.lock().calibration.clone().unwrap_or_else(|| ArmModel::nominal(Matrix3::identity(), V3::zeros(), &cfg.leds));
                     done_cal = Some(arm::calibrate(&guess, done));
                 }
             }
@@ -423,7 +432,7 @@ impl Worker {
             _ => None,
         };
         let cal_rms = self.state.arm.status.lock().calibration.as_ref().map(|c| c.led_rms_mm.clone());
-        let base = ArmModel::nominal(Matrix3::identity(), V3::zeros());
+        let base = ArmModel::nominal(Matrix3::identity(), V3::zeros(), &cfg.leds);
         let at = fit.as_ref().map_or(reported, |f| f.joints);
         let leds: Vec<LedStatus> = model.as_ref().unwrap_or(&base).leds.iter().enumerate().map(|(i, l)| {
             let k = fit.as_ref().and_then(|f| f.assign[i]);
@@ -514,6 +523,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("MOCAP_STUDIO_DIR", &dir);
         let state = crate::response_tests::test_state_for_arm();
+        // studio_dir() is per process: an arm.json from an earlier run may have loaded.
+        state.arm.status.lock().calibration = None;
         let mut w = Worker::new(state.clone());
         w.sim_dot = false; // this test drives the target itself, including its loss
         let tick = |w: &mut Worker, dot: Option<V3>| {
@@ -541,10 +552,14 @@ mod tests {
         // build can slow ticks enough to lose one, so not every stop is required.
         assert!(cal.rms_mm < 0.6 && cal.points >= 10, "calibration rms {} over {} stops", cal.rms_mm, cal.points);
         assert!(cal.led_rms_mm.iter().all(|r| r.is_some_and(|r| r < 1.0)), "{:?}", cal.led_rms_mm);
-        assert!(dir.join("arm.json").is_file(), "calibration not persisted");
+        // studio_dir() is fixed once per process (env may be set by the runner).
+        assert!(path().is_file(), "calibration not persisted");
         let truth = w.sim.as_ref().unwrap().truth.clone();
         let pen_err = |m: &ArmModel| (m.pen_offset() - truth.pen_offset()).norm();
         assert!(pen_err(&cal) < 1.0, "pen offset off by {:.2} mm after calibration", pen_err(&cal));
+        // The marker's mount on the pen (turned + shifted in the sim) is solved too.
+        let marker_err = cal.leds.iter().zip(&truth.leds).filter(|(a, _)| a.link == Link::Tool).map(|(a, b)| (V3::from(a.local_mm) - V3::from(b.local_mm)).norm()).fold(0.0, f64::max);
+        assert!(marker_err < 1.0, "pen marker LEDs off by {marker_err:.2} mm after calibration");
 
         // Frozen: IR joints vs reported, every LED identified most ticks.
         tick(&mut w, None);
@@ -552,7 +567,11 @@ mod tests {
         assert_eq!(st.base_source, "calibration");
         let ir = st.ir.expect("IR pose");
         assert!(ir.joint_err_deg.iter().all(|e| e.abs() < 0.5), "IR vs reported {:?}", ir.joint_err_deg);
-        assert!(st.leds.iter().filter(|l| l.seen).count() >= 6, "{:?}", st.leds.iter().map(|l| (&l.name, l.seen)).collect::<Vec<_>>());
+        assert!(st.leds.iter().filter(|l| l.seen).count() >= 9, "{:?}", st.leds.iter().map(|l| (&l.name, l.seen)).collect::<Vec<_>>());
+        // The pen tip by IR (marker pose) vs the TRUE pen tip.
+        let p = st.pose.unwrap();
+        let tip_err = (V3::from(st.pen_ir.expect("pen tip by IR")) - truth.pen_world([p.joints[0], p.joints[1], p.joints[2]])).norm();
+        assert!(tip_err < 2.0, "IR pen tip off by {tip_err:.2} mm");
 
         w.handle(Cmd::Follow(true));
         state.recorder.start(&dir, "tracking").expect("start recording");
@@ -595,6 +614,8 @@ mod tests {
     #[test]
     fn move_into_the_base_rim_is_clamped() {
         let state = crate::response_tests::test_state_for_arm();
+        // studio_dir() is per process: an arm.json from an earlier run may have loaded.
+        state.arm.status.lock().calibration = None;
         let mut w = Worker::new(state.clone());
         // Straight into the status, not Cmd::Config: that would save arm.json.
         state.arm.status.lock().config = ArmConfig { speed_pct: 100.0, workspace: Workspace { r_min_mm: 60.0, z_min_mm: -130.0, ..Default::default() }, ..Default::default() };
@@ -605,7 +626,7 @@ mod tests {
         while !w.arm.as_mut().unwrap().idle().unwrap() { assert!(started.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(10)) }
         w.step().unwrap();
         let st = state.arm.status.lock().clone();
-        let m = ArmModel::nominal(Matrix3::identity(), V3::zeros());
+        let m = ArmModel::nominal(Matrix3::identity(), V3::zeros(), &arm::default_leds());
         let p = st.pose.unwrap();
         let pen = m.pen_robot([p.joints[0], p.joints[1], p.joints[2]]);
         assert!((pen - V3::new(100.0, 0.0, st.config.workspace.no_go_z_mm)).norm() < 0.5, "pen ended at {pen}");
@@ -626,5 +647,14 @@ mod tests {
         let mut c = ArmConfig::default();
         c.workspace.no_go_z_mm = arm::TABLE_Z_MM;
         assert!(c.validate().is_err(), "base-rim zone switched off");
+        // Link holders: any count, 0 included; the base keeps 3; T1-T4 are the marker's.
+        let mut c = ArmConfig::default();
+        c.leds.retain(|l| l.link == Link::Base);
+        assert!(c.validate().is_ok());
+        c.leds.pop();
+        assert!(c.validate().is_err(), "2-LED base");
+        let mut c = ArmConfig::default();
+        c.leds[3].name = "T2".into();
+        assert!(c.validate().is_err(), "name clash with the marker");
     }
 }

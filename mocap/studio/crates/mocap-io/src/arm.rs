@@ -306,14 +306,52 @@ impl Led {
     }
 }
 
+/// Dobot STEP model frame (mm, z down, J1 axis x=69.03 y=69.0, J2 pivot
+/// z=-87) -> robot frame.
+pub fn cad_to_robot(p: [f64; 3]) -> V3 { V3::new(-(p[1] - 69.0), -(p[0] - 69.03), -(p[2] + 87.0)) }
+/// The joints the STEP model is drawn at.
+pub const CAD_JOINTS: Joints = [0.0, 50.0596, 26.7417];
+
+/// One configured LED on the base or a link, at its nominal position in the
+/// STEP model frame (where the holder is modelled). Calibration solves the
+/// real position; this is only the starting guess.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedSpec { pub name: String, pub link: Link, pub cad_mm: [f64; 3] }
+
+/// docs/dobot/led_nominal.json: B1-B3 on the base rim, the first upper-arm
+/// and forearm holders. Link holders are not final: any count per link.
+pub fn default_leds() -> Vec<LedSpec> {
+    let s = |name: &str, link, cad_mm| LedSpec { name: name.into(), link, cad_mm };
+    vec![
+        s("B1", Link::Base, [158.7, 103.0, -12.1]), s("B2", Link::Base, [151.17, -13.17, -12.1]), s("B3", Link::Base, [15.0, -20.7, -12.1]),
+        s("U1", Link::Upper, [109.1, 39.42, -140.46]), s("U2", Link::Upper, [109.1, 4.92, -169.35]),
+        s("F1", Link::Fore, [104.1, -79.01, -175.32]), s("F2", Link::Fore, [104.1, -136.16, -146.52]),
+    ]
+}
+
+/// The pen's rigid 4-LED marker (docs/dobot/UPDATE-1.md), marker frame: z up
+/// the pen, origin on the pen axis at the marker's bottom face, LED tips
+/// ~16 mm up. All six pairwise distances differ, so the shape alone says
+/// which LED is which.
+pub const TOOL_MARKER: [(&str, [f64; 3]); 4] = [("T1", [34.0, 0.0, 16.0]), ("T2", [17.94, 32.36, 16.0]), ("T3", [-32.89, 11.97, 16.0]), ("T4", [-16.22, -33.26, 16.0])];
+/// Guess for the marker origin in the tool frame (the clip is placed by
+/// hand; calibration solves it): pen axis 61 mm ahead of the wrist.
+const MARKER_ORIGIN: [f64; 3] = [61.0, 0.0, -56.0];
+/// Guess for the controller's tool point (Dobot pen end effector X = 61);
+/// calibration replaces it with the offset the controller actually uses.
+const NOMINAL_PEN: [f64; 3] = [61.0, 0.0, 0.0];
+
 /// The arm as the IR rig sees it: robot base frame in world (world = r *
-/// robot + t, mm) and the 9 LEDs on their links. `nominal` is the CAD guess
-/// (docs/dobot/led_nominal.json); `calibrate` replaces every number in it.
+/// robot + t, mm), the configured LEDs on their links and the pen marker.
+/// `nominal` is the CAD guess; `calibrate` replaces every number in it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArmModel {
     pub r: [[f64; 3]; 3],
     pub t: [f64; 3],
     pub leds: Vec<Led>,
+    /// The pen tip in the tool frame: the controller's tool point (what
+    /// GetPose xyz reports, so set its end effector to the pen).
+    pub pen_mm: [f64; 3],
     /// Calibration residual |model LED - observed LED| over every stop: the
     /// IR system's accuracy measured against the arm. 0 for `nominal`.
     pub rms_mm: f64,
@@ -327,30 +365,29 @@ pub struct ArmModel {
 fn mat(r: &Matrix3<f64>) -> [[f64; 3]; 3] { [[r[(0, 0)], r[(0, 1)], r[(0, 2)]], [r[(1, 0)], r[(1, 1)], r[(1, 2)]], [r[(2, 0)], r[(2, 1)], r[(2, 2)]]] }
 
 impl ArmModel {
-    /// LED positions from the printed mounts (CAD model frame converted to
-    /// each link frame at the model's pose J = 0 / 50.06 / 26.74). The pen
-    /// clip height is set by hand, so T1/T2 are a rough guess: T 24 mm either
-    /// side of a pen axis 61 mm ahead of the wrist, 40 mm below it.
-    pub fn nominal(r: Matrix3<f64>, t: V3) -> Self {
-        let led = |name: &str, link, p: [f64; 3]| Led { name: name.into(), link, local_mm: p };
-        let leds = vec![
-            led("B1", Link::Base, [-33.999, -89.67, -74.9]), led("B2", Link::Base, [82.171, -82.14, -74.9]), led("B3", Link::Base, [89.701, 54.03, -74.9]),
-            led("U1", Link::Upper, [-21.997, -40.07, 57.001]), led("U2", Link::Upper, [-21.999, -40.07, 102.0]),
-            led("F1", Link::Fore, [39.002, -35.07, 21.5]), led("F2", Link::Fore, [102.998, -35.07, 21.496]),
-            led("T1", Link::Tool, [37.0, 0.0, -40.0]), led("T2", Link::Tool, [85.0, 0.0, -40.0]),
-        ];
+    /// Configured LEDs (CAD frame, converted to their link frames at the
+    /// model's pose) plus the pen marker at its guessed mount.
+    pub fn nominal(r: Matrix3<f64>, t: V3, specs: &[LedSpec]) -> Self {
+        let mut leds: Vec<Led> = specs.iter().map(|s| {
+            let l = Led { name: s.name.clone(), link: s.link, local_mm: [0.0; 3] };
+            Led { local_mm: l.local_from(CAD_JOINTS, cad_to_robot(s.cad_mm)).into(), ..l }
+        }).collect();
+        leds.extend(TOOL_MARKER.iter().map(|(n, p)| Led { name: (*n).into(), link: Link::Tool, local_mm: (V3::from(MARKER_ORIGIN) + V3::from(*p)).into() }));
         let n = leds.len();
-        Self { r: mat(&r), t: t.into(), leds, rms_mm: 0.0, max_mm: 0.0, points: 0, led_rms_mm: vec![None; n] }
+        Self { r: mat(&r), t: t.into(), leds, pen_mm: NOMINAL_PEN, rms_mm: 0.0, max_mm: 0.0, points: 0, led_rms_mm: vec![None; n] }
+    }
+    /// Same LEDs (names and links) as `specs` + the marker: a calibration
+    /// from another layout is useless.
+    pub fn layout_matches(&self, specs: &[LedSpec]) -> bool {
+        let want = Self::nominal(Matrix3::identity(), V3::zeros(), specs);
+        self.leds.len() == want.leds.len() && self.leds.iter().zip(&want.leds).all(|(a, b)| a.name == b.name && a.link == b.link)
     }
     pub fn rot(&self) -> Matrix3<f64> { Matrix3::from_fn(|i, j| self.r[i][j]) }
     pub fn to_world(&self, robot: V3) -> V3 { self.rot() * robot + V3::from(self.t) }
     pub fn to_robot(&self, world: V3) -> V3 { self.rot().transpose() * (world - V3::from(self.t)) }
     pub fn led_world(&self, i: usize, j: Joints) -> V3 { self.to_world(self.leds[i].robot(j)) }
-    /// The pen: midpoint of the clip LEDs, in the tool frame.
-    pub fn pen_offset(&self) -> V3 {
-        let t: Vec<V3> = self.leds.iter().filter(|l| l.link == Link::Tool).map(|l| V3::from(l.local_mm)).collect();
-        if t.is_empty() { V3::new(61.0, 0.0, -40.0) } else { t.iter().sum::<V3>() / t.len() as f64 }
-    }
+    /// The pen tip, tool frame.
+    pub fn pen_offset(&self) -> V3 { V3::from(self.pen_mm) }
     pub fn pen_robot(&self, j: Joints) -> V3 { dobot_xyz(j, self.pen_offset()) }
     pub fn pen_world(&self, j: Joints) -> V3 { self.to_world(self.pen_robot(j)) }
     /// Table under the J1 axis, shoulder, elbow, wrist, pen: world, for drawing.
@@ -375,6 +412,19 @@ impl ArmModel {
         if assign.iter().any(|a| a.is_none()) { return None }
         Some(Self { r: mat(&r), t: t.into(), ..self.clone() })
     }
+    /// The pen marker as a registered rigid body: per LED the point seen as
+    /// it (tool LEDs only) and the tool frame in world (world = r * tool + t).
+    /// Needs 3 of the 4 LEDs; identity from the marker's shape alone.
+    pub fn tool_pose(&self, pts: &[V3]) -> Option<(Vec<Option<usize>>, Matrix3<f64>, V3)> {
+        let idx: Vec<usize> = (0..self.leds.len()).filter(|&i| self.leds[i].link == Link::Tool).collect();
+        if idx.len() < 3 || pts.len() < 3 { return None }
+        let model: Vec<V3> = idx.iter().map(|&i| V3::from(self.leds[i].local_mm)).collect();
+        let tagged: Vec<(u64, V3)> = pts.iter().enumerate().map(|(i, p)| (i as u64, *p)).collect();
+        let (a, r, t, _) = crate::tracking::match_constellation(&model, &tagged, &[], 5.0, 3.0)?;
+        let mut assign = vec![None; self.leds.len()];
+        for (k, &i) in idx.iter().enumerate() { assign[i] = a[k] }
+        Some((assign, r, t))
+    }
 }
 
 /// Table height in the robot frame (model: table z = +51, J2 pivot z = -87, z down).
@@ -383,14 +433,18 @@ pub const TABLE_Z_MM: f64 = -138.0;
 /// Gate for "this dot is that LED", mm.
 const LED_GATE_MM: f64 = 20.0;
 
-/// Which point is which LED at joints `j`: unique, nearest first, within `gate`.
-fn label(m: &ArmModel, j: Joints, pts: &[V3], gate: f64) -> Vec<Option<usize>> {
-    let mut pairs: Vec<(f64, usize, usize)> = (0..m.leds.len())
+/// Which point is which LED at joints `j`: the pen marker by its shape
+/// (`tool`, from `tool_pose`) when it was found, every other LED unique,
+/// nearest first, within `gate`.
+fn label(m: &ArmModel, j: Joints, pts: &[V3], gate: f64, tool: Option<&Vec<Option<usize>>>) -> Vec<Option<usize>> {
+    let skip_tool = tool.is_some();
+    let mut pairs: Vec<(f64, usize, usize)> = (0..m.leds.len()).filter(|&i| !(skip_tool && m.leds[i].link == Link::Tool))
         .flat_map(|i| { let p = m.led_world(i, j); pts.iter().enumerate().map(move |(k, q)| ((p - q).norm(), i, k)) })
         .filter(|(d, _, _)| *d < gate).collect();
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut assign = vec![None; m.leds.len()];
+    let mut assign = tool.cloned().unwrap_or_else(|| vec![None; m.leds.len()]);
     let mut used = vec![false; pts.len()];
+    for k in assign.iter().flatten() { used[*k] = true }
     for (_, i, k) in pairs { if assign[i].is_none() && !used[k] { assign[i] = Some(k); used[k] = true } }
     assign
 }
@@ -405,20 +459,27 @@ pub struct IrFit {
     pub led_err_mm: Vec<Option<f64>>,
     /// Over the moving LEDs used for the fit.
     pub rms_mm: f64,
+    /// The pen tip from the marker's own 6-DoF pose (no joints involved),
+    /// world mm. None = fewer than 3 marker LEDs seen.
+    pub pen_world: Option<[f64; 3]>,
 }
 
 /// J1-J3 by least squares of the model's moving LEDs against the seen points
-/// (base frame and LED offsets fixed, from calibration). Identity comes from
-/// the chain: each LED is the dot nearest where the model puts it, so track
-/// ids, dropouts and stray dots don't matter. `prior` seeds the search; None
-/// (or a prior that no longer fits) runs a coarse 5-degree sweep first.
+/// (base frame and LED offsets fixed, from calibration). The pen marker is
+/// identified by its shape; every other LED is the dot nearest where the
+/// model puts it, so track ids, dropouts and stray dots don't matter. Seeds,
+/// first that fits: `prior`; the marker's pose -> pen tip -> IK (marker +
+/// base alone give the arm); a coarse 5-degree sweep (marker hidden).
 pub fn ir_joints(m: &ArmModel, pts: &[V3], prior: Option<Joints>) -> Option<IrFit> {
     // Fewer than 2 points can't place a link: skip the sweep (tracking off).
     if pts.len() < 2 { return None }
     let moving: Vec<usize> = (0..m.leds.len()).filter(|&i| m.leds[i].link != Link::Base).collect();
+    let tool = m.tool_pose(pts);
+    let tool_assign = tool.as_ref().map(|t| &t.0);
+    let pen_world = tool.as_ref().map(|(_, r, t)| r * m.pen_offset() + t);
     let refine = |mut j: Joints| -> Option<(Joints, Vec<Option<usize>>, f64)> {
         for _ in 0..30 {
-            let assign = label(m, j, pts, LED_GATE_MM * 2.0);
+            let assign = label(m, j, pts, LED_GATE_MM * 2.0, tool_assign);
             let obs: Vec<(usize, V3)> = moving.iter().filter_map(|&i| assign[i].map(|k| (i, pts[k]))).collect();
             if obs.len() < 2 { return None }
             let res = |j: Joints| obs.iter().flat_map(|(i, p)| { let e = m.led_world(*i, j) - p; [e.x, e.y, e.z] }).collect::<Vec<f64>>();
@@ -431,7 +492,7 @@ pub fn ir_joints(m: &ArmModel, pts: &[V3], prior: Option<Joints>) -> Option<IrFi
             for k in 0..3 { j[k] += step[k].clamp(-10.0, 10.0) }
             if step.norm() < 1e-7 { break }
         }
-        let assign = label(m, j, pts, LED_GATE_MM);
+        let assign = label(m, j, pts, LED_GATE_MM, tool_assign);
         let errs: Vec<f64> = moving.iter().filter_map(|&i| assign[i].map(|k| (m.led_world(i, j) - pts[k]).norm())).collect();
         if errs.len() < 2 { return None }
         Some((j, assign, (errs.iter().map(|e| e * e).sum::<f64>() / errs.len() as f64).sqrt()))
@@ -448,22 +509,37 @@ pub fn ir_joints(m: &ArmModel, pts: &[V3], prior: Option<Joints>) -> Option<IrFi
     };
     // A prior that still explains the LEDs within the gate wins; the sweep
     // (~26k poses) only runs without one or after a jump (lost / re-acquired).
-    let fit = prior.and_then(|p| refine(p)).filter(|f| f.2 < LED_GATE_MM / 2.0).or_else(|| refine(coarse()))?;
+    let fits = |f: &(Joints, Vec<Option<usize>>, f64)| f.2 < LED_GATE_MM / 2.0;
+    let seed = pen_world.and_then(|p| joints_for(m.to_robot(p), m.pen_offset()));
+    // The marker seed is absolute (its shape, not the chain), so it is taken
+    // even when the LEDs fit loosely (uncalibrated mounts). Marker hidden: a
+    // loose prior beats a sweep; the ~26k-pose sweep only runs when nothing
+    // near the prior fits (lost / re-acquired).
+    let from_prior = prior.and_then(|p| refine(p));
+    let fit = from_prior.clone().filter(fits)
+        .or_else(|| seed.and_then(|s| refine(s)))
+        .or_else(|| from_prior.filter(|f| f.2 < LED_GATE_MM))
+        .or_else(|| refine(coarse()))?;
     let led_err_mm = (0..m.leds.len()).map(|i| fit.1[i].map(|k| (m.led_world(i, fit.0) - pts[k]).norm())).collect();
-    Some(IrFit { joints: fit.0, assign: fit.1, led_err_mm, rms_mm: fit.2 })
+    Some(IrFit { joints: fit.0, assign: fit.1, led_err_mm, rms_mm: fit.2, pen_world: pen_world.map(Into::into) })
 }
 
-/// One calibration stop: the joints the arm reported, and every frame of
-/// unlabelled IR points seen while it held still there.
+/// One calibration stop: the joints and tool xyz the arm reported, and every
+/// frame of unlabelled IR points seen while it held still there.
 #[derive(Debug, Clone)]
-pub struct CalStop { pub joints: Joints, pub frames: Vec<Vec<V3>> }
+pub struct CalStop { pub joints: Joints, pub xyz: [f64; 3], pub frames: Vec<Vec<V3>> }
 
-/// Solve the base transform and all 9 LED offsets from stops, starting at
+/// Solve the base transform, every LED offset and the pen tip from stops, starting at
 /// `guess` (nominal is fine: the base comes from the B1-B3 triangle, the
 /// rest from alternating least squares). Points are labelled against the
 /// current model, then the fit re-labels with its own result.
 pub fn calibrate(guess: &ArmModel, stops: &[CalStop]) -> Result<ArmModel> {
-    let mut m = stops.iter().flat_map(|s| s.frames.iter()).find_map(|f| guess.register_base(f))
+    // Base: registered on every frame; the transform most frames agree with
+    // (within 5 mm) wins, so a decoy triangle formed by three other LEDs in
+    // one frame can't anchor the solve.
+    let bases: Vec<ArmModel> = stops.iter().flat_map(|s| s.frames.iter()).filter_map(|f| guess.register_base(f)).collect();
+    let near = |a: &ArmModel| bases.iter().filter(|b| (V3::from(a.t) - V3::from(b.t)).norm() < 5.0).count();
+    let mut m = bases.iter().max_by_key(|a| near(a)).cloned()
         .ok_or_else(|| anyhow!("calibration: the base triangle B1-B3 was never seen ({} stops, {} frames)", stops.len(), stops.iter().map(|s| s.frames.len()).sum::<usize>()))?;
     let n = m.leds.len();
     let mut obs: Vec<(usize, usize, V3)> = Vec::new(); // (stop, led, mean world point)
@@ -472,7 +548,8 @@ pub fn calibrate(guess: &ArmModel, stops: &[CalStop]) -> Result<ArmModel> {
         for (s, stop) in stops.iter().enumerate() {
             let mut sum = vec![(V3::zeros(), 0usize); n];
             for f in &stop.frames {
-                for (i, a) in label(&m, stop.joints, f, gate).into_iter().enumerate() {
+                let tool = m.tool_pose(f).map(|t| t.0);
+                for (i, a) in label(&m, stop.joints, f, gate, tool.as_ref()).into_iter().enumerate() {
                     if let Some(k) = a { sum[i].0 += f[k]; sum[i].1 += 1 }
                 }
             }
@@ -503,6 +580,9 @@ pub fn calibrate(guess: &ArmModel, stops: &[CalStop]) -> Result<ArmModel> {
             if moved < 1e-9 { break }
         }
     }
+    // The pen tip is the controller's tool point: its offset from the wrist,
+    // read off every stop (reported xyz vs reported joints).
+    m.pen_mm = (stops.iter().map(|s| rz(-s.joints[0]) * V3::from(s.xyz) - wrist(s.joints)).sum::<V3>() / stops.len() as f64).into();
     let res: Vec<(usize, f64)> = obs.iter().map(|&(s, i, p)| (i, (m.led_world(i, stops[s].joints) - p).norm())).collect();
     m.rms_mm = (res.iter().map(|r| r.1 * r.1).sum::<f64>() / res.len() as f64).sqrt();
     m.max_mm = res.iter().map(|r| r.1).fold(0.0, f64::max);
@@ -544,21 +624,29 @@ impl Rng {
     pub fn gauss(&mut self) -> f64 { (-2.0 * self.next().max(1e-12).ln()).sqrt() * (std::f64::consts::TAU * self.next()).cos() }
 }
 
-/// The 9 LEDs as the IR rig would report them for a `SimArm`: a "true" arm
-/// (nominal LEDs moved a few mm, the pen clip up to ~25 mm, base placed and
-/// turned in the world), plus per-axis noise and random dropouts, in a
-/// shuffled order with no ids, like real tracks.
+/// The LEDs as the IR rig would report them for a `SimArm`: a "true" arm
+/// (link LEDs moved a few mm, the pen marker turned up to 60 degrees about
+/// the pen and shifted ~10 mm as a rigid body, base placed and turned in
+/// the world, pen tip = the sim controller's tool point), plus per-axis
+/// noise and random dropouts, in a shuffled order with no ids, like real tracks.
 pub struct SimLeds { pub truth: ArmModel, rng: Rng, noise_mm: f64, dropout: f64 }
 
 impl SimLeds {
-    pub fn new(seed: u64, noise_mm: f64, dropout: f64) -> Self {
+    pub fn new(seed: u64, noise_mm: f64, dropout: f64, specs: &[LedSpec]) -> Self {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let r = UnitQuaternion::from_euler_angles(0.02, -0.015, 0.45).to_rotation_matrix().into_inner();
-        let mut truth = ArmModel::nominal(r, V3::new(420.0, -260.0, -TABLE_Z_MM));
+        let mut truth = ArmModel::nominal(r, V3::new(420.0, -260.0, -TABLE_Z_MM), specs);
+        let turn = rz(60.0 * (2.0 * rng.next() - 1.0));
+        let shift = V3::from_fn(|_, _| 10.0 * (2.0 * rng.next() - 1.0));
         for l in &mut truth.leds {
-            let s = match l.link { Link::Base => 2.0, Link::Upper | Link::Fore => 4.0, Link::Tool => 14.0 };
+            if l.link == Link::Tool {
+                l.local_mm = (V3::from(MARKER_ORIGIN) + shift + turn * (V3::from(l.local_mm) - V3::from(MARKER_ORIGIN))).into();
+                continue;
+            }
+            let s = if l.link == Link::Base { 2.0 } else { 4.0 };
             for v in &mut l.local_mm { *v += s * (2.0 * rng.next() - 1.0) }
         }
+        truth.pen_mm = SIM_TOOL;
         Self { truth, rng, noise_mm, dropout }
     }
     pub fn render(&mut self, j: Joints) -> Vec<(usize, V3)> {
@@ -686,7 +774,7 @@ mod tests {
             * UnitQuaternion::from_euler_angles(0.0, 0.0, yaw_deg.to_radians())).to_rotation_matrix().into_inner()
     }
 
-    fn frame(r: Matrix3<f64>, t: V3) -> ArmModel { ArmModel::nominal(r, t) }
+    fn frame(r: Matrix3<f64>, t: V3) -> ArmModel { ArmModel::nominal(r, t, &default_leds()) }
 
     /// Joint sets spread over the Magician's envelope, off the coarse
     /// search's 5-degree grid so the refinement has to do the work.
@@ -718,12 +806,19 @@ mod tests {
         }
     }
 
-    /// (a) IR alone recovers the joints from the six moving LEDs.
+    /// (a) IR alone recovers the joints from the moving LEDs (4 link + 4 pen
+    /// marker), and from the pen marker alone (no link holders configured).
     #[test]
     fn joints_from_leds() {
-        let m = frame(rot(30.0, 3.0), V3::new(-300.0, 120.0, 40.0));
+        check_joints_from_leds(&default_leds(), 8);
+        let base_only: Vec<LedSpec> = default_leds().into_iter().filter(|l| l.link == Link::Base).collect();
+        check_joints_from_leds(&base_only, 4);
+    }
+
+    fn check_joints_from_leds(specs: &[LedSpec], n_moving: usize) {
+        let m = ArmModel::nominal(rot(30.0, 3.0), V3::new(-300.0, 120.0, 40.0), specs);
         let moving: Vec<usize> = (0..m.leds.len()).filter(|&i| m.leds[i].link != Link::Base).collect();
-        assert_eq!(moving.len(), 6);
+        assert_eq!(moving.len(), n_moving);
         let mut noise = Rng(7);
         let (mut worst_exact, mut sq, mut worst_noisy, mut n) = (0.0f64, 0.0, 0.0f64, 0.0);
         for j in poses() {
@@ -738,7 +833,7 @@ mod tests {
             }
         }
         let rms = (sq / n).sqrt();
-        eprintln!("IK from LEDs: exact worst {worst_exact:.2e} deg; 1 mm noise rms {rms:.2} deg, worst {worst_noisy:.2} deg");
+        eprintln!("IK from {n_moving} moving LEDs: exact worst {worst_exact:.2e} deg; 1 mm noise rms {rms:.2} deg, worst {worst_noisy:.2} deg");
         assert!(worst_exact < 0.5, "noise-free worst {worst_exact} deg");
         assert!(rms < 0.6 && worst_noisy < 2.0, "1 mm noise: rms {rms:.2}, worst {worst_noisy:.2} deg");
     }
@@ -753,31 +848,50 @@ mod tests {
         pts.push(m.to_world(V3::new(250.0, 90.0, 30.0)));
         let fit = ir_joints(&m, &pts, None).unwrap();
         assert!((0..3).all(|k| (fit.joints[k] - j[k]).abs() < 0.01), "{:?}", fit.joints);
-        // B1, B3, U2, F1, T1, T2 labelled; the stray dot (last point) is nobody's.
-        assert_eq!(fit.assign.iter().filter(|a| a.is_some()).count(), 6);
+        // B1, B3, U2, F1, T1-T4 labelled; the stray dot (last point) is nobody's.
+        assert_eq!(fit.assign.iter().filter(|a| a.is_some()).count(), 8);
         assert!(!fit.assign.contains(&Some(pts.len() - 1)));
     }
 
-    /// (b) Calibration recovers the base transform and every LED offset from
-    /// a nominal guess that is wrong by up to ~25 mm (the pen clip).
+    /// The pen marker is a rigid body: its 4 LEDs are told apart by shape
+    /// alone (any order, one missing, a stray dot), and the pen tip follows
+    /// from its pose without any joints.
+    #[test]
+    fn pen_marker_identity_and_tip() {
+        let m = frame(rot(10.0, 2.0), V3::new(50.0, 20.0, 0.0));
+        let j = [-35.0, 22.0, 31.0];
+        let tool: Vec<usize> = (0..m.leds.len()).filter(|&i| m.leds[i].link == Link::Tool).collect();
+        assert_eq!(tool.iter().map(|&i| m.leds[i].name.as_str()).collect::<Vec<_>>(), ["T1", "T2", "T3", "T4"]);
+        // T3 hidden, reversed order, a stray dot 40 mm from the marker.
+        let mut pts: Vec<V3> = tool.iter().rev().filter(|&&i| m.leds[i].name != "T3").map(|&i| m.led_world(i, j)).collect();
+        pts.push(m.led_world(tool[0], j) + V3::new(0.0, 40.0, 0.0));
+        let (assign, r, t) = m.tool_pose(&pts).expect("marker from 3 LEDs");
+        for &i in &tool { assert_eq!(assign[i].map(|k| (m.led_world(i, j) - pts[k]).norm() < 1e-6), (m.leds[i].name != "T3").then_some(true), "{}", m.leds[i].name) }
+        assert!((r * m.pen_offset() + t - m.pen_world(j)).norm() < 1e-6, "pen tip from the marker pose");
+    }
+
+    /// (b) Calibration recovers the base transform, every LED offset and the
+    /// pen tip from a nominal guess (pen marker turned up to 60 degrees and
+    /// shifted ~10 mm on the pen: its identity comes from its shape).
     #[test]
     fn calibration_recovers_offsets_and_base() {
-        let mut sim = SimLeds::new(3, 0.0, 0.0);
+        let mut sim = SimLeds::new(3, 0.0, 0.0, &default_leds());
         let truth = sim.truth.clone();
         let stops: Vec<CalStop> = calibration_grid(&Workspace::default()).iter().map(|&p| {
             let j = joints_for(V3::from(p), V3::new(59.7, 0.0, 0.0)).unwrap();
-            CalStop { joints: j, frames: (0..5).map(|_| sim.render(j).into_iter().map(|(_, p)| p).collect()).collect() }
+            CalStop { joints: j, xyz: p, frames: (0..5).map(|_| sim.render(j).into_iter().map(|(_, p)| p).collect()).collect() }
         }).collect();
-        let fit = calibrate(&ArmModel::nominal(Matrix3::identity(), V3::zeros()), &stops).unwrap();
+        let fit = calibrate(&frame(Matrix3::identity(), V3::zeros()), &stops).unwrap();
+        assert!((fit.pen_offset() - truth.pen_offset()).norm() < 1e-6, "pen tip {:?}", fit.pen_mm);
         assert!(fit.rms_mm < 1e-3, "rms {}", fit.rms_mm);
         assert!((fit.rot() - truth.rot()).norm() < 1e-5 && (V3::from(fit.t) - V3::from(truth.t)).norm() < 1e-3, "base {:?}", fit.t);
         for (a, b) in fit.leds.iter().zip(&truth.leds) {
             assert!((V3::from(a.local_mm) - V3::from(b.local_mm)).norm() < 1e-2, "{}: {:?} vs {:?}", a.name, a.local_mm, b.local_mm);
         }
         // With noise and dropouts: residual near the noise, offsets within a millimetre.
-        let mut sim = SimLeds::new(3, 0.5, 0.1);
-        let stops: Vec<CalStop> = stops.iter().map(|s| CalStop { joints: s.joints, frames: (0..16).map(|_| sim.render(s.joints).into_iter().map(|(_, p)| p).collect()).collect() }).collect();
-        let fit = calibrate(&ArmModel::nominal(Matrix3::identity(), V3::zeros()), &stops).unwrap();
+        let mut sim = SimLeds::new(3, 0.5, 0.1, &default_leds());
+        let stops: Vec<CalStop> = stops.iter().map(|s| CalStop { joints: s.joints, xyz: s.xyz, frames: (0..16).map(|_| sim.render(s.joints).into_iter().map(|(_, p)| p).collect()).collect() }).collect();
+        let fit = calibrate(&frame(Matrix3::identity(), V3::zeros()), &stops).unwrap();
         let worst = fit.leds.iter().zip(&truth.leds).map(|(a, b)| (V3::from(a.local_mm) - V3::from(b.local_mm)).norm()).fold(0.0, f64::max);
         eprintln!("calibration, 0.5 mm noise + 10% dropout: rms {:.3} mm, worst LED offset error {worst:.2} mm", fit.rms_mm);
         assert!(fit.rms_mm < 0.5 && worst < 1.0, "rms {} worst {worst}", fit.rms_mm);
@@ -799,7 +913,7 @@ mod tests {
         assert_eq!(floats(&params)[..3], [200.0, -10.0, 50.0]);
     }
 
-    /// Follow holds the distance from the PEN (T1/T2 midpoint), and IR
+    /// Follow holds the distance from the pen tip, and IR
     /// drift absorbs a biased base registration.
     #[test]
     fn follow_holds_distance_despite_calibration_bias() {
@@ -854,5 +968,23 @@ mod tests {
         for p in [V3::new(200.0, 0.0, -25.0), V3::new(200.0, 0.0, -120.0)] {
             assert!((ws.clamp(p) - p).norm() < 1e-9, "{p} moved");
         }
+    }
+
+    /// Three other LEDs can fit the base triangle in a single frame (seen
+    /// live: 3 of 240 frames); calibration must not anchor on such a frame.
+    /// Here the very first frame is only a decoy triangle 80 mm off.
+    #[test]
+    fn calibration_ignores_a_decoy_base_triangle() {
+        let mut sim = SimLeds::new(3, 0.3, 0.05, &default_leds());
+        let mut stops: Vec<CalStop> = calibration_grid(&Workspace::default()).iter().map(|&p| {
+            let j = joints_for(V3::from(p), V3::from(SIM_TOOL)).unwrap();
+            CalStop { joints: j, xyz: p, frames: (0..10).map(|_| sim.render(j).into_iter().map(|(_, p)| p).collect()).collect() }
+        }).collect();
+        let t = &sim.truth;
+        let decoy: Vec<V3> = (0..3).map(|i| t.led_world(i, [0.0; 3]) + V3::new(80.0, 0.0, 0.0)).collect();
+        stops[0].frames.insert(0, decoy);
+        let fit = calibrate(&frame(Matrix3::identity(), V3::zeros()), &stops).unwrap();
+        let off = (V3::from(fit.t) - V3::from(t.t)).norm();
+        assert!(off < 1.0 && fit.rms_mm < 0.5, "base off by {off:.1} mm, rms {:.2}", fit.rms_mm);
     }
 }

@@ -41,10 +41,12 @@ export interface ArmConfig {
   follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number };
   workspace: { r_min_mm: number; r_max_mm: number; z_min_mm: number; z_max_mm: number; yaw_max_deg: number; no_go_r_mm: number; no_go_z_mm: number };
   speed_pct: number;
+  /* Base + link LEDs, STEP-model frame mm (nominal; calibration solves the real ones). The pen marker T1-T4 is fixed and not listed. */
+  leds: { name: string; link: "base" | "upper" | "fore"; cad_mm: [number, number, number] }[];
 }
 export type ArmLink = "base" | "upper" | "fore" | "tool";
 export interface ArmLed { name: string; link: ArmLink; seen: boolean; track_id: number | null; world: [number, number, number] | null; err_mm: number | null; cal_rms_mm: number | null; expected: [number, number, number] | null }
-export interface ArmModel { rms_mm: number; max_mm: number; points: number; led_rms_mm: (number | null)[]; leds: { name: string; link: ArmLink; local_mm: [number, number, number] }[] }
+export interface ArmModel { pen_mm: [number, number, number]; rms_mm: number; max_mm: number; points: number; led_rms_mm: (number | null)[]; leds: { name: string; link: ArmLink; local_mm: [number, number, number] }[] }
 export interface ArmStatus {
   connected: string | null;
   sim_leds: boolean;

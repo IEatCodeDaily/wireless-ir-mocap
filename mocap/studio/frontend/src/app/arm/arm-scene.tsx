@@ -2,7 +2,7 @@
 
 /* 3D overlay for the Arm page: the arm drawn from its reported joints (wide,
  * translucent blue) with the arm from the IR LEDs alone on top (thin green),
- * the 9 LEDs where they were seen (colored by residual; a missing LED is a red
+ * the LEDs where they were seen (colored by residual; a missing LED is a red
  * ring where the model expects it), the pen, the follow target and the
  * base-rim no-go zone. World mm in, Three.js metres out; z up like Tracking. */
 import { useLayoutEffect, useMemo } from "react";
@@ -76,7 +76,8 @@ export function ArmScene({ s }: { s: ArmStatus }) {
   const spokes = [0, 1, 2, 3].flatMap((k) => [rim, ring[k * 16]]);
   const reach = m(rep[4]).sub(table).projectOnPlane(frame.up);
   const reachDir = reach.lengthSq() > 1e-4 ? reach.normalize() : side.clone();
-  const fitPoints = [...rep.map(m), ...(ir ?? []).map(m), ...ring.filter((_, i) => i % 8 === 0), ...(s.target ? [m(s.target)] : [])];
+  // LEDs too: the pen marker sticks out ~35 mm past the pen and its labels must stay in frame.
+  const fitPoints = [...rep.map(m), ...(ir ?? []).map(m), ...s.leds.flatMap((l) => { const p = l.world ?? l.expected; return p ? [m(p)] : []; }), ...ring.filter((_, i) => i % 8 === 0), ...(s.target ? [m(s.target)] : [])];
   return <Canvas camera={{ fov: 40, near: 0.005, position: [1, -1, 1] }}>
     <Fit points={fitPoints} up={frame.up} reachDir={reachDir} fitKey={key} />
     <gridHelper args={[0.8, 16, "#334155", "#1e293b"]} position={table} rotation={[Math.PI / 2, 0, 0]} />
@@ -92,11 +93,11 @@ export function ArmScene({ s }: { s: ArmStatus }) {
     {s.leds.map((l) => l.world
       ? <group key={l.name}>
           <mesh position={m(l.world)}><boxGeometry args={[0.009, 0.009, 0.009]} /><meshBasicMaterial color={residualColor(l.err_mm)} /></mesh>
-          <Label at={m(l.world)} text={l.name} color={residualColor(l.err_mm)} left={l.link === "tool" || l.name === "U1" || l.name === "F1"} below={l.name === "T2"} />
+          <Label at={m(l.world)} text={l.name} color={residualColor(l.err_mm)} left={l.link === "tool" || l.name === "U1" || l.name === "F1"} below={l.name === "T2" || l.name === "T4"} />
         </group>
       : l.expected && <group key={l.name}>
           <mesh position={m(l.expected)}><torusGeometry args={[0.009, 0.0018, 8, 24]} /><meshBasicMaterial color="#ef4444" /></mesh>
-          <Label at={m(l.expected)} text={`${l.name} missing`} color="#f87171" left={l.link === "tool" || l.name === "U1" || l.name === "F1"} below={l.name === "T2"} />
+          <Label at={m(l.expected)} text={`${l.name} missing`} color="#f87171" left={l.link === "tool" || l.name === "U1" || l.name === "F1"} below={l.name === "T2" || l.name === "T4"} />
         </group>)}
     {s.pen_ir && <mesh position={m(s.pen_ir)}><octahedronGeometry args={[0.011]} /><meshBasicMaterial color="#e879f9" wireframe /></mesh>}
     {s.target && <>

@@ -175,7 +175,7 @@ pub struct RecordedArm {
     /// Reported tool mapped through the calibration (no drift correction:
     /// the gap to `ir_tool` IS the error being validated).
     pub reported_world: Option<[f64; 3]>,
-    /// Pen (T1/T2 midpoint) measured by the IR rig.
+    /// Pen tip from the pen marker (T1-T4) pose, measured by the IR rig.
     pub ir_tool: Option<[f64; 3]>,
     /// J1-J3 solved from the arm LEDs alone, degrees.
     pub ir_joints_deg: Option<[f64; 3]>,
