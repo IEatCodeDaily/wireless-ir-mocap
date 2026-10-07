@@ -76,13 +76,16 @@ impl Irp1Packet {
     /// The paced FREX trigger this frame answers, as that trigger's exact hub
     /// instant in us. Nodes fire trigger k at hub time k * period_ps
     /// (live_track.c, period_ps = 1e12 / fps), and the driver only starts a
-    /// frame on the image VSYNC 1.5-12 ms after its trigger (cam_hal.c
+    /// frame on the image VSYNC 0.3-12 ms after its trigger (cam_hal.c
     /// TRIG_IMAGE_MIN/MAX_US). Every camera's answer to trigger k therefore
     /// maps to the SAME value, so the estimator groups by identity.
     /// None: clock not valid, unpaced, or row 0 is outside that window - not
     /// a FREX answer to any trigger, so it must not be solved with anything.
     pub fn trigger_slot_us(&self, period_ps: u64) -> Option<f64> {
-        const IMAGE_MIN_US: u64 = 1_500;
+        // Must equal cam_hal.c TRIG_IMAGE_MIN/MAX_US: the hardware trigger + VSYNC
+        // stamp (68cee260) answer ~1.2 ms after the trigger, which a 1.5 ms floor
+        // rejected on every camera that had it (pose rate 0).
+        const IMAGE_MIN_US: u64 = 300;
         const IMAGE_MAX_US: u64 = 12_000;
         if period_ps == 0 || self.flags & 0x01 == 0 { return None; }
         let capture_ps = u128::from(self.capture_us) * 1_000_000;
@@ -187,7 +190,9 @@ mod tests {
         // Row 0 18 ms after trigger k: an autonomous frame, not trigger k's
         // (nor k+1's) answer. Windowing paired it with the next slot.
         assert_eq!(at(base + 18_000), None);
-        assert_eq!(at(base + 500), None);
+        assert_eq!(at(base + 200), None);
+        // Hardware trigger + VSYNC stamp: answers land ~1.2 ms after the trigger (live fleet).
+        assert_eq!(at(base + 1_180), Some(slot(k)));
         // Unpaced or clock-invalid: no trigger identity.
         let mut bytes = packet(0);
         bytes[12..20].copy_from_slice(&(base + 3_200).to_le_bytes());

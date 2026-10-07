@@ -22,6 +22,7 @@ import { Stat } from "@/components/stat";
 import { SliderField } from "@/components/slider-field";
 import { residualColor } from "./arm-scene";
 import { reachable, toolOffset } from "./reach";
+import { ReachPad } from "./reach-pad";
 
 const ArmScene = lazy(() => import("./arm-scene").then((x) => ({ default: x.ArmScene })));
 const mm = (v: number | null | undefined, d = 1) => (v == null || !Number.isFinite(v) ? "—" : `${v.toFixed(d)} mm`);
@@ -33,6 +34,7 @@ const STEPS = [1, 5, 20] as const;
 export default function ArmPage() {
   const status = useQuery({ queryKey: ["arm"], queryFn: api.arm, staleTime: Infinity });
   const ports = useQuery({ queryKey: ["arm-ports"], queryFn: api.armPorts });
+  const bodies = useQuery({ queryKey: ["rigid-bodies"], queryFn: api.rigidBodies });
   const wsConnected = useStore((s) => s.wsConnected);
   const [port, setPort] = useState("");
   const [draft, setDraft] = useState<ArmConfig | null>(null);
@@ -68,6 +70,7 @@ export default function ArmPage() {
   };
   const jogWhy = (axis: number, sign: number) => { const p = jogTo(axis, sign); return p && cfg ? reachable(p, cfg.workspace, tool) : null; };
   const jog = (axis: number, sign: number) => { const p = jogTo(axis, sign); if (p) run.mutate(() => api.armMove(p)); };
+  const lost = !!s?.pose && !!cfg && !!reachable(s.pose.xyz, cfg.workspace, tool);
   const picked = pick != null && s?.candidates.some((c) => c.id === pick) ? pick : null;
 
   return <div className="flex flex-col gap-3 2xl:h-full 2xl:min-h-0">
@@ -103,12 +106,16 @@ export default function ArmPage() {
                 <Button size="sm" variant="outline" onClick={() => run.mutate(() => api.armConnect("sim"))}>Simulator</Button>
                 <Button size="sm" variant="ghost" onClick={() => ports.refetch()}>Rescan</Button>
               </div>}
+          <div className="grid grid-cols-3 gap-2 rounded-md bg-muted/40 p-2 text-center">
+            {["X", "Y", "Z"].map((a, k) => <div key={a}><p className="text-xs text-muted-foreground">Robot {a}</p>
+              <p className="text-xl font-semibold tabular-nums">{s?.pose ? s.pose.xyz[k].toFixed(1) : "—"}</p></div>)}
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <Stat label="Mode" value={s?.mode ?? "—"} warning={s?.alarm ? "controller alarm" : null} className={s?.mode === "moving" ? "text-amber-300" : undefined} />
-            <Stat label="Tool xyz, robot (mm)" value={xyz(s?.pose?.xyz)} />
             <Stat label="Joints J1 / J2 / J3 (°)" value={s?.pose ? s.pose.joints.slice(0, 3).map((v) => v.toFixed(1)).join(" / ") : "—"} />
             <Stat label="Tool xyz, world (mm)" value={xyz(s?.ee_reported_world)} />
           </div>
+          {connected && lost && <p className="rounded-md bg-amber-400/10 px-2 py-1.5 text-xs text-amber-300">The arm is outside its workspace ({reachable(s!.pose!.xyz, cfg!.workspace, tool)}), so no move can start from here. Press <b>Home</b> first.</p>}
         </Card>
 
         <Card className="shrink-0 gap-3 p-4">
@@ -116,7 +123,9 @@ export default function ArmPage() {
             <p className="text-sm font-semibold">Move</p>
             <Button size="sm" variant="outline" disabled={!connected || busy} onClick={() => run.mutate(api.armHome)}><House /> Home</Button>
           </div>
-          <div className="flex items-center justify-between gap-2">
+          {cfg && <ReachPad pose={s?.pose?.xyz ?? null} goal={s?.goal ?? null} ws={cfg.workspace} tool={tool} disabled={!connected || busy || lost}
+            onMove={(p) => run.mutate(() => api.armMove(p))} />}
+          <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-3">
             <span className="text-xs text-muted-foreground">Jog step</span>
             <Segmented label="Jog step" size="sm" value={String(step)} onChange={(v) => setStep(Number(v) as (typeof STEPS)[number])} options={STEPS.map((v) => ({ value: String(v), label: `${v} mm` }))} />
           </div>
@@ -171,7 +180,10 @@ export default function ArmPage() {
             <Button size="sm" disabled={!connected || busy || s?.mode === "moving"} onClick={() => run.mutate(api.armCalibrate)}>{cal ? "Recalibrate" : "Calibrate"}</Button>
           </div>
           {cfg && <label className="flex items-center gap-2 text-xs text-muted-foreground">End-effector body
-            <Input className="h-7 flex-1 px-2 text-xs" value={cfg.ee_body} disabled={s?.sim_ee} onChange={(e) => setDraft({ ...cfg, ee_body: e.target.value })} title="Rigid body name from the Tracking page" />
+            <NativeSelect className="h-7 min-w-0 flex-1 text-xs" value={cfg.ee_body} disabled={s?.sim_ee} onChange={(e) => setDraft({ ...cfg, ee_body: e.target.value })} aria-label="End-effector body" title="Rigid bodies from the Tracking page">
+              {!bodies.data?.some((b) => b.name === cfg.ee_body) && <option value={cfg.ee_body}>{cfg.ee_body || "—"} (not registered)</option>}
+              {bodies.data?.map((b) => <option key={b.name} value={b.name}>{b.name}{b.enabled ? "" : " (disabled)"}</option>)}
+            </NativeSelect>
             <span className={`whitespace-nowrap font-semibold ${s?.ee_seen ? "text-emerald-400" : "text-red-400"}`}>{s?.ee_seen ? "● seen" : "○ not seen"}</span>
           </label>}
           <ol className="grid grid-cols-3 gap-1 text-center text-xs">

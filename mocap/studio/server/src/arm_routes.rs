@@ -267,7 +267,8 @@ impl Worker {
                     let arm = self.arm.as_mut().ok_or("no arm connected")?;
                     let (cfg, cal) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone()) };
                     match cmd {
-                        Cmd::Home => { arm.home().map_err(e)?; self.mode = Mode::Moving; self.set(|s| s.goal = None) }
+                        // Home first clears a latched alarm: the controller ignores queued moves while one is set.
+                        Cmd::Home => { arm.clear_alarms().map_err(e)?; arm.home().map_err(e)?; self.mode = Mode::Moving; self.set(|s| s.goal = None) }
                         Cmd::Move { xyz, world } => {
                             let pose = arm.pose().map_err(e)?;
                             let p = if world {
@@ -275,6 +276,7 @@ impl Worker {
                                 c.to_robot(V3::from(xyz) - self.drift.0)
                             } else { V3::from(xyz) };
                             let p = check_reach(&cfg.workspace, p, arm::tool_offset(&pose))?;
+                            arm.clear_alarms().map_err(e)?;
                             arm.move_to(p.into()).map_err(e)?;
                             self.mode = Mode::Moving;
                             self.set(|s| s.goal = Some(p.into()));
