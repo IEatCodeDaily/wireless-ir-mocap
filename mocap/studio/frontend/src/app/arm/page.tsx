@@ -59,12 +59,15 @@ export default function ArmPage() {
   const goalP = fields.map(Number) as V3;
   const goalOk = fields.every((v) => v !== "" && Number.isFinite(Number(v)));
   const why = !goalOk ? "enter x, y, z" : frame === "robot" && cfg ? reachable(goalP, cfg.workspace, tool) : null;
-  const jog = (axis: number, sign: number) => {
-    if (!s?.pose) return;
+  // Jog target, and why it can't go there (same check as Go): an unreachable jog is disabled, never sent.
+  const jogTo = (axis: number, sign: number): V3 | null => {
+    if (!s?.pose) return null;
     const p = [...s.pose.xyz] as V3;
     p[axis] += sign * step;
-    run.mutate(() => api.armMove(p));
+    return p;
   };
+  const jogWhy = (axis: number, sign: number) => { const p = jogTo(axis, sign); return p && cfg ? reachable(p, cfg.workspace, tool) : null; };
+  const jog = (axis: number, sign: number) => { const p = jogTo(axis, sign); if (p) run.mutate(() => api.armMove(p)); };
   const picked = pick != null && s?.candidates.some((c) => c.id === pick) ? pick : null;
 
   return <div className="flex flex-col gap-3 2xl:h-full 2xl:min-h-0">
@@ -76,7 +79,8 @@ export default function ArmPage() {
       <Button size="lg" className="bg-red-600 px-5 font-bold text-white hover:bg-red-500" onClick={() => run.mutate(api.armStop)} disabled={!connected} aria-label="Emergency stop"><OctagonX /> STOP</Button>
     </PageHeader>
 
-    {(s?.error || run.error) && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{s?.error ?? String(run.error)}</p>}
+    {/* Floating, so an error appearing or clearing never moves the page. */}
+    {(s?.error || run.error) && <p role="alert" className="pointer-events-none fixed bottom-4 left-1/2 z-50 max-w-[min(40rem,90vw)] -translate-x-1/2 rounded-md border border-destructive/40 bg-background/95 px-3 py-2 text-sm text-destructive shadow-lg">{s?.error ?? String(run.error)}</p>}
     {!wsConnected && <p className="text-sm text-amber-400">Server connection lost — status is stale.</p>}
 
     {/* < 2xl: controls stacked left, 3D spanning both rows right. 2xl: three columns, one screen. */}
@@ -118,8 +122,8 @@ export default function ArmPage() {
           </div>
           <div className="grid grid-cols-3 gap-1.5">
             {(["X", "Y", "Z"] as const).map((a, k) => <div key={a} className="flex items-center gap-1">
-              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy} onClick={() => jog(k, -1)} aria-label={`${a} minus ${step} mm`}>−{a}</Button>
-              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy} onClick={() => jog(k, 1)} aria-label={`${a} plus ${step} mm`}>+{a}</Button>
+              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || !!jogWhy(k, -1)} title={jogWhy(k, -1) ?? undefined} onClick={() => jog(k, -1)} aria-label={`${a} minus ${step} mm`}>−{a}</Button>
+              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || !!jogWhy(k, 1)} title={jogWhy(k, 1) ?? undefined} onClick={() => jog(k, 1)} aria-label={`${a} plus ${step} mm`}>+{a}</Button>
             </div>)}
           </div>
           <div className="space-y-1.5 border-t border-border/50 pt-3">
