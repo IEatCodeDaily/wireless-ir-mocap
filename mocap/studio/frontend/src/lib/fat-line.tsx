@@ -5,7 +5,7 @@
  * line shader on every render (the Tracking page spent ~90% of the main thread
  * in program links). Here the material and object live as long as the
  * component; only the geometry buffers are replaced. */
-import { useEffect, useLayoutEffect, useMemo } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { Line2 } from "three/addons/lines/Line2.js";
@@ -25,13 +25,20 @@ export function Line({ points, color = "#ffffff", lineWidth = 1, segments = fals
   const object = useMemo(() => segments ? new LineSegments2(new LineSegmentsGeometry(), material) : new Line2(new LineGeometry(), material), [segments, material]);
   useEffect(() => () => object.geometry.dispose(), [object]);
   useEffect(() => () => material.dispose(), [material]);
+  const uploaded = useRef("");
   useLayoutEffect(() => {
-    const geometry = segments ? new LineSegmentsGeometry() : new LineGeometry();
-    geometry.setPositions(points.flatMap((p) => p instanceof THREE.Vector3 ? [p.x, p.y, p.z] : [p[0], p[1], p[2]]));
-    if (vertexColors) geometry.setColors(vertexColors.flat());
-    object.geometry.dispose();
-    object.geometry = geometry;
-    if (dashed) object.computeLineDistances();
+    // Rebuild GPU buffers only when the line actually changed: most lines (frustums, outlines) are static between renders.
+    const flat = points.flatMap((p) => p instanceof THREE.Vector3 ? [p.x, p.y, p.z] : [p[0], p[1], p[2]]);
+    const key = `${segments}|${dashed}|${flat.join(",")}|${vertexColors?.flat().join(",") ?? ""}`;
+    if (key !== uploaded.current) {
+      uploaded.current = key;
+      const geometry = segments ? new LineSegmentsGeometry() : new LineGeometry();
+      geometry.setPositions(flat);
+      if (vertexColors) geometry.setColors(vertexColors.flat());
+      object.geometry.dispose();
+      object.geometry = geometry;
+      if (dashed) object.computeLineDistances();
+    }
     // Only define-changing props need a recompile, and only when they flip.
     if (material.vertexColors !== !!vertexColors) { material.vertexColors = !!vertexColors; material.needsUpdate = true; }
     material.dashed = dashed; // LineMaterial toggles USE_DASH + needsUpdate itself, only on change
