@@ -220,14 +220,14 @@
   "LatReady": "27.9",
   "LatDet": "0.12",
   "LatSend": "28.3",
-  "LatWifiMed": "15",
-  "LatWifiPn": "29",
-  "LatWifiPnn": "56",
+  "LatWifiMed": "2",
+  "LatWifiPn": "12",
+  "LatWifiPnn": "43",
   "LatSlotMed": "3.3",
   "LatSlotPn": "15",
-  "LatTotMed": "46",
-  "LatTotPn": "64",
-  "LatTotPnn": "99",
+  "LatTotMed": "32",
+  "LatTotPn": "49",
+  "LatTotPnn": "84",
   "LatReadyTwenty": "49",
   "LatRttLo": "1",
   "LatRttHi": "15"
@@ -341,12 +341,12 @@
   }
  },
  "nosync_drift_us_per_s": [
-  0.39007730976032523,
-  6.050304600288335,
-  5.7681870134715965,
   0.37932312736324997,
   6.019834743869181,
-  5.80516354516716
+  5.80516354516716,
+  0.39007730976032523,
+  6.050304600288335,
+  5.7681870134715965
  ],
  "short_mcpwm_max": 2.375000001109129
 }
