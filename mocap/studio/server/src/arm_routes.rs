@@ -245,6 +245,8 @@ struct Worker {
     last_xyz: Option<V3>, still_since: Instant, tick: u64,
     /// A Home is the move in flight (homed is set when it drains).
     homing: bool,
+    /// The Dobot's serial port, to reset the controller (see Cmd::Home).
+    port: Option<String>,
     /// Consecutive ticks IR disagreed with the reported pose.
     over: u32,
     last_lost_step_check: Instant,
@@ -256,7 +258,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, over: 0, last_lost_step_check: Instant::now() }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, port: None, over: 0, last_lost_step_check: Instant::now() }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -299,6 +301,7 @@ impl Worker {
                     self.arm = None;
                     self.sim = None;
                     let (speed, lost_deg) = { let s = self.state.arm.status.lock(); (s.config.speed_pct, s.config.trust.lost_step_deg) };
+                    self.port = port.clone().filter(|_| driver == "dobot");
                     let (arm, name): (Box<dyn Arm>, String) = match (driver.as_str(), port) {
                         ("sim", _) => (Box::new(arm::SimArm::new()), "sim".into()),
                         ("dobot", Some(p)) => (Box::new(arm::Dobot::open(&p, speed, lost_deg).map_err(e)?), format!("dobot {p}")),
@@ -314,6 +317,7 @@ impl Worker {
                     self.set(|s| { s.connected = Some(name); s.sim_ee = sim; s.homed = driver == "sim"; s.trusted = true; s.untrusted_why = None; s.residual_history.clear(); s.alarms.clear(); });
                 }
                 Cmd::Disconnect => {
+                    self.port = None;
                     if let Some(mut a) = self.arm.take() { let _ = a.stop(); }
                     self.sim = None;
                     self.mode = Mode::Idle;
@@ -323,6 +327,27 @@ impl Worker {
                     // A calibration belongs to the body it was solved for.
                     self.set(|s| { if s.calibration.as_ref().is_some_and(|k| k.body != c.ee_body && k.body != SIM_EE) { s.calibration = None } s.config = c; });
                     self.save();
+                }
+                // A lost-step alarm only clears by homing, but the controller won't
+                // run a queued Home while any alarm is set, and ClearAllAlarms leaves
+                // this one: Home sat queued forever (seen on the bench). Reopening the
+                // port resets the controller (the USB bridge's DTR line), which drops
+                // the alarm; then the Home runs.
+                Cmd::Home if self.port.is_some() && {
+                    let a = self.arm.as_mut().ok_or("no arm connected")?;
+                    a.clear_alarms().map_err(e)?;
+                    a.alarms().map_err(e)?.iter().any(|c| arm::alarm_name(*c).0 == "lost_step")
+                } => {
+                    let port = self.port.clone().expect("checked");
+                    let (speed, lost_deg) = { let s = self.state.arm.status.lock(); (s.config.speed_pct, s.config.trust.lost_step_deg) };
+                    tracing::warn!(%port, "arm: lost-step alarm survives a clear; resetting the controller before homing");
+                    self.arm = None; // close the port before reopening it
+                    std::thread::sleep(Duration::from_millis(500));
+                    let mut d = arm::Dobot::open(&port, speed, lost_deg).map_err(e)?;
+                    d.home().map_err(e)?;
+                    self.arm = Some(Box::new(d));
+                    self.mode = Mode::Moving; self.homing = true;
+                    self.set(|s| { s.goal = None; s.alarms.clear(); s.homed = false; });
                 }
                 cmd => {
                     let arm = self.arm.as_mut().ok_or("no arm connected")?;
