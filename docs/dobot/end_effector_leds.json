@@ -1,0 +1,25 @@
+{
+ "frame": "tool frame, mm: origin = socket axis at the socket front face; +Y into the socket; +Z up; X across",
+ "leds_dome_centre": {
+  "T1": [
+   -50.0,
+   -6.0,
+   32.75
+  ],
+  "T2": [
+   47.0,
+   -21.0,
+   32.75
+  ],
+  "T3": [
+   -28.0,
+   -66.0,
+   32.75
+  ],
+  "T4": [
+   48.0,
+   -71.0,
+   32.75
+  ]
+ }
+}
