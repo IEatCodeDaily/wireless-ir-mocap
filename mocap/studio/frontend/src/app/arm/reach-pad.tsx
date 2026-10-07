@@ -1,18 +1,19 @@
 "use client";
 
-/* Reach-aware control surface for the arm, in the robot's own cylinder
- * coordinates: a top-down pad (x forward = up, y left = left) shading every
- * point the tool can reach at the target height, and a Z bar shading the
- * heights reachable at the target spot. Drag on the pad for x, y and scroll
- * (or Shift+drag) on it for z in the same gesture; the Z bar also drags.
- * The target is sent on release / when scrolling pauses, and only if
- * reachable (same check as the server, reach.ts). */
+/* Reach-aware control surface for the arm, robot frame. Two views of the
+ * real envelope (reach.ts = the server's Workspace::allows):
+ * - top view (x forward = up, y left = left): every point the tool can reach
+ *   at the target height, bounded by the J1 arc; drag = x, y, scroll = z;
+ * - side view (r out, z up) at the target's yaw: the J2/J3 envelope; drag
+ *   = r, z with the yaw kept.
+ * Released anywhere: a target outside the envelope snaps to the nearest
+ * reachable point on the way to it (the server does the same and says so). */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { reachable } from "./reach";
+import { nearest, reachable, TABLE_Z, type Ws } from "./reach";
 
 type V3 = [number, number, number];
-type Ws = Parameters<typeof reachable>[1];
-const CELL = 1; // mm radial sampling of the reach outline
+const R = 360; // mm, past L1 + L2 + tool
+const Z_TOP = 200; // mm, side view top (the envelope tops out ~165)
 
 export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
   pose: V3 | null; goal: V3 | null; ws: Ws; tool: V3 | null; disabled: boolean; onMove: (p: V3) => void;
@@ -20,72 +21,64 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
   const [draft, setDraft] = useState<V3 | null>(null);
   const dragging = useRef(false);
   const wheelTimer = useRef<number | undefined>(undefined);
-  const R = ws.r_max_mm + 20;
   const target = draft ?? goal ?? pose;
   const z = target?.[2] ?? 0;
-  // Reachable cells at the target height (top view).
-  // Reach at this height as one smooth outline: per yaw (1° steps) the nearest and
-  // farthest reachable radius (1 mm), walked out along the far edge and back along the near one.
+  const yawT = target ? Math.atan2(target[1], target[0]) : 0;
+  const [j1lo, j1hi] = ws.joint_limits[0];
+  // Top view: per yaw (1° steps, inside J1) the nearest and farthest reachable radius at this height.
   const area = useMemo(() => {
     const far: string[] = [], near: string[] = [];
-    for (let deg = -ws.yaw_max_deg; deg <= ws.yaw_max_deg; deg += 1) {
+    for (let deg = j1lo; deg <= j1hi; deg += 1) {
       const a = (deg * Math.PI) / 180, at = (r: number): V3 => [r * Math.cos(a), r * Math.sin(a), z];
       let lo: number | null = null, hi: number | null = null;
-      for (let r = 0; r <= R; r += CELL) if (!reachable(at(r), ws, tool)) { lo ??= r; hi = r; }
+      for (let r = 0; r <= R; r += 1) if (!reachable(at(r), ws, tool)) { lo ??= r; hi = r; }
       if (lo == null || hi == null) continue;
       const pt = (r: number) => { const p = at(r); return `${(-p[1]).toFixed(1)},${(-p[0]).toFixed(1)}`; };
       far.push(pt(hi)); near.unshift(pt(lo));
     }
     return far.length ? `M${far.join("L")}L${near.join("L")}Z` : "";
-  }, [R, z, ws, tool]);
-  // Reachable heights at the target spot (Z bar).
-  const zs = useMemo(() => {
-    const out: number[] = [];
-    if (target) for (let h = ws.z_min_mm; h <= ws.z_max_mm; h += 5) if (!reachable([target[0], target[1], h], ws, tool)) out.push(h);
-    return out;
-  }, [target?.[0], target?.[1], ws, tool]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [z, ws, tool, j1lo, j1hi]);
+  // Side view at the target's yaw, the same way: per radius (1 mm) the lowest and highest reachable z.
+  // ponytail: one z span per radius; true of this arm's envelope (the rim notch sits at its bottom edge).
+  const slice = useMemo(() => {
+    const upper: string[] = [], lower: string[] = [];
+    for (let r = 0; r <= R; r += 1) {
+      let lo: number | null = null, hi: number | null = null;
+      for (let h = ws.floor_z_mm; h <= Z_TOP; h += 1) if (!reachable([r * Math.cos(yawT), r * Math.sin(yawT), h], ws, tool)) { lo ??= h; hi = h; }
+      if (lo != null && hi != null) { upper.push(`${r},${-hi}`); lower.unshift(`${r},${-lo}`); }
+    }
+    return upper.length ? `M${upper.join("L")}L${lower.join("L")}Z` : "";
+  }, [yawT, ws, tool]);
 
   const pad = useRef<SVGSVGElement>(null);
-  const bar = useRef<SVGSVGElement>(null);
+  const side = useRef<SVGSVGElement>(null);
+  const local = (svg: SVGSVGElement | null, e: React.PointerEvent) => svg && new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM()!.inverse());
   const fromPad = (e: React.PointerEvent): V3 | null => {
-    const svg = pad.current, base = target ?? [0, 0, 0];
-    if (!svg) return null;
-    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM()!.inverse());
-    return [Math.round(-p.y), Math.round(-p.x), base[2]]; // screen up = +x, screen left = +y
+    const p = local(pad.current, e);
+    return p && [Math.round(-p.y), Math.round(-p.x), (draft ?? target)?.[2] ?? 0]; // screen up = +x, screen left = +y
   };
-  const fromBar = (e: React.PointerEvent): V3 | null => {
-    const svg = bar.current, base = target;
-    if (!svg || !base) return null;
-    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM()!.inverse());
-    return [base[0], base[1], Math.round(Math.min(ws.z_max_mm, Math.max(ws.z_min_mm, -p.y)))];
+  const fromSide = (e: React.PointerEvent): V3 | null => {
+    const p = local(side.current, e);
+    if (!p) return null;
+    const r = Math.max(0, p.x);
+    return [Math.round(r * Math.cos(yawT)), Math.round(r * Math.sin(yawT)), Math.round(-p.y)];
   };
-  const send = (p: V3 | null) => { if (p && !reachable(p, ws, tool)) onMove(p); setDraft(null); };
-  // Shift+drag on the pad = z (up = higher): x, y stay where the drag started.
-  const shiftZ = useRef<{ y: number; z: number; base: V3 } | null>(null);
-  const drag = (from: (e: React.PointerEvent) => V3 | null) => ({
-    onPointerDown: (e: React.PointerEvent) => {
-      if (disabled) return;
-      (e.target as Element).setPointerCapture(e.pointerId); dragging.current = true;
-      const base = draft ?? target;
-      shiftZ.current = e.shiftKey && from === fromPad && base ? { y: e.clientY, z: base[2], base } : null;
-      setDraft(shiftZ.current ? base : from(e));
-    },
-    onPointerMove: (e: React.PointerEvent) => {
-      if (!dragging.current) return;
-      const sz = shiftZ.current;
-      if (sz) { const z = Math.round(Math.min(ws.z_max_mm, Math.max(ws.z_min_mm, sz.z + (sz.y - e.clientY) * 0.5))); setDraft([sz.base[0], sz.base[1], z]); }
-      else { const p = from(e); if (p && draft && from === fromPad) p[2] = draft[2]; setDraft(p); }
-    },
-    onPointerUp: () => { dragging.current = false; shiftZ.current = null; send(draft); },
+  const from = pose;
+  // Where a release would really go: the target, or the snap toward it.
+  const landing = draft && from ? nearest(draft, from, ws, tool) : draft;
+  const send = (p: V3 | null) => { if (p) onMove(p); setDraft(null); };
+  const drag = (pick: (e: React.PointerEvent) => V3 | null) => ({
+    onPointerDown: (e: React.PointerEvent) => { if (disabled) return; (e.target as Element).setPointerCapture(e.pointerId); dragging.current = true; setDraft(pick(e)); },
+    onPointerMove: (e: React.PointerEvent) => { if (dragging.current) setDraft(pick(e)); },
+    onPointerUp: () => { dragging.current = false; send(draft); },
   });
-  // Scroll on the pad = z, 5 mm a notch; works mid-drag too. Sent 400 ms after the last notch unless a drag is still on.
+  // Scroll on the top view = z, 5 mm a notch; works mid-drag too. Sent 400 ms after the last notch unless a drag is on.
   const onWheel = (e: WheelEvent) => {
     if (disabled) return;
     e.preventDefault();
     setDraft((d) => {
       const base = d ?? target; if (!base) return d;
-      const z = Math.round(Math.min(ws.z_max_mm, Math.max(ws.z_min_mm, base[2] - Math.sign(e.deltaY) * 5)));
-      const next: V3 = [base[0], base[1], z];
+      const next: V3 = [base[0], base[1], Math.round(Math.min(Z_TOP, Math.max(ws.floor_z_mm, base[2] - Math.sign(e.deltaY) * 5)))];
       window.clearTimeout(wheelTimer.current);
       wheelTimer.current = window.setTimeout(() => { if (!dragging.current) send(next); }, 400);
       return next;
@@ -99,44 +92,54 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
     el.addEventListener("wheel", h, { passive: false });
     return () => { el.removeEventListener("wheel", h); window.clearTimeout(wheelTimer.current); };
   }, []);
+
   const why = draft ? reachable(draft, ws, tool) : null;
-  const r = target ? Math.hypot(target[0], target[1]) : null;
-  const yaw = target ? (Math.atan2(target[1], target[0]) * 180) / Math.PI : null;
-  const dot = (p: V3 | null, cls: string, size: number) => p && <circle cx={-p[1]} cy={-p[0]} r={size} className={cls} />;
+  const top = (p: V3 | null, cls: string, size: number) => p && <circle cx={-p[1]} cy={-p[0]} r={size} className={cls} />;
+  const sideAt = (p: V3 | null) => p && { cx: Math.hypot(p[0], p[1]), cy: -p[2] };
+  const arc = (deg: number) => { const a = (deg * Math.PI) / 180; return { x2: -R * Math.sin(a), y2: -R * Math.cos(a) }; };
+  const j1Arc = `M${arc(j1lo).x2},${arc(j1lo).y2}A${R},${R} 0 ${j1hi - j1lo > 180 ? 1 : 0} 0 ${arc(j1hi).x2},${arc(j1hi).y2}`;
+  const rimTop = ws.no_go_z_mm;
 
   return <div className="space-y-1.5">
-    <div className="flex gap-2">
-      <svg ref={pad} viewBox={`${-R - 10} ${-R - 30} ${2 * R + 20} ${R + 30 + ws.no_go_r_mm + 10}`} className={`aspect-[2/1.4] min-w-0 flex-1 touch-none select-none rounded-md bg-muted/40 ${disabled ? "opacity-50" : "cursor-crosshair"}`} {...drag(fromPad)} role="img" aria-label="Top view: click or drag to set the target x, y">
-        {/* Green = reachable at the target height; the rest (incl. the base's no-go notch) is not. */}
+    {/* Same height side by side; each view keeps its own scale (meet). */}
+    <div className="grid h-48 grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)] gap-2">
+      <svg ref={pad} viewBox={`${-R - 10} ${-R - 46} ${2 * R + 20} ${R + 46 + Math.max(44, ws.no_go_r_mm + 8)}`} className={`size-full touch-none select-none rounded-md bg-muted/40 ${disabled ? "opacity-50" : "cursor-crosshair"}`} {...drag(fromPad)} role="img" aria-label="Top view: drag to set the target x, y; scroll for z">
+        {/* Green = reachable at the target height; the J1 arc bounds the swing. */}
         <path d={area} className="fill-emerald-500/30 stroke-emerald-400/70" strokeWidth={1.5} />
-        {[ws.r_min_mm, ws.r_max_mm].map((rr) => <circle key={rr} r={rr} className="fill-none stroke-slate-400/40" strokeWidth={1.5} strokeDasharray="6 5" />)}
+        <path d={j1Arc} className="fill-none stroke-slate-400/40" strokeWidth={1.5} strokeDasharray="6 5" />
+        {[j1lo, j1hi].map((d) => <line key={d} x1={0} y1={0} {...arc(d)} className="stroke-slate-400/50" strokeWidth={1.5} strokeDasharray="6 5" />)}
         <circle r={ws.no_go_r_mm} className="fill-none stroke-red-400/70" strokeWidth={1.5} strokeDasharray="4 4" />
-        <line x1={0} y1={0} x2={0} y2={-R} className="stroke-slate-500/50" strokeWidth={1} />
-        <text x={0} y={-R - 10} textAnchor="middle" className="fill-slate-300 text-[18px]">+x</text>
-        <text x={-R} y={36} className="fill-slate-300 text-[18px]">+y</text>
-        <text x={R} y={36} textAnchor="end" className="fill-slate-300 text-[18px]">−y</text>
-        <text x={ws.r_max_mm * 0.71 + 4} y={-ws.r_max_mm * 0.71 - 4} className="fill-slate-400 text-[15px]">{ws.r_max_mm}</text>
-        <text x={ws.r_min_mm * 0.71 + 4} y={-ws.r_min_mm * 0.71 - 4} className="fill-slate-400 text-[15px]">{ws.r_min_mm}</text>
+        <text x={0} y={-R - 14} textAnchor="middle" className="fill-slate-300 text-[30px]">+x</text>
+        <text x={-R + 4} y={-R - 14} className="fill-slate-400 text-[26px]">at z {z.toFixed(0)}</text>
+        <text x={arc(j1hi).x2 + 4} y={arc(j1hi).y2 + 32} className="fill-slate-400 text-[26px]">+y · J1 {String(j1hi).replace("-", "−")}°</text>
+        <text x={arc(j1lo).x2 - 4} y={arc(j1lo).y2 + 32} textAnchor="end" className="fill-slate-400 text-[26px]">J1 {String(j1lo).replace("-", "−")}°</text>
         <rect x={-14} y={-14} width={28} height={28} className="fill-slate-500" />
-        {dot(goal, "fill-yellow-400/80", 7)}
+        {top(goal, "fill-yellow-400/80", 7)}
         {pose && target && <line x1={-pose[1]} y1={-pose[0]} x2={-target[1]} y2={-target[0]} className="stroke-yellow-300/60" strokeWidth={2} strokeDasharray="5 4" />}
-        {dot(pose, "fill-blue-400 stroke-white", 9)}
+        {top(pose, "fill-blue-400 stroke-white", 9)}
         {draft && <circle cx={-draft[1]} cy={-draft[0]} r={11} className={`fill-none ${why ? "stroke-red-400" : "stroke-yellow-300"}`} strokeWidth={3} />}
+        {draft && why && landing && <circle cx={-landing[1]} cy={-landing[0]} r={8} className="fill-yellow-300/80" />}
       </svg>
-      <div className="flex w-12 flex-col items-center gap-0.5">
-        <span className="text-[10px] font-semibold text-muted-foreground">Z</span>
-        <div className="flex min-h-0 flex-1 gap-1">
-          <svg ref={bar} viewBox={`0 ${-ws.z_max_mm - 6} 24 ${ws.z_max_mm - ws.z_min_mm + 12}`} preserveAspectRatio="none" className={`w-6 touch-none select-none rounded-md bg-muted/40 ${disabled ? "opacity-50" : "cursor-ns-resize"}`} {...drag(fromBar)} role="img" aria-label="Height: click or drag to set the target z">
-            {zs.map((h) => <rect key={h} x={2} y={-h - 2.5} width={20} height={5} className="fill-emerald-500/30" />)}
-            {pose && <rect x={0} y={-pose[2] - 2} width={24} height={4} className="fill-blue-400" />}
-            {draft && <rect x={0} y={-draft[2] - 1.5} width={24} height={3} className={why ? "fill-red-400" : "fill-yellow-300"} />}
-          </svg>
-          <div className="flex flex-col justify-between py-0.5 text-[10px] tabular-nums leading-none text-muted-foreground"><span>{ws.z_max_mm}</span><span>{ws.z_min_mm}</span></div>
-        </div>
-      </div>
+      <svg ref={side} viewBox={`-20 ${-Z_TOP - 12} ${R + 40} ${Z_TOP - TABLE_Z + 36}`} className={`size-full touch-none select-none rounded-md bg-muted/40 ${disabled ? "opacity-50" : "cursor-crosshair"}`} {...drag(fromSide)} role="img" aria-label="Side view at the target's yaw: drag to set the reach and height">
+        <path d={slice} className="fill-emerald-500/30 stroke-emerald-400/70" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+        <line x1={-20} x2={R + 10} y1={-TABLE_Z} y2={-TABLE_Z} className="stroke-slate-400/70" strokeWidth={2} />
+        <line x1={-20} x2={R + 10} y1={-ws.floor_z_mm} y2={-ws.floor_z_mm} className="stroke-slate-400/40" strokeWidth={1} strokeDasharray="4 4" />
+        <rect x={0} y={-rimTop} width={ws.no_go_r_mm} height={rimTop - TABLE_Z} className="fill-red-400/10 stroke-red-400/70" strokeWidth={1.5} strokeDasharray="4 4" />
+        <line x1={0} x2={0} y1={-TABLE_Z} y2={-Z_TOP} className="stroke-slate-500/60" strokeWidth={1.5} />
+        <text x={R + 14} y={-Z_TOP + 18} textAnchor="end" className="fill-slate-300 text-[26px]">r →</text>
+        <text x={8} y={-Z_TOP + 18} className="fill-slate-300 text-[26px]">z ↑ · yaw {((yawT * 180) / Math.PI).toFixed(0)}°</text>
+        <text x={R + 4} y={-TABLE_Z + 20} textAnchor="end" className="fill-slate-400 text-[22px]">table</text>
+        {goal && <circle {...sideAt(goal)} r={5} className="fill-yellow-400/80" />}
+        {pose && <circle {...sideAt(pose)} r={6} className="fill-blue-400 stroke-white" />}
+        {draft && <circle {...sideAt(draft)} r={8} className={`fill-none ${why ? "stroke-red-400" : "stroke-yellow-300"}`} strokeWidth={2.5} />}
+        {draft && why && landing && <circle {...sideAt(landing)} r={5} className="fill-yellow-300/80" />}
+      </svg>
     </div>
-    <p className={`text-xs tabular-nums ${why ? "text-amber-400" : "text-muted-foreground"}`}>
-      {why ? `Can't go there: ${why}` : target ? `target r ${r!.toFixed(0)} mm · yaw ${yaw!.toFixed(0)}° · z ${target[2].toFixed(0)} mm — drag: x, y · scroll or Shift+drag: z · green = reachable at that height` : "connect the arm"}
+    {/* One line, fixed height: what a release does. */}
+    <p className={`h-4 truncate text-xs tabular-nums ${why ? "text-amber-400" : "text-muted-foreground"}`}>
+      {why ? `Out of reach (${why}) — snaps to ${landing ? landing.map((v) => v.toFixed(0)).join(", ") : "nowhere: Home first"}`
+        : target ? `target ${target.map((v) => v.toFixed(0)).join(", ")} · r ${Math.hypot(target[0], target[1]).toFixed(0)} mm — top: drag x, y · scroll z · side: drag r, z`
+        : "connect the arm"}
     </p>
   </div>;
 }

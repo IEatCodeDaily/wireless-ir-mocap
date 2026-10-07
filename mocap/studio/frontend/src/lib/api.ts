@@ -42,10 +42,13 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
 export type V3 = [number, number, number];
 export interface ArmConfig {
   follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number };
-  workspace: { r_min_mm: number; r_max_mm: number; z_min_mm: number; z_max_mm: number; yaw_max_deg: number; no_go_r_mm: number; no_go_z_mm: number };
+  /* Joint envelope above floor_z_mm, off the base rim; joint_limits only tighten the manual's. */
+  workspace: { floor_z_mm: number; no_go_r_mm: number; no_go_z_mm: number; joint_limits: [number, number][] };
   speed_pct: number;
   /* Tracked rigid body on the end effector (Tracking page name). */
   ee_body: string;
+  /* IR residual over residual_mm for `frames` ticks, or a controller lost-step (lost_step_deg) = untrusted. */
+  trust: { residual_mm: number; frames: number; lost_step_deg: number };
 }
 export interface ArmCalibration { tool_offset_mm: V3; rms_mm: number; max_mm: number; points: number; body: string; tip_set: boolean }
 export interface ArmStatus {
@@ -55,8 +58,15 @@ export interface ArmStatus {
   homed: boolean;
   mode: "idle" | "moving" | "calibrating" | "following";
   pose: { xyz: V3; joints: [number, number, number, number] } | null;
-  alarm: boolean;
+  alarms: { code: number; kind: "limit" | "lost_step" | "other"; name: string }[];
+  /* The reported pose is believed; false = moved or lost steps: re-home. */
+  trusted: boolean;
+  untrusted_why: string | null;
+  /* |IR - reported|, mm, last ~10 s; null = body not seen that tick (NaN on the wire). */
+  residual_history: (number | null)[];
   error: string | null;
+  /* The last move was out of reach: this is what was asked, `goal` where it went. */
+  clamped_from: V3 | null;
   ee_ir: V3 | null;
   ee_seen: boolean;
   ee_reported_world: V3 | null;
@@ -856,6 +866,7 @@ export const api = {
   armDisconnect: () => postText("/api/arm/disconnect"),
   armStop: () => postText("/api/arm/stop"),
   armHome: () => postText("/api/arm/home"),
+  armClearAlarms: () => postText("/api/arm/clear-alarms"),
   armCalibrate: () => postText("/api/arm/calibrate"),
   armFollow: (enabled: boolean, target_id?: number) => postText("/api/arm/follow", { enabled, target_id }),
   armMove: (xyz: [number, number, number], frame: "robot" | "world" = "robot") => postText("/api/arm/move", { xyz, frame }),

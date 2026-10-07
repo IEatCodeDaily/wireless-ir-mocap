@@ -21,14 +21,13 @@ import { Segmented } from "@/components/segmented";
 import { Stat } from "@/components/stat";
 import { SliderField } from "@/components/slider-field";
 import { residualColor } from "./arm-scene";
-import { reachable, toolOffset } from "./reach";
+import { nearest, reachable, TABLE_Z, toolOffset } from "./reach";
 import { ReachPad } from "./reach-pad";
 
 const ArmScene = lazy(() => import("./arm-scene").then((x) => ({ default: x.ArmScene })));
 const mm = (v: number | null | undefined, d = 1) => (v == null || !Number.isFinite(v) ? "—" : `${v.toFixed(d)} mm`);
 const xyz = (p: number[] | null | undefined) => (p ? p.map((v) => v.toFixed(0)).join(", ") : "—");
 const POPPED = new URLSearchParams(location.search).has("window");
-const TABLE_Z = -138; // robot frame, mm (arm.rs TABLE_Z_MM)
 const STEPS = [1, 5, 20] as const;
 
 export default function ArmPage() {
@@ -68,11 +67,20 @@ export default function ArmPage() {
     p[axis] += sign * step;
     return p;
   };
-  const jogWhy = (axis: number, sign: number) => { const p = jogTo(axis, sign); return p && cfg ? reachable(p, cfg.workspace, tool) : null; };
+  // A jog past the limit goes as far as it can (the server snaps it); only a jog already on the limit is off.
+  const jogWhy = (axis: number, sign: number) => {
+    const p = jogTo(axis, sign);
+    if (!p || !cfg || !s?.pose) return null;
+    const why = reachable(p, cfg.workspace, tool), n = why ? nearest(p, s.pose.xyz, cfg.workspace, tool) : p;
+    return why && (!n || Math.hypot(n[0] - s.pose.xyz[0], n[1] - s.pose.xyz[1], n[2] - s.pose.xyz[2]) < 0.5) ? why : null;
+  };
   const jog = (axis: number, sign: number) => { const p = jogTo(axis, sign); if (p) run.mutate(() => api.armMove(p)); };
   const lost = !!s?.pose && !!cfg && !!reachable(s.pose.xyz, cfg.workspace, tool);
   // Until a Home finishes the arm's joint angles are unknown: every motion control but Home is off.
   const unhomed = connected && s?.homed === false; // absent = a server without the guard: don't lock the UI
+  // Moved / lost steps: everything but Re-home is off until it re-homes.
+  const untrusted = connected && s?.trusted === false;
+  const locked = unhomed || untrusted;
   const picked = pick != null && s?.candidates.some((c) => c.id === pick) ? pick : null;
 
   return <div className="flex flex-col gap-3 2xl:h-full 2xl:min-h-0">
@@ -87,6 +95,13 @@ export default function ArmPage() {
     {/* Floating, so an error appearing or clearing never moves the page. */}
     {(s?.error || run.error) && <p role="alert" className="pointer-events-none fixed bottom-4 left-1/2 z-50 max-w-[min(40rem,90vw)] -translate-x-1/2 rounded-md border border-destructive/40 bg-background/95 px-3 py-2 text-sm text-destructive shadow-lg">{s?.error ?? String(run.error)}</p>}
     {!wsConnected && <p className="text-sm text-amber-400">Server connection lost — status is stale.</p>}
+    {/* Floating too: the banner coming and going never moves the controls under the cursor. */}
+    {untrusted && <div role="alert" className="fixed left-1/2 top-3 z-50 flex max-w-[min(48rem,94vw)] -translate-x-1/2 items-center gap-3 rounded-md border border-red-500/60 bg-red-950/95 px-4 py-2.5 text-sm text-red-100 shadow-xl">
+      <OctagonX className="size-5 shrink-0 text-red-400" />
+      <span className="min-w-0"><b>Arm position no longer trusted — re-home.</b> <span className="text-red-200/80">{s?.untrusted_why}. Follow is paused.</span></span>
+      <Button size="sm" variant="secondary" className="shrink-0" onClick={() => run.mutate(api.armHome)}><House /> Re-home</Button>
+      {!!s?.alarms.length && <Button size="sm" variant="outline" className="shrink-0" onClick={() => run.mutate(api.armClearAlarms)}>Clear alarms</Button>}
+    </div>}
 
     {/* < 2xl: controls stacked left, 3D spanning both rows right. 2xl: three columns, one screen. */}
     <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] 2xl:min-h-0 2xl:flex-1 2xl:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)_minmax(0,1fr)]">
@@ -112,10 +127,26 @@ export default function ArmPage() {
             {["X", "Y", "Z"].map((a, k) => <div key={a}><p className="text-xs text-muted-foreground">Robot {a}</p>
               <p className="text-xl font-semibold tabular-nums">{s?.pose ? s.pose.xyz[k].toFixed(1) : "—"}</p></div>)}
           </div>
+          <div className="grid grid-cols-3 gap-2 rounded-md bg-muted/40 p-2 text-center">
+            {[0, 1, 2].map((k) => { const lim = cfg?.workspace.joint_limits[k]; const v = s?.pose?.joints[k];
+              const near = lim && v != null && Math.min(v - lim[0], lim[1] - v) < 3;
+              return <div key={k} title={lim ? `limit ${lim[0]}…${lim[1]}°` : undefined}><p className="text-xs text-muted-foreground">J{k + 1}</p>
+                <p className={`text-base font-semibold tabular-nums ${near ? "text-amber-300" : ""}`}>{v != null ? `${v.toFixed(1)}°` : "—"}</p></div>; })}
+          </div>
           <div className="grid grid-cols-2 gap-3">
-            <Stat label="Mode" value={s?.mode ?? "—"} warning={s?.alarm ? "controller alarm" : null} className={s?.mode === "moving" ? "text-amber-300" : undefined} />
-            <Stat label="Joints J1 / J2 / J3 (°)" value={s?.pose ? s.pose.joints.slice(0, 3).map((v) => v.toFixed(1)).join(" / ") : "—"} />
-            <Stat label="Tool xyz, world (mm)" value={xyz(s?.ee_reported_world)} />
+            <Stat label="Mode" value={s?.mode ?? "—"} className={s?.mode === "moving" ? "text-amber-300" : undefined} />
+            <Stat label="Position" value={!connected ? "—" : unhomed ? "not homed" : untrusted ? "not trusted" : "trusted"} className={!connected ? undefined : locked ? "text-red-400" : "text-emerald-400"} />
+            <Stat label="Tool, IR world (mm)" value={xyz(s?.ee_ir)} />
+            <Stat label="Tool, reported → world (mm)" value={xyz(s?.ee_reported_world)} />
+          </div>
+          <Residual history={s?.residual_history ?? []} now={s?.ee_error_mm ?? null} limit={cfg?.trust.residual_mm ?? 5} />
+          {/* Fixed-height row: alarms coming and going don't move the page. */}
+          <div className="flex h-6 items-center gap-1.5 overflow-hidden text-xs">
+            <span className="shrink-0 text-muted-foreground">Alarms</span>
+            {s?.alarms.length
+              ? <>{s.alarms.map((a) => <span key={a.code} title={`0x${a.code.toString(16).padStart(2, "0")} · ${a.kind === "lost_step" ? "re-home to recover" : a.kind === "limit" ? "jog back the other way" : "clear to reset"}`} className={`shrink-0 truncate rounded px-1.5 py-0.5 ${a.kind === "lost_step" ? "bg-red-500/25 text-red-200" : a.kind === "limit" ? "bg-amber-400/15 text-amber-300" : "bg-muted text-muted-foreground"}`}>{a.name}</span>)}
+                  <button className="ml-auto shrink-0 underline" onClick={() => run.mutate(api.armClearAlarms)}>clear</button></>
+              : <span className="text-muted-foreground/70">{connected ? "none" : "—"}</span>}
           </div>
           {unhomed
             ? <p className="rounded-md bg-amber-400/10 px-2 py-1.5 text-xs text-amber-300">Press <b>Home</b> before moving: until the arm homes, its joint angles aren't known and the reach limits can't protect it.</p>
@@ -127,7 +158,7 @@ export default function ArmPage() {
             <p className="text-sm font-semibold">Move</p>
             <Button size="sm" variant={unhomed ? "default" : "outline"} disabled={!connected || busy} onClick={() => run.mutate(api.armHome)}><House /> Home</Button>
           </div>
-          {cfg && <ReachPad pose={s?.pose?.xyz ?? null} goal={s?.goal ?? null} ws={cfg.workspace} tool={tool} disabled={!connected || busy || lost || unhomed}
+          {cfg && <ReachPad pose={s?.pose?.xyz ?? null} goal={s?.goal ?? null} ws={cfg.workspace} tool={tool} disabled={!connected || busy || lost || locked}
             onMove={(p) => run.mutate(() => api.armMove(p))} />}
           <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-3">
             <span className="text-xs text-muted-foreground">Jog step</span>
@@ -135,8 +166,8 @@ export default function ArmPage() {
           </div>
           <div className="grid grid-cols-3 gap-1.5">
             {(["X", "Y", "Z"] as const).map((a, k) => <div key={a} className="flex items-center gap-1">
-              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || unhomed || !!jogWhy(k, -1)} title={jogWhy(k, -1) ?? undefined} onClick={() => jog(k, -1)} aria-label={`${a} minus ${step} mm`}>−{a}</Button>
-              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || unhomed || !!jogWhy(k, 1)} title={jogWhy(k, 1) ?? undefined} onClick={() => jog(k, 1)} aria-label={`${a} plus ${step} mm`}>+{a}</Button>
+              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || locked || !!jogWhy(k, -1)} title={jogWhy(k, -1) ?? undefined} onClick={() => jog(k, -1)} aria-label={`${a} minus ${step} mm`}>−{a}</Button>
+              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || locked || !!jogWhy(k, 1)} title={jogWhy(k, 1) ?? undefined} onClick={() => jog(k, 1)} aria-label={`${a} plus ${step} mm`}>+{a}</Button>
             </div>)}
           </div>
           <div className="space-y-1.5 border-t border-border/50 pt-3">
@@ -148,7 +179,7 @@ export default function ArmPage() {
             <div className="grid grid-cols-[repeat(3,minmax(0,1fr))_auto] gap-1.5">
               {["x", "y", "z"].map((a, k) => <Input key={a} type="number" step="1" aria-label={`${frame} ${a} mm`} className="h-8 px-2 tabular-nums" value={fields[k]}
                 onChange={(e) => setGoal(fields.map((v, i) => (i === k ? e.target.value : v)))} />)}
-              <Button size="sm" className="h-8" disabled={!connected || busy || unhomed || !goalOk || !!why} onClick={() => run.mutate(() => api.armMove(goalP, frame).then(() => setGoal(null)))}>Go</Button>
+              <Button size="sm" className="h-8" disabled={!connected || busy || locked || !goalOk || !!why} onClick={() => run.mutate(() => api.armMove(goalP, frame).then(() => setGoal(null)))}>Go</Button>
             </div>
             <p className={`text-xs ${why ? "text-amber-400" : "text-muted-foreground"}`}>
               {why ?? (frame === "world" ? "IR world frame: the server converts through the calibration and refuses it if out of reach." : "Reachable. Robot frame: x forward, y left, z up, mm.")}
@@ -158,7 +189,9 @@ export default function ArmPage() {
           {cfg && <div className="border-t border-border/50 pt-3">
             <SliderField label="Speed" unit="%" min={5} max={100} step={5} value={cfg.speed_pct} onChange={(v) => setDraft({ ...cfg, speed_pct: v })} hint="next connect" />
           </div>}
-          {cfg && <p className="text-xs text-muted-foreground">Reach: radius {cfg.workspace.r_min_mm}–{cfg.workspace.r_max_mm} mm, z {cfg.workspace.z_min_mm}–{cfg.workspace.z_max_mm} mm, yaw ±{cfg.workspace.yaw_max_deg}°, joint limits; no-go: ≥ {(cfg.workspace.no_go_z_mm - TABLE_Z).toFixed(0)} mm above the table within {cfg.workspace.no_go_r_mm} mm of J1.</p>}
+          {/* Fixed height: the clamp hint never moves the controls. */}
+          <p className="h-4 truncate text-xs text-amber-400">{s?.clamped_from && s.mode === "moving" ? `Clamped: ${xyz(s.clamped_from)} is out of reach, going to ${xyz(s.goal)} instead.` : ""}</p>
+          {cfg && <Limits cfg={cfg} onChange={(w) => setDraft({ ...cfg, workspace: w })} dirty={!!draft} onApply={() => draft && run.mutate(() => api.armConfig(draft).then(() => setDraft(null)))} onDiscard={() => setDraft(null)} />}
         </Card>
       </div>
 
@@ -181,7 +214,7 @@ export default function ArmPage() {
         <Card className="shrink-0 gap-3 p-4">
           <div className="flex items-center justify-between gap-2">
             <p className="text-sm font-semibold">Calibration</p>
-            <Button size="sm" disabled={!connected || busy || unhomed || s?.mode === "moving"} onClick={() => run.mutate(api.armCalibrate)}>{cal ? "Recalibrate" : "Calibrate"}</Button>
+            <Button size="sm" disabled={!connected || busy || locked || s?.mode === "moving"} onClick={() => run.mutate(api.armCalibrate)}>{cal ? "Recalibrate" : "Calibrate"}</Button>
           </div>
           {cfg && <label className="flex items-center gap-2 text-xs text-muted-foreground">End-effector body
             <NativeSelect className="h-7 min-w-0 flex-1 text-xs" value={cfg.ee_body} disabled={s?.sim_ee} onChange={(e) => setDraft({ ...cfg, ee_body: e.target.value })} aria-label="End-effector body" title="Rigid bodies from the Tracking page">
@@ -216,7 +249,7 @@ export default function ArmPage() {
             <p className="text-sm font-semibold">Keep distance</p>
             {s?.mode === "following"
               ? <Button size="sm" variant="secondary" onClick={() => run.mutate(() => api.armFollow(false))}>Stop</Button>
-              : <Button size="sm" disabled={!connected || !cal || busy || unhomed} onClick={() => run.mutate(() => api.armFollow(true, picked ?? undefined))}>{picked != null ? `Follow #${picked}` : "Follow nearest"}</Button>}
+              : <Button size="sm" disabled={!connected || !cal || busy || locked} onClick={() => run.mutate(() => api.armFollow(true, picked ?? undefined))}>{picked != null ? `Follow #${picked}` : "Follow nearest"}</Button>}
           </div>
           <div className="space-y-1">
             <p className="text-xs text-muted-foreground">Dots (confirmed tracks not in a rigid body){!cal && " — calibrate to see them in the arm's frame"}</p>
@@ -246,4 +279,43 @@ export default function ArmPage() {
       </div>
     </div>
   </div>;
+}
+
+/* |IR - reported| live: number + 10 s sparkline against the trust threshold. */
+function Residual({ history, now, limit }: { history: (number | null)[]; now: number | null; limit: number }) {
+  const W = 200, H = 28;
+  const seen = history.filter((v): v is number => v != null && Number.isFinite(v));
+  const top = Math.max(limit * 2, ...seen);
+  const y = (v: number) => H - (Math.min(v, top) / top) * H;
+  // Gaps (body not seen) break the line instead of bridging it.
+  const runs: string[][] = [[]];
+  history.forEach((v, i) => { if (v == null || !Number.isFinite(v)) { if (runs.at(-1)!.length) runs.push([]); } else runs.at(-1)!.push(`${((i / 199) * W).toFixed(1)},${y(v).toFixed(1)}`); });
+  return <div className="flex items-center gap-3">
+    <div className="w-28 shrink-0"><p className="text-xs text-muted-foreground">IR vs reported</p>
+      <p className={`text-base font-semibold tabular-nums ${now == null ? "" : now < limit * 0.5 ? "text-emerald-400" : now < limit ? "text-amber-400" : "text-red-400"}`}>{mm(now)}</p></div>
+    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="h-8 min-w-0 flex-1 rounded bg-muted/40" role="img" aria-label="IR vs reported, last 10 s">
+      <line x1={0} x2={W} y1={y(limit)} y2={y(limit)} className="stroke-red-400/60" strokeDasharray="3 3" vectorEffect="non-scaling-stroke" />
+      {runs.filter((r) => r.length > 1).map((r, i) => <polyline key={i} points={r.join(" ")} className="fill-none stroke-sky-400" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />)}
+    </svg>
+  </div>;
+}
+
+/* Per-arm joint limits (inside the manual's; tighten after a jog test) and the table floor. */
+function Limits({ cfg, onChange, dirty, onApply, onDiscard }: { cfg: ArmConfig; onChange: (w: ArmConfig["workspace"]) => void; dirty: boolean; onApply: () => void; onDiscard: () => void }) {
+  const w = cfg.workspace;
+  const set = (k: number, side: 0 | 1, v: number) => onChange({ ...w, joint_limits: w.joint_limits.map((l, i) => (i === k ? (side ? [l[0], v] : [v, l[1]]) : l)) as [number, number][] });
+  return <details className="border-t border-border/50 pt-3 text-xs text-muted-foreground">
+    <summary className="cursor-pointer select-none">Limits <span className="text-muted-foreground/80">· {w.joint_limits.map((l, k) => `J${k + 1} ${l.join("…").replaceAll("-", "−")}°`).join(", ")} · floor {(w.floor_z_mm - TABLE_Z).toFixed(0)} mm above the table</span></summary>
+    <p className="mt-1.5">Also always: J2 + J3 within −10…175°, and no lower than {(w.no_go_z_mm - TABLE_Z).toFixed(0)} mm above the table within {w.no_go_r_mm} mm of J1 (base rim).</p>
+    <div className="mt-2 grid grid-cols-[auto_1fr_1fr] items-center gap-x-2 gap-y-1.5">
+      <span /><span>min °</span><span>max °</span>
+      {w.joint_limits.map((l, k) => [<span key={`l${k}`}>J{k + 1}</span>,
+        <Input key={`a${k}`} type="number" step="1" className="h-7 px-2 tabular-nums" value={l[0]} aria-label={`J${k + 1} min`} onChange={(e) => set(k, 0, Number(e.target.value))} />,
+        <Input key={`b${k}`} type="number" step="1" className="h-7 px-2 tabular-nums" value={l[1]} aria-label={`J${k + 1} max`} onChange={(e) => set(k, 1, Number(e.target.value))} />])}
+      <span>Floor</span>
+      <Input type="number" step="1" className="col-span-2 h-7 px-2 tabular-nums" value={Math.round(w.floor_z_mm - TABLE_Z)} aria-label="Floor, mm above the table" onChange={(e) => onChange({ ...w, floor_z_mm: TABLE_Z + Number(e.target.value) })} />
+    </div>
+    <div className="mt-1.5 flex items-center gap-2"><span className="flex-1">Only tightens the manual's ranges; the server refuses anything wider.</span>
+      <Button size="sm" disabled={!dirty} onClick={onApply}>Apply</Button><Button size="sm" variant="ghost" disabled={!dirty} onClick={onDiscard}>Discard</Button></div>
+  </details>;
 }

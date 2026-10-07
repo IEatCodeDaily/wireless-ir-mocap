@@ -1,29 +1,48 @@
-/* Client mirror of the server's reach check (arm.rs: workspace clamp + IK
- * inside the joint limits), so the Move form says "out of reach" before you
- * press Go. The server re-checks and refuses on its own; reach.check.ts
- * keeps the two in agreement. */
+/* Client mirror of the server's reach check (arm.rs Workspace::allows: the
+ * table floor, the base-rim no-go zone, IK inside the joint limits and the
+ * J2 + J3 coupling), so the page says "out of reach" before you press Go.
+ * The server re-checks on its own; reach.check.ts keeps the two in agreement. */
 type V3 = [number, number, number];
-type Ws = { r_min_mm: number; r_max_mm: number; z_min_mm: number; z_max_mm: number; yaw_max_deg: number; no_go_r_mm: number; no_go_z_mm: number };
-const L1 = 135, L2 = 147, LIMITS = [[-90, 90], [0, 85], [-10, 95]];
+export type Ws = { floor_z_mm: number; no_go_r_mm: number; no_go_z_mm: number; joint_limits: [number, number][] };
+const L1 = 135, L2 = 147, ELBOW_SUM = [-10, 175];
+export const TABLE_Z = -138; // robot frame, mm (arm.rs TABLE_Z_MM)
 
-export function reachable(p: V3, ws: Ws, tool: V3 | null): string | null {
-  const r = Math.hypot(p[0], p[1]), yaw = (Math.atan2(p[1], p[0]) * 180) / Math.PI;
-  if (r < ws.r_min_mm - 0.5 || r > ws.r_max_mm + 0.5) return `radius ${r.toFixed(0)} mm is outside ${ws.r_min_mm}–${ws.r_max_mm}`;
-  if (p[2] < ws.z_min_mm - 0.5 || p[2] > ws.z_max_mm + 0.5) return `z ${p[2].toFixed(0)} is outside ${ws.z_min_mm}–${ws.z_max_mm}`;
-  if (Math.abs(yaw) > ws.yaw_max_deg + 0.1) return `yaw ${yaw.toFixed(0)}° is past ±${ws.yaw_max_deg}°`;
-  if (r <= ws.no_go_r_mm && p[2] < ws.no_go_z_mm - 0.5) return "inside the base-rim no-go zone";
-  if (!tool) return null;
-  const r2 = r * r - tool[1] * tool[1];
-  if (r2 < 0) return "too close to the base";
-  const j1 = (Math.atan2(p[1], p[0]) - Math.atan2(tool[1], Math.sqrt(r2))) * 180 / Math.PI;
+/* Joints for the tool at p (degrees), or null beyond the arm's length (arm.rs joints_for). */
+export function joints(p: V3, tool: V3): V3 | null {
+  const r2 = p[0] * p[0] + p[1] * p[1] - tool[1] * tool[1];
+  if (r2 < 0) return null;
+  const j1 = Math.atan2(p[1], p[0]) - Math.atan2(tool[1], Math.sqrt(r2));
   const wx = Math.sqrt(r2) - tool[0], wz = p[2] - tool[2], d = Math.hypot(wx, wz);
   const c = (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d);
-  if (c < -1 || c > 1) return "beyond the arm's length";
+  if (c < -1 || c > 1) return null;
   const j2 = Math.atan2(wx, wz) - Math.acos(c);
   const ex = L1 * Math.sin(j2), ez = L1 * Math.cos(j2);
-  const j = [j1, (j2 * 180) / Math.PI, (-Math.atan2(wz - ez, wx - ex) * 180) / Math.PI];
-  const bad = j.findIndex((a, k) => a < LIMITS[k][0] || a > LIMITS[k][1]);
-  return bad < 0 ? null : `J${bad + 1} would be ${j[bad].toFixed(0)}° (limit ${LIMITS[bad][0]}…${LIMITS[bad][1]}°)`;
+  return [(j1 * 180) / Math.PI, (j2 * 180) / Math.PI, (-Math.atan2(wz - ez, wx - ex) * 180) / Math.PI];
+}
+
+/* null = the tool may go to p; else why not (same words as the server). */
+export function reachable(p: V3, ws: Ws, tool: V3 | null): string | null {
+  if (p[2] < ws.floor_z_mm - 1e-9) return `${(p[2] - TABLE_Z).toFixed(0)} mm above the table is below the floor (${(ws.floor_z_mm - TABLE_Z).toFixed(0)} mm)`;
+  if (Math.hypot(p[0], p[1]) <= ws.no_go_r_mm && p[2] < ws.no_go_z_mm - 1e-9) return "inside the base-rim no-go zone";
+  if (!tool) return null;
+  const j = joints(p, tool);
+  if (!j) return "beyond the arm's length";
+  const L = ws.joint_limits;
+  const bad = j.findIndex((a, k) => a < L[k][0] - 1e-9 || a > L[k][1] + 1e-9);
+  if (bad >= 0) return `J${bad + 1} would be ${j[bad].toFixed(0)}° (limit ${L[bad][0]}…${L[bad][1]}°)`;
+  const sum = j[1] + j[2];
+  return sum < ELBOW_SUM[0] || sum > ELBOW_SUM[1] ? `J2 + J3 would be ${sum.toFixed(0)}° (limit ${ELBOW_SUM[0]}…${ELBOW_SUM[1]}°)` : null;
+}
+
+/* p if allowed, else the allowed point nearest it on the line from `from` (arm.rs Workspace::nearest). */
+export function nearest(p: V3, from: V3, ws: Ws, tool: V3 | null): V3 | null {
+  if (!reachable(p, ws, tool)) return p;
+  if (reachable(from, ws, tool)) return null;
+  const at = (m: number): V3 => [from[0] + (p[0] - from[0]) * m, from[1] + (p[1] - from[1]) * m, from[2] + (p[2] - from[2]) * m];
+  const len = Math.hypot(p[0] - from[0], p[1] - from[1], p[2] - from[2]);
+  let ok = 0, bad = 1;
+  while ((bad - ok) * len > 0.1) { const m = (ok + bad) / 2; if (reachable(at(m), ws, tool)) bad = m; else ok = m; }
+  return at(ok);
 }
 
 /* The controller's tool offset from the wrist, read off its pose (arm.rs tool_offset). */
@@ -34,4 +53,3 @@ export function toolOffset(pose: { xyz: V3; joints: number[] } | null): V3 | nul
   const [x, y, z] = pose.xyz;
   return [Math.cos(a) * x + Math.sin(a) * y - wx, -Math.sin(a) * x + Math.cos(a) * y, z - wz];
 }
-
