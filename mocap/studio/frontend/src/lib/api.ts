@@ -38,6 +38,44 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+/* Robot arm (server: arm_routes.rs). Robot-frame mm unless named _world / world. */
+export type V3 = [number, number, number];
+export interface ArmConfig {
+  follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number };
+  workspace: { r_min_mm: number; r_max_mm: number; z_min_mm: number; z_max_mm: number; yaw_max_deg: number; no_go_r_mm: number; no_go_z_mm: number };
+  speed_pct: number;
+  /* Tracked rigid body on the end effector (Tracking page name). */
+  ee_body: string;
+}
+export interface ArmCalibration { tool_offset_mm: V3; rms_mm: number; max_mm: number; points: number; body: string; tip_set: boolean }
+export interface ArmStatus {
+  connected: string | null;
+  sim_ee: boolean;
+  mode: "idle" | "moving" | "calibrating" | "following";
+  pose: { xyz: V3; joints: [number, number, number, number] } | null;
+  alarm: boolean;
+  error: string | null;
+  ee_ir: V3 | null;
+  ee_seen: boolean;
+  ee_reported_world: V3 | null;
+  ee_error_mm: number | null;
+  /* Table, shoulder, elbow, wrist, tool: world mm once calibrated, robot frame before. */
+  skeleton: V3[] | null;
+  candidates: { id: number; position: V3; distance_mm: number | null }[];
+  target: V3 | null;
+  target_id: number | null;
+  target_lost: boolean;
+  drift_mm: V3;
+  follow: { desired_world: V3; desired_robot: V3; command_robot: V3 | null; distance_mm: number; error_mm: number; clamped: boolean } | null;
+  /* Move in flight: robot frame, and in the drawing frame of `skeleton`. */
+  goal: V3 | null;
+  goal_view: V3 | null;
+  calibration: ArmCalibration | null;
+  calibration_progress: [number, number, number] | null;
+  config: ArmConfig;
+}
+export interface ArmPort { name: string; vid: number; pid: number; product: string | null; likely_dobot: boolean }
+
 /* Rigid-body constellation, body-frame millimetres (server: tracking::RigidBody). */
 export interface RigidBody { name: string; points_mm: [number, number, number][]; enabled: boolean }
 
@@ -810,6 +848,21 @@ export const api = {
       }[];
     }>;
   },
+  arm: () => getJson<ArmStatus>("/api/arm"),
+  armPorts: () => getJson<ArmPort[]>("/api/arm/ports"),
+  armConnect: (driver: "dobot" | "sim", port?: string) => postText("/api/arm/connect", { driver, port }),
+  armDisconnect: () => postText("/api/arm/disconnect"),
+  armStop: () => postText("/api/arm/stop"),
+  armHome: () => postText("/api/arm/home"),
+  armCalibrate: () => postText("/api/arm/calibrate"),
+  armFollow: (enabled: boolean, target_id?: number) => postText("/api/arm/follow", { enabled, target_id }),
+  armMove: (xyz: [number, number, number], frame: "robot" | "world" = "robot") => postText("/api/arm/move", { xyz, frame }),
+  armTouch: (target_id: number) => postText("/api/arm/touch", { target_id }),
+  armConfig: async (config: ArmConfig) => JSON.parse(await responseText(await fetch("/api/arm/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },
+    body: JSON.stringify(config),
+  }))) as ArmConfig,
   detectExtrinsicBlobs: async (frames: { camera_id: number; jpeg_base64: string }[]) => {
     const response = await fetch("/api/extrinsics/detect", {
       method: "POST",

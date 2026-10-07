@@ -1,0 +1,55 @@
+{
+ "frame": "Dobot STEP model frame: mm, x sideways, y along arm (reaches -y), z DOWN; J1 axis at x=69.03,y=69.0; table z=+51",
+ "base_L_leds": {
+  "B1": [
+   158.7,
+   103.0,
+   -12.1
+  ],
+  "B2": [
+   151.17,
+   -13.17,
+   -12.1
+  ],
+  "B3": [
+   15.0,
+   -20.7,
+   -12.1
+  ]
+ },
+ "pen_clip_leds": "T1/T2: 24 mm either side of the pen axis, LED dome ~16 mm above the clip bottom; exact height set by user, solved by calibration",
+ "arm_leds": {
+  "U1": [
+   "upper",
+   [
+    109.1,
+    39.42,
+    -140.46
+   ]
+  ],
+  "U2": [
+   "upper",
+   [
+    109.1,
+    4.92,
+    -169.35
+   ]
+  ],
+  "F1": [
+   "fore",
+   [
+    104.1,
+    -79.01,
+    -175.32
+   ]
+  ],
+  "F2": [
+   "fore",
+   [
+    104.1,
+    -136.16,
+    -146.52
+   ]
+  ]
+ }
+}

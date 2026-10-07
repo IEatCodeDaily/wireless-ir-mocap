@@ -1113,7 +1113,7 @@ impl BodyMatch<'_> {
 }
 
 /// Least-squares rigid fit world ~ R * model + t (Kabsch, reflection-safe).
-fn kabsch(model: &[Vector3<f64>], world: &[Vector3<f64>]) -> (Matrix3<f64>, Vector3<f64>, f64) {
+pub(crate) fn kabsch(model: &[Vector3<f64>], world: &[Vector3<f64>]) -> (Matrix3<f64>, Vector3<f64>, f64) {
     let n = model.len() as f64;
     let cm = model.iter().sum::<Vector3<f64>>() / n;
     let cw = world.iter().sum::<Vector3<f64>>() / n;

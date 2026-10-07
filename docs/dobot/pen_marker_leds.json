@@ -1,0 +1,21 @@
+{
+ "note": "LED centres in the marker frame: z up along the pen, origin = pen axis at the marker bottom face; LED dome tip ~16 mm above that face",
+ "leds_xy_mm": {
+  "T1": [
+   34.0,
+   0.0
+  ],
+  "T2": [
+   17.94,
+   32.36
+  ],
+  "T3": [
+   -32.89,
+   11.97
+  ],
+  "T4": [
+   -16.22,
+   -33.26
+  ]
+ }
+}

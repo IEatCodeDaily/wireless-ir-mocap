@@ -1,0 +1,658 @@
+//! Robot arm in Studio: one worker thread owns the arm (serial I/O is
+//! blocking), runs the follow loop at 20 Hz on the newest tracking frame,
+//! and publishes an `arm` event. Routes only enqueue commands, so STOP is
+//! never stuck behind a slow request.
+//!
+//! IR sees the arm through ONE tracked rigid body on the end effector
+//! (`ArmConfig::ee_body`, defined on the Tracking page). Calibration maps
+//! the controller's tool point to that body: robot -> world transform +
+//! the tool point in the body frame.
+//!
+//! - GET  /api/arm               status snapshot (also pushed as `arm`)
+//! - GET  /api/arm/ports         USB serial ports, Dobot bridges flagged
+//! - POST /api/arm/connect       {driver: "dobot"|"sim", port?}
+//! - POST /api/arm/disconnect | stop | home | calibrate
+//! - POST /api/arm/move          {xyz, frame?: "robot"|"world"}  refused unless reachable
+//! - POST /api/arm/follow        {enabled, target_id?}
+//! - POST /api/arm/touch         {target_id}  tool tip resting on that dot: pins the tip height
+//! - PUT  /api/arm/config        ArmConfig
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use axum::{extract::State, Json};
+use mocap_io::arm::{self, Arm, ArmPose, CalSample, Calibration, Drift, FollowParams, FollowStep, SimEe, Workspace, V3};
+use mocap_io::tracking::{BodyPose, TrackedMarker};
+use nalgebra::{Matrix3, Quaternion, UnitQuaternion};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use crate::{publish, ApiError, ApiResult, AppState};
+
+const TICK: Duration = Duration::from_millis(50);
+/// Older tracking than this is "target lost": the arm stops.
+const STALE: Duration = Duration::from_millis(250);
+/// Arm motionless this long = its IR fix is no longer lagging it.
+const STILL: Duration = Duration::from_millis(300);
+const SETTLE: Duration = Duration::from_millis(600);
+const COLLECT: Duration = Duration::from_millis(800);
+/// The sim end effector's name (it is not on the Tracking page).
+const SIM_EE: &str = "sim end effector";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArmConfig {
+    pub follow: FollowParams,
+    pub workspace: Workspace,
+    /// Controller PTP velocity/acceleration ratio, percent.
+    pub speed_pct: f64,
+    /// Tracked rigid body on the end effector (Tracking page name).
+    pub ee_body: String,
+}
+
+impl Default for ArmConfig {
+    fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0, ee_body: "dobot-ee".into() } }
+}
+
+impl ArmConfig {
+    fn validate(&self) -> Result<(), String> {
+        let (f, w) = (&self.follow, &self.workspace);
+        let nums = [f.distance_mm, f.gain, f.max_step_mm, f.deadband_mm, f.drift_gain, w.r_min_mm, w.r_max_mm, w.z_min_mm, w.z_max_mm, w.yaw_max_deg, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct];
+        if nums.iter().any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
+        if !(0.0..=1.0).contains(&f.gain) || !(0.0..=1.0).contains(&f.drift_gain) { return Err("gains must be 0..1".into()) }
+        if f.distance_mm <= 0.0 || f.max_step_mm <= 0.0 || f.deadband_mm < 0.0 { return Err("distance and max step must be > 0, deadband >= 0".into()) }
+        if w.r_min_mm >= w.r_max_mm || w.z_min_mm >= w.z_max_mm || !(0.0..=180.0).contains(&w.yaw_max_deg) { return Err("workspace bounds are inverted or out of range".into()) }
+        // The base rim zone can be moved, not removed.
+        if w.no_go_r_mm < 100.0 || w.no_go_z_mm < arm::TABLE_Z_MM + 50.0 { return Err("the base-rim no-go zone must cover r >= 100 mm and z >= 50 mm above the table".into()) }
+        if !(1.0..=100.0).contains(&self.speed_pct) { return Err("speed must be 1..100 %".into()) }
+        if self.ee_body.trim().is_empty() { return Err("name the end-effector rigid body".into()) }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct Saved { config: ArmConfig, calibration: Option<Calibration> }
+
+/// arm.json, field by field: a calibration of another shape (the old LED
+/// model) is dropped, not allowed to take the config down with it.
+fn load_saved() -> Saved {
+    let v: serde_json::Value = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    Saved {
+        config: serde_json::from_value(v["config"].clone()).unwrap_or_default(),
+        calibration: serde_json::from_value(v["calibration"].clone()).ok(),
+    }
+}
+
+/// A dot the arm could follow: a confirmed track no rigid body claimed.
+#[derive(Debug, Clone, Serialize)]
+pub struct Candidate { pub id: u64, pub position: [f64; 3], pub distance_mm: Option<f64> }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArmStatus {
+    /// "sim" | "dobot COM5"; None = no arm.
+    pub connected: Option<String>,
+    /// The end effector is simulated (sim arm), not seen by the cameras.
+    pub sim_ee: bool,
+    /// "idle" | "moving" | "calibrating" | "following"
+    pub mode: &'static str,
+    pub pose: Option<ArmPose>,
+    pub alarm: bool,
+    pub error: Option<String>,
+    /// Tool point by IR (end-effector body + calibrated offset), world mm.
+    pub ee_ir: Option<[f64; 3]>,
+    /// The end-effector body is in view this tick.
+    pub ee_seen: bool,
+    /// Reported tool point mapped to world (no drift correction), mm.
+    pub ee_reported_world: Option<[f64; 3]>,
+    /// |IR - mapped reported|, mm: live check of the calibration.
+    pub ee_error_mm: Option<f64>,
+    /// Table, shoulder, elbow, wrist, tool from the reported joints; world
+    /// mm when calibrated, robot frame otherwise.
+    pub skeleton: Option<Vec<[f64; 3]>>,
+    /// Followable dots right now (world mm, distance to the tool).
+    pub candidates: Vec<Candidate>,
+    /// World frame (IR), mm.
+    pub target: Option<[f64; 3]>,
+    pub target_id: Option<u64>,
+    /// Follow lost its dot and stopped the arm.
+    pub target_lost: bool,
+    pub drift_mm: [f64; 3],
+    pub follow: Option<FollowStep>,
+    /// Where the current move is headed, robot frame...
+    pub goal: Option<[f64; 3]>,
+    /// ...and in the frame `skeleton` is drawn in.
+    pub goal_view: Option<[f64; 3]>,
+    pub calibration: Option<Calibration>,
+    /// (stop reached, total stops, stops captured)
+    pub calibration_progress: Option<(usize, usize, usize)>,
+    pub config: ArmConfig,
+}
+
+enum Cmd { Connect { driver: String, port: Option<String> }, Disconnect, Stop, Home, Move { xyz: [f64; 3], world: bool }, Calibrate, Follow(bool, Option<u64>), Touch(u64), Config(ArmConfig) }
+
+/// Newest tracking group, written by the pose pipeline.
+struct Frame { at: Instant, tracks: Vec<TrackedMarker>, bodies: Vec<BodyPose> }
+
+pub struct ArmHub { tx: Mutex<Sender<Cmd>>, rx: Mutex<Option<Receiver<Cmd>>>, frame: Mutex<Option<Frame>>, status: Mutex<ArmStatus> }
+
+fn path() -> std::path::PathBuf { crate::studio_dir().join("arm.json") }
+
+impl ArmHub {
+    pub fn new() -> Self {
+        let saved = load_saved();
+        let (tx, rx) = channel();
+        Self {
+            tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None),
+            status: Mutex::new(ArmStatus {
+                connected: None, sim_ee: false, mode: "idle", pose: None, alarm: false, error: None,
+                ee_ir: None, ee_seen: false, ee_reported_world: None, ee_error_mm: None, skeleton: None, candidates: Vec::new(),
+                target: None, target_id: None, target_lost: false, drift_mm: [0.0; 3], follow: None, goal: None, goal_view: None,
+                calibration: saved.calibration, calibration_progress: None, config: saved.config,
+            }),
+        }
+    }
+
+    /// Called once per closed tracking group. Cheap: a clone of a few tracks.
+    pub fn observe(&self, tracks: &[TrackedMarker], bodies: &[BodyPose]) {
+        *self.frame.lock() = Some(Frame { at: Instant::now(), tracks: tracks.to_vec(), bodies: bodies.to_vec() });
+    }
+
+    fn send(&self, cmd: Cmd) { let _ = self.tx.lock().send(cmd); }
+}
+
+impl Default for ArmHub { fn default() -> Self { Self::new() } }
+
+pub fn start(state: AppState) {
+    let Some(rx) = state.arm.rx.lock().take() else { return };
+    std::thread::Builder::new().name("arm".into()).spawn(move || Worker::new(state).run(rx)).expect("spawn arm worker");
+}
+
+fn body_pose(b: &BodyPose) -> (Matrix3<f64>, V3) {
+    let q = UnitQuaternion::from_quaternion(Quaternion::new(b.rotation[3], b.rotation[0], b.rotation[1], b.rotation[2]));
+    (q.to_rotation_matrix().into_inner(), V3::from(b.position))
+}
+
+/// Robot-frame point -> itself if the arm may and can go there, else why not.
+fn check_reach(ws: &Workspace, p: V3, tool: V3) -> Result<V3, String> {
+    let c = ws.clamp(p);
+    if (c - p).norm() > 0.5 { return Err(format!("({:.0}, {:.0}, {:.0}) is outside the workspace; nearest allowed is ({:.0}, {:.0}, {:.0})", p.x, p.y, p.z, c.x, c.y, c.z)) }
+    arm::reach(p, tool).map(|_| p).ok_or_else(|| format!("({:.0}, {:.0}, {:.0}) is out of the arm's reach (joint limits)", p.x, p.y, p.z))
+}
+
+enum Mode {
+    Idle,
+    /// A jog/PTP/home in flight, until the controller's queue drains.
+    Moving,
+    /// `pick`: the dot the user chose (None = nearest the tool, then keep
+    /// it). `had_target`: a dot was held last tick (loss = transition, stop once).
+    Following { dir: V3, target_id: Option<u64>, pick: Option<u64>, had_target: bool },
+    Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, buf: Vec<(Matrix3<f64>, V3)>, samples: Vec<CalSample> },
+}
+
+struct Worker {
+    state: AppState, arm: Option<Box<dyn Arm>>, sim: Option<SimEe>, mode: Mode, drift: Drift,
+    last_xyz: Option<V3>, still_since: Instant, tick: u64,
+    /// Sim only: add the demo target dot when no real tracks arrive.
+    sim_dot: bool,
+}
+
+fn e(err: impl std::fmt::Display) -> String { err.to_string() }
+
+impl Worker {
+    fn new(state: AppState) -> Self {
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true }
+    }
+
+    fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
+    fn fail(&mut self, e: impl std::fmt::Display) {
+        if let Some(a) = self.arm.as_mut() { let _ = a.stop(); }
+        self.mode = Mode::Idle;
+        let msg = e.to_string();
+        tracing::warn!(error = %msg, "arm");
+        self.set(|s| { s.error = Some(msg); s.mode = "idle"; s.calibration_progress = None; s.goal = None; });
+    }
+
+    fn save(&self) {
+        let s = self.state.arm.status.lock();
+        let text = serde_json::to_string_pretty(&Saved { config: s.config.clone(), calibration: s.calibration.clone() }).unwrap_or_default();
+        drop(s);
+        let tmp = path().with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path())) { tracing::warn!(error = %e, "save arm.json"); }
+    }
+
+    fn run(mut self, rx: Receiver<Cmd>) {
+        loop {
+            let started = Instant::now();
+            while let Ok(cmd) = rx.try_recv() { self.handle(cmd) }
+            if let Err(e) = self.step() { self.fail(e) }
+            self.tick += 1;
+            if self.tick % 2 == 0 { publish(&self.state, "arm", &*self.state.arm.status.lock()); }
+            std::thread::sleep(TICK.saturating_sub(started.elapsed()));
+        }
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        self.set(|s| s.error = None);
+        let r: Result<(), String> = (|| {
+            match cmd {
+                Cmd::Stop => { self.mode = Mode::Idle; if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)?; a.clear_alarms().map_err(e)?; } }
+                Cmd::Connect { driver, port } => {
+                    self.mode = Mode::Idle;
+                    self.arm = None;
+                    self.sim = None;
+                    let speed = self.state.arm.status.lock().config.speed_pct;
+                    let (arm, name): (Box<dyn Arm>, String) = match (driver.as_str(), port) {
+                        ("sim", _) => (Box::new(arm::SimArm::new()), "sim".into()),
+                        ("dobot", Some(p)) => (Box::new(arm::Dobot::open(&p, speed).map_err(e)?), format!("dobot {p}")),
+                        ("dobot", None) => return Err("dobot needs a serial port".into()),
+                        (d, _) => return Err(format!("unknown arm driver {d:?}")),
+                    };
+                    // The sim arm brings its own end-effector body: 0.3 mm noise, 5% dropouts.
+                    if driver == "sim" { self.sim = Some(SimEe::new(1, 0.3, 0.05)) }
+                    self.arm = Some(arm);
+                    let sim = self.sim.is_some();
+                    self.set(|s| { s.connected = Some(name); s.sim_ee = sim; });
+                }
+                Cmd::Disconnect => {
+                    if let Some(mut a) = self.arm.take() { let _ = a.stop(); }
+                    self.sim = None;
+                    self.mode = Mode::Idle;
+                    self.set(|s| { s.connected = None; s.pose = None; s.sim_ee = false; s.ee_ir = None; s.ee_seen = false; s.skeleton = None; s.candidates.clear(); });
+                }
+                Cmd::Config(c) => {
+                    // A calibration belongs to the body it was solved for.
+                    self.set(|s| { if s.calibration.as_ref().is_some_and(|k| k.body != c.ee_body && k.body != SIM_EE) { s.calibration = None } s.config = c; });
+                    self.save();
+                }
+                cmd => {
+                    let arm = self.arm.as_mut().ok_or("no arm connected")?;
+                    let (cfg, cal) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone()) };
+                    match cmd {
+                        Cmd::Home => { arm.home().map_err(e)?; self.mode = Mode::Moving; self.set(|s| s.goal = None) }
+                        Cmd::Move { xyz, world } => {
+                            let pose = arm.pose().map_err(e)?;
+                            let p = if world {
+                                let c = cal.as_ref().ok_or("calibrate first: a world-frame move needs the arm <-> IR calibration")?;
+                                c.to_robot(V3::from(xyz) - self.drift.0)
+                            } else { V3::from(xyz) };
+                            let p = check_reach(&cfg.workspace, p, arm::tool_offset(&pose))?;
+                            arm.move_to(p.into()).map_err(e)?;
+                            self.mode = Mode::Moving;
+                            self.set(|s| s.goal = Some(p.into()));
+                        }
+                        Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
+                        Cmd::Follow(true, pick) => {
+                            if cal.is_none() { return Err("calibrate the arm before following".into()) }
+                            self.mode = Mode::Following { dir: V3::x(), target_id: pick, pick, had_target: false };
+                        }
+                        Cmd::Touch(id) => {
+                            let mut c = cal.ok_or("calibrate first, then touch the tip to a dot")?;
+                            let pose = arm.pose().map_err(e)?;
+                            let frame = self.state.arm.frame.lock().as_ref().filter(|f| f.at.elapsed() < STALE).map(|f| (f.tracks.clone(), f.bodies.clone()));
+                            let (tracks, bodies) = frame.unwrap_or_default();
+                            let dot = match self.sim.as_ref() {
+                                // Sim: the dot is where the true tip is.
+                                Some(sim) if id == 900 => sim.truth.to_world(V3::from(pose.xyz)),
+                                _ => V3::from(tracks.iter().find(|t| t.id == id).ok_or(format!("dot #{id} is not tracked right now"))?.position),
+                            };
+                            let body_r = match self.sim.as_mut() {
+                                Some(sim) => (0..20).find_map(|_| sim.body(&pose)).map(|b| b.0),
+                                None => bodies.iter().find(|b| b.name == cfg.ee_body).map(|b| body_pose(b).0),
+                            }.ok_or("the end-effector body is not in view")?;
+                            let shift = c.set_tip(dot, V3::from(pose.xyz), &body_r).map_err(e)?;
+                            tracing::info!(shift_mm = shift, "arm tip touch-off");
+                            self.drift = Drift::default();
+                            self.set(|s| s.calibration = Some(c));
+                            self.save();
+                        }
+                        Cmd::Calibrate => {
+                            let pose = arm.pose().map_err(e)?;
+                            let stops = arm::calibration_grid(&cfg.workspace, arm::tool_offset(&pose));
+                            self.mode = Mode::Calibrating { stops, i: 0, sent: false, reached: None, buf: Vec::new(), samples: Vec::new() };
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = r { self.fail(e) }
+        // Reflect a stop at once, not on the next tick.
+        if matches!(self.mode, Mode::Idle) { self.set(|s| { s.mode = "idle"; s.follow = None; s.calibration_progress = None; s.target_lost = false; s.goal = None; }) }
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        let Some(arm) = self.arm.as_mut() else { return Ok(()) };
+        let pose = arm.pose().map_err(e)?;
+        let alarm = self.tick % 10 == 0 && arm.alarm().map_err(e)?;
+        if matches!(self.mode, Mode::Moving) && arm.idle().map_err(e)? { self.mode = Mode::Idle }
+        self.step_with(pose, alarm)
+    }
+
+    fn step_with(&mut self, pose: ArmPose, alarm: bool) -> Result<(), String> {
+        let xyz = V3::from(pose.xyz);
+        if self.last_xyz.is_none_or(|l| (l - xyz).norm() > 0.5) { self.still_since = Instant::now() }
+        self.last_xyz = Some(xyz);
+        let still = self.still_since.elapsed() >= STILL;
+
+        let (mut tracks, bodies) = self.state.arm.frame.lock().as_ref()
+            .filter(|f| f.at.elapsed() < STALE)
+            .map(|f| (f.tracks.clone(), f.bodies.clone()))
+            .unwrap_or_default();
+        let (cfg, cal) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone()) };
+        // End effector: the configured body, or the sim's own.
+        let ee_body: Option<(Matrix3<f64>, V3)> = match self.sim.as_mut() {
+            Some(sim) => {
+                // Demo target for the sim arm with no cameras: a slow circling dot
+                // (track 900) that hides 3 s of every 20 s, so follow's stop-on-loss
+                // shows up live too.
+                if self.sim_dot && tracks.is_empty() && self.tick % 400 < 340 {
+                    let a = self.tick as f64 * 0.01;
+                    let dot = sim.truth.to_world(V3::new(150.0 + 50.0 * a.cos(), 90.0 * a.sin(), 30.0 + 20.0 * (0.7 * a).sin()));
+                    tracks.push(TrackedMarker { id: 900, position: dot.into(), hits: 100, velocity: [0.0; 3], state: "confirmed", quality: 1.0, age_s: 1.0 });
+                }
+                sim.body(&pose)
+            }
+            None => bodies.iter().find(|b| b.name == cfg.ee_body).map(body_pose),
+        };
+        let ee_ir = cal.as_ref().zip(ee_body.as_ref()).map(|(c, (r, t))| c.tool(r, t));
+        if let (Some(c), Some(p), true) = (&cal, ee_ir, still) { self.drift.update(p, xyz, c, cfg.follow.drift_gain) }
+        let tool_world = cal.as_ref().map(|c| c.to_world(xyz) + self.drift.0);
+
+        // Followable dots: confirmed tracks that no rigid body claimed.
+        let claimed: Vec<u64> = bodies.iter().flat_map(|b| b.marker_track_ids.iter().flatten().copied()).collect();
+        let free: Vec<&TrackedMarker> = tracks.iter().filter(|t| t.state == "confirmed" && !claimed.contains(&t.id)).collect();
+        let candidates: Vec<Candidate> = free.iter().map(|t| Candidate { id: t.id, position: t.position, distance_mm: tool_world.map(|w| (V3::from(t.position) - w).norm()) }).collect();
+
+        let arm = self.arm.as_mut().expect("step checked the arm");
+        let mut follow = None;
+        let mut target = None;
+        let mut lost = false;
+        let mut mode_name = "idle";
+        let mut progress = None;
+        let mut done_cal = None;
+        match &mut self.mode {
+            Mode::Idle => {}
+            Mode::Moving => mode_name = "moving",
+            Mode::Following { dir, target_id, pick, had_target } => {
+                mode_name = "following";
+                let (c, w) = cal.as_ref().zip(tool_world).ok_or("following without a calibration")?;
+                // A chosen dot is followed only while it lives (never swapped
+                // for another); otherwise keep the same dot, else the nearest.
+                let found = match pick {
+                    Some(id) => free.iter().find(|t| t.id == *id),
+                    None => free.iter().find(|t| Some(t.id) == *target_id)
+                        .or_else(|| free.iter().min_by(|a, b| (V3::from(a.position) - w).norm().total_cmp(&(V3::from(b.position) - w).norm()))),
+                };
+                if let Some(t) = found {
+                    *target_id = Some(t.id);
+                    *had_target = true;
+                    target = Some((t.id, t.position));
+                    let s = arm::follow_step(t.position.into(), xyz, &self.drift, c, dir, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
+                    if let Some(cmd) = s.command_robot {
+                        arm.stream_to(cmd).map_err(e)?;
+                    }
+                    follow = Some(s);
+                } else {
+                    // Target lost: flush the queued setpoints so the arm stops now,
+                    // not after finishing the motion it was streaming.
+                    if *had_target { arm.stop().map_err(e)?; *had_target = false; }
+                    lost = true;
+                }
+            }
+            Mode::Calibrating { stops, i, sent, reached, buf, samples } => {
+                mode_name = "calibrating";
+                if *i < stops.len() {
+                    if !*sent { arm.move_to(stops[*i]).map_err(e)?; *sent = true; }
+                    else if reached.is_none() && arm.idle().map_err(e)? { *reached = Some(Instant::now()); buf.clear(); }
+                    else if let Some(at) = *reached {
+                        let age = at.elapsed();
+                        if age >= SETTLE { if let Some(b) = ee_body { buf.push(b) } }
+                        if age >= SETTLE + COLLECT {
+                            // ponytail: a stop where the body was hidden is skipped, not retried.
+                            if buf.len() >= 3 { if let Some((r, t)) = arm::mean_pose(buf) { samples.push(CalSample { robot: xyz, body_r: r, body_t: t }) } }
+                            *i += 1; *sent = false; *reached = None;
+                        }
+                    }
+                    progress = Some((*i, stops.len(), samples.len()));
+                } else {
+                    let name = if self.sim.is_some() { SIM_EE } else { cfg.ee_body.as_str() };
+                    done_cal = Some(arm::fit_calibration(samples, name));
+                }
+            }
+        }
+        let cal = match done_cal {
+            Some(fit) => {
+                self.mode = Mode::Idle;
+                mode_name = "idle";
+                let c = fit.map_err(e)?;
+                self.drift = Drift::default();
+                self.set(|s| s.calibration = Some(c.clone()));
+                self.save();
+                Some(c)
+            }
+            None => cal,
+        };
+
+        let reported_world = cal.as_ref().map(|c| c.to_world(xyz));
+        let ee_ir = cal.as_ref().zip(ee_body.as_ref()).map(|(c, (r, t))| c.tool(r, t));
+        let skeleton: Vec<[f64; 3]> = arm::skeleton(&pose).into_iter().map(|p| cal.as_ref().map_or(p, |c| c.to_world(V3::from(p)).into())).collect();
+        if self.state.recorder.is_active() {
+            let unix_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+            self.state.recorder.record_arm(crate::frame_recorder::RecordedArm {
+                unix_us, joints_deg: [pose.joints[0], pose.joints[1], pose.joints[2]], robot_xyz: pose.xyz,
+                command_robot: follow.as_ref().and_then(|f| f.command_robot),
+                reported_world: reported_world.map(Into::into), ir_tool: ee_ir.map(Into::into),
+                target: target.map(|t| t.1), skeleton: cal.is_some().then(|| skeleton.clone()),
+            });
+        }
+        let drift = self.drift.0;
+        self.set(|s| {
+            s.pose = Some(pose); s.alarm = alarm || (s.alarm && self.tick % 10 != 0); s.mode = mode_name; s.follow = follow;
+            s.target = target.map(|t| t.1); s.target_id = target.map(|t| t.0); s.target_lost = lost;
+            s.ee_seen = ee_body.is_some(); s.ee_ir = ee_ir.map(Into::into); s.ee_reported_world = reported_world.map(Into::into);
+            s.ee_error_mm = ee_ir.zip(reported_world).map(|(a, b)| (a - b).norm());
+            s.drift_mm = drift.into(); s.calibration_progress = progress; s.skeleton = Some(skeleton); s.candidates = candidates;
+            if mode_name != "moving" { s.goal = None }
+            s.goal_view = s.goal.map(|g| cal.as_ref().map_or(g, |c| c.to_world(V3::from(g)).into()));
+        });
+        Ok(())
+    }
+}
+
+// -------------------------------------------------------------------- routes
+
+pub async fn status(State(state): State<AppState>) -> Json<ArmStatus> { Json(state.arm.status.lock().clone()) }
+
+pub async fn ports() -> Json<Vec<arm::ArmPort>> { Json(tokio::task::spawn_blocking(arm::list_ports).await.unwrap_or_default()) }
+
+#[derive(Deserialize)]
+pub struct ConnectRequest { driver: String, #[serde(default)] port: Option<String> }
+
+pub async fn connect(State(state): State<AppState>, Json(r): Json<ConnectRequest>) -> ApiResult<&'static str> {
+    if !matches!(r.driver.as_str(), "sim" | "dobot") { return Err(ApiError("driver must be \"sim\" or \"dobot\"".into())) }
+    state.arm.send(Cmd::Connect { driver: r.driver, port: r.port });
+    Ok("connecting")
+}
+
+pub async fn disconnect(State(state): State<AppState>) -> &'static str { state.arm.send(Cmd::Disconnect); "ok" }
+pub async fn stop(State(state): State<AppState>) -> &'static str { state.arm.send(Cmd::Stop); "ok" }
+pub async fn home(State(state): State<AppState>) -> &'static str { state.arm.send(Cmd::Home); "ok" }
+pub async fn calibrate(State(state): State<AppState>) -> &'static str { state.arm.send(Cmd::Calibrate); "ok" }
+
+#[derive(Deserialize)]
+pub struct MoveRequest { xyz: [f64; 3], #[serde(default)] frame: Option<String> }
+
+pub async fn move_to(State(state): State<AppState>, Json(r): Json<MoveRequest>) -> ApiResult<&'static str> {
+    if r.xyz.iter().any(|v| !v.is_finite()) { return Err(ApiError("xyz must be finite millimetres".into())) }
+    let world = match r.frame.as_deref() { None | Some("robot") => false, Some("world") => true, Some(f) => return Err(ApiError(format!("frame must be \"robot\" or \"world\", got {f:?}"))) };
+    state.arm.send(Cmd::Move { xyz: r.xyz, world });
+    Ok("ok")
+}
+
+#[derive(Deserialize)]
+pub struct FollowRequest { enabled: bool, #[serde(default)] target_id: Option<u64> }
+
+pub async fn follow(State(state): State<AppState>, Json(r): Json<FollowRequest>) -> &'static str { state.arm.send(Cmd::Follow(r.enabled, r.target_id)); "ok" }
+
+#[derive(Deserialize)]
+pub struct TouchRequest { target_id: u64 }
+
+pub async fn touch(State(state): State<AppState>, Json(r): Json<TouchRequest>) -> &'static str { state.arm.send(Cmd::Touch(r.target_id)); "ok" }
+
+pub async fn config(State(state): State<AppState>, Json(c): Json<ArmConfig>) -> ApiResult<Json<ArmConfig>> {
+    c.validate().map_err(ApiError)?;
+    state.arm.send(Cmd::Config(c.clone()));
+    Ok(Json(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marker(id: u64, p: V3) -> TrackedMarker {
+        TrackedMarker { id, position: p.into(), hits: 10, velocity: [0.0; 3], state: "confirmed", quality: 1.0, age_s: 1.0 }
+    }
+
+    fn sim_worker() -> (AppState, Worker) {
+        let state = crate::response_tests::test_state_for_arm();
+        // studio_dir() is per process: an arm.json from an earlier run may have loaded.
+        state.arm.status.lock().calibration = None;
+        // Straight into the status, not Cmd::Config: that would save arm.json.
+        state.arm.status.lock().config.speed_pct = 100.0;
+        let mut w = Worker::new(state.clone());
+        w.handle(Cmd::Connect { driver: "sim".into(), port: None });
+        (state, w)
+    }
+
+    fn settle(w: &mut Worker) {
+        let started = Instant::now();
+        while !w.arm.as_mut().unwrap().idle().unwrap() { assert!(started.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(10)) }
+        w.step().unwrap();
+    }
+
+    /// The real worker + sim arm + its simulated end-effector body (noise,
+    /// dropouts): calibrate -> IR tool point matches the reported one ->
+    /// follow the CHOSEN dot at the set distance -> stop when it is lost,
+    /// even with another dot still in view.
+    #[test]
+    fn sim_arm_calibrates_and_follows_a_chosen_dot() {
+        let (state, mut w) = sim_worker();
+        w.sim_dot = false; // this test drives the targets itself, including the loss
+        let tick = |w: &mut Worker, dots: &[(u64, V3)]| {
+            state.arm.observe(&dots.iter().map(|(i, d)| marker(*i, *d)).collect::<Vec<_>>(), &[]);
+            w.step().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        w.handle(Cmd::Follow(true, None));
+        assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("calibrate"), "follow must refuse before calibration");
+
+        w.handle(Cmd::Calibrate);
+        let started = Instant::now();
+        while state.arm.status.lock().calibration.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "calibration never finished: {:?}", state.arm.status.lock().calibration_progress);
+            assert!(state.arm.status.lock().error.is_none(), "{:?}", state.arm.status.lock().error);
+            tick(&mut w, &[]);
+        }
+        let cal = state.arm.status.lock().calibration.clone().unwrap();
+        // A stop that saw the body < 3 times is skipped by design; a loaded
+        // debug build can slow ticks enough to lose one.
+        assert!(cal.rms_mm < 0.6 && cal.points >= 8, "calibration rms {} over {} stops", cal.rms_mm, cal.points);
+        assert!(path().is_file(), "calibration not persisted");
+        let truth = w.sim.as_ref().unwrap().truth.clone();
+        // Live check: IR tool point vs the mapped reported one (5% of ticks drop the body).
+        let mut errs = Vec::new();
+        for _ in 0..20 { tick(&mut w, &[]); errs.extend(state.arm.status.lock().ee_error_mm) }
+        assert!(errs.len() >= 15 && errs.iter().all(|e| *e < 2.0), "IR vs reported tool {errs:?}");
+        let st = state.arm.status.lock().clone();
+        assert!(!st.calibration.as_ref().unwrap().tip_set);
+        // Touch-off: the tip rests on a dot (the sim's #900 is the true tip).
+        w.handle(Cmd::Touch(900));
+        assert!(state.arm.status.lock().error.is_none(), "{:?}", state.arm.status.lock().error);
+        assert!(state.arm.status.lock().calibration.as_ref().unwrap().tip_set);
+
+        // Two dots: the user picks #7 although #99 sits right next to the tool.
+        let wander = |s: f64| truth.to_world(V3::new(140.0 + 40.0 * s.sin(), 30.0 * s.cos(), 40.0));
+        let near = truth.to_world(V3::from(st.pose.unwrap().xyz) + V3::new(0.0, 0.0, 30.0));
+        w.handle(Cmd::Follow(true, Some(7)));
+        state.recorder.start(&std::env::temp_dir(), "tracking").expect("start recording");
+        let before = state.recorder.recorded();
+        for i in 0..400 { tick(&mut w, &[(99, near), (7, wander(f64::from(i) * 0.02))]) }
+        let recorded = state.recorder.recorded() - before;
+        let rrd = state.recorder.stop().expect("stop recording");
+        assert!(recorded >= 300, "arm ticks recorded: {recorded}");
+        assert!(std::fs::metadata(&rrd).map_or(0, |m| m.len()) > 10_000, "rrd too small");
+        let _ = std::fs::remove_file(rrd);
+        let st = state.arm.status.lock().clone();
+        assert_eq!((st.mode, st.target_id, st.candidates.len()), ("following", Some(7), 2));
+        // Distance measured the way the user would: the TRUE tool to the dot.
+        let held = (truth.to_world(V3::from(st.pose.unwrap().xyz)) - V3::from(st.target.unwrap())).norm();
+        assert!((held - st.config.follow.distance_mm).abs() < 10.0, "holding {held:.1} mm");
+
+        // The chosen dot vanishes mid-move while #99 stays: stop, don't switch.
+        tick(&mut w, &[(99, near), (7, truth.to_world(V3::new(150.0, 0.0, -10.0)))]);
+        tick(&mut w, &[(99, near)]);
+        let at_loss = V3::from(state.arm.status.lock().pose.unwrap().xyz);
+        for _ in 0..10 { tick(&mut w, &[(99, near)]) }
+        let st = state.arm.status.lock().clone();
+        assert!(st.target_lost && st.follow.is_none() && st.mode == "following" && st.target_id.is_none(), "{:?}", (st.target_lost, st.mode, st.target_id));
+        let moved = (V3::from(st.pose.unwrap().xyz) - at_loss).norm();
+        assert!(moved < 1.0, "arm kept moving {moved:.1} mm after the target was lost");
+        w.handle(Cmd::Stop);
+        assert_eq!(state.arm.status.lock().mode, "idle");
+    }
+
+    /// Moves: reachable ones run (robot or world frame); unreachable ones are
+    /// refused with the reason and the arm stays put.
+    #[test]
+    fn moves_go_where_reachable_and_refuse_the_rest() {
+        let (state, mut w) = sim_worker();
+        w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
+        assert!(state.arm.status.lock().error.is_none(), "{:?}", state.arm.status.lock().error);
+        w.step().unwrap();
+        assert_eq!(state.arm.status.lock().mode, "moving");
+        assert_eq!(state.arm.status.lock().goal, Some([230.0, 60.0, 40.0]));
+        settle(&mut w);
+        let p = V3::from(state.arm.status.lock().pose.unwrap().xyz);
+        assert!((p - V3::new(230.0, 60.0, 40.0)).norm() < 0.5, "ended at {p}");
+        assert_eq!(state.arm.status.lock().mode, "idle");
+
+        for (xyz, why) in [([400.0, 0.0, 0.0], "workspace"), ([175.0, 0.0, 105.0], "reach"), ([100.0, 0.0, -120.0], "workspace")] {
+            w.handle(Cmd::Move { xyz, world: false });
+            let err = state.arm.status.lock().error.clone().unwrap_or_default();
+            assert!(err.contains(why), "{xyz:?}: {err:?}");
+            settle(&mut w);
+            assert!((V3::from(state.arm.status.lock().pose.unwrap().xyz) - p).norm() < 0.5, "{xyz:?} moved the arm");
+        }
+        w.handle(Cmd::Move { xyz: [0.0; 3], world: true });
+        assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("calibrate"));
+
+        // World frame through a calibration lands on the same robot point.
+        let c = Calibration { r: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], t: [500.0, 20.0, 100.0], tool_offset_mm: [0.0; 3], rms_mm: 0.0, max_mm: 0.0, points: 12, body: SIM_EE.into(), tip_set: true };
+        let goal = V3::new(200.0, -50.0, 60.0);
+        state.arm.status.lock().calibration = Some(c.clone());
+        w.handle(Cmd::Move { xyz: c.to_world(goal).into(), world: true });
+        assert!(state.arm.status.lock().error.is_none(), "{:?}", state.arm.status.lock().error);
+        settle(&mut w);
+        assert!((V3::from(state.arm.status.lock().pose.unwrap().xyz) - goal).norm() < 0.5);
+    }
+
+    #[test]
+    fn config_rejects_unsafe_values() {
+        assert!(ArmConfig::default().validate().is_ok());
+        let mut c = ArmConfig::default();
+        c.follow.gain = 3.0;
+        assert!(c.validate().is_err());
+        let mut c = ArmConfig::default();
+        c.workspace.r_min_mm = 400.0;
+        assert!(c.validate().is_err());
+        let mut c = ArmConfig::default();
+        c.follow.distance_mm = f64::NAN;
+        assert!(c.validate().is_err());
+        let mut c = ArmConfig::default();
+        c.workspace.no_go_z_mm = arm::TABLE_Z_MM;
+        assert!(c.validate().is_err(), "base-rim zone switched off");
+        let mut c = ArmConfig::default();
+        c.ee_body = " ".into();
+        assert!(c.validate().is_err());
+    }
+}

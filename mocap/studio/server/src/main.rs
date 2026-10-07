@@ -28,6 +28,7 @@ mod extrinsic;
 mod world_origin;
 mod bundle_extrinsics;
 mod wand_routes;
+mod arm_routes;
 mod lan_coord;
 mod ota_flash;
 #[cfg(windows)]
@@ -101,6 +102,7 @@ struct AppState {
     detector_knobs: Arc<Mutex<(Option<u16>, Option<u8>)>>,
     /* (min_cameras, two_ray_gate_mm) from the Tracking page; None = tracking.json/default. */
     tracker_knobs: Arc<Mutex<(Option<usize>, Option<f64>)>>,
+    arm: Arc<arm_routes::ArmHub>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -6771,6 +6773,7 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
             None => Vec::new(),
         }
     };
+    if group_s.is_some() { state.arm.observe(&pose3d, &bodies); }
     if let Some(tm) = pose3d.first().copied() {
         let now = Instant::now();
         let mut rate = state.pose_rate.lock();
@@ -7026,16 +7029,32 @@ mod desktop {
         let url: tauri::Url = format!("http://{addr}/").parse().expect("studio url");
         let app = tauri::Builder::default()
             .setup(move |app| {
-                tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(url.clone()))
+                let window = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(url.clone()))
                     .title("Mocap Studio")
                     .inner_size(1600.0, 960.0)
-                    .maximized(true)
-                    .build()?;
+                    .maximized(true);
+                popouts(app.handle().clone(), window, url.clone()).build()?;
                 Ok(())
             })
             .build(tauri::generate_context!())
             .expect("build Mocap Studio desktop app");
         app.run_return(|_, _| {});
+    }
+
+    /// Multi-window: a page's `window.open("/arm")` becomes another Studio
+    /// window on the same server (shared state over the same /ws), so any
+    /// page can be torn off. Other origins are refused.
+    fn popouts<'a>(app: tauri::AppHandle, window: tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::App>, base: tauri::Url) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::App> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        window.on_new_window(move |url, _features| {
+            if url.origin() != base.origin() { return tauri::webview::NewWindowResponse::Deny; }
+            let label = format!("studio-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            match tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
+                .title("Mocap Studio").inner_size(1100.0, 760.0).build() {
+                Ok(window) => tauri::webview::NewWindowResponse::Create { window },
+                Err(error) => { tracing::warn!(%error, "open Studio window"); tauri::webview::NewWindowResponse::Deny }
+            }
+        })
     }
 }
 
@@ -7096,12 +7115,14 @@ async fn serve(ready: Option<std::sync::mpsc::Sender<(AppState, String)>>) {
         sync_probe: sync_probe.clone(),
         detector_knobs: Default::default(),
         tracker_knobs: Default::default(),
+        arm: Arc::new(arm_routes::ArmHub::new()),
     };
     let shutdown = state.shutdown.clone();
     if std::env::var_os("MOCAP_DISABLE_DISCOVERY").is_none() {
         start_background(state.clone());
     }
     tokio::spawn(status_publisher(state.clone()));
+    arm_routes::start(state.clone());
     let desktop_state = state.clone();
     let app = studio_router(state);
     let addr = std::env::var("MOCAP_SERVER_ADDR").unwrap_or_else(|_| SERVER_ADDR.into());
@@ -7208,6 +7229,17 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/extrinsics/detect", post(detect_extrinsic_blobs))
         .route("/api/extrinsics/wand", post(wand_routes::solve_wand))
         .route("/api/extrinsics/zero", post(wand_routes::zero_world))
+        .route("/api/arm", get(arm_routes::status))
+        .route("/api/arm/ports", get(arm_routes::ports))
+        .route("/api/arm/connect", post(arm_routes::connect))
+        .route("/api/arm/disconnect", post(arm_routes::disconnect))
+        .route("/api/arm/stop", post(arm_routes::stop))
+        .route("/api/arm/home", post(arm_routes::home))
+        .route("/api/arm/move", post(arm_routes::move_to))
+        .route("/api/arm/calibrate", post(arm_routes::calibrate))
+        .route("/api/arm/follow", post(arm_routes::follow))
+        .route("/api/arm/touch", post(arm_routes::touch))
+        .route("/api/arm/config", axum::routing::put(arm_routes::config))
         .route("/api/calibration", get(saved_calibration))
         .route("/api/firmware/uart", post(flash_uart))
         .route("/api/firmware/ota", post(flash_ota))
@@ -8408,6 +8440,8 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         assert!(result.is_ok(), "quiet WebSocket did not process peer Close");
     }
 
+    pub(crate) fn test_state_for_arm() -> AppState { test_state() }
+
     fn test_state() -> AppState {
         AppState {
             recorder: Arc::new(crate::frame_recorder::FrameRecorder::new()),
@@ -8438,6 +8472,7 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
             sync_probe: Arc::new(crate::sync_probe::SyncProbe::default()),
             detector_knobs: Default::default(),
         tracker_knobs: Default::default(),
+            arm: Arc::new(crate::arm_routes::ArmHub::default()),
         }
     }
 
