@@ -37,6 +37,8 @@ bool live_track_running(void);
 /* Detect during frame readout: 0 off, 1 on (default), 2 on + verify against
  * the full-frame detector. Volatile A/B knob. */
 void live_track_set_row_stream(unsigned mode);
+void live_track_set_low_latency(bool on);
+bool live_track_low_latency(void);
 unsigned live_track_row_stream(void);
 
 typedef struct {
@@ -80,6 +82,7 @@ typedef struct {
      * because the grabbed frame was not the streamed one. */
     uint32_t stream_frames;
     uint32_t stream_fallbacks;
+    uint32_t stale_dropped;   /* lowlat: frames from before their trigger, dropped */
     uint32_t stream_verified;
     uint32_t stream_mismatches;
     uint32_t detection_us;

@@ -249,6 +249,13 @@ static bool heal_due(uint32_t attempts, uint32_t fails, int64_t now_us)
 extern bool cam_hal_frame_progress(uint32_t *seq, const uint8_t **buf,
                                    size_t *len, int64_t *start_us);
 static volatile uint8_t s_row_stream = 1; /* 0 off, 1 on, 2 on + verify */
+/* `cam lowlat on`: send each paced frame right after its own readout instead
+ * of grabbing it after the NEXT trigger (that pipelining holds every frame a
+ * whole slot: 27.9 ms at 35 fps, 99 ms at 10 fps, though readout ends ~16 ms
+ * after the trigger). */
+static volatile bool s_low_latency;
+void live_track_set_low_latency(bool on) { s_low_latency = on; }
+bool live_track_low_latency(void) { return s_low_latency; }
 void live_track_set_row_stream(unsigned mode) { if (mode <= 2) s_row_stream = (uint8_t)mode; }
 unsigned live_track_row_stream(void) { return s_row_stream; }
 
@@ -396,6 +403,12 @@ static void loop_task(void *arg)
              * measured on the same scene and settings, the ring path peaked at
              * 4-56 while this direct grab peaked at 255 and detected markers.
              * It was added for throughput and never validated for content. */
+            /* Low latency: stream and grab THIS trigger's frame, stopping
+             * short of the next trigger so it still goes out on time. */
+            const bool low_latency = period_ps && s_low_latency && s_row_stream;
+            const int64_t next_trigger_us = (int64_t)slot_local_us + period_us - frex_sync_lead_us() - 1000;
+            if (low_latency)
+                row_stream_run(&rs, (int64_t)trig_start_us, next_trigger_us, width, height);
             /* Finish streaming the previous trigger's frame: its last rows
              * land just after this slot. Same bound as the grab below. */
             if (rs.active) {
@@ -413,8 +426,23 @@ static void loop_task(void *arg)
              * rate. Give up by half a slot instead; the in-flight frame is
              * grabbed after the next, on-time trigger.
              * ponytail: half a slot; the ready-by bound is the FREX readout phase. */
-            gray = camera_grab_gray_timeout(&gray_len, &y_stride, &capture_us,
-                                            period_ps ? (uint32_t)(period_ps / 2000000000ULL) : 0);
+            if (!low_latency) {
+                gray = camera_grab_gray_timeout(&gray_len, &y_stride, &capture_us,
+                                                period_ps ? (uint32_t)(period_ps / 2000000000ULL) : 0);
+            } else {
+                /* With two buffers, ONE late frame left queued would be grabbed
+                 * a slot late and held, starving the next frame of a buffer:
+                 * the half-rate lockstep (b5a4e4e). Drop anything captured
+                 * before this trigger and take this trigger's frame. */
+                do {
+                    const int64_t left_ms = (next_trigger_us - esp_timer_get_time()) / 1000;
+                    gray = camera_grab_gray_timeout(&gray_len, &y_stride, &capture_us,
+                                                    left_ms > 1 ? (uint32_t)left_ms : 1);
+                    if (gray && capture_us <= (int64_t)trig_start_us) stats.stale_dropped++;
+                } while (gray && capture_us <= (int64_t)trig_start_us &&
+                         esp_timer_get_time() < next_trigger_us);
+                if (gray && capture_us <= (int64_t)trig_start_us) gray = NULL;   /* never send a stale frame */
+            }
             capture_wait = (uint32_t)((uint64_t)esp_timer_get_time() - grab_start_us);
             frame_ready_us = (uint64_t)esp_timer_get_time();
         }
@@ -656,7 +684,7 @@ static void loop_task(void *arg)
         if (!period_ps) taskYIELD();
         /* Detect this slot's frame while it is read out; stop 2 ms before the
          * next slot so its trigger is on time. */
-        else if (s_row_stream)
+        else if (s_row_stream && !s_low_latency)
             row_stream_run(&rs, (int64_t)trig_start_us,
                            (int64_t)slot_local_us + period_us - 2000, width, height);
     }
@@ -917,10 +945,11 @@ void live_track_print_stats(void)
            stats.trigger_write_min_us, stats.trigger_write_max_us,
            stats.trigger_write_slow_250us);
     printf("track rowstream: %s streamed=%" PRIu32 " fallback=%" PRIu32
-           " verified=%" PRIu32 " mismatch=%" PRIu32 "\n",
+           " verified=%" PRIu32 " mismatch=%" PRIu32 " lowlat=%s stale_dropped=%" PRIu32 "\n",
            s_row_stream == 2 ? "verify" : s_row_stream ? "on" : "off",
            stats.stream_frames, stats.stream_fallbacks,
-           stats.stream_verified, stats.stream_mismatches);
+           stats.stream_verified, stats.stream_mismatches,
+           s_low_latency ? "on" : "off", stats.stale_dropped);
     printf("track timing us: grab=%" PRIu32 "/%" PRIu32
            " detect=%" PRIu32 "/%" PRIu32
            " correct=%" PRIu32 "/%" PRIu32

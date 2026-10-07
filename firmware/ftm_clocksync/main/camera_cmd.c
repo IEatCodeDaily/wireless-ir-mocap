@@ -366,6 +366,16 @@ static int cmd_cam(int argc, char **argv)
         printf("psramtiming: idx=%d din_mode=%u din_num=%u extra_dummy=%u\n", cur, mode, num, dummy);
         return 0;
     }
+    if (strcmp(sub, "lowlat") == 0) {
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        if (strcmp(value, "on") && strcmp(value, "off")) {
+            printf("usage: cam lowlat <on|off>  (now: %s)\n", live_track_low_latency() ? "on" : "off");
+            return 1;
+        }
+        live_track_set_low_latency(strcmp(value, "on") == 0);
+        printf("cam lowlat %s: OK\n", value);
+        return 0;
+    }
     if (strcmp(sub, "hwstamp") == 0 || strcmp(sub, "hwtrig") == 0) {
         /* Capture-path timing A/B, safe while capture runs:
          *   hwstamp: frame timestamp = MCPWM-latched VSYNC edge, not cam_task.
