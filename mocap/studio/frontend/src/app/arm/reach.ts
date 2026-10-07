@@ -5,6 +5,7 @@
 type V3 = [number, number, number];
 export type Ws = { floor_z_mm: number; no_go_r_mm: number; no_go_z_mm: number; joint_limits: [number, number][] };
 const L1 = 135, L2 = 147, ELBOW_SUM = [-10, 175];
+const MARGIN = 2; // deg inside every joint limit (arm.rs LIMIT_MARGIN_DEG)
 export const TABLE_Z = -138; // robot frame, mm (arm.rs TABLE_Z_MM)
 
 /* Joints for the tool at p (degrees), or null beyond the arm's length (arm.rs joints_for). */
@@ -27,7 +28,7 @@ export function reachable(p: V3, ws: Ws, tool: V3 | null): string | null {
   if (!tool) return null;
   const j = joints(p, tool);
   if (!j) return "beyond the arm's length";
-  const L = ws.joint_limits;
+  const L = ws.joint_limits.map(([lo, hi]) => [lo + MARGIN, hi - MARGIN]);
   const bad = j.findIndex((a, k) => a < L[k][0] - 1e-9 || a > L[k][1] + 1e-9);
   if (bad >= 0) return `J${bad + 1} would be ${j[bad].toFixed(0)}° (limit ${L[bad][0]}…${L[bad][1]}°)`;
   const sum = j[1] + j[2];

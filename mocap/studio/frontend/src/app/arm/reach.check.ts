@@ -7,7 +7,7 @@ const ws = { floor_z_mm: -128, no_go_r_mm: 120, no_go_z_mm: -83, joint_limits: [
 const tool: [number, number, number] = [59.7, 0, 0];
 const golden: [[number, number, number], boolean][] = [[[230, 60, 40], true], [[175, 0, 105], false], [[300, 0, 100], true], [[150, -150, -30], true],
   [[125, 0, 0], true], [[160, 0, 120], false], [[220, 0, 150], true], [[260, 0, -133], false], [[400, 0, 0], false], [[100, 0, -120], false],
-  [[0, -250, 0], true], [[-10, -250, 0], false]];
+  [[10, -250, 0], true], [[-10, -250, 0], false]];
 for (const [p, want] of golden) assert.equal(reachable(p, ws, tool) === null, want, `${p}: ${reachable(p, ws, tool)}`);
 const n = nearest([450, 0, 0], [250, 0, 0], ws, tool)!;
 assert.ok(!reachable(n, ws, tool) && reachable([n[0] + 0.5, 0, 0], ws, tool), `nearest ${n}`);

@@ -299,6 +299,11 @@ pub const JOINT_LIMITS: [[f64; 2]; 3] = [[-90.0, 90.0], [0.0, 85.0], [-10.0, 90.
 /// never binds; the controller's parallelogram alarms (0x48/0x49) are named
 /// on the page, so a real hit shows which way to tighten it.
 pub const ELBOW_SUM_DEG: [f64; 2] = [-10.0, 175.0];
+/// Commands stay this far inside every joint limit. The controller runs its
+/// own IK (its own link lengths and rounding): a target snapped exactly onto
+/// our limit can land a hair past its limit, and it refuses the move and
+/// latches "plan: target past a joint limit" (seen on the arm at J3 ~85-90).
+pub const LIMIT_MARGIN_DEG: f64 = 2.0;
 
 pub fn rz(deg: f64) -> Matrix3<f64> { let (s, c) = deg.to_radians().sin_cos(); Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0) }
 
@@ -545,7 +550,8 @@ impl Workspace {
     pub fn allows(&self, p: V3, tool: V3) -> Result<Joints, String> {
         if p.z < self.floor_z_mm - 1e-9 { return Err(format!("{:.0} mm above the table is below the floor ({:.0} mm)", p.z - TABLE_Z_MM, self.floor_z_mm - TABLE_Z_MM)) }
         if p.x.hypot(p.y) <= self.no_go_r_mm && p.z < self.no_go_z_mm - 1e-9 { return Err("inside the base-rim no-go zone".into()) }
-        reach_within(p, tool, &self.joint_limits)
+        let m = LIMIT_MARGIN_DEG;
+        reach_within(p, tool, &self.joint_limits.map(|[lo, hi]| [lo + m, hi - m]))
     }
 
     /// `p` if allowed, else the allowed point nearest it on the straight
@@ -631,9 +637,11 @@ pub fn follow_step(target: V3, robot_xyz: V3, drift: &Drift, cal: &Calibration, 
     // step that still reaches — horizontal only, vertical only, then
     // shorter. Nothing reaches = hold.
     let (h, v) = (V3::new(step.x, step.y, 0.0), V3::new(0.0, 0.0, step.z));
-    let cmd = [step, h, v, step * 0.5, h * 0.5, v * 0.5, step * 0.25].iter()
-        .map(|s| robot_xyz + s)
-        .find(|c| (c - robot_xyz).norm() > 0.05 && ws.allows(*c, tool).is_ok());
+    // Each candidate goes as far as it can (bisected onto the limit), so an
+    // arm resting just inside a limit still slides along it.
+    let cmd = [step, h, v].iter()
+        .filter_map(|s| ws.nearest(robot_xyz + s, robot_xyz, tool))
+        .find(|c| (c - robot_xyz).norm() > 0.05);
     FollowStep {
         desired_world: desired.into(),
         desired_robot: cal.to_robot(desired - drift.0).into(),
@@ -688,7 +696,9 @@ mod tests {
         let mid = [0.0, 40.0, 45.0];
         for k in 0..3 { for side in 0..2 {
             // The manual's numbers, literally: a test reading JOINT_LIMITS would pass whatever it holds.
-            let lim = [[-90.0, 90.0], [0.0, 85.0], [-10.0, 90.0]][k][side];
+            // ...minus the margin commands keep from them.
+            let m = if side == 0 { 2.0 } else { -2.0 };
+            let lim = [[-90.0, 90.0], [0.0, 85.0], [-10.0, 90.0]][k][side] + m;
             let inward = if side == 0 { 0.2 } else { -0.2 };
             let at = |d: f64| { let mut j = mid; j[k] = lim + d; dobot_xyz(j, tool) };
             assert!(ws.allows(at(inward), tool).is_ok(), "J{} just inside {lim}", k + 1);
@@ -707,9 +717,10 @@ mod tests {
     fn workspace_is_the_joint_envelope_above_the_table() {
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
         let mut passed = 0;
-        for r in [150.0, 300.0] { for z in [-30.0, 130.0] { for yaw in [-90.0f64, 0.0, 90.0] {
+        let inside = JOINT_LIMITS.map(|[lo, hi]| [lo + LIMIT_MARGIN_DEG, hi - LIMIT_MARGIN_DEG]);
+        for r in [150.0, 300.0] { for z in [-30.0, 130.0] { for yaw in [-85.0f64, 0.0, 85.0] {
             let p = V3::new(r * yaw.to_radians().cos(), r * yaw.to_radians().sin(), z);
-            assert_eq!(ws.allows(p, tool).is_ok(), reach(p, tool).is_some(), "{p}: the box no longer gates");
+            assert_eq!(ws.allows(p, tool).is_ok(), reach_within(p, tool, &inside).is_ok(), "{p}: the box no longer gates");
             passed += ws.allows(p, tool).is_ok() as usize;
         } } }
         assert!(passed >= 6, "{passed} of the 12 old box corners reachable");
@@ -746,7 +757,7 @@ mod tests {
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
         let golden = [((230.0, 60.0, 40.0), true), ((175.0, 0.0, 105.0), false), ((300.0, 0.0, 100.0), true), ((150.0, -150.0, -30.0), true),
             ((125.0, 0.0, 0.0), true), ((160.0, 0.0, 120.0), false), ((220.0, 0.0, 150.0), true), ((260.0, 0.0, -133.0), false), ((400.0, 0.0, 0.0), false), ((100.0, 0.0, -120.0), false),
-            ((0.0, -250.0, 0.0), true), ((-10.0, -250.0, 0.0), false)];
+            ((10.0, -250.0, 0.0), true), ((-10.0, -250.0, 0.0), false)];
         for ((x, y, z), want) in golden { assert_eq!(ws.allows(V3::new(x, y, z), tool).is_ok(), want, "({x}, {y}, {z}): {:?}", ws.allows(V3::new(x, y, z), tool)) }
     }
 
@@ -853,7 +864,7 @@ mod tests {
         let (id, ws, tool) = (cal(Matrix3::identity(), V3::zeros()), Workspace::default(), V3::from(SIM_TOOL));
         let p = FollowParams::default();
         let target = V3::new(150.0, -40.0, 40.0);
-        let (mut robot, mut dir) = (V3::new(134.0, 157.0, 121.0), V3::x());
+        let (mut robot, mut dir) = (V3::new(134.0, 157.0, 94.0), V3::x());
         assert!(reach(robot, tool).is_some());
         let start = (robot - target).norm() - p.distance_mm;
         for _ in 0..200 {
@@ -887,7 +898,7 @@ mod tests {
         for p in [V3::new(110.0, 20.0, -100.0), V3::new(80.0, 70.0, ws.no_go_z_mm - 1.0), V3::new(115.0, 0.0, ws.no_go_z_mm - 0.1)] {
             assert!(ws.allows(p, tool).unwrap_err().contains("no-go"), "{p}");
         }
-        assert!(ws.allows(V3::new(250.0, 0.0, -120.0), tool).is_ok(), "outside the zone the floor applies, not the rim");
+        assert!(ws.allows(V3::new(230.0, 0.0, -110.0), tool).is_ok(), "outside the zone the floor applies, not the rim: {:?}", ws.allows(V3::new(230.0, 0.0, -110.0), tool));
     }
 
     #[test]
