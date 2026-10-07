@@ -50,7 +50,8 @@ export interface ArmConfig {
   /* IR residual over residual_mm for `frames` ticks, or a controller lost-step (lost_step_deg) = untrusted. */
   trust: { residual_mm: number; frames: number; lost_step_deg: number };
 }
-export interface ArmCalibration { tool_offset_mm: V3; rms_mm: number; max_mm: number; points: number; body: string; tip_set: boolean }
+/* world = r * robot + t (mm). */
+export interface ArmCalibration { r: [V3, V3, V3]; t: V3; tool_offset_mm: V3; rms_mm: number; max_mm: number; points: number; body: string; tip_set: boolean }
 export interface ArmStatus {
   connected: string | null;
   sim_ee: boolean;
