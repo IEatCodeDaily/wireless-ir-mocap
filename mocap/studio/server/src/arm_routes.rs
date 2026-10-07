@@ -11,8 +11,8 @@
 //! - GET  /api/arm               status snapshot (also pushed as `arm`)
 //! - GET  /api/arm/ports         USB serial ports, Dobot bridges flagged
 //! - POST /api/arm/connect       {driver: "dobot"|"sim", port?}
-//! - POST /api/arm/disconnect | stop | home | calibrate
-//! - POST /api/arm/move          {xyz, frame?: "robot"|"world"}  refused unless reachable
+//! - POST /api/arm/disconnect | stop | home | calibrate | clear-alarms
+//! - POST /api/arm/move          {xyz, frame?: "robot"|"world"}  out of reach = snapped to the nearest reachable point
 //! - POST /api/arm/follow        {enabled, target_id?}
 //! - POST /api/arm/touch         {target_id}  tool tip resting on that dot: pins the tip height
 //! - PUT  /api/arm/config        ArmConfig
@@ -37,6 +37,10 @@ const SETTLE: Duration = Duration::from_millis(600);
 const COLLECT: Duration = Duration::from_millis(800);
 /// The sim end effector's name (it is not on the Tracking page).
 const SIM_EE: &str = "sim end effector";
+/// While idle, ask the controller for a lost-step check this often.
+const LOST_STEP_EVERY: Duration = Duration::from_secs(2);
+/// Live residual history kept for the page's sparkline (20 Hz ticks: 10 s).
+const RESIDUAL_HISTORY: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,20 +51,40 @@ pub struct ArmConfig {
     pub speed_pct: f64,
     /// Tracked rigid body on the end effector (Tracking page name).
     pub ee_body: String,
+    pub trust: TrustParams,
 }
 
+/// When the arm's own pose stops being believed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrustParams {
+    /// |IR tool - mapped reported tool| above this...
+    pub residual_mm: f64,
+    /// ...for this many ticks in a row (20 Hz) = the arm was moved or lost steps.
+    pub frames: u32,
+    /// Controller lost-step threshold: step count vs angle sensors, degrees.
+    pub lost_step_deg: f64,
+}
+
+impl Default for TrustParams { fn default() -> Self { Self { residual_mm: 5.0, frames: 10, lost_step_deg: 5.0 } } }
+
 impl Default for ArmConfig {
-    fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0, ee_body: "dobot-ee".into() } }
+    fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0, ee_body: "dobot-ee".into(), trust: TrustParams::default() } }
 }
 
 impl ArmConfig {
     fn validate(&self) -> Result<(), String> {
-        let (f, w) = (&self.follow, &self.workspace);
-        let nums = [f.distance_mm, f.gain, f.max_step_mm, f.deadband_mm, f.drift_gain, w.r_min_mm, w.r_max_mm, w.z_min_mm, w.z_max_mm, w.yaw_max_deg, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct];
-        if nums.iter().any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
+        let (f, w, t) = (&self.follow, &self.workspace, &self.trust);
+        let nums = [f.distance_mm, f.gain, f.max_step_mm, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
+        if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.gain) || !(0.0..=1.0).contains(&f.drift_gain) { return Err("gains must be 0..1".into()) }
         if f.distance_mm <= 0.0 || f.max_step_mm <= 0.0 || f.deadband_mm < 0.0 { return Err("distance and max step must be > 0, deadband >= 0".into()) }
-        if w.r_min_mm >= w.r_max_mm || w.z_min_mm >= w.z_max_mm || !(0.0..=180.0).contains(&w.yaw_max_deg) { return Err("workspace bounds are inverted or out of range".into()) }
+        // Per-arm joint limits may only tighten the manual's.
+        for (k, ([lo, hi], [mlo, mhi])) in w.joint_limits.iter().zip(arm::JOINT_LIMITS).enumerate() {
+            if lo >= hi || *lo < mlo || *hi > mhi { return Err(format!("J{} limits must lie inside {mlo}…{mhi}° and not be inverted", k + 1)) }
+        }
+        if w.floor_z_mm < arm::TABLE_Z_MM { return Err("the floor can't be below the table".into()) }
+        if t.residual_mm <= 0.0 || t.frames == 0 || t.lost_step_deg <= 0.0 { return Err("trust thresholds must be > 0".into()) }
         // The base rim zone can be moved, not removed.
         if w.no_go_r_mm < 100.0 || w.no_go_z_mm < arm::TABLE_Z_MM + 50.0 { return Err("the base-rim no-go zone must cover r >= 100 mm and z >= 50 mm above the table".into()) }
         if !(1.0..=100.0).contains(&self.speed_pct) { return Err("speed must be 1..100 %".into()) }
@@ -86,6 +110,11 @@ fn load_saved() -> Saved {
 #[derive(Debug, Clone, Serialize)]
 pub struct Candidate { pub id: u64, pub position: [f64; 3], pub distance_mm: Option<f64> }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Alarm { pub code: u8, pub kind: &'static str, pub name: &'static str }
+
+fn decode(codes: &[u8]) -> Vec<Alarm> { codes.iter().map(|&code| { let (kind, name) = arm::alarm_name(code); Alarm { code, kind, name } }).collect() }
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ArmStatus {
     /// "sim" | "dobot COM5"; None = no arm.
@@ -101,8 +130,19 @@ pub struct ArmStatus {
     /// "idle" | "moving" | "calibrating" | "following"
     pub mode: &'static str,
     pub pose: Option<ArmPose>,
-    pub alarm: bool,
+    /// Active controller alarms, decoded.
+    pub alarms: Vec<Alarm>,
+    /// The reported pose is believed. False once IR disagrees with it for
+    /// `trust.frames` ticks or the controller raises a lost-step alarm;
+    /// motion (but Home) is refused and follow paused until a re-home.
+    pub trusted: bool,
+    /// Why it isn't.
+    pub untrusted_why: Option<String>,
+    /// Recent |IR - mapped reported| (mm, oldest first; NaN = body not seen).
+    pub residual_history: Vec<f64>,
     pub error: Option<String>,
+    /// The last move was out of reach and went to the nearest reachable point instead.
+    pub clamped_from: Option<[f64; 3]>,
     /// Tool point by IR (end-effector body + calibrated offset), world mm.
     pub ee_ir: Option<[f64; 3]>,
     /// The end-effector body is in view this tick.
@@ -133,7 +173,7 @@ pub struct ArmStatus {
     pub config: ArmConfig,
 }
 
-enum Cmd { Connect { driver: String, port: Option<String> }, Disconnect, Stop, Home, Move { xyz: [f64; 3], world: bool }, Calibrate, Follow(bool, Option<u64>), Touch(u64), Config(ArmConfig) }
+enum Cmd { Connect { driver: String, port: Option<String> }, Disconnect, Stop, Home, ClearAlarms, Move { xyz: [f64; 3], world: bool }, Calibrate, Follow(bool, Option<u64>), Touch(u64), Config(ArmConfig) }
 
 /// Newest tracking group, written by the pose pipeline.
 struct Frame { at: Instant, tracks: Vec<TrackedMarker>, bodies: Vec<BodyPose> }
@@ -149,7 +189,8 @@ impl ArmHub {
         Self {
             tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None),
             status: Mutex::new(ArmStatus {
-                connected: None, sim_ee: false, homed: false, mode: "idle", pose: None, alarm: false, error: None,
+                connected: None, sim_ee: false, homed: false, mode: "idle", pose: None, alarms: Vec::new(), trusted: true, untrusted_why: None,
+                residual_history: Vec::new(), error: None, clamped_from: None,
                 ee_ir: None, ee_seen: false, ee_reported_world: None, ee_error_mm: None, skeleton: None, candidates: Vec::new(),
                 target: None, target_id: None, target_lost: false, drift_mm: [0.0; 3], follow: None, goal: None, goal_view: None,
                 calibration: saved.calibration, calibration_progress: None, config: saved.config,
@@ -177,11 +218,16 @@ fn body_pose(b: &BodyPose) -> (Matrix3<f64>, V3) {
     (q.to_rotation_matrix().into_inner(), V3::from(b.position))
 }
 
-/// Robot-frame point -> itself if the arm may and can go there, else why not.
-fn check_reach(ws: &Workspace, p: V3, tool: V3) -> Result<V3, String> {
-    let c = ws.clamp(p);
-    if (c - p).norm() > 0.5 { return Err(format!("({:.0}, {:.0}, {:.0}) is outside the workspace; nearest allowed is ({:.0}, {:.0}, {:.0})", p.x, p.y, p.z, c.x, c.y, c.z)) }
-    arm::reach(p, tool).map(|_| p).ok_or_else(|| format!("({:.0}, {:.0}, {:.0}) is out of the arm's reach (joint limits)", p.x, p.y, p.z))
+/// Robot-frame target -> where to send the arm: the target itself when it
+/// may go there, else the nearest allowed point on the way to it (and
+/// `true`). Err only when not even the current pose is allowed.
+fn snap(ws: &Workspace, p: V3, from: V3, tool: V3) -> Result<(V3, bool), String> {
+    if ws.allows(p, tool).is_ok() { return Ok((p, false)) }
+    let why = ws.allows(p, tool).unwrap_err();
+    let n = ws.nearest(p, from, tool).ok_or_else(|| format!("({:.0}, {:.0}, {:.0}): {why}; and the arm is outside its workspace, so Home first", p.x, p.y, p.z))?;
+    // Already on the limit: nothing to do, and that's the user's answer.
+    if (n - from).norm() < 0.5 { return Err(format!("({:.0}, {:.0}, {:.0}): {why}", p.x, p.y, p.z)) }
+    Ok((n, true))
 }
 
 enum Mode {
@@ -199,6 +245,9 @@ struct Worker {
     last_xyz: Option<V3>, still_since: Instant, tick: u64,
     /// A Home is the move in flight (homed is set when it drains).
     homing: bool,
+    /// Consecutive ticks IR disagreed with the reported pose.
+    over: u32,
+    last_lost_step_check: Instant,
     /// Sim only: add the demo target dot when no real tracks arrive.
     sim_dot: bool,
 }
@@ -207,7 +256,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, over: 0, last_lost_step_check: Instant::now() }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -243,14 +292,16 @@ impl Worker {
         let r: Result<(), String> = (|| {
             match cmd {
                 Cmd::Stop => { self.mode = Mode::Idle; self.homing = false; if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)?; a.clear_alarms().map_err(e)?; } }
+                // Clears the controller's alarms only: a lost trust needs a re-home.
+                Cmd::ClearAlarms => { if let Some(a) = self.arm.as_mut() { a.clear_alarms().map_err(e)?; self.set(|s| s.alarms.clear()) } }
                 Cmd::Connect { driver, port } => {
                     self.mode = Mode::Idle;
                     self.arm = None;
                     self.sim = None;
-                    let speed = self.state.arm.status.lock().config.speed_pct;
+                    let (speed, lost_deg) = { let s = self.state.arm.status.lock(); (s.config.speed_pct, s.config.trust.lost_step_deg) };
                     let (arm, name): (Box<dyn Arm>, String) = match (driver.as_str(), port) {
                         ("sim", _) => (Box::new(arm::SimArm::new()), "sim".into()),
-                        ("dobot", Some(p)) => (Box::new(arm::Dobot::open(&p, speed).map_err(e)?), format!("dobot {p}")),
+                        ("dobot", Some(p)) => (Box::new(arm::Dobot::open(&p, speed, lost_deg).map_err(e)?), format!("dobot {p}")),
                         ("dobot", None) => return Err("dobot needs a serial port".into()),
                         (d, _) => return Err(format!("unknown arm driver {d:?}")),
                     };
@@ -259,7 +310,8 @@ impl Worker {
                     self.arm = Some(arm);
                     let sim = self.sim.is_some();
                     self.homing = false;
-                    self.set(|s| { s.connected = Some(name); s.sim_ee = sim; s.homed = driver == "sim"; });
+                    self.over = 0;
+                    self.set(|s| { s.connected = Some(name); s.sim_ee = sim; s.homed = driver == "sim"; s.trusted = true; s.untrusted_why = None; s.residual_history.clear(); s.alarms.clear(); });
                 }
                 Cmd::Disconnect => {
                     if let Some(mut a) = self.arm.take() { let _ = a.stop(); }
@@ -274,24 +326,28 @@ impl Worker {
                 }
                 cmd => {
                     let arm = self.arm.as_mut().ok_or("no arm connected")?;
-                    let (cfg, cal, homed) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone(), s.homed) };
+                    let (cfg, cal, homed, trusted) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone(), s.homed, s.trusted) };
                     if !homed && !matches!(cmd, Cmd::Home | Cmd::Follow(false, _)) {
                         return Err("home the arm first: until it homes, its joint angles are unknown and limits can't be enforced".into());
                     }
+                    if !trusted && !matches!(cmd, Cmd::Home | Cmd::Follow(false, _)) {
+                        return Err("the arm's position is no longer trusted: re-home it first".into());
+                    }
                     match cmd {
                         // Home first clears a latched alarm: the controller ignores queued moves while one is set.
-                        Cmd::Home => { arm.clear_alarms().map_err(e)?; arm.home().map_err(e)?; self.mode = Mode::Moving; self.homing = true; self.set(|s| s.goal = None) }
+                        Cmd::Home => { arm.clear_alarms().map_err(e)?; arm.home().map_err(e)?; self.mode = Mode::Moving; self.homing = true; self.set(|s| { s.goal = None; s.alarms.clear() }) }
                         Cmd::Move { xyz, world } => {
                             let pose = arm.pose().map_err(e)?;
                             let p = if world {
                                 let c = cal.as_ref().ok_or("calibrate first: a world-frame move needs the arm <-> IR calibration")?;
                                 c.to_robot(V3::from(xyz) - self.drift.0)
                             } else { V3::from(xyz) };
-                            let p = check_reach(&cfg.workspace, p, arm::tool_offset(&pose))?;
+                            let asked = p;
+                            let (p, clamped) = snap(&cfg.workspace, p, V3::from(pose.xyz), arm::tool_offset(&pose))?;
                             arm.clear_alarms().map_err(e)?;
                             arm.move_to(p.into()).map_err(e)?;
                             self.mode = Mode::Moving;
-                            self.set(|s| s.goal = Some(p.into()));
+                            self.set(|s| { s.goal = Some(p.into()); s.clamped_from = clamped.then(|| asked.into()); });
                         }
                         Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true, pick) => {
@@ -335,17 +391,48 @@ impl Worker {
     }
 
     fn step(&mut self) -> Result<(), String> {
+        let homed = self.state.arm.status.lock().homed;
         let Some(arm) = self.arm.as_mut() else { return Ok(()) };
         let pose = arm.pose().map_err(e)?;
-        let alarm = self.tick % 10 == 0 && arm.alarm().map_err(e)?;
+        // Lost-step check: when a move finishes and every 2 s while idle,
+        // once homed (before a Home every joint reads as lost).
+        let mut check = false;
         if matches!(self.mode, Mode::Moving) && arm.idle().map_err(e)? {
             self.mode = Mode::Idle;
-            if std::mem::take(&mut self.homing) { self.set(|s| s.homed = true) }
+            check = true;
+            if std::mem::take(&mut self.homing) {
+                // A finished Home is the re-home: the pose is believed again.
+                self.over = 0;
+                let mut s = self.state.arm.status.lock();
+                s.homed = true; s.trusted = true; s.untrusted_why = None; s.alarms.clear();
+            }
         }
-        self.step_with(pose, alarm)
+        let homed = homed || self.state.arm.status.lock().homed;
+        if homed && (check || (matches!(self.mode, Mode::Idle) && self.last_lost_step_check.elapsed() >= LOST_STEP_EVERY)) {
+            arm.check_lost_steps().map_err(e)?;
+            self.last_lost_step_check = Instant::now();
+        }
+        let alarms = if self.tick % 10 == 0 || check { Some(arm.alarms().map_err(e)?) } else { None };
+        self.step_with(pose, alarms)
     }
 
-    fn step_with(&mut self, pose: ArmPose, alarm: bool) -> Result<(), String> {
+    /// The arm's pose stops being believed: stop it and pause follow
+    /// (streaming setpoints from a wrong pose drives the arm somewhere else).
+    fn distrust(&mut self, why: String) -> Result<(), String> {
+        if !self.state.arm.status.lock().trusted { return Ok(()) }
+        tracing::warn!(why = %why, "arm position no longer trusted");
+        if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)? }
+        if !matches!(self.mode, Mode::Idle) { self.mode = Mode::Idle }
+        self.homing = false;
+        self.set(|s| { s.trusted = false; s.untrusted_why = Some(why); s.goal = None; s.follow = None; });
+        Ok(())
+    }
+
+    fn step_with(&mut self, pose: ArmPose, alarms: Option<Vec<u8>>) -> Result<(), String> {
+        if let Some(codes) = &alarms {
+            let lost: Vec<&str> = codes.iter().map(|c| arm::alarm_name(*c)).filter(|a| a.0 == "lost_step").map(|a| a.1).collect();
+            if !lost.is_empty() && self.state.arm.status.lock().homed { self.distrust(format!("controller: {}", lost.join(", ")))? }
+        }
         let xyz = V3::from(pose.xyz);
         if self.last_xyz.is_none_or(|l| (l - xyz).norm() > 0.5) { self.still_since = Instant::now() }
         self.last_xyz = Some(xyz);
@@ -452,10 +539,31 @@ impl Worker {
 
         let reported_world = cal.as_ref().map(|c| c.to_world(xyz));
         let ee_ir = cal.as_ref().zip(ee_body.as_ref()).map(|(c, (r, t))| c.tool(r, t));
+        // IR cross-check: the cameras see the tool somewhere the controller
+        // doesn't think it is, for `frames` ticks in a row. Not while
+        // calibrating (no calibration to compare through yet) and only once
+        // the IR has caught up with a moving arm (its fix lags by the
+        // camera + Wi-Fi delay, which reads as error mid-move).
+        let residual = ee_ir.zip(reported_world).map(|(a, b)| (a - b).norm());
+        let judging = still && !matches!(self.mode, Mode::Calibrating { .. }) && self.state.arm.status.lock().homed;
+        match residual {
+            Some(r) if judging && r > cfg.trust.residual_mm => self.over += 1,
+            Some(_) if judging => self.over = 0,
+            _ => {}
+        }
+        if self.over >= cfg.trust.frames {
+            self.distrust(format!("IR sees the tool {:.1} mm from where the arm reports it", residual.unwrap_or(0.0)))?;
+            mode_name = "idle";
+            follow = None;
+        }
         let skeleton: Vec<[f64; 3]> = arm::skeleton(&pose).into_iter().map(|p| cal.as_ref().map_or(p, |c| c.to_world(V3::from(p)).into())).collect();
         if self.state.recorder.is_active() {
             let unix_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+            let st = self.state.arm.status.lock();
+            let (trusted, alarm_codes) = (st.trusted, alarms.clone().unwrap_or_else(|| st.alarms.iter().map(|a| a.code).collect()));
+            drop(st);
             self.state.recorder.record_arm(crate::frame_recorder::RecordedArm {
+                residual_mm: residual, trusted, alarms: alarm_codes,
                 unix_us, joints_deg: [pose.joints[0], pose.joints[1], pose.joints[2]], robot_xyz: pose.xyz,
                 command_robot: follow.as_ref().and_then(|f| f.command_robot),
                 reported_world: reported_world.map(Into::into), ir_tool: ee_ir.map(Into::into),
@@ -464,10 +572,13 @@ impl Worker {
         }
         let drift = self.drift.0;
         self.set(|s| {
-            s.pose = Some(pose); s.alarm = alarm || (s.alarm && self.tick % 10 != 0); s.mode = mode_name; s.follow = follow;
+            s.pose = Some(pose); if let Some(a) = &alarms { s.alarms = decode(a) } s.mode = mode_name; s.follow = follow;
+            s.residual_history.push(residual.unwrap_or(f64::NAN));
+            let n = s.residual_history.len();
+            if n > RESIDUAL_HISTORY { s.residual_history.drain(..n - RESIDUAL_HISTORY); }
             s.target = target.map(|t| t.1); s.target_id = target.map(|t| t.0); s.target_lost = lost;
             s.ee_seen = ee_body.is_some(); s.ee_ir = ee_ir.map(Into::into); s.ee_reported_world = reported_world.map(Into::into);
-            s.ee_error_mm = ee_ir.zip(reported_world).map(|(a, b)| (a - b).norm());
+            s.ee_error_mm = residual;
             s.drift_mm = drift.into(); s.calibration_progress = progress; s.skeleton = Some(skeleton); s.candidates = candidates;
             if mode_name != "moving" { s.goal = None }
             s.goal_view = s.goal.map(|g| cal.as_ref().map_or(g, |c| c.to_world(V3::from(g)).into()));
@@ -495,6 +606,7 @@ pub async fn disconnect(State(state): State<AppState>) -> &'static str { state.a
 pub async fn stop(State(state): State<AppState>) -> &'static str { state.arm.send(Cmd::Stop); "ok" }
 pub async fn home(State(state): State<AppState>) -> &'static str { state.arm.send(Cmd::Home); "ok" }
 pub async fn calibrate(State(state): State<AppState>) -> &'static str { state.arm.send(Cmd::Calibrate); "ok" }
+pub async fn clear_alarms(State(state): State<AppState>) -> &'static str { state.arm.send(Cmd::ClearAlarms); "ok" }
 
 #[derive(Deserialize)]
 pub struct MoveRequest { xyz: [f64; 3], #[serde(default)] frame: Option<String> }
@@ -556,6 +668,49 @@ mod tests {
         assert!(state.arm.status.lock().homed, "a finished Home unlocks motion");
         w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
         assert_eq!(state.arm.status.lock().error, None);
+    }
+
+    /// Someone pushes the arm: the steppers don't notice (GetPose unchanged),
+    /// the cameras do. Past the residual threshold for N ticks the pose is
+    /// no longer trusted: follow pauses, moves are refused, a re-home restores it.
+    #[test]
+    fn bumped_arm_loses_trust_and_follow_pauses_until_rehomed() {
+        let (state, mut w) = sim_worker();
+        w.sim_dot = false;
+        let truth = w.sim.as_ref().unwrap().truth.clone();
+        state.arm.status.lock().calibration = Some(truth.clone()); // perfect calibration: residual = noise
+        let dot = truth.to_world(V3::new(200.0, 40.0, 30.0));
+        let tick = |w: &mut Worker| { state.arm.observe(&[marker(5, dot)], &[]); w.step().unwrap(); std::thread::sleep(Duration::from_millis(20)); };
+        w.handle(Cmd::Follow(true, Some(5)));
+        for _ in 0..150 { tick(&mut w) }
+        let st = state.arm.status.lock().clone();
+        assert!(st.trusted && st.mode == "following" && st.follow.is_some(), "{:?}", (st.trusted, st.mode, &st.untrusted_why));
+        // Hold still long enough for the IR check to judge, then shove the tool 12 mm.
+        w.handle(Cmd::Follow(false, None));
+        for _ in 0..20 { tick(&mut w) }
+        w.handle(Cmd::Follow(true, Some(5)));
+        w.sim.as_mut().unwrap().bump(V3::new(0.0, 12.0, 0.0));
+        let mut ticks = 0;
+        while state.arm.status.lock().trusted { tick(&mut w); ticks += 1; assert!(ticks < 100, "never tripped") }
+        let st = state.arm.status.lock().clone();
+        assert!(st.untrusted_why.as_deref().unwrap_or("").contains("IR sees the tool"), "{:?}", st.untrusted_why);
+        assert!(st.mode == "idle" && st.follow.is_none(), "follow must pause: {}", st.mode);
+        // NaN = body dropped that tick (the sim drops 5%).
+        assert!(st.residual_history.iter().rev().take(5).all(|r| r.is_nan() || *r > 10.0), "{:?}", &st.residual_history[st.residual_history.len() - 5..]);
+        // Follow and moves refused while untrusted; Home is allowed and restores trust.
+        w.handle(Cmd::Follow(true, Some(5)));
+        assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("re-home"));
+        w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
+        assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("re-home"));
+        // The re-home (sim: the arm is put back where it believes it is).
+        w.sim.as_mut().unwrap().bump(V3::new(0.0, -12.0, 0.0));
+        w.handle(Cmd::Home);
+        settle(&mut w);
+        assert!(state.arm.status.lock().trusted && state.arm.status.lock().untrusted_why.is_none());
+        // 4 mm of noise-level disagreement does not trip it.
+        w.sim.as_mut().unwrap().bump(V3::new(0.0, 0.0, 3.0));
+        for _ in 0..40 { tick(&mut w) }
+        assert!(state.arm.status.lock().trusted, "3 mm tripped the 5 mm threshold");
     }
 
     fn settle(w: &mut Worker) {
@@ -650,13 +805,31 @@ mod tests {
         assert!((p - V3::new(230.0, 60.0, 40.0)).norm() < 0.5, "ended at {p}");
         assert_eq!(state.arm.status.lock().mode, "idle");
 
-        for (xyz, why) in [([400.0, 0.0, 0.0], "workspace"), ([175.0, 0.0, 105.0], "reach"), ([100.0, 0.0, -120.0], "workspace")] {
+        // Out of reach: goes to the nearest reachable point toward it, says so.
+        let tool = V3::from(arm::SIM_TOOL);
+        for xyz in [[400.0, 0.0, 0.0], [175.0, 0.0, 105.0], [100.0, 0.0, -120.0]] {
             w.handle(Cmd::Move { xyz, world: false });
-            let err = state.arm.status.lock().error.clone().unwrap_or_default();
-            assert!(err.contains(why), "{xyz:?}: {err:?}");
+            let st = state.arm.status.lock().clone();
+            assert!(st.error.is_none() && st.clamped_from == Some(xyz), "{xyz:?}: {:?} {:?}", st.error, st.clamped_from);
+            let goal = V3::from(st.goal.unwrap());
+            assert!(st.config.workspace.allows(goal, tool).is_ok() && st.config.workspace.allows(V3::from(xyz), tool).is_err());
             settle(&mut w);
-            assert!((V3::from(state.arm.status.lock().pose.unwrap().xyz) - p).norm() < 0.5, "{xyz:?} moved the arm");
+            let at = V3::from(state.arm.status.lock().pose.unwrap().xyz);
+            assert!((at - goal).norm() < 0.5, "{xyz:?}: ended at {at}, goal {goal}");
+            // Back to the start for the next one.
+            w.handle(Cmd::Move { xyz: p.into(), world: false });
+            settle(&mut w);
         }
+        // Already on the limit and pushing past it: refused, the arm stays.
+        w.handle(Cmd::Move { xyz: [400.0, 0.0, 0.0], world: false });
+        settle(&mut w);
+        let edge = V3::from(state.arm.status.lock().pose.unwrap().xyz);
+        w.handle(Cmd::Move { xyz: [450.0, 0.0, 0.0], world: false });
+        assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("beyond the arm's length"), "{:?}", state.arm.status.lock().error);
+        settle(&mut w);
+        assert!((V3::from(state.arm.status.lock().pose.unwrap().xyz) - edge).norm() < 0.5);
+        w.handle(Cmd::Move { xyz: p.into(), world: false });
+        settle(&mut w);
         w.handle(Cmd::Move { xyz: [0.0; 3], world: true });
         assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("calibrate"));
 
@@ -677,8 +850,14 @@ mod tests {
         c.follow.gain = 3.0;
         assert!(c.validate().is_err());
         let mut c = ArmConfig::default();
-        c.workspace.r_min_mm = 400.0;
-        assert!(c.validate().is_err());
+        c.workspace.joint_limits[2][1] = 95.0;
+        assert!(c.validate().is_err(), "past the manual's J3 limit");
+        let mut c = ArmConfig::default();
+        c.workspace.joint_limits[0] = [-60.0, 70.0];
+        assert!(c.validate().is_ok(), "tightening is fine");
+        let mut c = ArmConfig::default();
+        c.workspace.floor_z_mm = arm::TABLE_Z_MM - 1.0;
+        assert!(c.validate().is_err(), "floor under the table");
         let mut c = ArmConfig::default();
         c.follow.distance_mm = f64::NAN;
         assert!(c.validate().is_err());

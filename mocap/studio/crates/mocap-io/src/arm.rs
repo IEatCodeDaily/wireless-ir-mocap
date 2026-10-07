@@ -40,8 +40,12 @@ pub trait Arm: Send {
     /// Halt now and drop queued motion. Must be safe to call at any time.
     fn stop(&mut self) -> Result<()>;
     /// A latched controller alarm (joint limit, lost step, ...).
-    fn alarm(&mut self) -> Result<bool> { Ok(false) }
+    /// Active controller alarm codes (protocol bit indices, see `alarm_name`).
+    fn alarms(&mut self) -> Result<Vec<u8>> { Ok(Vec::new()) }
     fn clear_alarms(&mut self) -> Result<()> { Ok(()) }
+    /// Ask the controller to compare its step count with the joint angle
+    /// sensors now; a mismatch over the threshold raises a lost-step alarm.
+    fn check_lost_steps(&mut self) -> Result<()> { Ok(()) }
 }
 
 // ---------------------------------------------------------------- simulator
@@ -96,6 +100,8 @@ const QUEUED: u8 = 0x02;
 const GET_POSE: u8 = 10;
 const GET_ALARMS: u8 = 20;
 const CLEAR_ALARMS: u8 = 21;
+const LOST_STEP_PARAMS: u8 = 170;
+const LOST_STEP_CMD: u8 = 171;
 const HOME: u8 = 31;
 const PTP_COMMON: u8 = 83;
 const PTP: u8 = 84;
@@ -150,7 +156,9 @@ fn floats(b: &[u8]) -> Vec<f64> {
 
 impl Dobot {
     /// `speed_pct` scales the controller's PTP velocity and acceleration.
-    pub fn open(port: &str, speed_pct: f64) -> Result<Self> {
+    /// `lost_step_deg`: step count vs angle sensor disagreement that raises
+    /// a lost-step alarm (checked by `check_lost_steps`).
+    pub fn open(port: &str, speed_pct: f64, lost_step_deg: f64) -> Result<Self> {
         let port = serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?;
         let mut d = Self { port, last_queued: 0, r: 0.0 };
         d.request(Q_CLEAR, RW, &[])?;
@@ -161,6 +169,7 @@ impl Dobot {
         let mut cp = f32s(&[200.0, 200.0, 200.0]);
         cp.push(0);
         d.request(CP_PARAMS, RW, &cp)?;
+        d.request(LOST_STEP_PARAMS, RW, &f32s(&[lost_step_deg]))?;
         d.last_queued = d.queue_index()?;
         d.pose()?;
         Ok(d)
@@ -219,8 +228,41 @@ impl Arm for Dobot {
         self.last_queued = self.queue_index()?;
         Ok(())
     }
-    fn alarm(&mut self) -> Result<bool> { Ok(self.request(GET_ALARMS, 0, &[])?.iter().any(|b| *b != 0)) }
+    fn alarms(&mut self) -> Result<Vec<u8>> { Ok(alarm_bits(&self.request(GET_ALARMS, 0, &[])?)) }
     fn clear_alarms(&mut self) -> Result<()> { self.request(CLEAR_ALARMS, RW, &[]).map(|_| ()) }
+    /// Immediate (not queued): on this firmware it answers at once. Only
+    /// meaningful after a Home: before one, the step count starts from the
+    /// power-on pose and every joint reads as lost (seen on the bench).
+    fn check_lost_steps(&mut self) -> Result<()> { self.request(LOST_STEP_CMD, RW, &[]).map(|_| ()) }
+}
+
+/// GetAlarmsState payload: 16 bytes, bit i of byte i/8 = alarm code i.
+pub fn alarm_bits(b: &[u8]) -> Vec<u8> { (0..b.len().min(32) * 8).filter(|i| b[i / 8] >> (i % 8) & 1 == 1).map(|i| i as u8).collect() }
+
+/// "limit" | "lost_step" | "other", and a name, per the Magician ALARM
+/// Description (V1.0.1).
+pub fn alarm_name(code: u8) -> (&'static str, &'static str) {
+    match code {
+        0x00 => ("other", "reset"),
+        0x01 => ("other", "undefined instruction"),
+        0x02 => ("other", "file system"),
+        0x03 => ("other", "MCU-FPGA communication"),
+        0x04 => ("other", "angle sensor value"),
+        0x10 => ("other", "plan: target is abnormal"),
+        0x11 => ("other", "plan: target out of workspace"),
+        0x12 => ("limit", "plan: target past a joint limit"),
+        0x13 => ("other", "plan: repeated points"),
+        0x15 => ("other", "plan: bad JUMP parameter"),
+        0x20 => ("other", "motion: singularity"),
+        0x21 => ("other", "motion: left the workspace"),
+        0x22 => ("limit", "motion: past a joint limit"),
+        0x30..=0x33 => ("other", ["J1 overspeed", "J2 overspeed", "J3 overspeed", "J4 overspeed"][(code - 0x30) as usize]),
+        0x40..=0x47 => ("limit", ["J1 at its upper limit", "J1 at its lower limit", "J2 at its upper limit", "J2 at its lower limit", "J3 at its upper limit", "J3 at its lower limit", "J4 at its upper limit", "J4 at its lower limit"][(code - 0x40) as usize]),
+        0x48 => ("limit", "parallelogram stretched to its upper limit"),
+        0x49 => ("limit", "parallelogram stretched to its lower limit"),
+        0x50..=0x53 => ("lost_step", ["J1 lost steps", "J2 lost steps", "J3 lost steps", "J4 lost steps"][(code - 0x50) as usize]),
+        _ => ("other", "unknown alarm")
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -248,10 +290,15 @@ pub type Joints = [f64; 3];
 /// Rear arm and forearm, mm (docs/dobot/kin.json pivots: 135.00 / 147.00).
 pub const L1: f64 = 135.0;
 pub const L2: f64 = 147.0;
-/// Joint ranges from the Magician manual (J1 base, J2 rear arm, J3 forearm).
-/// ponytail: the J2/J3 coupling limit of the parallelogram isn't modelled;
-/// a pose that hits it raises a controller alarm, which the worker reports.
-pub const JOINT_LIMITS: [(f64, f64); 3] = [(-90.0, 90.0), (0.0, 85.0), (-10.0, 95.0)];
+/// Joint ranges, Magician V2 user guide spec table (J1 base, J2 rear arm,
+/// J3 forearm); `Workspace::joint_limits` can only tighten them.
+pub const JOINT_LIMITS: [[f64; 2]; 3] = [[-90.0, 90.0], [0.0, 85.0], [-10.0, 90.0]];
+/// The parallelogram's J2/J3 coupling as the elbow proxy J2 + J3, degrees.
+/// ponytail: the exact firmware rule isn't published; this is the range our
+/// self-collision scan saw (docs/dobot). With the per-joint limits above it
+/// never binds; the controller's parallelogram alarms (0x48/0x49) are named
+/// on the page, so a real hit shows which way to tighten it.
+pub const ELBOW_SUM_DEG: [f64; 2] = [-10.0, 175.0];
 
 pub fn rz(deg: f64) -> Matrix3<f64> { let (s, c) = deg.to_radians().sin_cos(); Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0) }
 
@@ -285,12 +332,20 @@ pub fn tool_offset(pose: &ArmPose) -> V3 {
     rz(-j[0]) * V3::from(pose.xyz) - wrist(j)
 }
 
-/// Joints that put the tool at `p` (robot frame), inside the joint limits.
-/// ponytail: limits from the manual, not measured on this arm; if the real
-/// arm reaches less (or more), adjust JOINT_LIMITS after a jog test.
-pub fn reach(p: V3, tool: V3) -> Option<Joints> {
-    joints_for(p, tool).filter(|j| j.iter().zip(JOINT_LIMITS).all(|(a, (lo, hi))| (lo..=hi).contains(a)))
+/// Joints that put the tool at `p` (robot frame) inside `limits` and the
+/// J2 + J3 coupling, else why not (same words as the page's reach.ts).
+pub fn reach_within(p: V3, tool: V3, limits: &[[f64; 2]; 3]) -> Result<Joints, String> {
+    let j = joints_for(p, tool).ok_or("beyond the arm's length")?;
+    if let Some(k) = (0..3).find(|&k| !(limits[k][0] - 1e-9..=limits[k][1] + 1e-9).contains(&j[k])) {
+        return Err(format!("J{} would be {:.0}° (limit {}…{}°)", k + 1, j[k], limits[k][0], limits[k][1]));
+    }
+    let sum = j[1] + j[2];
+    if !(ELBOW_SUM_DEG[0]..=ELBOW_SUM_DEG[1]).contains(&sum) { return Err(format!("J2 + J3 would be {sum:.0}° (limit {}…{}°)", ELBOW_SUM_DEG[0], ELBOW_SUM_DEG[1])) }
+    Ok(j)
 }
+
+/// `reach_within` the manual's limits.
+pub fn reach(p: V3, tool: V3) -> Option<Joints> { reach_within(p, tool, &JOINT_LIMITS).ok() }
 
 /// Table under the J1 axis, shoulder, elbow, wrist, tool, robot frame: for drawing.
 pub fn skeleton(pose: &ArmPose) -> Vec<[f64; 3]> {
@@ -406,14 +461,13 @@ pub fn mean_pose(poses: &[(Matrix3<f64>, V3)]) -> Option<(Matrix3<f64>, V3)> {
 /// radii x 2 heights), each pulled down toward the floor until the arm can
 /// reach it, so the arm never faults on a limit.
 pub fn calibration_grid(ws: &Workspace, tool: V3) -> Vec<[f64; 3]> {
-    let yaw = ws.yaw_max_deg.min(35.0);
     let mut out = Vec::new();
-    for z in [ws.z_min_mm + 25.0, ws.z_max_mm - 25.0] {
-        for r in [ws.r_min_mm + 25.0, ws.r_max_mm - 25.0] {
-            for a in [-yaw, 0.0, yaw] {
+    for z in [-5.0, 105.0] {
+        for r in [175.0, 275.0] {
+            for a in [-35.0f64, 0.0, 35.0] {
                 let a = a.to_radians();
-                let reachable = (0..20).map(|k| ws.clamp(V3::new(r * a.cos(), r * a.sin(), z - 10.0 * k as f64)))
-                    .find(|p| reach(*p, tool).is_some());
+                let reachable = (0..20).map(|k| V3::new(r * a.cos(), r * a.sin(), z - 10.0 * k as f64))
+                    .find(|p| ws.allows(*p, tool).is_ok());
                 if let Some(p) = reachable { if !out.contains(&p.into()) { out.push(p.into()) } }
             }
         }
@@ -438,51 +492,73 @@ impl Rng {
 /// The end-effector body as the IR rig would report it for a `SimArm`: a
 /// "true" placement of the arm in the world and of the body on the end
 /// effector (it yaws with J1 only), plus position noise and dropouts.
-pub struct SimEe { pub truth: Calibration, tilt: Matrix3<f64>, rng: Rng, noise_mm: f64, dropout: f64 }
+pub struct SimEe { pub truth: Calibration, tilt: Matrix3<f64>, rng: Rng, noise_mm: f64, dropout: f64, moved: V3 }
 
 impl SimEe {
     pub fn new(seed: u64, noise_mm: f64, dropout: f64) -> Self {
         let r = UnitQuaternion::from_euler_angles(0.02, -0.015, 0.45).to_rotation_matrix().into_inner();
         let tilt = UnitQuaternion::from_euler_angles(0.3, -0.2, 1.1).to_rotation_matrix().into_inner();
         let truth = Calibration { r: mat(&r), t: [420.0, -260.0, -TABLE_Z_MM], tool_offset_mm: [12.0, -30.0, -45.0], rms_mm: 0.0, max_mm: 0.0, points: 0, body: String::new(), tip_set: true };
-        Self { truth, tilt, rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), noise_mm, dropout }
+        Self { truth, tilt, rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), noise_mm, dropout, moved: V3::zeros() }
     }
+    /// Test hook: someone pushes the arm by `d` (robot frame, mm). The real
+    /// tool moves, the controller's GetPose doesn't (open-loop steppers), so
+    /// only the IR sees it.
+    pub fn bump(&mut self, d: V3) { self.moved += d }
     /// Body pose (world) with the tool at `pose`; None = dropped this frame.
     pub fn body(&mut self, pose: &ArmPose) -> Option<(Matrix3<f64>, V3)> {
         if self.rng.next() < self.dropout { return None }
         let br = self.truth.rot() * rz(pose.joints[0]) * self.tilt;
         let n = V3::new(self.rng.gauss(), self.rng.gauss(), self.rng.gauss()) * self.noise_mm;
-        Some((br, self.truth.to_world(V3::from(pose.xyz)) - br * V3::from(self.truth.tool_offset_mm) + n))
+        Some((br, self.truth.to_world(V3::from(pose.xyz) + self.moved) - br * V3::from(self.truth.tool_offset_mm) + n))
     }
 }
 
 // -------------------------------------------------------------------- follow
 
-/// Reachable region for the tool, robot frame. Defaults are conservative
-/// Magician limits; widen per arm after checking the real envelope. The
-/// no-go zone is the printed base rim: within `no_go_r_mm` of the J1 axis
-/// the tool never goes below `no_go_z_mm`, whatever the other limits say.
+/// Where the tool may go, robot frame: anywhere `reach_within` its joint
+/// limits, above the table, and off the printed base rim (within
+/// `no_go_r_mm` of the J1 axis never below `no_go_z_mm`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Workspace { pub r_min_mm: f64, pub r_max_mm: f64, pub z_min_mm: f64, pub z_max_mm: f64, pub yaw_max_deg: f64, pub no_go_r_mm: f64, pub no_go_z_mm: f64 }
+pub struct Workspace {
+    /// Lowest the tool tip may go: the table plus clearance. The tool length
+    /// is in `p` already (the controller's xyz is the tip, its offset read
+    /// off the pose by `tool_offset`). Named apart from the old box's `z_min_mm`
+    /// so a saved box floor doesn't carry over.
+    pub floor_z_mm: f64,
+    pub no_go_r_mm: f64,
+    pub no_go_z_mm: f64,
+    /// Per-arm limits, inside `JOINT_LIMITS`: tighten after a jog test.
+    pub joint_limits: [[f64; 2]; 3],
+}
 
 impl Default for Workspace {
-    fn default() -> Self {
-        Self { r_min_mm: 150.0, r_max_mm: 300.0, z_min_mm: -30.0, z_max_mm: 130.0, yaw_max_deg: 90.0, no_go_r_mm: 120.0, no_go_z_mm: TABLE_Z_MM + 55.0 }
-    }
+    fn default() -> Self { Self { floor_z_mm: TABLE_Z_MM + 10.0, no_go_r_mm: 120.0, no_go_z_mm: TABLE_Z_MM + 55.0, joint_limits: JOINT_LIMITS } }
 }
 
 impl Workspace {
-    /// ponytail: clamps the target, not the path; PTP (MOVJ) and CP paths
-    /// between two allowed points can still dip. Fine while both ends are
-    /// outside the rim radius or above rim height (the defaults); a path
-    /// check is the upgrade if the floor is ever opened up near the base.
-    pub fn clamp(&self, p: V3) -> V3 {
-        let yaw = p.y.atan2(p.x).clamp(-self.yaw_max_deg.to_radians(), self.yaw_max_deg.to_radians());
-        let r = p.x.hypot(p.y).clamp(self.r_min_mm, self.r_max_mm);
-        let mut z = p.z.clamp(self.z_min_mm, self.z_max_mm);
-        if r <= self.no_go_r_mm { z = z.max(self.no_go_z_mm) }
-        V3::new(r * yaw.cos(), r * yaw.sin(), z)
+    /// The joints for `p`, or why the tool may not go there.
+    /// ponytail: checks the target, not the path; PTP (MOVJ) and CP paths
+    /// between two allowed points can still dip near the rim. A path check
+    /// is the upgrade if that ever bites.
+    pub fn allows(&self, p: V3, tool: V3) -> Result<Joints, String> {
+        if p.z < self.floor_z_mm - 1e-9 { return Err(format!("{:.0} mm above the table is below the floor ({:.0} mm)", p.z - TABLE_Z_MM, self.floor_z_mm - TABLE_Z_MM)) }
+        if p.x.hypot(p.y) <= self.no_go_r_mm && p.z < self.no_go_z_mm - 1e-9 { return Err("inside the base-rim no-go zone".into()) }
+        reach_within(p, tool, &self.joint_limits)
+    }
+
+    /// `p` if allowed, else the allowed point nearest it on the straight
+    /// line from `from` (which must be allowed): bisected to 0.1 mm.
+    pub fn nearest(&self, p: V3, from: V3, tool: V3) -> Option<V3> {
+        if self.allows(p, tool).is_ok() { return Some(p) }
+        self.allows(from, tool).ok()?;
+        let (mut ok, mut bad) = (0.0, 1.0);
+        while (bad - ok) * (p - from).norm() > 0.1 {
+            let m = 0.5 * (ok + bad);
+            if self.allows(from + (p - from) * m, tool).is_ok() { ok = m } else { bad = m }
+        }
+        Some(from + (p - from) * ok)
     }
 }
 
@@ -551,13 +627,13 @@ pub fn follow_step(target: V3, robot_xyz: V3, drift: &Drift, cal: &Calibration, 
     let raw = robot_xyz + step;
     let moving = err.norm() > p.deadband_mm;
     // Never stream an unreachable point (the controller alarms and halts).
-    // Full step out of reach (a joint limit, which the box clamp can't see):
-    // slide along the limit with the part of the step that still reaches —
-    // horizontal only, vertical only, then shorter. Nothing reaches = hold.
+    // Full step out of reach: slide along the limit with the part of the
+    // step that still reaches — horizontal only, vertical only, then
+    // shorter. Nothing reaches = hold.
     let (h, v) = (V3::new(step.x, step.y, 0.0), V3::new(0.0, 0.0, step.z));
     let cmd = [step, h, v, step * 0.5, h * 0.5, v * 0.5, step * 0.25].iter()
-        .map(|s| ws.clamp(robot_xyz + s))
-        .find(|c| (c - robot_xyz).norm() > 0.05 && reach(*c, tool).is_some());
+        .map(|s| robot_xyz + s)
+        .find(|c| (c - robot_xyz).norm() > 0.05 && ws.allows(*c, tool).is_ok());
     FollowStep {
         desired_world: desired.into(),
         desired_robot: cal.to_robot(desired - drift.0).into(),
@@ -603,22 +679,64 @@ mod tests {
         } } }
     }
 
-    /// Reach = IK solution inside the joint limits: every calibration stop
-    /// is reachable and there are enough of them; beyond the arm's length,
-    /// behind the base (J1 > 90) and high-and-close (J2 < 0) are not.
+    /// Reach = IK inside the joint limits: each joint reaches right up to
+    /// its limit and not past it; the calibration stops are all reachable.
     #[test]
-    fn reach_covers_the_workspace_and_nothing_beyond() {
-        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
-        let grid = calibration_grid(&ws, tool);
-        assert!(grid.len() >= 10, "{} stops", grid.len());
-        for p in &grid { assert!(reach(V3::from(*p), tool).is_some(), "{p:?} unreachable") }
-        for (r, yaw, z) in [(300.0, 90.0, -30.0), (300.0, 0.0, 100.0), (150.0, -90.0, -30.0)] {
-            let a: f64 = f64::to_radians(yaw);
-            assert!(reach(V3::new(r * a.cos(), r * a.sin(), z), tool).is_some(), "r {r} yaw {yaw} z {z}");
-        }
-        assert!(reach(V3::new(175.0, 0.0, 105.0), tool).is_none(), "needs J2 < 0");
+    fn reach_stops_exactly_at_each_joint_limit() {
+        let tool = V3::from(SIM_TOOL);
+        let ws = Workspace { floor_z_mm: -1e9, no_go_r_mm: 0.0, ..Default::default() }; // joints only
+        let mid = [0.0, 40.0, 45.0];
+        for k in 0..3 { for side in 0..2 {
+            // The manual's numbers, literally: a test reading JOINT_LIMITS would pass whatever it holds.
+            let lim = [[-90.0, 90.0], [0.0, 85.0], [-10.0, 90.0]][k][side];
+            let inward = if side == 0 { 0.2 } else { -0.2 };
+            let at = |d: f64| { let mut j = mid; j[k] = lim + d; dobot_xyz(j, tool) };
+            assert!(ws.allows(at(inward), tool).is_ok(), "J{} just inside {lim}", k + 1);
+            assert!(ws.allows(at(-inward), tool).is_err(), "J{} just outside {lim}", k + 1);
+        } }
         assert!(reach(V3::new(400.0, 0.0, 0.0), tool).is_none(), "beyond L1 + L2 + tool");
-        assert!(reach(V3::new(-200.0, 10.0, 50.0), tool).is_none(), "behind the base: J1 out of range");
+        let grid = calibration_grid(&Workspace::default(), tool);
+        assert!(grid.len() >= 10, "{} stops", grid.len());
+        for p in &grid { assert!(Workspace::default().allows(V3::from(*p), tool).is_ok(), "{p:?}") }
+    }
+
+    /// The old r 150..300 / z -30..130 / yaw ±90 box cut off reachable
+    /// space; whatever of it the joints reach now passes, and reach goes
+    /// beyond it (closer in, higher). Nothing goes below the table.
+    #[test]
+    fn workspace_is_the_joint_envelope_above_the_table() {
+        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        let mut passed = 0;
+        for r in [150.0, 300.0] { for z in [-30.0, 130.0] { for yaw in [-90.0f64, 0.0, 90.0] {
+            let p = V3::new(r * yaw.to_radians().cos(), r * yaw.to_radians().sin(), z);
+            assert_eq!(ws.allows(p, tool).is_ok(), reach(p, tool).is_some(), "{p}: the box no longer gates");
+            passed += ws.allows(p, tool).is_ok() as usize;
+        } } }
+        assert!(passed >= 6, "{passed} of the 12 old box corners reachable");
+        // Past the old box (measured envelope at y = 0): in at r 125 (z 0),
+        // up at z 150 (r 220), out at r 335 (z 0), down to z -120 (r 220).
+        for p in [V3::new(125.0, 0.0, 0.0), V3::new(220.0, 0.0, 150.0), V3::new(335.0, 0.0, 0.0), V3::new(220.0, 0.0, -120.0)] { assert!(ws.allows(p, tool).is_ok(), "{p}: {:?}", ws.allows(p, tool)) }
+        // The table: with a tip hanging 60 mm below the wrist (a pen), the
+        // joints reach under the table top; the floor refuses it.
+        let pen = V3::new(59.7, 0.0, -60.0);
+        let low = V3::new(260.0, 0.0, TABLE_Z_MM - 5.0);
+        assert!(reach(low, pen).is_some() && ws.allows(low, pen).unwrap_err().contains("floor"), "{:?} {:?}", reach(low, pen), ws.allows(low, pen));
+        assert!(ws.allows(V3::new(260.0, 0.0, ws.floor_z_mm + 1.0), pen).is_ok());
+    }
+
+    /// Out-of-reach targets snap to the reachable point nearest them on the
+    /// way from the current pose, right on the limit.
+    #[test]
+    fn nearest_lands_on_the_limit() {
+        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        let from = V3::new(250.0, 0.0, 0.0);
+        for p in [V3::new(450.0, 0.0, 0.0), V3::new(250.0, 0.0, -300.0), V3::new(-200.0, 50.0, 0.0), V3::new(250.0, 0.0, 30.0)] {
+            let n = ws.nearest(p, from, tool).unwrap();
+            assert!(ws.allows(n, tool).is_ok(), "{p} -> {n} not allowed");
+            let beyond = n + (p - from).normalize() * 0.5;
+            assert!((n - p).norm() < 1e-9 || ws.allows(beyond, tool).is_err(), "{p} -> {n}: stopped short of the limit");
+        }
+        assert_eq!(ws.nearest(V3::new(450.0, 0.0, 0.0), V3::new(500.0, 0.0, 0.0), tool), None, "from must be allowed");
     }
 
     /// Golden reach table for the page's client-side check
@@ -626,10 +744,10 @@ mod tests {
     #[test]
     fn reach_golden_table_for_the_page() {
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
-        let ok = |x: f64, y: f64, z: f64| { let p = V3::new(x, y, z); (ws.clamp(p) - p).norm() <= 0.5 && reach(p, tool).is_some() };
         let golden = [((230.0, 60.0, 40.0), true), ((175.0, 0.0, 105.0), false), ((300.0, 0.0, 100.0), true), ((150.0, -150.0, -30.0), true),
-            ((290.0, 0.0, 125.0), true), ((160.0, 0.0, 120.0), false), ((200.0, 0.0, -30.0), true), ((260.0, 0.0, 130.0), true), ((400.0, 0.0, 0.0), false), ((100.0, 0.0, -120.0), false)];
-        for ((x, y, z), want) in golden { assert_eq!(ok(x, y, z), want, "({x}, {y}, {z})") }
+            ((125.0, 0.0, 0.0), true), ((160.0, 0.0, 120.0), false), ((220.0, 0.0, 150.0), true), ((260.0, 0.0, -133.0), false), ((400.0, 0.0, 0.0), false), ((100.0, 0.0, -120.0), false),
+            ((0.0, -250.0, 0.0), true), ((-10.0, -250.0, 0.0), false)];
+        for ((x, y, z), want) in golden { assert_eq!(ws.allows(V3::new(x, y, z), tool).is_ok(), want, "({x}, {y}, {z}): {:?}", ws.allows(V3::new(x, y, z), tool)) }
     }
 
     #[test]
@@ -751,31 +869,36 @@ mod tests {
 
     #[test]
     fn commands_stay_inside_the_workspace() {
-        let (id, ws) = (cal(Matrix3::identity(), V3::zeros()), Workspace::default());
+        let (id, ws, tool) = (cal(Matrix3::identity(), V3::zeros()), Workspace::default(), V3::from(SIM_TOOL));
         let p = FollowParams { max_step_mm: 1000.0, gain: 1.0, ..Default::default() };
         let mut dir = V3::x();
-        // Target beside the base: the hold point falls inside r_min.
-        let s = follow_step(V3::new(20.0, 0.0, 200.0), V3::new(200.0, 0.0, 50.0), &Drift::default(), &id, &mut dir, &p, &ws, V3::from(SIM_TOOL));
+        // Target beside the base: the hold point is out of reach.
+        let s = follow_step(V3::new(20.0, 0.0, 200.0), V3::new(200.0, 0.0, 50.0), &Drift::default(), &id, &mut dir, &p, &ws, tool);
         let c = V3::from(s.command_robot.unwrap());
-        assert!(s.clamped);
-        assert!(c.x.hypot(c.y) >= ws.r_min_mm - 1e-9 && c.z <= ws.z_max_mm + 1e-9);
+        assert!(s.clamped && ws.allows(c, tool).is_ok(), "{c}");
     }
 
     /// The printed base rim: never below rim height within its radius,
-    /// whatever the radial limits are set to; outside the radius the floor
-    /// is the normal z_min.
+    /// whatever the joints can reach; outside the radius only the floor.
     #[test]
     fn no_go_zone_keeps_the_tool_off_the_base_rim() {
-        // Limits opened up so only the zone stands between the tool and the rim.
-        let ws = Workspace { r_min_mm: 60.0, z_min_mm: -130.0, ..Default::default() };
-        let rim_z = ws.no_go_z_mm;
-        for p in [V3::new(90.0, 20.0, -100.0), V3::new(0.0, 0.0, -200.0), V3::new(-50.0, 70.0, -30.0 + rim_z), V3::new(60.0, 0.0, rim_z - 0.1)] {
-            let c = ws.clamp(p);
-            assert!(c.x.hypot(c.y) > ws.no_go_r_mm || c.z >= rim_z - 1e-9, "{p} -> {c}: inside the rim zone below rim height");
+        let ws = Workspace::default();
+        let tool = V3::from(SIM_TOOL);
+        for p in [V3::new(110.0, 20.0, -100.0), V3::new(80.0, 70.0, ws.no_go_z_mm - 1.0), V3::new(115.0, 0.0, ws.no_go_z_mm - 0.1)] {
+            assert!(ws.allows(p, tool).unwrap_err().contains("no-go"), "{p}");
         }
-        // Outside the zone: only the workspace floor applies.
-        for p in [V3::new(200.0, 0.0, -25.0), V3::new(200.0, 0.0, -120.0)] {
-            assert!((ws.clamp(p) - p).norm() < 1e-9, "{p} moved");
-        }
+        assert!(ws.allows(V3::new(250.0, 0.0, -120.0), tool).is_ok(), "outside the zone the floor applies, not the rim");
+    }
+
+    #[test]
+    fn alarm_bits_decode_little_endian_per_byte() {
+        // The ALARM Description's worked example: bits 0 and 67 = reset + J2 negative limit.
+        let mut b = [0u8; 16];
+        b[0] = 0x01; b[8] = 0x08;
+        assert_eq!(alarm_bits(&b), [0x00, 0x43]);
+        assert_eq!(alarm_name(0x43), ("limit", "J2 at its lower limit"));
+        assert_eq!(alarm_name(0x51).0, "lost_step");
+        // Seen on the bench before a Home: [80, 81, 82].
+        assert!([80u8, 81, 82].iter().all(|c| alarm_name(*c).0 == "lost_step"));
     }
 }

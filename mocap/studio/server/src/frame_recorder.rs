@@ -182,6 +182,13 @@ pub struct RecordedArm {
     /// World skeleton from the reported joints (table, shoulder, elbow,
     /// wrist, tool); None before calibration.
     pub skeleton: Option<Vec<[f64; 3]>>,
+    /// |ir_tool - reported_world|, mm, as the trust check saw it.
+    pub residual_mm: Option<f64>,
+    /// The reported pose was believed this tick: ground-truth runs drop
+    /// the frames where it wasn't.
+    pub trusted: bool,
+    /// Active controller alarm codes (arm.rs `alarm_name`).
+    pub alarms: Vec<u8>,
 }
 
 /// One camera of the rig in use: K, resolution and world pose (OpenCV
@@ -743,9 +750,14 @@ impl FrameRecorder {
                                 record_log_error(stream.log("world/arm/ir_tool", &rerun::Points3D::new([f(p)])
                                     .with_radii([rerun::components::Radius::new_ui_points(5.0)]).with_colors([[52, 211, 153]])), &mut first_error);
                             }
-                            if let (Some(r), Some(m)) = (a.reported_world, a.ir_tool) {
-                                let e = ((r[0] - m[0]).powi(2) + (r[1] - m[1]).powi(2) + (r[2] - m[2]).powi(2)).sqrt();
+                            if let Some(e) = a.residual_mm {
                                 record_log_error(stream.log("arm/ir_error_mm", &rerun::Scalars::single(e)), &mut first_error);
+                            }
+                            record_log_error(stream.log("arm/trusted", &rerun::Scalars::single(if a.trusted { 1.0 } else { 0.0 })), &mut first_error);
+                            record_log_error(stream.log("arm/alarm_count", &rerun::Scalars::single(a.alarms.len() as f64)), &mut first_error);
+                            if !a.alarms.is_empty() {
+                                let names: Vec<String> = a.alarms.iter().map(|c| format!("0x{c:02x} {}", mocap_io::arm::alarm_name(*c).1)).collect();
+                                record_log_error(stream.log("arm/alarms", &rerun::TextLog::new(names.join(", "))), &mut first_error);
                             }
                             if let Some(p) = a.target {
                                 record_log_error(stream.log("world/arm/target", &rerun::Points3D::new([f(p)])

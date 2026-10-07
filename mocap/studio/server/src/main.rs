@@ -7237,6 +7237,7 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/arm/home", post(arm_routes::home))
         .route("/api/arm/move", post(arm_routes::move_to))
         .route("/api/arm/calibrate", post(arm_routes::calibrate))
+        .route("/api/arm/clear-alarms", post(arm_routes::clear_alarms))
         .route("/api/arm/follow", post(arm_routes::follow))
         .route("/api/arm/touch", post(arm_routes::touch))
         .route("/api/arm/config", axum::routing::put(arm_routes::config))
