@@ -51,6 +51,8 @@ export interface ArmCalibration { tool_offset_mm: V3; rms_mm: number; max_mm: nu
 export interface ArmStatus {
   connected: string | null;
   sim_ee: boolean;
+  /* Finished a Home on this connection; the server refuses motion until then. */
+  homed: boolean;
   mode: "idle" | "moving" | "calibrating" | "following";
   pose: { xyz: V3; joints: [number, number, number, number] } | null;
   alarm: boolean;

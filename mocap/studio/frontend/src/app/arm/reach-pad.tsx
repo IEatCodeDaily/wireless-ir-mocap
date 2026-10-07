@@ -3,10 +3,11 @@
 /* Reach-aware control surface for the arm, in the robot's own cylinder
  * coordinates: a top-down pad (x forward = up, y left = left) shading every
  * point the tool can reach at the target height, and a Z bar shading the
- * heights reachable at the target spot. Click or drag on either to set the
- * target; it is sent on release, and only if reachable (same check as the
- * server, reach.ts). */
-import { useMemo, useRef, useState } from "react";
+ * heights reachable at the target spot. Drag on the pad for x, y and scroll
+ * (or Shift+drag) on it for z in the same gesture; the Z bar also drags.
+ * The target is sent on release / when scrolling pauses, and only if
+ * reachable (same check as the server, reach.ts). */
+import { useEffect, useMemo, useRef, useState } from "react";
 import { reachable } from "./reach";
 
 type V3 = [number, number, number];
@@ -17,6 +18,8 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
   pose: V3 | null; goal: V3 | null; ws: Ws; tool: V3 | null; disabled: boolean; onMove: (p: V3) => void;
 }) {
   const [draft, setDraft] = useState<V3 | null>(null);
+  const dragging = useRef(false);
+  const wheelTimer = useRef<number | undefined>(undefined);
   const R = ws.r_max_mm + 20;
   const target = draft ?? goal ?? pose;
   const z = target?.[2] ?? 0;
@@ -56,11 +59,46 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
     const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM()!.inverse());
     return [base[0], base[1], Math.round(Math.min(ws.z_max_mm, Math.max(ws.z_min_mm, -p.y)))];
   };
+  const send = (p: V3 | null) => { if (p && !reachable(p, ws, tool)) onMove(p); setDraft(null); };
+  // Shift+drag on the pad = z (up = higher): x, y stay where the drag started.
+  const shiftZ = useRef<{ y: number; z: number; base: V3 } | null>(null);
   const drag = (from: (e: React.PointerEvent) => V3 | null) => ({
-    onPointerDown: (e: React.PointerEvent) => { if (disabled) return; (e.target as Element).setPointerCapture(e.pointerId); setDraft(from(e)); },
-    onPointerMove: (e: React.PointerEvent) => { if (draft) setDraft(from(e)); },
-    onPointerUp: () => { if (draft && !reachable(draft, ws, tool)) onMove(draft); setDraft(null); },
+    onPointerDown: (e: React.PointerEvent) => {
+      if (disabled) return;
+      (e.target as Element).setPointerCapture(e.pointerId); dragging.current = true;
+      const base = draft ?? target;
+      shiftZ.current = e.shiftKey && from === fromPad && base ? { y: e.clientY, z: base[2], base } : null;
+      setDraft(shiftZ.current ? base : from(e));
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      if (!dragging.current) return;
+      const sz = shiftZ.current;
+      if (sz) { const z = Math.round(Math.min(ws.z_max_mm, Math.max(ws.z_min_mm, sz.z + (sz.y - e.clientY) * 0.5))); setDraft([sz.base[0], sz.base[1], z]); }
+      else { const p = from(e); if (p && draft && from === fromPad) p[2] = draft[2]; setDraft(p); }
+    },
+    onPointerUp: () => { dragging.current = false; shiftZ.current = null; send(draft); },
   });
+  // Scroll on the pad = z, 5 mm a notch; works mid-drag too. Sent 400 ms after the last notch unless a drag is still on.
+  const onWheel = (e: WheelEvent) => {
+    if (disabled) return;
+    e.preventDefault();
+    setDraft((d) => {
+      const base = d ?? target; if (!base) return d;
+      const z = Math.round(Math.min(ws.z_max_mm, Math.max(ws.z_min_mm, base[2] - Math.sign(e.deltaY) * 5)));
+      const next: V3 = [base[0], base[1], z];
+      window.clearTimeout(wheelTimer.current);
+      wheelTimer.current = window.setTimeout(() => { if (!dragging.current) send(next); }, 400);
+      return next;
+    });
+  };
+  // Non-passive listener: React's onWheel is passive and can't stop the page scrolling.
+  const wheelRef = useRef(onWheel); wheelRef.current = onWheel;
+  useEffect(() => {
+    const el = pad.current; if (!el) return;
+    const h = (e: WheelEvent) => wheelRef.current(e);
+    el.addEventListener("wheel", h, { passive: false });
+    return () => { el.removeEventListener("wheel", h); window.clearTimeout(wheelTimer.current); };
+  }, []);
   const why = draft ? reachable(draft, ws, tool) : null;
   const r = target ? Math.hypot(target[0], target[1]) : null;
   const yaw = target ? (Math.atan2(target[1], target[0]) * 180) / Math.PI : null;
@@ -98,7 +136,7 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
       </div>
     </div>
     <p className={`text-xs tabular-nums ${why ? "text-amber-400" : "text-muted-foreground"}`}>
-      {why ? `Can't go there: ${why}` : target ? `target r ${r!.toFixed(0)} mm · yaw ${yaw!.toFixed(0)}° · z ${target[2].toFixed(0)} mm — green = reachable at this height` : "connect the arm"}
+      {why ? `Can't go there: ${why}` : target ? `target r ${r!.toFixed(0)} mm · yaw ${yaw!.toFixed(0)}° · z ${target[2].toFixed(0)} mm — drag: x, y · scroll or Shift+drag: z · green = reachable at that height` : "connect the arm"}
     </p>
   </div>;
 }

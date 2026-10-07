@@ -92,6 +92,12 @@ pub struct ArmStatus {
     pub connected: Option<String>,
     /// The end effector is simulated (sim arm), not seen by the cameras.
     pub sim_ee: bool,
+    /// The arm has finished a Home on this connection. The Dobot has no
+    /// absolute encoders: until it homes, its reported joint angles (and so
+    /// every limit check made from them) can be off, and a "reachable" move
+    /// drives a joint into its hard stop (gear grinding). Motion is refused
+    /// until then.
+    pub homed: bool,
     /// "idle" | "moving" | "calibrating" | "following"
     pub mode: &'static str,
     pub pose: Option<ArmPose>,
@@ -143,7 +149,7 @@ impl ArmHub {
         Self {
             tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None),
             status: Mutex::new(ArmStatus {
-                connected: None, sim_ee: false, mode: "idle", pose: None, alarm: false, error: None,
+                connected: None, sim_ee: false, homed: false, mode: "idle", pose: None, alarm: false, error: None,
                 ee_ir: None, ee_seen: false, ee_reported_world: None, ee_error_mm: None, skeleton: None, candidates: Vec::new(),
                 target: None, target_id: None, target_lost: false, drift_mm: [0.0; 3], follow: None, goal: None, goal_view: None,
                 calibration: saved.calibration, calibration_progress: None, config: saved.config,
@@ -191,6 +197,8 @@ enum Mode {
 struct Worker {
     state: AppState, arm: Option<Box<dyn Arm>>, sim: Option<SimEe>, mode: Mode, drift: Drift,
     last_xyz: Option<V3>, still_since: Instant, tick: u64,
+    /// A Home is the move in flight (homed is set when it drains).
+    homing: bool,
     /// Sim only: add the demo target dot when no real tracks arrive.
     sim_dot: bool,
 }
@@ -199,7 +207,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -234,7 +242,7 @@ impl Worker {
         self.set(|s| s.error = None);
         let r: Result<(), String> = (|| {
             match cmd {
-                Cmd::Stop => { self.mode = Mode::Idle; if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)?; a.clear_alarms().map_err(e)?; } }
+                Cmd::Stop => { self.mode = Mode::Idle; self.homing = false; if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)?; a.clear_alarms().map_err(e)?; } }
                 Cmd::Connect { driver, port } => {
                     self.mode = Mode::Idle;
                     self.arm = None;
@@ -250,13 +258,14 @@ impl Worker {
                     if driver == "sim" { self.sim = Some(SimEe::new(1, 0.3, 0.05)) }
                     self.arm = Some(arm);
                     let sim = self.sim.is_some();
-                    self.set(|s| { s.connected = Some(name); s.sim_ee = sim; });
+                    self.homing = false;
+                    self.set(|s| { s.connected = Some(name); s.sim_ee = sim; s.homed = driver == "sim"; });
                 }
                 Cmd::Disconnect => {
                     if let Some(mut a) = self.arm.take() { let _ = a.stop(); }
                     self.sim = None;
                     self.mode = Mode::Idle;
-                    self.set(|s| { s.connected = None; s.pose = None; s.sim_ee = false; s.ee_ir = None; s.ee_seen = false; s.skeleton = None; s.candidates.clear(); });
+                    self.set(|s| { s.connected = None; s.homed = false; s.pose = None; s.sim_ee = false; s.ee_ir = None; s.ee_seen = false; s.skeleton = None; s.candidates.clear(); });
                 }
                 Cmd::Config(c) => {
                     // A calibration belongs to the body it was solved for.
@@ -265,10 +274,13 @@ impl Worker {
                 }
                 cmd => {
                     let arm = self.arm.as_mut().ok_or("no arm connected")?;
-                    let (cfg, cal) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone()) };
+                    let (cfg, cal, homed) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone(), s.homed) };
+                    if !homed && !matches!(cmd, Cmd::Home | Cmd::Follow(false, _)) {
+                        return Err("home the arm first: until it homes, its joint angles are unknown and limits can't be enforced".into());
+                    }
                     match cmd {
                         // Home first clears a latched alarm: the controller ignores queued moves while one is set.
-                        Cmd::Home => { arm.clear_alarms().map_err(e)?; arm.home().map_err(e)?; self.mode = Mode::Moving; self.set(|s| s.goal = None) }
+                        Cmd::Home => { arm.clear_alarms().map_err(e)?; arm.home().map_err(e)?; self.mode = Mode::Moving; self.homing = true; self.set(|s| s.goal = None) }
                         Cmd::Move { xyz, world } => {
                             let pose = arm.pose().map_err(e)?;
                             let p = if world {
@@ -326,7 +338,10 @@ impl Worker {
         let Some(arm) = self.arm.as_mut() else { return Ok(()) };
         let pose = arm.pose().map_err(e)?;
         let alarm = self.tick % 10 == 0 && arm.alarm().map_err(e)?;
-        if matches!(self.mode, Mode::Moving) && arm.idle().map_err(e)? { self.mode = Mode::Idle }
+        if matches!(self.mode, Mode::Moving) && arm.idle().map_err(e)? {
+            self.mode = Mode::Idle;
+            if std::mem::take(&mut self.homing) { self.set(|s| s.homed = true) }
+        }
         self.step_with(pose, alarm)
     }
 
@@ -524,6 +539,23 @@ mod tests {
         let mut w = Worker::new(state.clone());
         w.handle(Cmd::Connect { driver: "sim".into(), port: None });
         (state, w)
+    }
+
+    /// A Dobot reports joint angles relative to wherever it powered on until
+    /// it homes; a move checked against those angles ground a joint into its
+    /// hard stop on the real arm. Motion must wait for a completed Home.
+    #[test]
+    fn real_arm_refuses_motion_until_homed() {
+        let (state, mut w) = sim_worker();
+        state.arm.status.lock().homed = false; // as a Dobot connection starts
+        w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
+        assert!(state.arm.status.lock().error.as_deref().is_some_and(|m| m.contains("home the arm first")));
+        assert_eq!(w.state.arm.status.lock().goal, None);
+        w.handle(Cmd::Home);
+        settle(&mut w);
+        assert!(state.arm.status.lock().homed, "a finished Home unlocks motion");
+        w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
+        assert_eq!(state.arm.status.lock().error, None);
     }
 
     fn settle(w: &mut Worker) {

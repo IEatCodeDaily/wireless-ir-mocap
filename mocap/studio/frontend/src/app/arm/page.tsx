@@ -71,6 +71,8 @@ export default function ArmPage() {
   const jogWhy = (axis: number, sign: number) => { const p = jogTo(axis, sign); return p && cfg ? reachable(p, cfg.workspace, tool) : null; };
   const jog = (axis: number, sign: number) => { const p = jogTo(axis, sign); if (p) run.mutate(() => api.armMove(p)); };
   const lost = !!s?.pose && !!cfg && !!reachable(s.pose.xyz, cfg.workspace, tool);
+  // Until a Home finishes the arm's joint angles are unknown: every motion control but Home is off.
+  const unhomed = connected && s?.homed === false; // absent = a server without the guard: don't lock the UI
   const picked = pick != null && s?.candidates.some((c) => c.id === pick) ? pick : null;
 
   return <div className="flex flex-col gap-3 2xl:h-full 2xl:min-h-0">
@@ -115,15 +117,17 @@ export default function ArmPage() {
             <Stat label="Joints J1 / J2 / J3 (°)" value={s?.pose ? s.pose.joints.slice(0, 3).map((v) => v.toFixed(1)).join(" / ") : "—"} />
             <Stat label="Tool xyz, world (mm)" value={xyz(s?.ee_reported_world)} />
           </div>
-          {connected && lost && <p className="rounded-md bg-amber-400/10 px-2 py-1.5 text-xs text-amber-300">The arm is outside its workspace ({reachable(s!.pose!.xyz, cfg!.workspace, tool)}), so no move can start from here. Press <b>Home</b> first.</p>}
+          {unhomed
+            ? <p className="rounded-md bg-amber-400/10 px-2 py-1.5 text-xs text-amber-300">Press <b>Home</b> before moving: until the arm homes, its joint angles aren't known and the reach limits can't protect it.</p>
+            : connected && lost && <p className="rounded-md bg-amber-400/10 px-2 py-1.5 text-xs text-amber-300">The arm is outside its workspace ({reachable(s!.pose!.xyz, cfg!.workspace, tool)}), so no move can start from here. Press <b>Home</b> first.</p>}
         </Card>
 
         <Card className="shrink-0 gap-3 p-4">
           <div className="flex items-center justify-between gap-2">
             <p className="text-sm font-semibold">Move</p>
-            <Button size="sm" variant="outline" disabled={!connected || busy} onClick={() => run.mutate(api.armHome)}><House /> Home</Button>
+            <Button size="sm" variant={unhomed ? "default" : "outline"} disabled={!connected || busy} onClick={() => run.mutate(api.armHome)}><House /> Home</Button>
           </div>
-          {cfg && <ReachPad pose={s?.pose?.xyz ?? null} goal={s?.goal ?? null} ws={cfg.workspace} tool={tool} disabled={!connected || busy || lost}
+          {cfg && <ReachPad pose={s?.pose?.xyz ?? null} goal={s?.goal ?? null} ws={cfg.workspace} tool={tool} disabled={!connected || busy || lost || unhomed}
             onMove={(p) => run.mutate(() => api.armMove(p))} />}
           <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-3">
             <span className="text-xs text-muted-foreground">Jog step</span>
@@ -131,8 +135,8 @@ export default function ArmPage() {
           </div>
           <div className="grid grid-cols-3 gap-1.5">
             {(["X", "Y", "Z"] as const).map((a, k) => <div key={a} className="flex items-center gap-1">
-              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || !!jogWhy(k, -1)} title={jogWhy(k, -1) ?? undefined} onClick={() => jog(k, -1)} aria-label={`${a} minus ${step} mm`}>−{a}</Button>
-              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || !!jogWhy(k, 1)} title={jogWhy(k, 1) ?? undefined} onClick={() => jog(k, 1)} aria-label={`${a} plus ${step} mm`}>+{a}</Button>
+              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || unhomed || !!jogWhy(k, -1)} title={jogWhy(k, -1) ?? undefined} onClick={() => jog(k, -1)} aria-label={`${a} minus ${step} mm`}>−{a}</Button>
+              <Button size="sm" variant="outline" className="h-8 flex-1 px-0 tabular-nums" disabled={!connected || busy || unhomed || !!jogWhy(k, 1)} title={jogWhy(k, 1) ?? undefined} onClick={() => jog(k, 1)} aria-label={`${a} plus ${step} mm`}>+{a}</Button>
             </div>)}
           </div>
           <div className="space-y-1.5 border-t border-border/50 pt-3">
@@ -144,7 +148,7 @@ export default function ArmPage() {
             <div className="grid grid-cols-[repeat(3,minmax(0,1fr))_auto] gap-1.5">
               {["x", "y", "z"].map((a, k) => <Input key={a} type="number" step="1" aria-label={`${frame} ${a} mm`} className="h-8 px-2 tabular-nums" value={fields[k]}
                 onChange={(e) => setGoal(fields.map((v, i) => (i === k ? e.target.value : v)))} />)}
-              <Button size="sm" className="h-8" disabled={!connected || busy || !goalOk || !!why} onClick={() => run.mutate(() => api.armMove(goalP, frame).then(() => setGoal(null)))}>Go</Button>
+              <Button size="sm" className="h-8" disabled={!connected || busy || unhomed || !goalOk || !!why} onClick={() => run.mutate(() => api.armMove(goalP, frame).then(() => setGoal(null)))}>Go</Button>
             </div>
             <p className={`text-xs ${why ? "text-amber-400" : "text-muted-foreground"}`}>
               {why ?? (frame === "world" ? "IR world frame: the server converts through the calibration and refuses it if out of reach." : "Reachable. Robot frame: x forward, y left, z up, mm.")}
@@ -177,7 +181,7 @@ export default function ArmPage() {
         <Card className="shrink-0 gap-3 p-4">
           <div className="flex items-center justify-between gap-2">
             <p className="text-sm font-semibold">Calibration</p>
-            <Button size="sm" disabled={!connected || busy || s?.mode === "moving"} onClick={() => run.mutate(api.armCalibrate)}>{cal ? "Recalibrate" : "Calibrate"}</Button>
+            <Button size="sm" disabled={!connected || busy || unhomed || s?.mode === "moving"} onClick={() => run.mutate(api.armCalibrate)}>{cal ? "Recalibrate" : "Calibrate"}</Button>
           </div>
           {cfg && <label className="flex items-center gap-2 text-xs text-muted-foreground">End-effector body
             <NativeSelect className="h-7 min-w-0 flex-1 text-xs" value={cfg.ee_body} disabled={s?.sim_ee} onChange={(e) => setDraft({ ...cfg, ee_body: e.target.value })} aria-label="End-effector body" title="Rigid bodies from the Tracking page">
@@ -212,7 +216,7 @@ export default function ArmPage() {
             <p className="text-sm font-semibold">Keep distance</p>
             {s?.mode === "following"
               ? <Button size="sm" variant="secondary" onClick={() => run.mutate(() => api.armFollow(false))}>Stop</Button>
-              : <Button size="sm" disabled={!connected || !cal || busy} onClick={() => run.mutate(() => api.armFollow(true, picked ?? undefined))}>{picked != null ? `Follow #${picked}` : "Follow nearest"}</Button>}
+              : <Button size="sm" disabled={!connected || !cal || busy || unhomed} onClick={() => run.mutate(() => api.armFollow(true, picked ?? undefined))}>{picked != null ? `Follow #${picked}` : "Follow nearest"}</Button>}
           </div>
           <div className="space-y-1">
             <p className="text-xs text-muted-foreground">Dots (confirmed tracks not in a rigid body){!cal && " — calibrate to see them in the arm's frame"}</p>
