@@ -2,8 +2,8 @@
 
 /* Tracking 3D view: pinhole frustums from saved K + [R|t], live centroid rays,
  * and tracks. Three.js works in metres; the calibration is in millimetres. */
-import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
-import { Canvas, useThree } from "@react-three/fiber";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from "react";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Html, OrbitControls } from "@react-three/drei";
 import { Line } from "@/lib/fat-line";
 import * as THREE from "three";
@@ -173,51 +173,81 @@ export function VolumeLegend({ children }: { children?: ReactNode }) {
 
 /* `minimal`: object focus - a marker is just a small dot (no trail, label or
  * velocity), so the body pose reads without the point cloud in the way. */
+/* Poses arrive ~35/s with uneven WiFi spacing and each lands on whichever
+ * animation frame comes next, so a glyph moved 0, 1 or 2 steps per frame:
+ * choppy. Ease the drawn transform toward the newest pose every frame
+ * instead (time constant EASE_S, about one update period of lag); jumps
+ * beyond SNAP_M are taken at once so a re-acquired marker never sweeps. */
+const EASE_S = 0.025, SNAP_M = 0.15;
+export function useEased(ref: RefObject<THREE.Object3D | null>, position: THREE.Vector3, quaternion?: THREE.Quaternion) {
+  const target = useRef({ position, quaternion });
+  target.current = { position, quaternion };
+  useLayoutEffect(() => { ref.current?.position.copy(position); if (quaternion) ref.current?.quaternion.copy(quaternion); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useFrame((_, dt) => {
+    const o = ref.current, t = target.current;
+    if (!o) return;
+    const k = o.position.distanceTo(t.position) > SNAP_M ? 1 : 1 - Math.exp(-dt / EASE_S);
+    o.position.lerp(t.position, k);
+    if (t.quaternion) o.quaternion.slerp(t.quaternion, k);
+  });
+}
+
 function TrackGlyph({ track, highlighted, showVelocity, minimal }: { track: Track; highlighted: boolean; showVelocity: boolean; minimal: boolean }) {
   const color = new THREE.Color(trackColor(track.id));
   const p = m(track.position);
+  const dot = useRef<THREE.Group>(null);
+  useEased(dot, p);
   const dim = track.state === "tentative";
   const tail = color.clone().multiplyScalar(0.2); // oldest trail point: fades toward the dark background
   const trail = track.trail.map(({ p }) => m(p));
-  if (minimal && !highlighted) return <mesh position={p}>
-    <sphereGeometry args={[0.006, 8, 8]} />
-    <meshBasicMaterial color={color} transparent opacity={dim ? 0.3 : 0.7} />
-  </mesh>;
+  const small = minimal && !highlighted;
   return <group>
-    {trail.length > 1 && <Line points={trail} lineWidth={highlighted ? 4 : 3} dashed={track.state === "coasting"} dashSize={0.01} gapSize={0.008}
+    {!small && trail.length > 1 && <Line points={trail} lineWidth={highlighted ? 4 : 3} dashed={track.state === "coasting"} dashSize={0.01} gapSize={0.008}
       vertexColors={trail.map((_, i) => tail.clone().lerp(color, (i + 1) / trail.length).toArray() as [number, number, number])} transparent opacity={dim ? 0.4 : 1} />}
-    <mesh position={p}>
-      <sphereGeometry args={[highlighted ? 0.03 : 0.02, 16, 16]} />
-      <meshStandardMaterial color={color} wireframe={track.state === "coasting"} transparent opacity={dim ? 0.4 : 1} emissive={highlighted ? color : undefined} emissiveIntensity={0.6} />
-    </mesh>
-    {showVelocity && track.velocity && <Line points={[p, m(track.position.map((v, i) => v + track.velocity![i] * 0.25) as Vec3)]} color={color} lineWidth={2} />}
-    <Html position={p} style={{ pointerEvents: "none", transform: "translate(8px, -50%)" }}>
-      <span className={`whitespace-nowrap rounded bg-black/70 px-1 font-mono text-[11px] ${highlighted ? "ring-1 ring-white" : ""}`} style={{ color: trackColor(track.id), opacity: dim ? 0.6 : 1 }}>#{track.id}</span>
-    </Html>
+    {!small && showVelocity && track.velocity && <Line points={[p, m(track.position.map((v, i) => v + track.velocity![i] * 0.25) as Vec3)]} color={color} lineWidth={2} />}
+    <group ref={dot}>
+      {small
+        ? <mesh><sphereGeometry args={[0.006, 8, 8]} /><meshBasicMaterial color={color} transparent opacity={dim ? 0.3 : 0.7} /></mesh>
+        : <>
+          <mesh>
+            <sphereGeometry args={[highlighted ? 0.03 : 0.02, 16, 16]} />
+            <meshStandardMaterial color={color} wireframe={track.state === "coasting"} transparent opacity={dim ? 0.4 : 1} emissive={highlighted ? color : undefined} emissiveIntensity={0.6} />
+          </mesh>
+          <Html style={{ pointerEvents: "none", transform: "translate(8px, -50%)" }}>
+            <span className={`whitespace-nowrap rounded bg-black/70 px-1 font-mono text-[11px] ${highlighted ? "ring-1 ring-white" : ""}`} style={{ color: trackColor(track.id), opacity: dim ? 0.6 : 1 }}>#{track.id}</span>
+          </Html>
+        </>}
+    </group>
   </group>;
 }
 
 /* Rigid body: axis triad (X red, Y green, Z blue) at its pose, marker
- * outline through its world points, name label. world = R * body + t.
+ * outline through its points, name label. world = R * body + t. The shape is
+ * drawn once in the body frame and only the eased transform moves per frame.
  * `focus`: bigger triad, origin dot and a heading arrow along body +X. */
 function BodyGlyph({ body, focus }: { body: BodyPose; focus: boolean }) {
   const [x, y, z, w] = body.rotation;
-  const q = new THREE.Quaternion(x, y, z, w);
-  const world = body.points_mm.map((p) => m(p).applyQuaternion(q).add(m(body.position)));
-  const origin = m(body.position);
-  const heading = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
-  return <group>
-    <group position={origin} quaternion={q}><axesHelper args={[focus ? 0.12 : 0.05]} /></group>
-    {focus && <>
-      <mesh position={origin}><sphereGeometry args={[0.012, 16, 16]} /><meshBasicMaterial color="#f8fafc" /></mesh>
-      <arrowHelper args={[heading, origin, 0.2, 0xfacc15, 0.04, 0.025]} />
-    </>}
-    {world.length > 1 && <Line points={[...world, world[0]]} color="#f8fafc" lineWidth={1.5} transparent opacity={0.8} />}
-    <Html position={m(body.position)} style={{ pointerEvents: "none", transform: "translate(8px, -120%)" }}>
-      <span className="whitespace-nowrap rounded bg-black/70 px-1 text-[11px] font-semibold text-white">{body.name}</span>
-    </Html>
-  </group>;
+  const ref = useRef<THREE.Group>(null);
+  useEased(ref, m(body.position), new THREE.Quaternion(x, y, z, w));
+  return <group ref={ref}><BodyShape points={body.points_mm} name={body.name} focus={focus} /></group>;
 }
+
+const X_AXIS = new THREE.Vector3(1, 0, 0), ORIGIN = new THREE.Vector3();
+// points_mm is the body's fixed model, re-sent with every pose: compare by value.
+const BodyShape = memo(function BodyShape({ points, name, focus }: { points: Vec3[]; name: string; focus: boolean }) {
+  const local = points.map(m);
+  return <>
+    <axesHelper args={[focus ? 0.12 : 0.05]} />
+    {focus && <>
+      <mesh><sphereGeometry args={[0.012, 16, 16]} /><meshBasicMaterial color="#f8fafc" /></mesh>
+      <arrowHelper args={[X_AXIS, ORIGIN, 0.2, 0xfacc15, 0.04, 0.025]} />
+    </>}
+    {local.length > 1 && <Line points={[...local, local[0]]} color="#f8fafc" lineWidth={1.5} transparent opacity={0.8} />}
+    <Html style={{ pointerEvents: "none", transform: "translate(8px, -120%)" }}>
+      <span className="whitespace-nowrap rounded bg-black/70 px-1 text-[11px] font-semibold text-white">{name}</span>
+    </Html>
+  </>;
+}, (a, b) => a.name === b.name && a.focus === b.focus && JSON.stringify(a.points) === JSON.stringify(b.points));
 
 type View = { position: THREE.Vector3; up: THREE.Vector3; look: THREE.Vector3; fov: number };
 
