@@ -42,9 +42,9 @@ const SIM_EE: &str = "sim end effector";
 const LOST_STEP_EVERY: Duration = Duration::from_secs(2);
 /// Live residual history kept for the page's sparkline (20 Hz ticks: 10 s).
 const RESIDUAL_HISTORY: usize = 200;
-/// A followed dot that vanishes and reappears under a new track id within
-/// this of where it was is the same dot; farther is another marker.
-const REACQUIRE_MM: f64 = 40.0;
+/// "Follow nearest" switches to another dot only when it is this much
+/// nearer the tool than the current one.
+const SWITCH_MM: f64 = 15.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -243,7 +243,7 @@ enum Mode {
     Moving,
     /// `pick`: the dot the user chose (None = nearest the tool, then keep
     /// it). `had_target`: a dot was held last tick (loss = transition, stop once).
-    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, last: Option<V3> },
+    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, at: Instant },
     Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, buf: Vec<(Matrix3<f64>, V3)>, samples: Vec<CalSample> },
 }
 
@@ -375,7 +375,7 @@ impl Worker {
                         Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true, pick) => {
                             if cal.is_none() { return Err("calibrate the arm before following".into()) }
-                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, last: None };
+                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, at: Instant::now() };
                         }
                         Cmd::Calibrate => {
                             let pose = arm.pose().map_err(e)?;
@@ -502,28 +502,28 @@ impl Worker {
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Moving => mode_name = "moving",
-            Mode::Following { fs, target_id, pick, had_target, last } => {
+            Mode::Following { fs, target_id, pick, had_target, at } => {
                 mode_name = "following";
                 let (c, w) = cal.as_ref().zip(tool_world).ok_or("following without a calibration")?;
                 // A chosen dot is followed only while it lives (never swapped
-                // for another); otherwise keep the same dot, else the nearest.
+                // for another). "Follow nearest" re-picks every tick: the dot
+                // nearest the tool now, switching only when another is
+                // SWITCH_MM nearer than the current one (no flapping between
+                // two equidistant dots).
                 let found = match pick {
                     Some(id) => free.iter().find(|t| t.id == *id),
-                    // A lost id comes back under a new id: take the dot nearest to
-                    // where it was, if close (another marker is never a stand-in).
-                    None => free.iter().find(|t| Some(t.id) == *target_id).or_else(|| {
-                        let from = last.unwrap_or(w);
-                        free.iter().map(|t| (t, (V3::from(t.position) - from).norm()))
-                            .filter(|(_, d)| last.is_none() || *d < REACQUIRE_MM)
-                            .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(t, _)| t)
-                    }),
+                    None => {
+                        let dist = |t: &&TrackedMarker| (V3::from(t.position) - w).norm();
+                        let best = free.iter().min_by(|a, b| dist(a).total_cmp(&dist(b)));
+                        let cur = free.iter().find(|t| Some(t.id) == *target_id);
+                        match (cur, best) { (Some(c), Some(b)) if dist(c) - dist(b) < SWITCH_MM => Some(c), (_, b) => b }
+                    }
                 };
                 if let Some(t) = found {
                     *target_id = Some(t.id);
                     *had_target = true;
-                    *last = Some(t.position.into());
                     target = Some((t.id, t.position));
-                    let s = arm::follow_step(t.position.into(), t.velocity.into(), xyz, fs, &self.drift, c, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
+                    let s = arm::follow_step(t.position.into(), t.velocity.into(), xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
                     // The setpoint advances only when the controller took it.
                     match s.command_robot {
                         Some(cmd) => if arm.stream_to(cmd).map_err(e)? { fs.sp = Some(cmd.into()); fs.vel = s.next_vel.into() },
@@ -814,6 +814,32 @@ mod tests {
         assert!(moved < 1.0, "arm kept moving {moved:.1} mm after the target was lost");
         w.handle(Cmd::Stop);
         assert_eq!(state.arm.status.lock().mode, "idle");
+    }
+
+    /// "Follow nearest" follows the CURRENT nearest dot: when another dot
+    /// comes clearly nearer the tool it switches; a tie doesn't flap.
+    #[test]
+    fn follow_nearest_switches_to_the_current_nearest_dot() {
+        let (state, mut w) = sim_worker();
+        w.sim_dot = false;
+        w.handle(Cmd::Calibrate);
+        let started = Instant::now();
+        while state.arm.status.lock().calibration.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "calibration never finished");
+            state.arm.observe(&[], &[]); w.step().unwrap(); std::thread::sleep(Duration::from_millis(5));
+        }
+        let truth = w.sim.as_ref().unwrap().truth.clone();
+        let tool = V3::from(state.arm.status.lock().pose.unwrap().xyz);
+        let at = |d: V3| truth.to_world(tool + d);
+        w.handle(Cmd::Follow(true, None));
+        let mut tick = |dots: &[(u64, V3)]| { state.arm.observe(&dots.iter().map(|(i, d)| marker(*i, *d)).collect::<Vec<_>>(), &[]); w.step().unwrap(); state.arm.status.lock().target_id };
+        assert_eq!(tick(&[(1, at(V3::new(0.0, 40.0, 0.0))), (2, at(V3::new(0.0, -120.0, 0.0)))]), Some(1), "nearest at start");
+        // Dot 2 moves in, 5 mm nearer than dot 1: within SWITCH_MM, keep dot 1.
+        let id = tick(&[(1, at(V3::new(0.0, 40.0, 0.0))), (2, at(V3::new(0.0, -35.0, 0.0)))]);
+        assert_eq!(id, Some(1), "switched on a near-tie");
+        // Now clearly nearer: follow it, without dot 1 having to vanish first.
+        let id = tick(&[(1, at(V3::new(0.0, 80.0, 0.0))), (2, at(V3::new(0.0, -10.0, 0.0)))]);
+        assert_eq!(id, Some(2), "kept the old dot although another is far nearer");
     }
 
     /// Moves: reachable ones run (robot or world frame); unreachable ones are

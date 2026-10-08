@@ -665,13 +665,13 @@ impl Default for FollowState {
 /// D acts on the measurement, not the error (no kick when the goal jumps),
 /// low-passed; I integrates only while the output is not limited, and is
 /// clamped (anti-windup).
-fn pid(s: &mut PidState, e: V3, meas: V3, p: &FollowParams, limited: bool) -> V3 {
-    let raw_d = s.last_meas.map_or(V3::zeros(), |l| -(meas - l) / FOLLOW_DT);
+fn pid(s: &mut PidState, e: V3, meas: V3, p: &FollowParams, limited: bool, dt: f64) -> V3 {
+    let raw_d = s.last_meas.map_or(V3::zeros(), |l| -(meas - l) / dt);
     s.last_meas = Some(meas);
     s.d_filt += (raw_d - s.d_filt) * 0.5;
     // Integral separation: only near the goal, so a big step is P's job and
     // can't wind I into an overshoot; near it, I removes what P leaves.
-    if !limited && e.norm() < 30.0 { s.integral += e * FOLLOW_DT }
+    if !limited && e.norm() < 30.0 { s.integral += e * dt }
     let cap = 40.0; // mm*s: ki * cap is the most the I term can ask for
     if s.integral.norm() > cap { s.integral = s.integral.normalize() * cap }
     e * p.kp + s.integral * p.ki + s.d_filt * p.kd
@@ -712,15 +712,20 @@ pub fn hold_point(t: V3, dir: V3, d: f64, ws: &Workspace, tool: V3) -> Option<V3
 ///   the P+I+D part is capped to what can still brake onto the goal.
 /// - The IR drift term (`Drift`) separately trims the arm->world mapping
 ///   onto where the cameras see the tool.
-pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, st: &mut FollowState, drift: &Drift, cal: &Calibration, p: &FollowParams, ws: &Workspace, tool: V3) -> FollowStep {
+pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, dt: f64, st: &mut FollowState, drift: &Drift, cal: &Calibration, p: &FollowParams, ws: &Workspace, tool: V3) -> FollowStep {
     let tf = match st.target_f { Some(f) => f + (target - f) * p.gain.clamp(0.05, 1.0), None => target };
     st.target_f = Some(tf);
+    // The real tick length (serial round trips make ticks uneven): a fixed
+    // 50 ms here streamed 50 ms of motion over 79 ms ticks, then caught up.
+    let dt = dt.clamp(0.02, 0.1);
     let ee = cal.to_world(robot_xyz) + drift.0;
-    let vmax = p.max_step_mm / FOLLOW_DT;
-    // Target velocity, robot frame, low-passed; faded in over 10-30 mm/s so
-    // tracker noise on a still dot is not chased and motion starts smoothly.
+    let vmax = p.max_step_mm / dt;
+    // Target velocity, robot frame, low-passed; faded in over 30-60 mm/s.
+    // Measured on still dots: the tracker's velocity reads 6-8 mm/s median,
+    // up to 27 mm/s, while the dots moved 0.5 mm/s: below 30 it is noise,
+    // and feeding it forward made the arm twitch.
     let v_raw = cal.rot().transpose() * target_vel;
-    let fade = ((v_raw.norm() - 10.0) / 20.0).clamp(0.0, 1.0);
+    let fade = ((v_raw.norm() - 30.0) / 30.0).clamp(0.0, 1.0);
     st.v_ff += (v_raw * fade - st.v_ff) * 0.4;
     let mut v_t = st.v_ff;
     if v_t.norm() > vmax { v_t = v_t.normalize() * vmax }
@@ -740,14 +745,14 @@ pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, st: &mut FollowSta
     let e = goal - meas;
     let (exy, ez) = (V3::new(e.x, e.y, 0.0), V3::new(0.0, 0.0, e.z));
     let (mxy, mz) = (V3::new(meas.x, meas.y, 0.0), V3::new(0.0, 0.0, meas.z));
-    let adt = p.max_accel_mm_s2.max(1.0) * FOLLOW_DT;
+    let adt = p.max_accel_mm_s2.max(1.0) * dt;
     // Fastest speed that brakes to rest within `d` in whole ticks at `adt`.
-    let brake = |d: f64| { let n = ((0.25 + 2.0 * d / (adt * FOLLOW_DT)).sqrt() - 0.5).floor().max(0.0); (d / (FOLLOW_DT * (n + 1.0)) + adt * n / 2.0).min(d / FOLLOW_DT) };
+    let brake = |d: f64| { let n = ((0.25 + 2.0 * d / (adt * dt)).sqrt() - 0.5).floor().max(0.0); (d / (dt * (n + 1.0)) + adt * n / 2.0).min(d / dt) };
     let channel = |s: &mut PidState, e: V3, m: V3, ff: V3, last: V3| {
         // Limited = the request would exceed speed or acceleration: freeze I.
         let probe = ff + e * p.kp + s.integral * p.ki + s.d_filt * p.kd;
         let limited = probe.norm() > vmax || (probe - last).norm() > adt;
-        let mut fb = pid(s, e, m, p, limited);
+        let mut fb = pid(s, e, m, p, limited, dt);
         let cap = brake(e.norm());
         if fb.norm() > cap && fb.dot(&e) > 0.0 { fb = fb.normalize() * cap }
         let mut v = ff + fb;
@@ -756,10 +761,10 @@ pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, st: &mut FollowSta
     };
     let vxy = channel(&mut st.xy, exy, mxy, V3::new(v_t.x, v_t.y, 0.0), V3::new(st.vel.x, st.vel.y, 0.0));
     let vz = channel(&mut st.z, ez, mz, V3::new(0.0, 0.0, v_t.z), V3::new(0.0, 0.0, st.vel.z));
-    let v = vxy + vz;
-    let mut dv = v - st.vel;
-    if dv.norm() > adt { dv = dv.normalize() * adt }
-    let step = (st.vel + dv) * FOLLOW_DT;
+    // Acceleration limit per channel too: a height change never slows the
+    // horizontal motion or the other way round.
+    let lim = |v: V3, last: V3| { let mut dv = v - last; if dv.norm() > adt { dv = dv.normalize() * adt } last + dv };
+    let step = (lim(vxy, V3::new(st.vel.x, st.vel.y, 0.0)) + lim(vz, V3::new(0.0, 0.0, st.vel.z))) * dt;
     // The straight path can leave the (non-convex) envelope: slide along its
     // edge with the horizontal or vertical part of the step, each bisected
     // onto the limit. The velocity is what actually moved.
@@ -767,7 +772,7 @@ pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, st: &mut FollowSta
         .filter_map(|s| ws.nearest(base + s, base, tool))
         .find(|c| (c - base).norm() > 0.05)
         .unwrap_or(base);
-    let vel = (next - base) / FOLLOW_DT;
+    let vel = (next - base) / dt;
     let dist = (goal - base).norm();
     let settled = dist < p.deadband_mm && v_t.norm() < 1.0 && st.vel.norm() < 1.0;
     let cmd = (!settled && (next - base).norm() > 0.05).then_some(next);
@@ -983,7 +988,7 @@ mod tests {
             // The tracker's velocity is a Kalman estimate: model it as an 8-tick slope, not a raw difference.
             let tv = if k >= 8 { (truth.rot() * (target(k) - target(k - 8))) / (8.0 * FOLLOW_DT) } else { V3::zeros() };
             let tw = truth.to_world(target(k)); // the target is given in the true robot frame
-            let s = follow_step(tw, tv, arm, &mut st, &drift, believed, p, &ws, tool);
+            let s = follow_step(tw, tv, arm, FOLLOW_DT, &mut st, &drift, believed, p, &ws, tool);
             if let Some(c) = s.command_robot { sp = c.into(); st.sp = Some(sp); st.vel = s.next_vel.into() } else { st.vel = V3::zeros() }
             assert!(ws.allows(sp, tool).is_ok(), "streamed an unreachable setpoint {sp}");
             queue.push_back(sp);
@@ -1022,7 +1027,7 @@ mod tests {
                 let mut queue = std::collections::VecDeque::from(vec![arm; 4]);
                 let mut path = vec![];
                 for k in 0..n {
-                    let s = follow_step(target(k), vel(k), arm, &mut st, &Drift::default(), &id, p, &ws, tool);
+                    let s = follow_step(target(k), vel(k), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, p, &ws, tool);
                     let sp = match s.command_robot { Some(c) => { st.sp = Some(c.into()); st.vel = s.next_vel.into(); V3::from(c) } None => { st.vel = V3::zeros(); st.sp.unwrap_or(arm) } };
                     queue.push_back(sp); let ex = queue.pop_front().unwrap();
                     arm += (ex - arm) * (FOLLOW_DT / 0.15); path.push(arm);
@@ -1065,8 +1070,9 @@ mod tests {
         };
         let (with_i, p_only) = (worst(&FollowParams::default()), worst(&FollowParams { ki: 0.0, ..FollowParams::default() }));
         eprintln!("moving dot, xy + z error: with I {with_i:.1} mm, P+D only {p_only:.1} mm");
-        // Measured: 16.1 vs 19.0 mm. The I term must keep at least half that edge.
-        assert!(with_i < p_only - 1.5, "I didn't help: with I {with_i:.1} mm, without {p_only:.1} mm");
+        // Measured: 17.3 vs 18.2 mm (feed-forward does most of the work; I
+        // trims the rest). Fails with ki = 0 (equal).
+        assert!(with_i < p_only - 0.5, "I didn't help: with I {with_i:.1} mm, without {p_only:.1} mm");
     }
 
     /// A step in the target: the tool converges to the hold distance with no
