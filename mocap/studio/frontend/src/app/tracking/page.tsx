@@ -20,6 +20,7 @@ import { AreaView, VolumeLegend, rigCameras } from "./area-view";
 import { computeVolume, densestZ, volumeSlice, volumeStats } from "@/lib/volume";
 import { BODY_DROP_MS, ingest, ingestBodies, trackColor, visibleTracks, type Bodies, type Tracks } from "./tracks";
 import { ObjectsPanel } from "./objects-panel";
+import { CameraSettings, GAIN_MAX } from "@/components/camera-settings";
 
 /* Placeholder-aware value: one "—" for every missing stat, unit only with a number. */
 const withUnit = (value: number | null | undefined, unit: string, digits = 1) => value == null || !Number.isFinite(value) ? "—" : `${value.toFixed(digits)}${unit}`;
@@ -101,7 +102,7 @@ function CameraTile({ node, detection, previewSession, running, requestedFps }: 
   const lost = running && !connected && !SIM; // the ?sim source runs without a server
   return <Card className="min-h-20 flex-1 gap-0 overflow-hidden py-0">
     <div className="flex items-center justify-between gap-2 whitespace-nowrap px-2 py-1 text-xs">
-      <strong>Node {node.node_id}</strong>
+      <span className="flex items-center gap-1"><strong>Node {node.node_id}</strong>{node.node_id != null && <CameraSettings nodeId={node.node_id} />}</span>
       <span className="flex min-w-0 items-center gap-2 tabular-nums">
         <span className="text-muted-foreground" title={detection ? `${Math.max(0, age)} ms since last packet` : "No packet yet"}>{detection?.marker_count ?? "—"} mk</span>
         <span className={`font-semibold ${quiet || !detection?.fps ? "text-muted-foreground" : requestedFps > 0 && detection.fps < requestedFps * 0.9 ? "text-destructive" : "text-emerald-500"}`}>{running && !quiet && !lost && detection?.fps ? `${detection.fps.toFixed(1)} FPS` : "— FPS"}</span>
@@ -151,8 +152,10 @@ export default function TrackingPage() {
   });
   const autotune = useMutation({ mutationFn: api.autotuneExposure, onSuccess: () => { setExposure(null); setGain(null); } });
   const readback = tuning.data?.filter((node) => node.online && node.exposure_rows !== null && node.gain !== null) ?? [];
-  const shownExposure = exposure ?? Math.min(400, Math.max(1, readback[0]?.exposure_rows ?? 120));
-  const shownGain = gain ?? Math.min(64, Math.max(0, Math.round(readback[0]?.gain ?? 8))); // readback is 1/16 steps; the control is whole
+  // The sensor's own ceiling (rows below VTS), not a fixed 400: at VGA that is 983.
+  const maxRows = Math.max(1, Math.min(...readback.map((n) => n.max_exposure_rows ?? 984)) - 1);
+  const shownExposure = exposure ?? Math.min(maxRows, Math.max(1, readback[0]?.exposure_rows ?? 120));
+  const shownGain = gain ?? Math.min(GAIN_MAX, Math.max(0, Math.round(readback[0]?.gain ?? 8))); // readback is 1/16 steps; the control is whole
   const mixed = readback.some((node) => node.exposure_rows !== readback[0]?.exposure_rows || node.gain !== readback[0]?.gain);
   const status = useQuery({ queryKey: ["tracking-status"], queryFn: api.trackingStatus });
   const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
@@ -263,8 +266,8 @@ export default function TrackingPage() {
 
   const tuneForm = <form className="flex flex-wrap items-end gap-4" aria-label="Fleet sensor tuning" onSubmit={(event) => { event.preventDefault(); tune.mutate({ exposure: shownExposure, gain: shownGain }); }}
     title={`Current sensor values: ${readback.length ? readback.map((node) => `node ${node.node_id}: ${node.exposure_rows} rows, gain ${node.gain}`).join(" · ") : "unavailable"}`}>
-    <SliderField className="w-44" label="Exposure" unit="rows" hint={mixed ? <span className="text-amber-400">cameras differ</span> : undefined} min={1} max={400} value={shownExposure} onChange={setExposure} />
-    <SliderField className="w-36" label="Gain" min={0} max={64} value={shownGain} onChange={setGain} />
+    <SliderField className="w-44" label="Exposure" unit="rows" hint={mixed ? <span className="text-amber-400">cameras differ</span> : undefined} min={1} max={maxRows} value={shownExposure} onChange={setExposure} />
+    <SliderField className="w-36" label="Gain" min={0} max={GAIN_MAX} value={shownGain} onChange={setGain} />
     <Button type="submit" variant="secondary" disabled={tune.isPending || !online.length || (exposure === null && gain === null)}>Apply to all cameras</Button>
     <Button type="button" variant="secondary" disabled={autotune.isPending || !running} title="Hold the markers still in view (~1 min). Picks each camera's dimmest exposure/gain that still sees every marker."
       onClick={() => autotune.mutate()}>{autotune.isPending ? "Auto-tuning…" : "Auto-tune exposure"}</Button>

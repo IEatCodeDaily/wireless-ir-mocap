@@ -266,7 +266,9 @@ export default function ArmPage() {
             <SliderField label="Hold distance" unit="mm" min={0} max={100} step={1} value={cfg.follow.distance_mm} onChange={(v) => setFollow("distance_mm", v)} />
             <SliderField label="Max step / tick" unit="mm" min={2} max={40} step={1} value={cfg.follow.max_step_mm} onChange={(v) => setFollow("max_step_mm", v)} />
             <SliderField label="Responsiveness" min={0.1} max={1} step={0.05} value={cfg.follow.gain} onChange={(v) => setFollow("gain", v)} />
-            <SliderField label="Stiffness (kp)" unit="/s" min={1} max={20} step={0.5} value={cfg.follow.kp} onChange={(v) => setFollow("kp", v)} />
+            <SliderField label="kp" unit="/s" min={0} max={20} step={0.5} value={cfg.follow.kp} onChange={(v) => setFollow("kp", v)} />
+            <SliderField label="ki" unit="/s²" min={0} max={40} step={1} value={cfg.follow.ki} onChange={(v) => setFollow("ki", v)} />
+            <SliderField label="kd" min={0} max={0.5} step={0.01} value={cfg.follow.kd} onChange={(v) => setFollow("kd", v)} />
           </div>}
           {draft && <div className="flex gap-2">
             <Button size="sm" onClick={() => run.mutate(() => api.armConfig(draft).then(() => setDraft(null)))}>Apply</Button>

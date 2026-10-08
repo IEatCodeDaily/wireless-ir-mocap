@@ -178,7 +178,7 @@ export function PerCameraTuning({
                   <input
                     type="number"
                     min={0}
-                    max={30}
+                    max={64}
                     value={draft.gain ?? ""}
                     placeholder={live?.gain != null ? String(live.gain) : "auto"}
                     onChange={(e) => set(node, "gain", e.target.value)}

@@ -41,7 +41,7 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
 /* Robot arm (server: arm_routes.rs). Robot-frame mm unless named _world / world. */
 export type V3 = [number, number, number];
 export interface ArmConfig {
-  follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number; max_accel_mm_s2: number; kp: number; arm_delay_s: number };
+  follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number; max_accel_mm_s2: number; kp: number; ki: number; kd: number; arm_delay_s: number };
   /* Joint envelope above floor_z_mm, off the base rim; joint_limits only tighten the manual's. */
   workspace: { floor_z_mm: number; no_go_r_mm: number; no_go_z_mm: number; joint_limits: [number, number][] };
   speed_pct: number;
