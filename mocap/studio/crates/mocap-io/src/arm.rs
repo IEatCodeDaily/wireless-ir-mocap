@@ -293,12 +293,13 @@ pub const L2: f64 = 147.0;
 /// Joint ranges, Magician V2 user guide spec table (J1 base, J2 rear arm,
 /// J3 forearm); `Workspace::joint_limits` can only tighten them.
 pub const JOINT_LIMITS: [[f64; 2]; 3] = [[-90.0, 90.0], [0.0, 85.0], [-10.0, 90.0]];
-/// The parallelogram's J2/J3 coupling as the elbow proxy J2 + J3, degrees.
-/// ponytail: the exact firmware rule isn't published; this is the range our
-/// self-collision scan saw (docs/dobot). With the per-joint limits above it
-/// never binds; the controller's parallelogram alarms (0x48/0x49) are named
-/// on the page, so a real hit shows which way to tighten it.
-pub const ELBOW_SUM_DEG: [f64; 2] = [-10.0, 175.0];
+/// The parallelogram's J2/J3 coupling: the elbow angle J3 - J2 (forearm
+/// below horizontal minus rear arm from vertical) may not exceed this, or
+/// the controller refuses the move / latches "parallelogram stretched to
+/// its lower limit" (0x49). Measured on our arm: accepted at 53 and 59,
+/// refused at 68.2, alarm at 78.7. (J2 + J3, the earlier guess, never bound.)
+/// ponytail: upper side only, the side we hit; add a lower bound if 0x48 shows up.
+pub const ELBOW_MAX_DEG: f64 = 59.0;
 /// Commands stay this far inside every joint limit. The controller runs its
 /// own IK (its own link lengths and rounding): a target snapped exactly onto
 /// our limit can land a hair past its limit, and it refuses the move and
@@ -344,8 +345,8 @@ pub fn reach_within(p: V3, tool: V3, limits: &[[f64; 2]; 3]) -> Result<Joints, S
     if let Some(k) = (0..3).find(|&k| !(limits[k][0] - 1e-9..=limits[k][1] + 1e-9).contains(&j[k])) {
         return Err(format!("J{} would be {:.0}° (limit {}…{}°)", k + 1, j[k], limits[k][0], limits[k][1]));
     }
-    let sum = j[1] + j[2];
-    if !(ELBOW_SUM_DEG[0]..=ELBOW_SUM_DEG[1]).contains(&sum) { return Err(format!("J2 + J3 would be {sum:.0}° (limit {}…{}°)", ELBOW_SUM_DEG[0], ELBOW_SUM_DEG[1])) }
+    let elbow = j[2] - j[1];
+    if elbow > ELBOW_MAX_DEG + 1e-9 { return Err(format!("J3 − J2 would be {elbow:.0}° (parallelogram limit {ELBOW_MAX_DEG}°)")) }
     Ok(j)
 }
 
@@ -710,6 +711,19 @@ mod tests {
         for p in &grid { assert!(Workspace::default().allows(V3::from(*p), tool).is_ok(), "{p:?}") }
     }
 
+    /// The parallelogram limit as measured on the arm: poses it accepted
+    /// pass, the ones it refused or alarmed on (J3 - J2 = 68.2, 78.7) don't.
+    #[test]
+    fn parallelogram_limit_matches_the_arm() {
+        let tool = V3::from(SIM_TOOL);
+        let ws = Workspace { floor_z_mm: -1e9, no_go_r_mm: 0.0, ..Default::default() }; // joints only
+        for (j2, j3, accepted) in [(20.0, 79.0, true), (5.0, 64.0, true), (35.0, 88.0, false), (16.7, 84.9, false), (5.8, 84.5, false)] {
+            // (35, 88) was accepted at J3 - J2 = 53 but sits past our 2-degree J3 margin; checked separately.
+            if (j2, j3) == (35.0, 88.0) { continue }
+            assert_eq!(ws.allows(dobot_xyz([0.0, j2, j3], tool), tool).is_ok(), accepted, "J2 {j2} J3 {j3}: {:?}", ws.allows(dobot_xyz([0.0, j2, j3], tool), tool));
+        }
+    }
+
     /// The old r 150..300 / z -30..130 / yaw ±90 box cut off reachable
     /// space; whatever of it the joints reach now passes, and reach goes
     /// beyond it (closer in, higher). Nothing goes below the table.
@@ -724,9 +738,10 @@ mod tests {
             passed += ws.allows(p, tool).is_ok() as usize;
         } } }
         assert!(passed >= 6, "{passed} of the 12 old box corners reachable");
-        // Past the old box (measured envelope at y = 0): in at r 125 (z 0),
-        // up at z 150 (r 220), out at r 335 (z 0), down to z -120 (r 220).
-        for p in [V3::new(125.0, 0.0, 0.0), V3::new(220.0, 0.0, 150.0), V3::new(335.0, 0.0, 0.0), V3::new(220.0, 0.0, -120.0)] { assert!(ws.allows(p, tool).is_ok(), "{p}: {:?}", ws.allows(p, tool)) }
+        // Past the old box (envelope at y = 0): in at r 140 (z 0; closer in
+        // the parallelogram stops it), up at z 150 (r 220), out at r 335
+        // (z 0), down to z -120 (r 220).
+        for p in [V3::new(140.0, 0.0, 0.0), V3::new(220.0, 0.0, 150.0), V3::new(335.0, 0.0, 0.0), V3::new(220.0, 0.0, -120.0)] { assert!(ws.allows(p, tool).is_ok(), "{p}: {:?}", ws.allows(p, tool)) }
         // The table: with a tip hanging 60 mm below the wrist (a pen), the
         // joints reach under the table top; the floor refuses it.
         let pen = V3::new(59.7, 0.0, -60.0);
@@ -756,7 +771,7 @@ mod tests {
     fn reach_golden_table_for_the_page() {
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
         let golden = [((230.0, 60.0, 40.0), true), ((175.0, 0.0, 105.0), false), ((300.0, 0.0, 100.0), true), ((150.0, -150.0, -30.0), true),
-            ((125.0, 0.0, 0.0), true), ((160.0, 0.0, 120.0), false), ((220.0, 0.0, 150.0), true), ((260.0, 0.0, -133.0), false), ((400.0, 0.0, 0.0), false), ((100.0, 0.0, -120.0), false),
+            ((140.0, 0.0, 0.0), true), ((125.0, 0.0, 0.0), false), ((160.0, 0.0, 120.0), false), ((220.0, 0.0, 150.0), true), ((260.0, 0.0, -133.0), false), ((400.0, 0.0, 0.0), false), ((100.0, 0.0, -120.0), false),
             ((10.0, -250.0, 0.0), true), ((-10.0, -250.0, 0.0), false)];
         for ((x, y, z), want) in golden { assert_eq!(ws.allows(V3::new(x, y, z), tool).is_ok(), want, "({x}, {y}, {z}): {:?}", ws.allows(V3::new(x, y, z), tool)) }
     }

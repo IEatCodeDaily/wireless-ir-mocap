@@ -1,10 +1,10 @@
 /* Client mirror of the server's reach check (arm.rs Workspace::allows: the
  * table floor, the base-rim no-go zone, IK inside the joint limits and the
- * J2 + J3 coupling), so the page says "out of reach" before you press Go.
+ * parallelogram's J3 − J2 limit), so the page says "out of reach" before you press Go.
  * The server re-checks on its own; reach.check.ts keeps the two in agreement. */
 type V3 = [number, number, number];
 export type Ws = { floor_z_mm: number; no_go_r_mm: number; no_go_z_mm: number; joint_limits: [number, number][] };
-const L1 = 135, L2 = 147, ELBOW_SUM = [-10, 175];
+const L1 = 135, L2 = 147, ELBOW_MAX = 59; // arm.rs ELBOW_MAX_DEG
 const MARGIN = 2; // deg inside every joint limit (arm.rs LIMIT_MARGIN_DEG)
 export const TABLE_Z = -138; // robot frame, mm (arm.rs TABLE_Z_MM)
 
@@ -31,8 +31,8 @@ export function reachable(p: V3, ws: Ws, tool: V3 | null): string | null {
   const L = ws.joint_limits.map(([lo, hi]) => [lo + MARGIN, hi - MARGIN]);
   const bad = j.findIndex((a, k) => a < L[k][0] - 1e-9 || a > L[k][1] + 1e-9);
   if (bad >= 0) return `J${bad + 1} would be ${j[bad].toFixed(0)}° (limit ${L[bad][0]}…${L[bad][1]}°)`;
-  const sum = j[1] + j[2];
-  return sum < ELBOW_SUM[0] || sum > ELBOW_SUM[1] ? `J2 + J3 would be ${sum.toFixed(0)}° (limit ${ELBOW_SUM[0]}…${ELBOW_SUM[1]}°)` : null;
+  const elbow = j[2] - j[1];
+  return elbow > ELBOW_MAX + 1e-9 ? `J3 − J2 would be ${elbow.toFixed(0)}° (parallelogram limit ${ELBOW_MAX}°)` : null;
 }
 
 /* p if allowed, else the allowed point nearest it on the line from `from` (arm.rs Workspace::nearest). */

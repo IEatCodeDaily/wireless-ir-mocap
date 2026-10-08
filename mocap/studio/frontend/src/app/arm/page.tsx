@@ -306,7 +306,7 @@ function Limits({ cfg, onChange, dirty, onApply, onDiscard }: { cfg: ArmConfig; 
   const set = (k: number, side: 0 | 1, v: number) => onChange({ ...w, joint_limits: w.joint_limits.map((l, i) => (i === k ? (side ? [l[0], v] : [v, l[1]]) : l)) as [number, number][] });
   return <details className="border-t border-border/50 pt-3 text-xs text-muted-foreground">
     <summary className="cursor-pointer select-none">Limits <span className="text-muted-foreground/80">· {w.joint_limits.map((l, k) => `J${k + 1} ${l.join("…").replaceAll("-", "−")}°`).join(", ")} · floor {(w.floor_z_mm - TABLE_Z).toFixed(0)} mm above the table</span></summary>
-    <p className="mt-1.5">Also always: J2 + J3 within −10…175°, and no lower than {(w.no_go_z_mm - TABLE_Z).toFixed(0)} mm above the table within {w.no_go_r_mm} mm of J1 (base rim).</p>
+    <p className="mt-1.5">Also always: J3 − J2 at most 59° (the parallelogram; measured on this arm), and no lower than {(w.no_go_z_mm - TABLE_Z).toFixed(0)} mm above the table within {w.no_go_r_mm} mm of J1 (base rim).</p>
     <div className="mt-2 grid grid-cols-[auto_1fr_1fr] items-center gap-x-2 gap-y-1.5">
       <span /><span>min °</span><span>max °</span>
       {w.joint_limits.map((l, k) => [<span key={`l${k}`}>J{k + 1}</span>,
