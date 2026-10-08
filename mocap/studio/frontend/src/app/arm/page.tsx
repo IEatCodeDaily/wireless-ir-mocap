@@ -269,7 +269,7 @@ export default function ArmPage() {
           {cfg && <div className="space-y-2">
             <SliderField label="Hold distance" unit="mm" min={40} max={250} step={5} value={cfg.follow.distance_mm} onChange={(v) => setFollow("distance_mm", v)} />
             <SliderField label="Max step / tick" unit="mm" min={2} max={40} step={1} value={cfg.follow.max_step_mm} onChange={(v) => setFollow("max_step_mm", v)} />
-            <SliderField label="Gain" min={0.1} max={1} step={0.05} value={cfg.follow.gain} onChange={(v) => setFollow("gain", v)} />
+            <SliderField label="Responsiveness" min={0.1} max={1} step={0.05} value={cfg.follow.gain} onChange={(v) => setFollow("gain", v)} />
           </div>}
           {draft && <div className="flex gap-2">
             <Button size="sm" onClick={() => run.mutate(() => api.armConfig(draft).then(() => setDraft(null)))}>Apply</Button>

@@ -228,7 +228,9 @@ impl Arm for Dobot {
     /// At most two setpoints in flight: enough for CP to blend between them,
     /// few enough that the arm never chases a stale target for long.
     fn stream_to(&mut self, p: [f64; 3]) -> Result<bool> {
-        if self.last_queued > self.queue_index()? + 1 { return Ok(false) }
+        // Up to 2 setpoints waiting (measured streaming a sine: 1 waiting =
+        // 400 ms lag and half the ticks dropped; 2 = 180 ms, 1 mm rms).
+        if self.last_queued > self.queue_index()? + 2 { return Ok(false) }
         let mut params = vec![CP_ABSOLUTE];
         params.extend(f32s(&[p[0], p[1], p[2], 0.0]));
         // ponytail: CP absolute; if this firmware stutters on it, PTP MOVL_XYZ (mode 2) is the drop-in.
@@ -595,18 +597,20 @@ impl Workspace {
 pub struct FollowParams {
     /// Distance to hold from the target, tool point to marker.
     pub distance_mm: f64,
-    /// Fraction of the error corrected per tick (0..1].
+    /// Target smoothing per tick (0..1]: 1 = raw IR, lower = steadier, laggier.
     pub gain: f64,
-    /// Largest commanded step per tick: the speed limit.
+    /// Largest setpoint step per tick (20 Hz): the speed limit (15 = 300 mm/s).
     pub max_step_mm: f64,
-    /// No command while the error is below this (about 2x IR jitter).
+    /// No command while the setpoint would move less than this.
     pub deadband_mm: f64,
     /// Fraction of the IR-measured drift absorbed per still tick (0..1].
     pub drift_gain: f64,
+    /// Setpoint acceleration limit, mm/s^2 (below the controller's CP 800).
+    pub max_accel_mm_s2: f64,
 }
 
 impl Default for FollowParams {
-    fn default() -> Self { Self { distance_mm: 120.0, gain: 1.0, max_step_mm: 40.0, deadband_mm: 2.0, drift_gain: 0.1 } }
+    fn default() -> Self { Self { distance_mm: 120.0, gain: 0.5, max_step_mm: 15.0, deadband_mm: 1.0, drift_gain: 0.1, max_accel_mm_s2: 600.0 } }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -615,6 +619,9 @@ pub struct FollowStep {
     pub desired_robot: [f64; 3],
     /// None = inside the deadband, nothing sent.
     pub command_robot: Option<[f64; 3]>,
+    /// The setpoint velocity to keep if the command is taken.
+    #[serde(skip)]
+    pub next_vel: [f64; 3],
     /// Current tool-to-target distance.
     pub distance_mm: f64,
     /// |desired - tool|.
@@ -639,39 +646,105 @@ impl Drift {
     }
 }
 
-/// One control tick on the tool (robot frame: the reported xyz). Goal: the
-/// tool on the ray from the target through the tool, `distance_mm` out.
-/// `dir` carries the last direction across ticks where tool and target
-/// coincide. The command is the controller's xyz.
-/// `tool`: the controller's tool offset (`tool_offset(pose)`), for the reach check.
-pub fn follow_step(target: V3, robot_xyz: V3, drift: &Drift, cal: &Calibration, dir: &mut V3, p: &FollowParams, ws: &Workspace, tool: V3) -> FollowStep {
+/// Follow's state across ticks (20 Hz).
+#[derive(Debug, Clone, Copy)]
+pub struct FollowState {
+    /// Unit vector target -> tool: which side of the target the tool holds.
+    pub dir: V3,
+    /// Last setpoint the controller accepted (robot frame); None = use the pose.
+    pub sp: Option<V3>,
+    /// Setpoint velocity, mm/s (robot frame).
+    pub vel: V3,
+    /// Low-passed target (world).
+    pub target_f: Option<V3>,
+}
+impl Default for FollowState { fn default() -> Self { Self { dir: V3::x(), sp: None, vel: V3::zeros(), target_f: None } } }
+
+/// Follow's control period (the worker's tick).
+pub const FOLLOW_DT: f64 = 0.05;
+
+/// Where to hold: the reachable point at exactly `d` from `t` nearest the
+/// ideal hold point `h` (all robot frame). `h` itself when reachable; else a
+/// search over the sphere (coarse directions, then local refinement); None
+/// when no point on the sphere is reachable.
+pub fn hold_point(t: V3, h: V3, d: f64, ws: &Workspace, tool: V3) -> Option<V3> {
+    if ws.allows(h, tool).is_ok() { return Some(h) }
+    let ok = |u: V3| ws.allows(t + u * d, tool).is_ok();
+    let cost = |u: V3| (t + u * d - h).norm();
+    // ponytail: 2000 Fibonacci directions (~4.5 deg) + refinement, only while the ideal is out of reach.
+    let n = 2000;
+    let mut best = (0..n).map(|i| {
+        let z = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+        let a = i as f64 * std::f64::consts::PI * (3.0 - 5f64.sqrt());
+        let r = (1.0 - z * z).sqrt();
+        V3::new(r * a.cos(), r * a.sin(), z)
+    }).filter(|u| ok(*u)).min_by(|a, b| cost(*a).total_cmp(&cost(*b)))?;
+    for eps in [0.08, 0.04, 0.02, 0.01, 0.005] {
+        loop {
+            let next = [V3::x(), -V3::x(), V3::y(), -V3::y(), V3::z(), -V3::z()].iter()
+                .map(|e| (best + e * eps).normalize())
+                .filter(|u| ok(*u) && cost(*u) < cost(best) - 1e-6)
+                .min_by(|a, b| cost(*a).total_cmp(&cost(*b)));
+            match next { Some(u) => best = u, None => break }
+        }
+    }
+    Some(t + best * d)
+}
+
+/// One control tick. The controller closes its own position loop and its
+/// reported pose trails the queued setpoints (~0.2 s), so this generates a
+/// smooth REFERENCE for it rather than stepping from the stale pose:
+/// 1. low-pass the IR target (`gain` per tick, 1 = raw);
+/// 2. goal = the reachable point at `distance_mm` from the target nearest
+///    the ideal hold point (`hold_point`), else the nearest reachable point
+///    toward it;
+/// 3. move the setpoint toward the goal under a speed (`max_step_mm` per
+///    tick) and acceleration (`max_accel_mm_s2`) limit, braking so it stops
+///    on the goal without overshoot.
+/// The IR drift term (`drift`) is the integral action on calibration error.
+/// The caller commits `next_sp` / `next_vel` only if the arm took the command.
+pub fn follow_step(target: V3, robot_xyz: V3, st: &mut FollowState, drift: &Drift, cal: &Calibration, p: &FollowParams, ws: &Workspace, tool: V3) -> FollowStep {
+    let tf = match st.target_f { Some(f) => f + (target - f) * p.gain.clamp(0.05, 1.0), None => target };
+    st.target_f = Some(tf);
     let ee = cal.to_world(robot_xyz) + drift.0;
-    let away = ee - target;
-    if away.norm() > 1.0 { *dir = away.normalize() }
-    let desired = target + *dir * p.distance_mm;
-    let err = cal.rot().transpose() * (desired - ee);
-    let mut step = err * p.gain.clamp(0.0, 1.0);
-    if step.norm() > p.max_step_mm { step = step.normalize() * p.max_step_mm }
-    let raw = robot_xyz + step;
-    let moving = err.norm() > p.deadband_mm;
-    // Never stream an unreachable point (the controller alarms and halts).
-    // Full step out of reach: slide along the limit with the part of the
-    // step that still reaches — horizontal only, vertical only, then
-    // shorter. Nothing reaches = hold.
-    let (h, v) = (V3::new(step.x, step.y, 0.0), V3::new(0.0, 0.0, step.z));
-    // Each candidate goes as far as it can (bisected onto the limit), so an
-    // arm resting just inside a limit still slides along it.
-    let cmd = [step, h, v].iter()
-        .filter_map(|s| ws.nearest(robot_xyz + s, robot_xyz, tool))
-        .find(|c| (c - robot_xyz).norm() > 0.05);
+    if (ee - tf).norm() > 1.0 { st.dir = (ee - tf).normalize() }
+    let desired = tf + st.dir * p.distance_mm;
+    let base = st.sp.unwrap_or(robot_xyz);
+    let (t_r, h_r) = (cal.to_robot(tf - drift.0), cal.to_robot(desired - drift.0));
+    let goal = hold_point(t_r, h_r, p.distance_mm, ws, tool).or_else(|| ws.nearest(h_r, base, tool)).unwrap_or(base);
+    // Speed/acceleration-limited approach (no overshoot: never faster than
+    // can brake to rest on the goal, never past it within a tick).
+    let e = goal - base;
+    let dist = e.norm();
+    let (vmax, amax) = (p.max_step_mm / FOLLOW_DT, p.max_accel_mm_s2.max(1.0));
+    // Fastest speed that can still brake to rest on the goal in whole ticks
+    // (discrete form of sqrt(2 a d); the continuous one arrives still moving).
+    let adt = amax * FOLLOW_DT;
+    let v_brake = adt * ((0.25 + 2.0 * dist / (adt * FOLLOW_DT)).sqrt() - 0.5);
+    let v_des = if dist < 1e-9 { V3::zeros() } else { e / dist * vmax.min(v_brake).min(dist / FOLLOW_DT) };
+    let mut dv = v_des - st.vel;
+    if dv.norm() > amax * FOLLOW_DT { dv = dv.normalize() * amax * FOLLOW_DT }
+    let vel = st.vel + dv;
+    // Discrete braking can overshoot by a fraction of a step: land on the goal instead.
+    let step = if (vel * FOLLOW_DT).norm() >= dist { e } else { vel * FOLLOW_DT };
+    // The straight path can leave the (non-convex) envelope: slide along its
+    // edge with the horizontal or vertical part of the step, each bisected
+    // onto the limit. The velocity is what actually moved.
+    let next = [step, V3::new(step.x, step.y, 0.0), V3::new(0.0, 0.0, step.z)].iter()
+        .filter_map(|s| ws.nearest(base + s, base, tool))
+        .find(|c| (c - base).norm() > 0.05)
+        .unwrap_or(base);
+    let vel = (next - base) / FOLLOW_DT;
+    let settled = dist < p.deadband_mm && st.vel.norm() < 1.0;
+    let cmd = (!settled && (next - base).norm() > 0.05).then_some(next);
     FollowStep {
         desired_world: desired.into(),
-        desired_robot: cal.to_robot(desired - drift.0).into(),
-        command_robot: cmd.filter(|_| moving).map(Into::into),
-        distance_mm: away.norm(),
-        error_mm: err.norm(),
-        // Holding inside the deadband is not "out of reach".
-        clamped: moving && cmd.map_or(true, |c| (c - raw).norm() > 1e-6),
+        desired_robot: goal.into(),
+        command_robot: cmd.map(Into::into),
+        next_vel: if cmd.is_some() { vel.into() } else { [0.0; 3] },
+        distance_mm: (ee - target).norm(),
+        error_mm: (desired - ee).norm(),
+        clamped: (goal - h_r).norm() > p.deadband_mm,
     }
 }
 
@@ -876,67 +949,116 @@ mod tests {
         assert_eq!(floats(&params)[..3], [200.0, -10.0, 50.0]);
     }
 
-    /// Follow holds the distance from the tool point, and IR drift absorbs
-    /// a biased calibration.
+    /// Run follow against an arm that executes each setpoint with a lag
+    /// (first-order, `tau` s) like the controller does. Returns the tool's
+    /// robot-frame positions per tick.
+    fn run_follow(target: impl Fn(usize) -> V3, start: V3, truth: &Calibration, believed: &Calibration, use_ir: bool, p: &FollowParams, ticks: usize) -> (Vec<V3>, Drift) {
+        run_follow_sp(target, start, truth, believed, use_ir, p, ticks).0
+    }
+    fn run_follow_sp(target: impl Fn(usize) -> V3, start: V3, truth: &Calibration, believed: &Calibration, use_ir: bool, p: &FollowParams, ticks: usize) -> ((Vec<V3>, Drift), Vec<V3>) {
+        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        let (mut arm, mut sp, mut st, mut drift) = (start, start, FollowState::default(), Drift::default());
+        let (mut path, mut sps) = (vec![], vec![start]);
+        for k in 0..ticks {
+            if use_ir { drift.update(truth.to_world(arm), arm, believed, p.drift_gain) }
+            let s = follow_step(target(k), arm, &mut st, &drift, believed, p, &ws, tool);
+            if let Some(c) = s.command_robot { sp = c.into(); st.sp = Some(sp); st.vel = s.next_vel.into() } else { st.vel = V3::zeros() }
+            assert!(ws.allows(sp, tool).is_ok(), "streamed an unreachable setpoint {sp}");
+            arm += (sp - arm) * (FOLLOW_DT / 0.15).min(1.0);
+            path.push(arm); sps.push(sp);
+        }
+        ((path, drift), sps)
+    }
+
+    /// A step in the target: the tool converges to the hold distance with no
+    /// overshoot past it and no back-and-forth (the old step-from-stale-pose
+    /// loop rang and dithered).
+    #[test]
+    fn follow_converges_smoothly_without_overshoot() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams { gain: 1.0, ..FollowParams::default() };
+        let start = V3::new(230.0, -60.0, 0.0);
+        let target = V3::new(230.0, 60.0 + p.distance_mm, 0.0); // hold point (230, 60, 0): 120 mm away
+        let ((path, _), sps) = run_follow_sp(|_| target, start, &id, &id, false, &p, 120);
+        let ys: Vec<f64> = path.iter().map(|a| a.y).collect();
+        // The reference itself is shaped: speed <= max_step per tick, and
+        // speed changes <= max_accel (a raw jump to the goal is what made the arm lurch).
+        let v: Vec<f64> = sps.windows(2).map(|w| (w[1] - w[0]).norm() / FOLLOW_DT).collect();
+        assert!(v.iter().all(|s| *s <= p.max_step_mm / FOLLOW_DT + 1e-6), "setpoint speed {:.0} mm/s", v.iter().cloned().fold(0.0, f64::max));
+        // 10%: the last tick lands exactly on the goal (quantisation, ~2 mm/s).
+        assert!(v.windows(2).all(|w| (w[1] - w[0]).abs() <= p.max_accel_mm_s2 * FOLLOW_DT * 1.1), "setpoint jerked: {:?}", v.iter().map(|s| s.round()).collect::<Vec<_>>());
+        let end = *path.last().unwrap();
+        assert!(((end - target).norm() - p.distance_mm).abs() < 1.5, "holds {:.1} mm", (end - target).norm());
+        assert!(ys.iter().all(|y| *y <= 60.0 + 0.5), "overshot: max y {:.1}", ys.iter().cloned().fold(f64::MIN, f64::max));
+        assert!(ys.windows(2).all(|w| w[1] >= w[0] - 0.05), "moved backwards (dither)");
+    }
+
+    /// Noisy IR on a still target: the arm holds instead of chasing the noise.
+    #[test]
+    fn follow_ignores_ir_jitter() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams::default();
+        let base = V3::new(230.0, 60.0 + p.distance_mm, 0.0);
+        let noise = |k: usize| V3::new(((k * 7919) % 13) as f64 / 13.0 - 0.5, ((k * 104729) % 17) as f64 / 17.0 - 0.5, ((k * 1299709) % 11) as f64 / 11.0 - 0.5) * 2.0; // +-1 mm
+        let (path, _) = run_follow(|k| base + noise(k), V3::new(230.0, 60.0, 0.0), &id, &id, false, &p, 200);
+        let tail = &path[100..];
+        let spread = tail.iter().map(|a| (a - tail[0]).norm()).fold(0.0, f64::max);
+        assert!(spread < 1.0, "arm wandered {spread:.2} mm on +-1 mm IR noise");
+    }
+
+    /// IR closes the loop on a biased calibration: the drift term is the
+    /// integral action. Without it the same bias holds the wrong distance.
     #[test]
     fn follow_holds_distance_despite_calibration_bias() {
         let truth = cal(rot(-20.0, 0.0), V3::new(100.0, -50.0, 0.0));
         let mut biased = truth.clone();
         biased.t = (V3::from(truth.t) + V3::new(15.0, -10.0, 5.0)).into(); // 19 mm wrong
-        let (p, ws) = (FollowParams::default(), Workspace::default());
-        let target = truth.to_world(V3::new(210.0, 30.0, 40.0));
-        let run = |use_ir: bool| {
-            let (mut robot, mut dir, mut drift) = (V3::new(200.0, -80.0, 60.0), V3::x(), Drift::default());
-            for _ in 0..150 {
-                // Ideal arm: settles on each command within a tick, so every tick is "still".
-                if use_ir { drift.update(truth.to_world(robot), robot, &biased, p.drift_gain) }
-                if let Some(c) = follow_step(target, robot, &drift, &biased, &mut dir, &p, &ws, V3::from(SIM_TOOL)).command_robot { robot = c.into() }
-            }
-            ((truth.to_world(robot) - target).norm(), drift.0.norm())
-        };
-        let (held, drift) = run(true);
-        // Settled inside the deadband: holding, not "out of reach".
-        let (robot, mut dir) = (truth.to_robot(target + (truth.to_world(V3::new(200.0, -80.0, 60.0)) - target).normalize() * p.distance_mm), V3::x());
-        let s = follow_step(target, robot, &Drift::default(), &truth, &mut dir, &p, &ws, V3::from(SIM_TOOL));
-        assert!(s.command_robot.is_none() && !s.clamped, "settled: err {:.2} clamped {}", s.error_mm, s.clamped);
-        assert!((held - p.distance_mm).abs() <= p.deadband_mm + 0.5, "held {held:.2} mm");
-        assert!((drift - V3::new(15.0, -10.0, 5.0).norm()).abs() < 0.5, "drift {drift:.2} mm");
-        // Without IR the same biased calibration holds the wrong distance.
-        let (open, _) = run(false);
-        assert!((open - p.distance_mm).abs() > 4.0, "open loop {open:.2} mm"); // gain 1.0: 115.0 (gain 0.6 was further off)
-    }
-
-    /// Live sim stall: arm on the J2 lower limit, the hold point behind it
-    /// (J2 < 0). Every full step was unreachable and dropped, so the arm sat
-    /// 140 mm off forever. It must slide along the limit instead.
-    #[test]
-    fn follow_slides_along_a_joint_limit_instead_of_stalling() {
-        let (id, ws, tool) = (cal(Matrix3::identity(), V3::zeros()), Workspace::default(), V3::from(SIM_TOOL));
         let p = FollowParams::default();
-        let target = V3::new(150.0, -40.0, 40.0);
-        let (mut robot, mut dir) = (V3::new(134.0, 157.0, 94.0), V3::x());
-        assert!(reach(robot, tool).is_some());
-        let start = (robot - target).norm() - p.distance_mm;
-        for _ in 0..200 {
-            let s = follow_step(target, robot, &Drift::default(), &id, &mut dir, &p, &ws, tool);
-            match s.command_robot { Some(c) => { robot = c.into(); assert!(reach(robot, tool).is_some(), "streamed an unreachable point") } None => break }
-        }
-        let s = follow_step(target, robot, &Drift::default(), &id, &mut dir, &p, &ws, tool);
-        // Blocked short of the hold point: says so instead of looking settled.
-        assert!(s.command_robot.is_none() && s.clamped && s.error_mm > p.deadband_mm);
-        let end = ((robot - target).norm() - p.distance_mm).abs();
-        assert!(end < start.abs() * 0.5, "still {end:.1} mm off the hold distance (started {start:.1})");
+        let target = truth.to_world(V3::new(210.0, 30.0, 40.0));
+        let (path, drift) = run_follow(|_| target, V3::new(200.0, -80.0, 60.0), &truth, &biased, true, &p, 400);
+        let held = (truth.to_world(*path.last().unwrap()) - target).norm();
+        assert!((held - p.distance_mm).abs() <= p.deadband_mm + 0.5, "held {held:.2} mm");
+        assert!((drift.0.norm() - V3::new(15.0, -10.0, 5.0).norm()).abs() < 0.5, "drift {:.2} mm", drift.0.norm());
+        let (open, _) = run_follow(|_| target, V3::new(200.0, -80.0, 60.0), &truth, &biased, false, &p, 400);
+        assert!(((truth.to_world(*open.last().unwrap()) - target).norm() - p.distance_mm).abs() > 4.0, "bias had no effect: the test can't see the IR term");
     }
 
+    /// Hold point out of reach: the tool goes to the reachable point at the
+    /// hold distance nearest it (on the sphere), not a point along the way.
     #[test]
-    fn commands_stay_inside_the_workspace() {
-        let (id, ws, tool) = (cal(Matrix3::identity(), V3::zeros()), Workspace::default(), V3::from(SIM_TOOL));
-        let p = FollowParams { max_step_mm: 1000.0, gain: 1.0, ..Default::default() };
-        let mut dir = V3::x();
-        // Target beside the base: the hold point is out of reach.
-        let s = follow_step(V3::new(20.0, 0.0, 200.0), V3::new(200.0, 0.0, 50.0), &Drift::default(), &id, &mut dir, &p, &ws, tool);
-        let c = V3::from(s.command_robot.unwrap());
-        assert!(s.clamped && ws.allows(c, tool).is_ok(), "{c}");
+    fn hold_point_is_the_nearest_reachable_point_at_the_hold_distance() {
+        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        let d = 120.0;
+        let t = V3::new(150.0, 0.0, 40.0);
+        let h = t - V3::x() * d; // (30, 0, 40): inside the base, unreachable
+        assert!(ws.allows(h, tool).is_err());
+        let g = hold_point(t, h, d, &ws, tool).expect("some point on the sphere is reachable");
+        assert!(((g - t).norm() - d).abs() < 0.01, "not on the sphere: {:.2}", (g - t).norm());
+        assert!(ws.allows(g, tool).is_ok());
+        // Brute force over a fine grid of the sphere: nothing reachable is nearer h.
+        let best = (0..20000).map(|i| {
+            let z = 1.0 - 2.0 * (i as f64 + 0.5) / 20000.0; let a = i as f64 * 2.399963; let r = (1.0 - z * z).sqrt();
+            t + V3::new(r * a.cos(), r * a.sin(), z) * d
+        }).filter(|q| ws.allows(*q, tool).is_ok()).map(|q| (q - h).norm()).fold(f64::MAX, f64::min);
+        assert!((g - h).norm() <= best + 1.0, "{:.1} mm from the ideal vs best {:.1}", (g - h).norm(), best);
+        // Reachable ideal = itself.
+        let t2 = V3::new(230.0, 120.0, 0.0);
+        assert_eq!(hold_point(t2, t2 - V3::y() * d, d, &ws, tool), Some(t2 - V3::y() * d));
+    }
+
+    /// Target beside the base: the hold point is out of reach. The arm ends
+    /// at the nearest reachable hold point and never streams an unreachable one.
+    #[test]
+    fn follow_holds_the_nearest_reachable_point_when_the_ideal_is_out_of_reach() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let (ws, tool, p) = (Workspace::default(), V3::from(SIM_TOOL), FollowParams::default());
+        let t = V3::new(150.0, -40.0, 40.0);
+        let start = V3::new(134.0, 157.0, 94.0);
+        let ideal = t + (start - t).normalize() * p.distance_mm;
+        assert!(ws.allows(ideal, tool).is_err(), "the first hold point is reachable: test doesn't exercise the limit");
+        let (path, _) = run_follow(|_| t, start, &id, &id, false, &p, 300);
+        let end = *path.last().unwrap();
+        assert!(((end - t).norm() - p.distance_mm).abs() < 2.0, "holds {:.1} mm, not the hold distance", (end - t).norm());
     }
 
     /// The printed base rim: never below rim height within its radius,

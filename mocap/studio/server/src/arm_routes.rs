@@ -33,6 +33,8 @@ const TICK: Duration = Duration::from_millis(50);
 const STALE: Duration = Duration::from_millis(250);
 /// Arm motionless this long = its IR fix is no longer lagging it.
 const STILL: Duration = Duration::from_millis(300);
+/// The IR cross-check judges only after the arm has been still this long.
+const JUDGE_AFTER: Duration = Duration::from_secs(1);
 const SETTLE: Duration = Duration::from_millis(600);
 const COLLECT: Duration = Duration::from_millis(800);
 /// The sim end effector's name (it is not on the Tracking page).
@@ -69,7 +71,9 @@ pub struct TrustParams {
     pub lost_step_deg: f64,
 }
 
-impl Default for TrustParams { fn default() -> Self { Self { residual_mm: 5.0, frames: 10, lost_step_deg: 5.0 } } }
+// 25 mm: a still arm read 1-3 mm off after a fresh calibration and 6-40 mm
+// mid-follow (IR lag + ringing); a stale calibration read 300+.
+impl Default for TrustParams { fn default() -> Self { Self { residual_mm: 25.0, frames: 10, lost_step_deg: 5.0 } } }
 
 impl Default for ArmConfig {
     fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0, ee_body: "dobot-ee".into(), trust: TrustParams::default() } }
@@ -239,7 +243,7 @@ enum Mode {
     Moving,
     /// `pick`: the dot the user chose (None = nearest the tool, then keep
     /// it). `had_target`: a dot was held last tick (loss = transition, stop once).
-    Following { dir: V3, target_id: Option<u64>, pick: Option<u64>, had_target: bool, last: Option<V3> },
+    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, last: Option<V3> },
     Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, buf: Vec<(Matrix3<f64>, V3)>, samples: Vec<CalSample> },
 }
 
@@ -366,7 +370,7 @@ impl Worker {
                         Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true, pick) => {
                             if cal.is_none() { return Err("calibrate the arm before following".into()) }
-                            self.mode = Mode::Following { dir: V3::x(), target_id: pick, pick, had_target: false, last: None };
+                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, last: None };
                         }
                         Cmd::Touch(id) => {
                             let mut c = cal.ok_or("calibrate first, then touch the tip to a dot")?;
@@ -513,7 +517,7 @@ impl Worker {
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Moving => mode_name = "moving",
-            Mode::Following { dir, target_id, pick, had_target, last } => {
+            Mode::Following { fs, target_id, pick, had_target, last } => {
                 mode_name = "following";
                 let (c, w) = cal.as_ref().zip(tool_world).ok_or("following without a calibration")?;
                 // A chosen dot is followed only while it lives (never swapped
@@ -534,15 +538,17 @@ impl Worker {
                     *had_target = true;
                     *last = Some(t.position.into());
                     target = Some((t.id, t.position));
-                    let s = arm::follow_step(t.position.into(), xyz, &self.drift, c, dir, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
-                    if let Some(cmd) = s.command_robot {
-                        arm.stream_to(cmd).map_err(e)?;
+                    let s = arm::follow_step(t.position.into(), xyz, fs, &self.drift, c, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
+                    // The setpoint advances only when the controller took it.
+                    match s.command_robot {
+                        Some(cmd) => if arm.stream_to(cmd).map_err(e)? { fs.sp = Some(cmd.into()); fs.vel = s.next_vel.into() },
+                        None => fs.vel = V3::zeros(),
                     }
                     follow = Some(s);
                 } else {
                     // Target lost: flush the queued setpoints so the arm stops now,
                     // not after finishing the motion it was streaming.
-                    if *had_target { arm.stop().map_err(e)?; *had_target = false; }
+                    if *had_target { arm.stop().map_err(e)?; *had_target = false; *fs = arm::FollowState { dir: fs.dir, ..Default::default() }; }
                     lost = true;
                 }
             }
@@ -587,8 +593,12 @@ impl Worker {
         // calibrating (no calibration to compare through yet) and only once
         // the IR has caught up with a moving arm (its fix lags by the
         // camera + Wi-Fi delay, which reads as error mid-move).
+        // Only after a full second at rest: the IR fix trails a moving arm by
+        // the camera + Wi-Fi delay, and the arm rings a little after a stop;
+        // both read as error otherwise. Small offsets are follow's job (the
+        // drift term absorbs them); this catches a mapping that is grossly off.
         let residual = ee_ir.zip(reported_world).map(|(a, b)| (a - b).norm());
-        let judging = still && !matches!(self.mode, Mode::Calibrating { .. }) && self.state.arm.status.lock().homed;
+        let judging = self.still_since.elapsed() >= JUDGE_AFTER && !matches!(self.mode, Mode::Calibrating { .. }) && self.state.arm.status.lock().homed;
         match residual {
             Some(r) if judging && r > cfg.trust.residual_mm => self.over += 1,
             Some(_) if judging => self.over = 0,
@@ -736,13 +746,13 @@ mod tests {
         w.handle(Cmd::Follow(true, Some(5)));
         for _ in 0..150 { tick(&mut w) }
         assert_eq!(state.arm.status.lock().mode, "following");
-        // 3 mm of noise-level disagreement does not trip it.
-        w.sim.as_mut().unwrap().bump(V3::new(0.0, 0.0, 3.0));
-        for _ in 0..40 { tick(&mut w) }
-        assert_eq!(state.arm.status.lock().mode, "following", "3 mm tripped the 5 mm threshold");
-        w.sim.as_mut().unwrap().bump(V3::new(0.0, 12.0, -3.0));
+        // 15 mm (IR lag / ringing scale) does not trip it.
+        w.sim.as_mut().unwrap().bump(V3::new(0.0, 0.0, 15.0));
+        for _ in 0..60 { tick(&mut w) }
+        assert_eq!(state.arm.status.lock().mode, "following", "15 mm tripped the 25 mm threshold");
+        w.sim.as_mut().unwrap().bump(V3::new(0.0, 40.0, -15.0));
         let mut ticks = 0;
-        while state.arm.status.lock().mode == "following" { tick(&mut w); ticks += 1; assert!(ticks < 100, "never tripped") }
+        while state.arm.status.lock().mode == "following" { tick(&mut w); ticks += 1; assert!(ticks < 400, "never tripped") }
         let st = state.arm.status.lock().clone();
         assert!(st.error.as_deref().unwrap_or("").contains("Recalibrate"), "{:?}", st.error);
         assert!(st.trusted && st.follow.is_none());
