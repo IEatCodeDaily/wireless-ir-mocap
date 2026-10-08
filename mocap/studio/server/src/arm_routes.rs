@@ -48,6 +48,10 @@ const SIM_EE: &str = "sim end effector";
 /// While idle, ask the controller for a lost-step check this often.
 const LOST_STEP_EVERY: Duration = Duration::from_secs(2);
 const ALARMS_EVERY: Duration = Duration::from_millis(500);
+/// Follow stays this far inside every joint limit (beyond the 2° every move
+/// keeps) and this far above the floor and rim.
+const FOLLOW_INSET_DEG: f64 = 5.0;
+const FOLLOW_INSET_MM: f64 = 15.0;
 /// Track id of the bench probe dot (`Probe`).
 const PROBE_ID: u64 = 999;
 /// Live residual history kept for the page's sparkline (20 Hz ticks: 10 s).
@@ -164,6 +168,8 @@ pub struct ArmStatus {
     pub residual_history: Vec<f64>,
     /// Control loop rate over the last second, Hz (~65 following on a Dobot).
     pub loop_hz: f64,
+    /// A Home is running (homed is false until it completes).
+    pub homing: bool,
     pub error: Option<String>,
     /// The last move was out of reach and went to the nearest reachable point instead.
     pub clamped_from: Option<[f64; 3]>,
@@ -214,7 +220,7 @@ impl ArmHub {
             tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None), probe: Mutex::new(None),
             status: Mutex::new(ArmStatus {
                 connected: None, sim_ee: false, homed: false, mode: "idle", pose: None, alarms: Vec::new(), trusted: true, untrusted_why: None,
-                residual_history: Vec::new(), loop_hz: 0.0, error: None, clamped_from: None,
+                residual_history: Vec::new(), loop_hz: 0.0, homing: false, error: None, clamped_from: None,
                 ee_ir: None, ee_seen: false, ee_reported_world: None, ee_error_mm: None, skeleton: None, candidates: Vec::new(),
                 target: None, target_id: None, target_lost: false, drift_mm: [0.0; 3], follow: None, goal: None, goal_view: None,
                 calibration: saved.calibration, calibration_progress: None, config: saved.config,
@@ -274,6 +280,7 @@ struct Worker {
     over: u32,
     last_lost_step_check: Instant,
     last_alarm_check: Instant,
+    servo_errors: u32,
     /// Sim only: add the demo target dot when no real tracks arrive.
     sim_dot: bool,
 }
@@ -282,7 +289,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now() }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now(), servo_errors: 0 }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -317,6 +324,8 @@ impl Worker {
             // 20 Hz to the UI, whatever the control rate.
             rate_n += 1;
             if rate_at.elapsed() >= Duration::from_secs(1) { let hz = f64::from(rate_n) / rate_at.elapsed().as_secs_f64(); self.set(|s| s.loop_hz = hz); rate_at = Instant::now(); rate_n = 0; }
+            let homing = self.homing;
+            self.set(|s| s.homing = homing);
             if published.elapsed() >= PUBLISH_EVERY { publish(&self.state, "arm", &*self.state.arm.status.lock()); published = Instant::now(); }
             let tick = if matches!(self.mode, Mode::Following { .. }) { SERVO_TICK } else { TICK };
             std::thread::sleep(tick.saturating_sub(started.elapsed()));
@@ -425,9 +434,14 @@ impl Worker {
         let pose = match &mut self.mode {
             Mode::Following { fs, next, .. } => {
                 let n = next.take();
-                let (pose, taken) = arm.servo(n.map(Into::into)).map_err(e)?;
-                if taken { fs.sp = n }
-                pose
+                match arm.servo(n.map(Into::into)) {
+                    Ok((pose, taken)) => { self.servo_errors = 0; if taken { fs.sp = n } pose }
+                    // A garbled or missing reply in the pipelined exchange: the
+                    // next cycle re-sends from the last taken setpoint. Only a
+                    // run of them is a real link fault.
+                    Err(err) if self.servo_errors < 5 => { self.servo_errors += 1; tracing::warn!(error = %err, n = self.servo_errors, "arm servo exchange failed; retrying"); arm.pose().map_err(e)? }
+                    Err(err) => return Err(format!("serial link to the arm failing: {err}")),
+                }
             }
             _ => arm.pose().map_err(e)?,
         };
@@ -566,7 +580,15 @@ impl Worker {
                     *target_id = Some(t.id);
                     *had_target = true;
                     target = Some((t.id, t.position));
-                    let s = arm::follow_step(t.position.into(), t.velocity.into(), xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
+                    // Follow keeps FOLLOW_INSET clear of every joint limit and
+                    // the parallelogram: J3 lost steps twice at J3 86-88 with
+                    // follow streaming at the edge. Always the inset envelope:
+                    // `Workspace::nearest` walks a start outside it straight
+                    // back in (a "use the full one while outside" fallback let
+                    // the arm stay at the edge, which is how it got to 88).
+                    let tool = arm::tool_offset(&pose);
+                    let ws = cfg.workspace.inset(FOLLOW_INSET_DEG, FOLLOW_INSET_MM);
+                    let s = arm::follow_step(t.position.into(), t.velocity.into(), xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &ws, tool);
                     // The setpoint advances only when the controller took it.
                     // Sent with the next cycle's pose read (one serial exchange).
                     *next = s.command_robot.map(Into::into);

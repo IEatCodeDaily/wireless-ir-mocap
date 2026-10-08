@@ -288,7 +288,11 @@ impl Arm for Dobot {
         Ok((pose.ok_or_else(|| anyhow!("dobot: no pose in servo reply"))?, taken))
     }
     fn idle(&mut self) -> Result<bool> { Ok(self.queue_index()? >= self.last_queued) }
-    fn home(&mut self) -> Result<()> { self.queued(HOME, &[0; 4]) }
+    /// After a lost-step alarm the controller's queue stays halted: a Home
+    /// queued behind it never runs (bench: queued, index never advanced, 30 s;
+    /// "disconnect + reconnect" only worked because connecting restarts the
+    /// queue). So Home restarts the queue first, like `stop`.
+    fn home(&mut self) -> Result<()> { self.stop()?; self.queued(HOME, &[0; 4]) }
     fn stop(&mut self) -> Result<()> {
         self.request(Q_FORCE_STOP, RW, &[])?;
         self.request(Q_CLEAR, RW, &[])?;
@@ -590,13 +594,25 @@ pub struct Workspace {
     pub no_go_z_mm: f64,
     /// Per-arm limits, inside `JOINT_LIMITS`: tighten after a jog test.
     pub joint_limits: [[f64; 2]; 3],
+    /// Extra margin inside the parallelogram's J3 - J2 limits, degrees.
+    #[serde(skip)]
+    pub elbow_inset_deg: f64,
 }
 
 impl Default for Workspace {
-    fn default() -> Self { Self { floor_z_mm: TABLE_Z_MM + 10.0, no_go_r_mm: 120.0, no_go_z_mm: TABLE_Z_MM + 55.0, joint_limits: JOINT_LIMITS } }
+    fn default() -> Self { Self { floor_z_mm: TABLE_Z_MM + 10.0, no_go_r_mm: 120.0, no_go_z_mm: TABLE_Z_MM + 55.0, joint_limits: JOINT_LIMITS, elbow_inset_deg: 0.0 } }
 }
 
 impl Workspace {
+    /// The same envelope shrunk by `deg` more on every joint limit and the
+    /// parallelogram, and `mm` more above the floor: what follow streams
+    /// into. A streamed path overshoots its setpoints a little and its
+    /// speed is set by a moving dot, so it keeps clear of the edges that
+    /// one-off moves may use.
+    pub fn inset(&self, deg: f64, mm: f64) -> Self {
+        Self { floor_z_mm: self.floor_z_mm + mm, no_go_r_mm: self.no_go_r_mm + mm, no_go_z_mm: self.no_go_z_mm + mm, joint_limits: self.joint_limits.map(|[lo, hi]| [lo + deg, hi - deg]), elbow_inset_deg: self.elbow_inset_deg + deg }
+    }
+
     /// The joints for `p`, or why the tool may not go there.
     /// ponytail: checks the target, not the path; PTP (MOVJ) and CP paths
     /// between two allowed points can still dip near the rim. A path check
@@ -605,7 +621,12 @@ impl Workspace {
         if p.z < self.floor_z_mm - 1e-9 { return Err(format!("{:.0} mm above the table is below the floor ({:.0} mm)", p.z - TABLE_Z_MM, self.floor_z_mm - TABLE_Z_MM)) }
         if p.x.hypot(p.y) <= self.no_go_r_mm && p.z < self.no_go_z_mm - 1e-9 { return Err("inside the base-rim no-go zone".into()) }
         let m = LIMIT_MARGIN_DEG;
-        reach_within(p, tool, &self.joint_limits.map(|[lo, hi]| [lo + m, hi - m]))
+        let j = reach_within(p, tool, &self.joint_limits.map(|[lo, hi]| [lo + m, hi - m]))?;
+        let elbow = j[2] - j[1];
+        if self.elbow_inset_deg > 0.0 && (elbow > ELBOW_MAX_DEG - self.elbow_inset_deg || elbow < ELBOW_MIN_DEG + self.elbow_inset_deg) {
+            return Err(format!("J3 − J2 would be {elbow:.0}°, within {:.0}° of the parallelogram limit", self.elbow_inset_deg));
+        }
+        Ok(j)
     }
 
     /// `p` if allowed, else the allowed point nearest it on the straight
@@ -683,23 +704,50 @@ impl Drift {
     }
 }
 
-/// Where to hold (robot frame): level with the target `t`, `d` out
-/// horizontally on the side `dir` (unit, horizontal) points to. Out of reach:
-/// the reachable point on that circle nearest the ideal; no point on the
-/// circle reachable: the nearest height (stepping away from `t.z`) whose
-/// circle has one. None = nothing within 200 mm of the target's height.
-pub fn hold_point(t: V3, dir: V3, d: f64, ws: &Workspace, tool: V3) -> Option<V3> {
+/// Where to hold (robot frame), the two channels solved apart:
+/// - z: the target's height, clamped into the heights the arm can reach
+///   at this horizontal spot;
+/// - xy: `d` out from the target on the bearing `dir`; if that ring is out
+///   of reach at that height, the reachable spot nearest it (searched
+///   inward along the ray tool -> target, then around the ring).
+/// Never None: an unreachable target gives the closest point the arm can be.
+pub fn hold_point(t: V3, dir: V3, d: f64, ws: &Workspace, tool: V3, from: V3) -> V3 {
+    let ok = |p: V3| ws.allows(p, tool).is_ok();
     let ideal = t + dir * d;
-    if ws.allows(ideal, tool).is_ok() { return Some(ideal) }
+    if ok(ideal) { return ideal }
+    // Heights reachable at a horizontal spot: bisect from a reachable z.
+    let z_at = |xy: V3, want: f64| -> Option<f64> {
+        let at = |z: f64| V3::new(xy.x, xy.y, z);
+        if ok(at(want)) { return Some(want) }
+        let seed = (0..=60).map(|k| from.z + if k % 2 == 0 { 5.0 * (k / 2) as f64 } else { -5.0 * (k / 2 + 1) as f64 }).find(|z| ok(at(*z)))?;
+        let (mut good, mut bad) = (seed, want);
+        while (bad - good).abs() > 0.2 { let m = 0.5 * (good + bad); if ok(at(m)) { good = m } else { bad = m } }
+        Some(good)
+    };
+    // Same ring, nearest bearing first, at the target's height (or the nearest reachable height there).
     let a0 = dir.y.atan2(dir.x);
-    // ponytail: 1 deg angle steps, 5 mm height steps; cached in FollowState while the target holds still.
-    for dz in (0..=40).flat_map(|k| if k == 0 { vec![0.0] } else { vec![5.0 * k as f64, -5.0 * k as f64] }) {
-        let best = (0..=180).flat_map(|k| if k == 0 { vec![0.0] } else { vec![k as f64, -(k as f64)] })
-            .map(|deg| { let a = a0 + (deg as f64).to_radians(); t + V3::new(a.cos() * d, a.sin() * d, dz) })
-            .find(|p| ws.allows(*p, tool).is_ok());
-        if best.is_some() { return best }
+    let ring = (0..=180).flat_map(|k| if k == 0 { vec![0.0] } else { vec![k as f64, -(k as f64)] })
+        .map(|deg| { let a = a0 + f64::to_radians(deg); t + V3::new(a.cos() * d, a.sin() * d, 0.0) });
+    for p in ring.step_by(1) {
+        if let Some(z) = z_at(p, t.z) { if (z - t.z).abs() < 0.5 { return V3::new(p.x, p.y, z) } }
     }
-    None
+    // Nothing level with it: toward the ideal as far as the arm reaches.
+    // Horizontal: along the bearing from the base to the ideal, the farthest
+    // (or nearest, if the ideal is inside the no-reach core) radius that
+    // reaches at some height. Height: the target's, clamped to what that
+    // spot reaches. Separate searches, like the channels.
+    let bearing = V3::new(ideal.x, ideal.y, 0.0);
+    let (r_want, u) = (bearing.norm(), if bearing.norm() > 1e-6 { bearing / bearing.norm() } else { V3::x() });
+    let reachable_r = |r: f64| z_at(u * r, t.z).is_some();
+    // Coarse scan over radius for the reachable band, then refine the edge nearest r_want.
+    let band: Vec<f64> = (0..=80).map(|k| 5.0 * k as f64).filter(|r| reachable_r(*r)).collect();
+    if let Some(&r0) = band.iter().min_by(|a, b| (*a - r_want).abs().total_cmp(&(*b - r_want).abs())) {
+        let (mut good, mut bad) = (r0, if r_want > r0 { (r0 + 5.0).min(r_want) } else { (r0 - 5.0).max(r_want) });
+        if !reachable_r(bad) { while (bad - good).abs() > 0.2 { let m = 0.5 * (good + bad); if reachable_r(m) { good = m } else { bad = m } } } else { good = bad }
+        let xy = u * good;
+        if let Some(z) = z_at(xy, t.z) { return V3::new(xy.x, xy.y, z) }
+    }
+    from
 }
 
 /// Follow's state across servo cycles.
@@ -725,8 +773,8 @@ pub struct FollowState {
     /// The uncorrected, rate-limited path toward the goal (the PID's reference).
     reference: Option<V3>,
     /// Last hold-point search: (predicted target, bearing, goal). Reused
-    /// while the target moves < 0.5 mm: the search is up to 14k IK checks.
-    cache: Option<(V3, V3, Option<V3>)>,
+    /// while the target moves < 0.5 mm: the search is up to ~10k IK checks.
+    cache: Option<(V3, V3, V3)>,
 }
 impl FollowState {
     /// Fresh loop (target lost, re-acquired), same side of the target.
@@ -762,8 +810,12 @@ pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, dt: f64, st: &mut 
     // Predict the target to when this setpoint runs (the tracker's velocity
     // is noise below ~30 mm/s on a still dot: fade it in above that).
     let v_r = cal.rot().transpose() * target_vel;
-    let fade = ((v_r.norm() - 30.0) / 30.0).clamp(0.0, 1.0);
-    let t_r = cal.to_robot(target - drift.0) + v_r * fade * p.arm_delay_s;
+    // Faded per channel: sideways motion never turns on the (noisy) vertical
+    // velocity, and the reverse.
+    let fade = |s: f64| ((s - 30.0) / 30.0).clamp(0.0, 1.0);
+    let (fxy, fz) = (fade(V3::new(v_r.x, v_r.y, 0.0).norm()), fade(v_r.z.abs()));
+    let v_r = V3::new(v_r.x * fxy, v_r.y * fxy, v_r.z * fz);
+    let t_r = cal.to_robot(target - drift.0) + v_r * p.arm_delay_s;
     // The bearing (which side of the target to hold on) comes from the
     // commanded setpoint, not the reported pose: the pose trails by the
     // arm's delay, and a bearing that follows a lagging pose has no
@@ -774,11 +826,10 @@ pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, dt: f64, st: &mut 
     if side.norm() > 1.0 { st.dir = side.normalize() }
     let h_r = t_r + st.dir * p.distance_mm;
     let desired = cal.to_world(h_r) + drift.0;
-    let found = match st.cache {
+    let goal = match st.cache {
         Some((ct, cd, g)) if (ct - t_r).norm() < 0.5 && (cd - st.dir).norm() < 0.01 => g,
-        _ => { let g = hold_point(t_r, st.dir, p.distance_mm, ws, tool); st.cache = Some((t_r, st.dir, g)); g }
+        _ => { let g = hold_point(t_r, st.dir, p.distance_mm, ws, tool, base); st.cache = Some((t_r, st.dir, g)); g }
     };
-    let goal = found.or_else(|| ws.nearest(h_r, base, tool)).unwrap_or(base);
     // PID on the arm's own tracking error, each channel (xy, z) on its own:
     // setpoint = goal + kp e + ki ∫e + kd de/dt, where e = where the arm
     // should be by now (the goal sent `arm_delay_s` ago) - where it is.
@@ -811,16 +862,25 @@ pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, dt: f64, st: &mut 
     // run as fast as it can still stop on the goal at max_accel (the arm
     // trails the setpoint by ~130 ms, so a setpoint arriving at full speed
     // makes the arm overrun it). Then the workspace (sliding along its edge).
-    let mut step = raw - base;
-    let d = step.norm();
-    let brake = (2.0 * p.max_accel_mm_s2 * d).sqrt();
-    let max = p.max_speed_mm_s.min(brake + v_r.norm() * fade) * dt;
-    st.unlimited = d <= max;
-    if d > max { step = step / d * max }
-    let next = [step, V3::new(step.x, step.y, 0.0), V3::new(0.0, 0.0, step.z)].iter()
-        .filter_map(|s| ws.nearest(base + s, base, tool))
-        .find(|c| (c - base).norm() > 0.05)
-        .unwrap_or(base);
+    // Each channel limited on its own: a big horizontal move never slows
+    // the height (and the reverse).
+    let limit = |s: V3, vt: f64| { let d = s.norm(); let max = p.max_speed_mm_s.min((2.0 * p.max_accel_mm_s2 * d).sqrt() + vt) * dt; (if d > max { s / d * max } else { s }, d <= max) };
+    let (vxy, vz) = (V3::new(v_r.x, v_r.y, 0.0).norm(), v_r.z.abs());
+    let s = raw - base;
+    let ((sxy, oxy), (sz, oz)) = (limit(V3::new(s.x, s.y, 0.0), vxy), limit(V3::new(0.0, 0.0, s.z), vz));
+    let step = sxy + sz;
+    st.unlimited = oxy && oz;
+    // Outside the envelope (follow's is inset: after a manual move to the
+    // edge): step straight back toward the goal, which is inside it, checked
+    // only against the hard joint limits. Inside: never leave it.
+    let next = if ws.allows(base, tool).is_err() {
+        Some(base + step).filter(|n| reach(*n, tool).is_some()).unwrap_or(base)
+    } else {
+        [step, V3::new(step.x, step.y, 0.0), V3::new(0.0, 0.0, step.z)].iter()
+            .filter_map(|s| ws.nearest(base + s, base, tool))
+            .find(|c| (c - base).norm() > 0.05)
+            .unwrap_or(base)
+    };
     let cmd = ((next - base).norm() > p.deadband_mm.min(0.3) || (goal - robot_xyz).norm() > p.deadband_mm).then_some(next).filter(|n| (n - base).norm() > 0.05);
     // The PID's reference: where the arm was sent WITHOUT the PID's own
     // correction, after the same speed/brake limit. Storing the corrected
@@ -829,9 +889,11 @@ pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, dt: f64, st: &mut 
     // goal as error (the PID pushed past it: +-40 mm swings on a step).
     // Its own track: `base` already carries the correction.
     let rb = st.reference.unwrap_or(base);
-    let ref_step = { let s = goal - rb; let d = s.norm(); if d > max { s / d * max } else { s } };
-    let r = [ref_step, V3::new(ref_step.x, ref_step.y, 0.0), V3::new(0.0, 0.0, ref_step.z)].iter()
-        .filter_map(|s| ws.nearest(rb + s, rb, tool)).find(|c| (c - rb).norm() > 0.05).unwrap_or(rb);
+    let ref_step = { let s = goal - rb; limit(V3::new(s.x, s.y, 0.0), vxy).0 + limit(V3::new(0.0, 0.0, s.z), vz).0 };
+    let r = if ws.allows(rb, tool).is_err() { rb + ref_step } else {
+        [ref_step, V3::new(ref_step.x, ref_step.y, 0.0), V3::new(0.0, 0.0, ref_step.z)].iter()
+            .filter_map(|s| ws.nearest(rb + s, rb, tool)).find(|c| (c - rb).norm() > 0.05).unwrap_or(rb)
+    };
     st.reference = Some(r);
     st.sent.push_back((st.clock, r));
     FollowStep {
@@ -1260,11 +1322,11 @@ mod tests {
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
         let d = 120.0;
         let t2 = V3::new(230.0, 120.0, 0.0);
-        assert_eq!(hold_point(t2, -V3::y(), d, &ws, tool), Some(t2 - V3::y() * d), "reachable ideal = itself");
+        assert_eq!(hold_point(t2, -V3::y(), d, &ws, tool, V3::new(250.0, 0.0, 0.0)), t2 - V3::y() * d, "reachable ideal = itself");
         let t = V3::new(150.0, 0.0, 40.0);
         let dir = -V3::x(); // ideal (30, 0, 40): inside the base, unreachable
         assert!(ws.allows(t + dir * d, tool).is_err());
-        let g = hold_point(t, dir, d, &ws, tool).expect("some bearing is reachable");
+        let g = hold_point(t, dir, d, &ws, tool, V3::new(250.0, 0.0, 0.0));
         assert!((g.z - t.z).abs() < 1e-9, "not level: {:.1} vs {:.1}", g.z, t.z);
         assert!((V3::new(g.x - t.x, g.y - t.y, 0.0).norm() - d).abs() < 1e-6, "not at the hold distance");
         assert!(ws.allows(g, tool).is_ok());
@@ -1289,6 +1351,111 @@ mod tests {
         assert!((end.z - t.z).abs() < 1.5, "not level with the target: z {:.1} vs {:.1}", end.z, t.z);
         let flat = V3::new(end.x - t.x, end.y - t.y, 0.0).norm();
         assert!((flat - p.distance_mm).abs() < 2.0, "holds {flat:.1} mm horizontally, not the hold distance");
+    }
+
+    /// A dot far outside the reach (beside the base, too high): the arm
+    /// still follows it, to the closest point it can be, without ever
+    /// streaming an unreachable setpoint (run_follow asserts that). As the
+    /// dot moves back into reach the arm closes in.
+    #[test]
+    fn follow_tracks_to_the_closest_reachable_point_when_the_dot_is_out_of_range() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        let p = FollowParams { distance_mm: 40.0, ..FollowParams::default() };
+        // 600 mm out (reach is ~330): the arm stretches toward it, level as far as it can.
+        let far = V3::new(600.0, 100.0, 0.0);
+        let (path, _) = run_follow(|_| far, V3::new(230.0, 0.0, 0.0), &id, &id, false, &p, 300);
+        let end = *path.last().unwrap();
+        let u = V3::new(far.x, far.y, 0.0).normalize();
+        let toward = u.dot(&V3::new(end.x, end.y, 0.0).normalize());
+        // The farthest the arm reaches on that bearing, at any height (brute force).
+        let reach = (0..400).map(|r| u * r as f64).filter(|q| (-130..200).any(|z| ws.allows(V3::new(q.x, q.y, z as f64), tool).is_ok())).map(|q| q.norm()).fold(0.0, f64::max);
+        assert!(V3::new(end.x, end.y, 0.0).norm() > reach - 3.0 && toward > 0.98, "not stretched toward the far dot: {end:?}, reach there {reach:.0}");
+        assert!(ws.allows(end, tool).is_ok());
+        // Far above (z 400): the tool rises as high as it can and stays under the dot.
+        let high = V3::new(250.0, 0.0, 400.0);
+        let (path, _) = run_follow(|_| high, V3::new(230.0, 0.0, 0.0), &id, &id, false, &p, 300);
+        let end = *path.last().unwrap();
+        let top = (0..400).map(|k| V3::new(end.x, end.y, k as f64)).filter(|q| ws.allows(*q, tool).is_ok()).map(|q| q.z).fold(f64::MIN, f64::max);
+        assert!(end.z > top - 3.0, "z {:.0}, the highest reachable there is {top:.0}", end.z);
+        // Comes back in: the dot returns into reach and the arm holds it again.
+        let back = |k: usize| if k < 150 { far } else { V3::new(290.0, 0.0, 20.0) };
+        let (path, _) = run_follow(back, V3::new(230.0, 0.0, 0.0), &id, &id, false, &p, 400);
+        let end = *path.last().unwrap();
+        let d = end - V3::new(290.0, 0.0, 20.0);
+        assert!((V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() < 1.5 && d.z.abs() < 1.5, "didn't come back to the hold point: {end:?}");
+    }
+
+    /// Z and XY are separate signals: a dot moving fast only sideways
+    /// leaves the tool's height alone, and a dot moving only up and down
+    /// leaves its horizontal position alone (through the tracker, the
+    /// prediction, the limiter and the PID).
+    #[test]
+    fn follow_xy_and_z_are_independent_channels() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams { distance_mm: 0.0, ..FollowParams::default() };
+        let start = V3::new(200.0, 0.0, 0.0);
+        let w = |k: usize| k as f64 * FOLLOW_DT * 2.0 * std::f64::consts::PI;
+        // The same vertical motion, alone and with a big fast sideways sweep:
+        // the tool's height must follow the same path either way (and the
+        // reverse for xy).
+        let up = |k: usize| 25.0 * (w(k) * 0.6).sin();
+        let side = |k: usize| V3::new(200.0 + 25.0 * (w(k) * 0.9).sin(), 80.0 * (w(k) * 0.9).cos() - 80.0, 0.0);
+        let still = start;
+        // Precondition: the whole combined path is reachable (else z is
+        // clamped by geometry, which is right, not cross-talk).
+        let (ws, tool) = (Workspace::default().inset(5.0, 15.0), V3::from(SIM_TOOL));
+        for k in 0..500 { let s = side(k); let q = V3::new(s.x, s.y, up(k)); assert!(ws.allows(q, tool).is_ok(), "test path leaves the reach at {q:?}") }
+        let (z_alone, _) = run_follow(|k| V3::new(still.x, still.y, up(k)), start, &id, &id, false, &p, 500);
+        let (z_mixed, _) = run_follow(|k| { let s = side(k); V3::new(s.x, s.y, up(k)) }, start, &id, &id, false, &p, 500);
+        let dz = z_alone.iter().zip(&z_mixed).skip(60).map(|(a, b)| (a.z - b.z).abs()).fold(0.0, f64::max);
+        let (xy_alone, _) = run_follow(|k| { let s = side(k); V3::new(s.x, s.y, 0.0) }, start, &id, &id, false, &p, 500);
+        let dxy = xy_alone.iter().zip(&z_mixed).skip(60).map(|(a, b)| V3::new(a.x - b.x, a.y - b.y, 0.0).norm()).fold(0.0, f64::max);
+        eprintln!("cross-talk: z path differs by {dz:.2} mm with a sideways sweep, xy path by {dxy:.2} mm with a vertical one");
+        assert!(dz < 0.5 && dxy < 0.5, "channels leak: z {dz:.2}, xy {dxy:.2} mm");
+    }
+
+    /// Starting at the edge (J3 88°, where J3 lost steps twice), follow
+    /// with the inset envelope walks the arm back inside it and never
+    /// returns to the edge, even for a dot sitting right there.
+    #[test]
+    fn follow_from_the_edge_walks_back_inside_the_inset() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let (ws, tool) = (Workspace::default().inset(5.0, 15.0), V3::from(SIM_TOOL));
+        let p = FollowParams { distance_mm: 0.0, ..FollowParams::default() };
+        let edge = V3::new(61.0, 135.0, -40.0); // J 66/38/88 on the real arm
+        assert!(ws.allows(edge, tool).is_err() && reach(edge, tool).is_some());
+        let mut st = FollowState::default();
+        let (mut arm, mut worst) = (edge, 0.0_f64);
+        for k in 0..400 {
+            let s = follow_step(edge, V3::zeros(), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, &p, &ws, tool);
+            if let Some(c) = s.command_robot { arm = V3::from(c) }
+            let j = joints_for(arm, tool).expect("left the hard limits");
+            if k > 100 { worst = worst.max(j[2]) }
+        }
+        assert!(ws.allows(arm, tool).is_ok(), "still outside the inset at {arm:?}");
+        assert!(worst <= JOINT_LIMITS[2][1] - LIMIT_MARGIN_DEG - 5.0 + 0.1, "J3 back at {worst:.1}°");
+    }
+
+    /// Follow's inset envelope: every point it allows is inside the normal
+    /// one with 5° to spare on each joint and the parallelogram.
+    #[test]
+    fn follow_inset_keeps_clear_of_every_limit() {
+        let ws = Workspace::default();
+        let inner = ws.inset(5.0, 15.0);
+        let tool = V3::from(SIM_TOOL);
+        let mut n = 0;
+        for x in (0..=350).step_by(10) { for y in (-350..=350).step_by(20) { for z in (-140..=200).step_by(10) {
+            let p = V3::new(x as f64, y as f64, z as f64);
+            if let Ok(j) = inner.allows(p, tool) {
+                n += 1;
+                for k in 0..3 { assert!(j[k] >= JOINT_LIMITS[k][0] + 6.9 && j[k] <= JOINT_LIMITS[k][1] - 6.9, "{p}: J{} {:.1}", k + 1, j[k]) }
+                let e = j[2] - j[1];
+                assert!(e >= ELBOW_MIN_DEG + 4.9 && e <= ELBOW_MAX_DEG - 4.9, "{p}: J3-J2 {e:.1}");
+                assert!(ws.allows(p, tool).is_ok());
+            }
+        } } }
+        assert!(n > 1000, "inset envelope nearly empty ({n} points)");
     }
 
     /// The printed base rim: never below rim height within its radius,

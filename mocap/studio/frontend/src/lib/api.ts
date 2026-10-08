@@ -67,6 +67,8 @@ export interface ArmStatus {
   residual_history: (number | null)[];
   /** Control loop rate, Hz (~65 following on a Dobot). */
   loop_hz: number;
+  /** A Home is running. */
+  homing?: boolean;
   error: string | null;
   /* The last move was out of reach: this is what was asked, `goal` where it went. */
   clamped_from: V3 | null;

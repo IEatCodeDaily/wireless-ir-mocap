@@ -7148,12 +7148,29 @@ mod desktop {
     }
 }
 
+/// Log line to stdout and the log file.
+struct Tee(std::sync::Arc<std::fs::File>);
+impl std::io::Write for Tee {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { let _ = std::io::stdout().write_all(b); (&*self.0).write_all(b)?; Ok(b.len()) }
+    fn flush(&mut self) -> std::io::Result<()> { (&*self.0).flush() }
+}
+
 async fn serve(ready: Option<std::sync::mpsc::Sender<(AppState, String)>>) {
+    // Also to logs/studio.log (appended): a headless launch has no console,
+    // and "why did the arm lose its home" must be answerable after the fact.
+    let log_file = std::fs::create_dir_all(studio_dir().join("logs")).ok()
+        .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(studio_dir().join("logs").join("studio.log")).ok())
+        .map(std::sync::Arc::new);
+    let writer = move || -> Box<dyn std::io::Write> {
+        match &log_file { Some(f) => Box::new(Tee(f.clone())), None => Box::new(std::io::stdout()) }
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
                 .add_directive("studio_server=info".parse().unwrap()),
         )
+        .with_ansi(false)
+        .with_writer(writer)
         .init();
     #[cfg(not(windows))]
     tracing::info!("Linux AP/hotspot setup belongs to NetworkManager or the host OS; Studio only discovers nodes");

@@ -149,7 +149,7 @@ export default function ArmPage() {
               : <span className="text-muted-foreground/70">{connected ? "none" : "—"}</span>}
           </div>
           {unhomed
-            ? <p className="rounded-md bg-amber-400/10 px-2 py-1.5 text-xs text-amber-300">Press <b>Home</b> before moving: until the arm homes, its joint angles aren't known and the reach limits can't protect it.</p>
+            ? <p className="rounded-md bg-amber-400/10 px-2 py-1.5 text-xs text-amber-300">{s?.homing ? <>Homing… (about 25 s). Other controls unlock when it finishes.</> : <>Press <b>Home</b> before moving: until the arm homes, its joint angles aren't known and the reach limits can't protect it.</>}</p>
             : connected && lost && <p className="rounded-md bg-amber-400/10 px-2 py-1.5 text-xs text-amber-300">The arm is outside its workspace ({reachable(s!.pose!.xyz, cfg!.workspace, tool)}), so no move can start from here. Press <b>Home</b> first.</p>}
         </Card>
 
