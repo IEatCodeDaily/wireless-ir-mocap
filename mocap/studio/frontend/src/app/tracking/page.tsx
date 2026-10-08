@@ -136,7 +136,7 @@ export default function TrackingPage() {
   const [gain, setGain] = useState<number | null>(null);
   // Detector knobs, applied at Start. 4 px keeps small/far markers; firmware default 12 drops them.
   const [minArea, setMinArea] = useState(4);
-  const [threshold, setThreshold] = useState(180);
+  const [threshold, setThreshold] = useState(60); // measured: dim exposure + 60 sees every LED; 180 dropped dim ones
   const [minCameras, setMinCameras] = useState<"2" | "3">("2");
   // Two rays always meet somewhere: this residual cap is the only 2-camera ghost filter.
   const [twoRayGate, setTwoRayGate] = useState(5);
@@ -149,6 +149,7 @@ export default function TrackingPage() {
     /* The server pushes the readback (camera_tuning_state) after every tune. */
     onSuccess: () => { setExposure(null); setGain(null); },
   });
+  const autotune = useMutation({ mutationFn: api.autotuneExposure, onSuccess: () => { setExposure(null); setGain(null); } });
   const readback = tuning.data?.filter((node) => node.online && node.exposure_rows !== null && node.gain !== null) ?? [];
   const shownExposure = exposure ?? Math.min(400, Math.max(1, readback[0]?.exposure_rows ?? 120));
   const shownGain = gain ?? Math.min(64, Math.max(0, Math.round(readback[0]?.gain ?? 8))); // readback is 1/16 steps; the control is whole
@@ -265,6 +266,8 @@ export default function TrackingPage() {
     <SliderField className="w-44" label="Exposure" unit="rows" hint={mixed ? <span className="text-amber-400">cameras differ</span> : undefined} min={1} max={400} value={shownExposure} onChange={setExposure} />
     <SliderField className="w-36" label="Gain" min={0} max={64} value={shownGain} onChange={setGain} />
     <Button type="submit" variant="secondary" disabled={tune.isPending || !online.length || (exposure === null && gain === null)}>Apply to all cameras</Button>
+    <Button type="button" variant="secondary" disabled={autotune.isPending || !running} title="Hold the markers still in view (~1 min). Picks each camera's dimmest exposure/gain that still sees every marker."
+      onClick={() => autotune.mutate()}>{autotune.isPending ? "Auto-tuning…" : "Auto-tune exposure"}</Button>
     <SliderField className="w-40" label="Min blob" unit="px" min={1} max={64} value={minArea} onChange={setMinArea} />
     <SliderField className="w-36" label="Threshold" min={60} max={250} value={threshold} onChange={setThreshold} />
     <label className="space-y-1 text-xs font-medium text-muted-foreground">Triangulate from<Segmented className="flex" label="Cameras needed to triangulate" value={minCameras} onChange={setMinCameras}
@@ -272,7 +275,7 @@ export default function TrackingPage() {
     <SliderField className="w-40" label="2-camera gate" unit="mm" min={1} max={20} value={twoRayGate} onChange={setTwoRayGate} disabled={minCameras !== "2"} />
     <span className="text-xs text-muted-foreground">Detector and triangulation settings apply on the next Start.</span>
   </form>;
-    const errors = [status.error ?? system.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`].filter(Boolean);
+    const errors = [status.error ?? system.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`, autotune.error && `Auto-tune failed: ${String(autotune.error)}`].filter(Boolean);
 
   const focus = highlight ?? pinned;
   // Sim with no fleet online: tile the rig's cameras so the centroid view can be checked against the 3D rays.

@@ -3274,6 +3274,96 @@ async fn autotune_cadence(
     }))
 }
 
+/* Per-camera exposure/gain auto-tune, run while tracking.
+ *
+ * Steps the whole fleet through exposure x gain, samples every camera's
+ * centroid packets at each step, and keeps, per camera, the DIMMEST setting
+ * that still sees (nearly) every marker on (nearly) every frame. Brighter only
+ * adds things: reflections, room light, blooming that merges close LEDs, and
+ * motion blur. Measured on this rig: 124 rows / gain 18 at threshold 180 saw 3
+ * of the markers; 24 rows / gain 8 at threshold 60 saw 4, steadier (jitter
+ * 0.1-0.4 mm vs 0.6-1.0 mm), and the background sat at luma 4.
+ *
+ * Hold the markers still in view while it runs (~1 min). Threshold is a start
+ * knob (`strobe thresh` restarts capture), so it is not swept here.
+ * ponytail: fleet steps in lock-step; per-camera parallel search if 1 min hurts. */
+#[derive(Deserialize, Default)]
+struct ExposureTuneSpec {
+    #[serde(default)]
+    exposures: Vec<i32>,
+    #[serde(default)]
+    gains: Vec<i32>,
+    #[serde(default)]
+    dwell_ms: Option<u64>,
+    /* How many markers are really in view (e.g. 4 for the end effector).
+     * Without it a steady reflection counts as a marker, and brighter wins. */
+    #[serde(default)]
+    expect_markers: Option<u32>,
+}
+
+#[derive(Serialize, Clone)]
+struct ExposureTrial { exposure_lines: i32, gain: i32, markers: u32, stable: f64, frames: u32 }
+
+#[derive(Serialize)]
+struct ExposureTuneReport { chosen: std::collections::BTreeMap<u8, (i32, i32)>, trials: std::collections::BTreeMap<u8, Vec<ExposureTrial>> }
+
+/// The real marker count is the one most settings agree on (steady trials
+/// only): noise and reflections come and go with brightness, the LEDs don't.
+/// `expect` overrides it. Then keep the dimmest setting that sees exactly that
+/// many on (nearly) every frame. Measured: "most markers" picked 124/16 on
+/// camera 0 because 31 noise blobs were perfectly steady there.
+fn pick_exposure(trials: &[ExposureTrial], expect: Option<u32>) -> Option<(i32, i32)> {
+    let n = expect.or_else(|| {
+        let mut votes: HashMap<u32, u32> = HashMap::new();
+        for t in trials.iter().filter(|t| t.stable >= 0.9 && t.markers > 0) { *votes.entry(t.markers).or_default() += 1; }
+        votes.into_iter().max_by_key(|&(n, v)| (v, std::cmp::Reverse(n))).map(|(n, _)| n)
+    })?;
+    let at_n: Vec<&ExposureTrial> = trials.iter().filter(|t| t.markers == n).collect();
+    let best = at_n.iter().map(|t| t.stable).fold(0.0, f64::max);
+    at_n.into_iter().filter(|t| t.stable >= 0.9 * best)
+        .min_by_key(|t| (t.exposure_lines as i64 * t.gain.max(1) as i64, t.exposure_lines))
+        .map(|t| (t.exposure_lines, t.gain))
+}
+
+async fn autotune_exposure(State(state): State<AppState>, body: Option<Json<ExposureTuneSpec>>) -> ApiResult<Json<ExposureTuneReport>> {
+    let spec = body.map(|Json(spec)| spec).unwrap_or_default();
+    if !state.tracking_status.lock().running { return Err(ApiError("start tracking first; the tuner scores live detections".into())); }
+    let exposures = if spec.exposures.is_empty() { vec![8, 16, 24, 40, 64, 124] } else { spec.exposures };
+    let gains = if spec.gains.is_empty() { vec![4, 8, 16] } else { spec.gains };
+    let dwell = Duration::from_millis(spec.dwell_ms.unwrap_or(2000).clamp(500, 10_000));
+    let tune = |nodes: serde_json::Value, exposure: i32, gain: i32| serde_json::from_value::<PreviewConfigSpec>(serde_json::json!({
+        "exposure_lines": exposure, "gain": gain, "keep_other": true, "node_tuning": nodes })).expect("valid tune spec");
+    let mut trials: std::collections::BTreeMap<u8, Vec<ExposureTrial>> = Default::default();
+    for &gain in &gains {
+        for &exposure in &exposures {
+            let _ = tune_cameras(State(state.clone()), Json(tune(serde_json::json!({}), exposure, gain))).await?;
+            tokio::time::sleep(Duration::from_millis(600)).await; // sensor applies on the next frame or two
+            let mut counts: HashMap<u8, (u32, Vec<u32>)> = HashMap::new(); // (last sequence, per-frame counts)
+            let until = Instant::now() + dwell;
+            while Instant::now() < until {
+                for (id, d) in state.tracking_detections.lock().iter() {
+                    let entry = counts.entry(*id).or_insert((u32::MAX, Vec::new()));
+                    if entry.0 != d.sequence { entry.0 = d.sequence; entry.1.push(d.markers.len() as u32); }
+                }
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+            for (id, (_, frames)) in counts {
+                let mut tally: HashMap<u32, u32> = HashMap::new();
+                for &n in &frames { *tally.entry(n).or_default() += 1; }
+                let (markers, hits) = tally.into_iter().max_by_key(|&(n, hits)| (hits, n)).unwrap_or((0, 0));
+                trials.entry(id).or_default().push(ExposureTrial { exposure_lines: exposure, gain, markers, stable: hits as f64 / frames.len().max(1) as f64, frames: frames.len() as u32 });
+            }
+        }
+    }
+    let chosen: std::collections::BTreeMap<u8, (i32, i32)> = trials.iter().filter_map(|(id, t)| pick_exposure(t, spec.expect_markers).map(|c| (*id, c))).collect();
+    if chosen.is_empty() { return Err(ApiError("no camera saw a marker at any setting; put the markers in view".into())); }
+    let nodes: serde_json::Map<String, serde_json::Value> = chosen.iter()
+        .map(|(id, (e, g))| (id.to_string(), serde_json::json!({"exposure_lines": e, "gain": g}))).collect();
+    let (e, g) = *chosen.values().next().unwrap();
+    let _ = tune_cameras(State(state.clone()), Json(tune(serde_json::Value::Object(nodes), e, g))).await?;
+    Ok(Json(ExposureTuneReport { chosen, trials }))
+}
+
 /* Newest frame from every streaming node in one response.
  *
  * Exists for synchronization ground truth: filming a running stopwatch with all
@@ -7217,6 +7307,7 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/full-calibration/solve", post(solve_full_calibration))
         .route("/api/system/activities/{kind}/stop", post(stop_activity))
         .route("/api/tracking/autotune", post(autotune_cadence_route))
+        .route("/api/tracking/autotune-exposure", post(autotune_exposure))
         .route("/api/camera/snapshot", get(sync_snapshot))
         .route("/api/camera/stop", post(stop_previews))
         .route("/api/server/shutdown", post(shutdown_server))
@@ -7927,6 +8018,20 @@ mod response_tests {
         /* Exposure must stay below VTS and VTS changes with resolution, so
          * the UI takes its slider maximum from here rather than guessing. */
         assert_eq!(state.max_exposure_rows, Some(499));
+    }
+
+    #[test]
+    fn exposure_tuner_keeps_the_dimmest_setting_that_still_sees_every_marker() {
+        let t = |exposure_lines, gain, markers, stable| super::ExposureTrial { exposure_lines, gain, markers, stable, frames: 70 };
+        // 8 rows misses a marker; 24/8 and 64/8 see all 4; 124/16 sees 4 + flicker.
+        let trials = [t(8, 8, 3, 1.0), t(24, 8, 4, 1.0), t(64, 8, 4, 0.97), t(124, 16, 6, 0.5)];
+        assert_eq!(super::pick_exposure(&trials, None), Some((24, 8)));
+        // Camera 0 on the rig: 31 perfectly steady noise blobs at 124/16 must not win.
+        let noisy = [t(8, 4, 5, 1.0), t(16, 4, 5, 1.0), t(40, 8, 5, 1.0), t(124, 8, 4, 1.0), t(124, 16, 31, 1.0)];
+        assert_eq!(super::pick_exposure(&noisy, None), Some((8, 4)));
+        // The operator's count overrides the vote.
+        assert_eq!(super::pick_exposure(&noisy, Some(4)), Some((124, 8)));
+        assert_eq!(super::pick_exposure(&[t(16, 4, 0, 1.0)], None), None);
     }
 
     #[test]

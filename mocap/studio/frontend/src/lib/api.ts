@@ -654,6 +654,12 @@ export const api = {
     return response.json() as Promise<{ session: number }>;
   },
   stopCameraPreviews: () => postText("/api/camera/stop"),
+  /* Sweep exposure x gain on the live tracking stream; keeps each camera's dimmest setting that still sees every marker. */
+  autotuneExposure: async () => {
+    const response = await fetch("/api/tracking/autotune-exposure", { method: "POST", headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" }, body: "{}" });
+    if (!response.ok) throw new Error(await response.text());
+    return response.json() as Promise<{ chosen: Record<string, [number, number]> }>;
+  },
   cameraTuningState: () =>
     getJson<
       {
