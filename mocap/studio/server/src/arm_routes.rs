@@ -84,7 +84,8 @@ impl ArmConfig {
         let nums = [f.distance_mm, f.gain, f.max_step_mm, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
         if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.gain) || !(0.0..=1.0).contains(&f.drift_gain) { return Err("gains must be 0..1".into()) }
-        if f.distance_mm <= 0.0 || f.max_step_mm <= 0.0 || f.deadband_mm < 0.0 { return Err("distance and max step must be > 0, deadband >= 0".into()) }
+        if f.distance_mm < 0.0 || f.max_step_mm <= 0.0 || f.deadband_mm < 0.0 { return Err("distance >= 0, max step > 0, deadband >= 0".into()) }
+        if [f.kp, f.arm_delay_s].iter().any(|v| !v.is_finite() || *v < 0.0) { return Err("kp and arm delay must be >= 0".into()) }
         // Per-arm joint limits may only tighten the manual's.
         for (k, ([lo, hi], [mlo, mhi])) in w.joint_limits.iter().zip(arm::JOINT_LIMITS).enumerate() {
             if lo >= hi || *lo < mlo || *hi > mhi { return Err(format!("J{} limits must lie inside {mlo}…{mhi}° and not be inverted", k + 1)) }
@@ -522,7 +523,7 @@ impl Worker {
                     *had_target = true;
                     *last = Some(t.position.into());
                     target = Some((t.id, t.position));
-                    let s = arm::follow_step(t.position.into(), xyz, fs, &self.drift, c, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
+                    let s = arm::follow_step(t.position.into(), t.velocity.into(), xyz, fs, &self.drift, c, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
                     // The setpoint advances only when the controller took it.
                     match s.command_robot {
                         Some(cmd) => if arm.stream_to(cmd).map_err(e)? { fs.sp = Some(cmd.into()); fs.vel = s.next_vel.into() },
