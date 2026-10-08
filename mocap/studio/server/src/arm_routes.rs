@@ -41,6 +41,9 @@ const SIM_EE: &str = "sim end effector";
 const LOST_STEP_EVERY: Duration = Duration::from_secs(2);
 /// Live residual history kept for the page's sparkline (20 Hz ticks: 10 s).
 const RESIDUAL_HISTORY: usize = 200;
+/// A followed dot that vanishes and reappears under a new track id within
+/// this of where it was is the same dot; farther is another marker.
+const REACQUIRE_MM: f64 = 40.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -236,7 +239,7 @@ enum Mode {
     Moving,
     /// `pick`: the dot the user chose (None = nearest the tool, then keep
     /// it). `had_target`: a dot was held last tick (loss = transition, stop once).
-    Following { dir: V3, target_id: Option<u64>, pick: Option<u64>, had_target: bool },
+    Following { dir: V3, target_id: Option<u64>, pick: Option<u64>, had_target: bool, last: Option<V3> },
     Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, buf: Vec<(Matrix3<f64>, V3)>, samples: Vec<CalSample> },
 }
 
@@ -363,7 +366,7 @@ impl Worker {
                         Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true, pick) => {
                             if cal.is_none() { return Err("calibrate the arm before following".into()) }
-                            self.mode = Mode::Following { dir: V3::x(), target_id: pick, pick, had_target: false };
+                            self.mode = Mode::Following { dir: V3::x(), target_id: pick, pick, had_target: false, last: None };
                         }
                         Cmd::Touch(id) => {
                             let mut c = cal.ok_or("calibrate first, then touch the tip to a dot")?;
@@ -510,19 +513,26 @@ impl Worker {
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Moving => mode_name = "moving",
-            Mode::Following { dir, target_id, pick, had_target } => {
+            Mode::Following { dir, target_id, pick, had_target, last } => {
                 mode_name = "following";
                 let (c, w) = cal.as_ref().zip(tool_world).ok_or("following without a calibration")?;
                 // A chosen dot is followed only while it lives (never swapped
                 // for another); otherwise keep the same dot, else the nearest.
                 let found = match pick {
                     Some(id) => free.iter().find(|t| t.id == *id),
-                    None => free.iter().find(|t| Some(t.id) == *target_id)
-                        .or_else(|| free.iter().min_by(|a, b| (V3::from(a.position) - w).norm().total_cmp(&(V3::from(b.position) - w).norm()))),
+                    // A lost id comes back under a new id: take the dot nearest to
+                    // where it was, if close (another marker is never a stand-in).
+                    None => free.iter().find(|t| Some(t.id) == *target_id).or_else(|| {
+                        let from = last.unwrap_or(w);
+                        free.iter().map(|t| (t, (V3::from(t.position) - from).norm()))
+                            .filter(|(_, d)| last.is_none() || *d < REACQUIRE_MM)
+                            .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(t, _)| t)
+                    }),
                 };
                 if let Some(t) = found {
                     *target_id = Some(t.id);
                     *had_target = true;
+                    *last = Some(t.position.into());
                     target = Some((t.id, t.position));
                     let s = arm::follow_step(t.position.into(), xyz, &self.drift, c, dir, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
                     if let Some(cmd) = s.command_robot {
@@ -584,10 +594,19 @@ impl Worker {
             Some(_) if judging => self.over = 0,
             _ => {}
         }
-        if self.over >= cfg.trust.frames {
-            self.distrust(format!("IR sees the tool {:.1} mm from where the arm reports it", residual.unwrap_or(0.0)))?;
+        // A still arm the IR places elsewhere means the arm->world mapping no
+        // longer holds (calibration stale, or the body moved on the tool); the
+        // controller's own angle sensors report lost steps. So: pause follow
+        // (it steers through that mapping) and say Recalibrate. Nothing locks:
+        // locking Calibrate here made the fix unreachable.
+        if self.over >= cfg.trust.frames && matches!(self.mode, Mode::Following { .. }) {
+            self.over = 0;
+            if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)? }
+            self.mode = Mode::Idle;
             mode_name = "idle";
             follow = None;
+            let msg = format!("follow paused: IR sees the tool {:.0} mm from where the calibration puts it. Recalibrate (Arm → Calibrate)", residual.unwrap_or(0.0));
+            self.set(|s| s.error = Some(msg));
         }
         let skeleton: Vec<[f64; 3]> = arm::skeleton(&pose).into_iter().map(|p| cal.as_ref().map_or(p, |c| c.to_world(V3::from(p)).into())).collect();
         if self.state.recorder.is_active() {
@@ -703,11 +722,11 @@ mod tests {
         assert_eq!(state.arm.status.lock().error, None);
     }
 
-    /// Someone pushes the arm: the steppers don't notice (GetPose unchanged),
-    /// the cameras do. Past the residual threshold for N ticks the pose is
-    /// no longer trusted: follow pauses, moves are refused, a re-home restores it.
+    /// Someone pushes the arm (or the calibration goes stale): the steppers
+    /// don't notice, the cameras do. Follow pauses and says Recalibrate;
+    /// nothing locks, so Calibrate / Move / Home stay usable.
     #[test]
-    fn bumped_arm_loses_trust_and_follow_pauses_until_rehomed() {
+    fn ir_disagreement_pauses_follow_without_locking_the_arm() {
         let (state, mut w) = sim_worker();
         w.sim_dot = false;
         let truth = w.sim.as_ref().unwrap().truth.clone();
@@ -716,34 +735,19 @@ mod tests {
         let tick = |w: &mut Worker| { state.arm.observe(&[marker(5, dot)], &[]); w.step().unwrap(); std::thread::sleep(Duration::from_millis(20)); };
         w.handle(Cmd::Follow(true, Some(5)));
         for _ in 0..150 { tick(&mut w) }
-        let st = state.arm.status.lock().clone();
-        assert!(st.trusted && st.mode == "following" && st.follow.is_some(), "{:?}", (st.trusted, st.mode, &st.untrusted_why));
-        // Hold still long enough for the IR check to judge, then shove the tool 12 mm.
-        w.handle(Cmd::Follow(false, None));
-        for _ in 0..20 { tick(&mut w) }
-        w.handle(Cmd::Follow(true, Some(5)));
-        w.sim.as_mut().unwrap().bump(V3::new(0.0, 12.0, 0.0));
-        let mut ticks = 0;
-        while state.arm.status.lock().trusted { tick(&mut w); ticks += 1; assert!(ticks < 100, "never tripped") }
-        let st = state.arm.status.lock().clone();
-        assert!(st.untrusted_why.as_deref().unwrap_or("").contains("IR sees the tool"), "{:?}", st.untrusted_why);
-        assert!(st.mode == "idle" && st.follow.is_none(), "follow must pause: {}", st.mode);
-        // NaN = body dropped that tick (the sim drops 5%).
-        assert!(st.residual_history.iter().rev().take(5).all(|r| r.is_nan() || *r > 10.0), "{:?}", &st.residual_history[st.residual_history.len() - 5..]);
-        // Follow and moves refused while untrusted; Home is allowed and restores trust.
-        w.handle(Cmd::Follow(true, Some(5)));
-        assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("re-home"));
-        w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
-        assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("re-home"));
-        // The re-home (sim: the arm is put back where it believes it is).
-        w.sim.as_mut().unwrap().bump(V3::new(0.0, -12.0, 0.0));
-        w.handle(Cmd::Home);
-        settle(&mut w);
-        assert!(state.arm.status.lock().trusted && state.arm.status.lock().untrusted_why.is_none());
-        // 4 mm of noise-level disagreement does not trip it.
+        assert_eq!(state.arm.status.lock().mode, "following");
+        // 3 mm of noise-level disagreement does not trip it.
         w.sim.as_mut().unwrap().bump(V3::new(0.0, 0.0, 3.0));
         for _ in 0..40 { tick(&mut w) }
-        assert!(state.arm.status.lock().trusted, "3 mm tripped the 5 mm threshold");
+        assert_eq!(state.arm.status.lock().mode, "following", "3 mm tripped the 5 mm threshold");
+        w.sim.as_mut().unwrap().bump(V3::new(0.0, 12.0, -3.0));
+        let mut ticks = 0;
+        while state.arm.status.lock().mode == "following" { tick(&mut w); ticks += 1; assert!(ticks < 100, "never tripped") }
+        let st = state.arm.status.lock().clone();
+        assert!(st.error.as_deref().unwrap_or("").contains("Recalibrate"), "{:?}", st.error);
+        assert!(st.trusted && st.follow.is_none());
+        w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
+        assert_eq!(state.arm.status.lock().error, None, "a move after the pause is refused");
     }
 
     fn settle(w: &mut Worker) {

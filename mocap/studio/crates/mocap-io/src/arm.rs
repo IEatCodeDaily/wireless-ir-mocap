@@ -179,8 +179,9 @@ impl Dobot {
         d.request(Q_START, RW, &[])?;
         d.request(PTP_COMMON, RW, &f32s(&[speed_pct, speed_pct]))?;
         // CP: planned acc, junction velocity, acc; non-real-time planner.
-        // ponytail: vendor-default-ish numbers; tune on the arm if streaming is jerky.
-        let mut cp = f32s(&[200.0, 200.0, 200.0]);
+        // Measured on the arm (30 mm step at Home, to 90%): 200 -> 630-955 ms,
+        // 400 -> 460-680 ms, 800 -> 495-511 ms, no alarms; realtime mode no better.
+        let mut cp = f32s(&[800.0, 800.0, 800.0]);
         cp.push(0);
         d.request(CP_PARAMS, RW, &cp)?;
         d.request(LOST_STEP_PARAMS, RW, &f32s(&[lost_step_deg]))?;
@@ -605,7 +606,7 @@ pub struct FollowParams {
 }
 
 impl Default for FollowParams {
-    fn default() -> Self { Self { distance_mm: 120.0, gain: 0.6, max_step_mm: 20.0, deadband_mm: 2.0, drift_gain: 0.1 } }
+    fn default() -> Self { Self { distance_mm: 120.0, gain: 1.0, max_step_mm: 40.0, deadband_mm: 2.0, drift_gain: 0.1 } }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -902,7 +903,7 @@ mod tests {
         assert!((drift - V3::new(15.0, -10.0, 5.0).norm()).abs() < 0.5, "drift {drift:.2} mm");
         // Without IR the same biased calibration holds the wrong distance.
         let (open, _) = run(false);
-        assert!((open - p.distance_mm).abs() > 5.0, "open loop {open:.2} mm");
+        assert!((open - p.distance_mm).abs() > 4.0, "open loop {open:.2} mm"); // gain 1.0: 115.0 (gain 0.6 was further off)
     }
 
     /// Live sim stall: arm on the J2 lower limit, the hold point behind it
