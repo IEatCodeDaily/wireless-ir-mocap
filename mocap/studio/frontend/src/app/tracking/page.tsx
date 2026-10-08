@@ -151,7 +151,7 @@ export default function TrackingPage() {
   });
   const readback = tuning.data?.filter((node) => node.online && node.exposure_rows !== null && node.gain !== null) ?? [];
   const shownExposure = exposure ?? Math.min(400, Math.max(1, readback[0]?.exposure_rows ?? 120));
-  const shownGain = gain ?? Math.min(64, Math.max(0, readback[0]?.gain ?? 8));
+  const shownGain = gain ?? Math.min(64, Math.max(0, Math.round(readback[0]?.gain ?? 8))); // readback is 1/16 steps; the control is whole
   const mixed = readback.some((node) => node.exposure_rows !== readback[0]?.exposure_rows || node.gain !== readback[0]?.gain);
   const status = useQuery({ queryKey: ["tracking-status"], queryFn: api.trackingStatus });
   const system = useQuery({ queryKey: ["system-status"], queryFn: api.systemStatus });
