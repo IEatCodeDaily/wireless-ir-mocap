@@ -100,12 +100,11 @@ impl Default for ArmConfig {
 impl ArmConfig {
     fn validate(&self) -> Result<(), String> {
         let (f, w, t) = (&self.follow, &self.workspace, &self.trust);
-        if !(1..=20).contains(&f.send_every) { return Err("send every 1..20 cycles".into()) }
-        let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.kp, f.ki, f.kd, f.arm_delay_s, f.ir_delay_s, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
+        let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.stiffness, f.lead_s, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
         if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.drift_gain) { return Err("drift gain must be 0..1".into()) }
-        if !(0.0..=300.0).contains(&f.distance_mm) || !(1.0..=1000.0).contains(&f.max_speed_mm_s) || !(100.0..=10000.0).contains(&f.max_accel_mm_s2) || f.deadband_mm < 0.0 { return Err("hold distance 0..300 mm, speed 1..1000 mm/s, deadband >= 0".into()) }
-        if [f.kp, f.ki, f.kd, f.arm_delay_s, f.ir_delay_s].iter().any(|v| !v.is_finite() || *v < 0.0) || f.arm_delay_s > 1.0 || f.ir_delay_s > 0.5 { return Err("PID gains >= 0, lead 0..1 s, IR delay 0..0.5 s".into()) }
+        if !(0.0..=300.0).contains(&f.distance_mm) || !(1.0..=1000.0).contains(&f.max_speed_mm_s) || !(100.0..=10000.0).contains(&f.max_accel_mm_s2) { return Err("hold distance 0..300 mm, speed 1..1000 mm/s, accel 100..10000 mm/s²".into()) }
+        if !(1.0..=50.0).contains(&f.stiffness) || !(0.0..=0.5).contains(&f.lead_s) { return Err("stiffness 1..50 /s, lead 0..0.5 s".into()) }
         // Per-arm joint limits may only tighten the manual's.
         for (k, ([lo, hi], [mlo, mhi])) in w.joint_limits.iter().zip(arm::JOINT_LIMITS).enumerate() {
             if lo >= hi || *lo < mlo || *hi > mhi { return Err(format!("J{} limits must lie inside {mlo}…{mhi}° and not be inverted", k + 1)) }
@@ -642,7 +641,7 @@ impl Worker {
                     let tool = arm::tool_offset(&pose);
                     let ws = cfg.workspace.inset(FOLLOW_INSET_DEG, FOLLOW_INSET_MM);
                     let s = arm::follow_step(None, xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &ws, tool);
-                    *next = s.as_ref().and_then(|s| s.command_robot).filter(|_| self.tick % cfg.follow.send_every.max(1) as u64 == 0).map(Into::into);
+                    *next = s.as_ref().and_then(|s| s.command_robot).map(Into::into);
                     follow = s;
                 } else if let Some(t) = found {
                     // Another dot: the estimator restarts on it (no velocity
@@ -663,7 +662,7 @@ impl Worker {
                     let s = arm::follow_step(is_fresh.then(|| t.position.into()), xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &ws, tool);
                     // The setpoint advances only when the controller took it.
                     // Sent with the next cycle's pose read (one serial exchange).
-                    *next = s.as_ref().and_then(|s| s.command_robot).filter(|_| self.tick % cfg.follow.send_every.max(1) as u64 == 0).map(Into::into);
+                    *next = s.as_ref().and_then(|s| s.command_robot).map(Into::into);
                     follow = s;
                 } else {
                     // Target lost: flush the queued setpoints so the arm stops now,

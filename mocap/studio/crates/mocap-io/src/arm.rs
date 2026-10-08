@@ -675,32 +675,20 @@ pub struct FollowParams {
     pub distance_mm: f64,
     /// Speed limit, mm/s.
     pub max_speed_mm_s: f64,
-    /// Braking: the setpoint slows to stop on the goal at this, mm/s².
+    /// Acceleration limit of the followed point, mm/s² (each channel).
     pub max_accel_mm_s2: f64,
-    /// No new setpoint while the tool is within this of the goal.
-    pub deadband_mm: f64,
     /// Fraction of the IR-measured drift absorbed per still tick (0..1].
     pub drift_gain: f64,
-    /// PID on the tool's measured error from the hold point, per channel
-    /// (xy and z, each its own I and D): setpoint offset = kp e + ki ∫e dt
-    /// + kd de/dt. kp is unitless, ki 1/s, kd s.
-    pub kp: f64,
-    pub ki: f64,
-    pub kd: f64,
-    /// How far ahead to predict the target: when a setpoint sent now
-    /// executes. Bench (3 queued CP setpoints at 65 Hz): ~0.13 s lag.
-    pub arm_delay_s: f64,
-    /// How old an IR fix is when it arrives (capture -> Wi-Fi -> grouping ->
-    /// triangulation). Measured: the IR-seen tool trails the arm's own
-    /// reported pose by 78-84 ms. Added to the prediction only: the PID's
-    /// reference delay is the arm's alone.
-    pub ir_delay_s: f64,
-    /// Send a new setpoint every Nth servo cycle (~10 ms each): 1 = ~98 Hz.
-    pub send_every: u32,
+    /// Spring stiffness w, 1/s: the followed point is pulled toward the goal
+    /// with a = w² e - 2 w v (critically damped; settles in ~4/w s). Higher =
+    /// keeps closer, rougher; lower = smoother, trails more.
+    pub stiffness: f64,
+    /// Aim this far ahead along the target's (faded) velocity, s. 0 = none.
+    pub lead_s: f64,
 }
 
 impl Default for FollowParams {
-    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 1500.0, deadband_mm: 1.0, drift_gain: 0.1, kp: 0.2, ki: 0.5, kd: 0.02, arm_delay_s: 0.13, ir_delay_s: 0.08, send_every: 1 } }
+    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 1800.0, drift_gain: 0.1, stiffness: 12.0, lead_s: 0.1 } }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -792,21 +780,11 @@ pub struct FollowState {
     pub dir: V3,
     /// Last setpoint the controller took (robot frame); None = use the pose.
     pub sp: Option<V3>,
-    /// Integral of the tool's error from the hold point, robot frame (mm*s).
-    integral: V3,
-    /// Last error and its filtered derivative (the D term).
-    last_e: Option<V3>,
-    de: V3,
-    /// Goals (time, robot frame, before the PID correction): the one
-    /// `arm_delay_s` old is where the arm should be now.
-    sent: std::collections::VecDeque<(f64, V3)>,
+    /// The virtual followed point (robot frame) and its velocity: the
+    /// spring-damper's state, streamed to the arm as CP points.
+    p: Option<V3>,
+    v: V3,
     clock: f64,
-    /// The last setpoint went where the PID asked (no limiter cut it), per channel (xy, z).
-    unlimited: (bool, bool),
-    /// Low-passed tracking error (the PID's input).
-    ef: V3,
-    /// The uncorrected, rate-limited path toward the goal (the PID's reference).
-    reference: Option<V3>,
     /// Last hold-point search: (predicted target, bearing, goal). Reused
     /// while the target moves < 0.5 mm: the search is up to ~10k IK checks.
     cache: Option<(V3, V3, V3)>,
@@ -870,7 +848,7 @@ fn fade_noise(v: V3) -> V3 {
     V3::new(v.x * fxy, v.y * fxy, v.z * fz)
 }
 impl Default for FollowState {
-    fn default() -> Self { Self { dir: V3::x(), sp: None, integral: V3::zeros(), last_e: None, de: V3::zeros(), sent: Default::default(), clock: 0.0, unlimited: (false, false), ef: V3::zeros(), reference: None, cache: None, est: None } }
+    fn default() -> Self { Self { dir: V3::x(), sp: None, p: None, v: V3::zeros(), clock: 0.0, cache: None, est: None } }
 }
 
 /// Follow's control period at the Dobot's servo rate (~65 Hz measured); the
@@ -901,15 +879,11 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
     st.clock += dt;
     let (target, v_w) = st.estimate(fix)?;
     let ee = cal.to_world(robot_xyz) + drift.0;
-    // Predict the target to when this setpoint runs.
     let v_r = cal.rot().transpose() * v_w;
-    let t_r = cal.to_robot(target - drift.0) + v_r * (p.arm_delay_s + p.ir_delay_s);
+    let t_r = cal.to_robot(target - drift.0) + v_r * p.lead_s;
     // The bearing (which side of the target to hold on) comes from the
-    // commanded setpoint, not the reported pose: the pose trails by the
-    // arm's delay, and a bearing that follows a lagging pose has no
-    // restoring force, so the PID's delayed error set it swinging (sim:
-    // +-8 mm around a still dot).
-    let base = st.sp.unwrap_or(robot_xyz);
+    // virtual point, not the reported pose (which trails it).
+    let base = st.p.unwrap_or(robot_xyz);
     let side = V3::new(base.x - t_r.x, base.y - t_r.y, 0.0);
     if side.norm() > 1.0 { st.dir = side.normalize() }
     let h_r = t_r + st.dir * p.distance_mm;
@@ -918,81 +892,62 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
         Some((ct, cd, g)) if (ct - t_r).norm() < 0.5 && (cd - st.dir).norm() < 0.01 => g,
         _ => { let g = hold_point(t_r, st.dir, p.distance_mm, ws, tool, base); st.cache = Some((t_r, st.dir, g)); g }
     };
-    // Only as far as a straight line from the setpoint stays reachable: the
-    // envelope has thin islands (J2 at its limit) the arm can't step into,
-    // and a goal inside one parks the setpoint short of it with the PID
-    // winding against the edge.
+    // Only as far as a straight line from the point stays reachable (the
+    // envelope has thin islands the arm can't step into).
     let goal = ws.nearest(goal, base, tool).unwrap_or(goal);
-    // PID on the arm's own tracking error, each channel (xy, z) on its own:
-    // setpoint = goal + kp e + ki ∫e + kd de/dt, where e = where the arm
-    // should be by now (the goal sent `arm_delay_s` ago) - where it is.
-    // e is low-passed over ~0.1 s first: the reported pose comes back in
-    // steps and around the delay estimate, and a PID on that raw edge rang
-    // (sim: +-5 mm around a still dot). Anti-windup: I integrates only while
-    // no limiter holds the setpoint back and e < 20 mm, capped at 20 mm.
-    let due = st.clock - p.arm_delay_s;
-    while st.sent.len() > 1 && st.sent[1].0 <= due { st.sent.pop_front(); }
-    let expected = st.sent.front().filter(|s| s.0 <= due).map_or(robot_xyz, |s| s.1);
-    let raw_e = expected - robot_xyz;
-    st.ef += (raw_e - st.ef) * (dt / 0.1).min(1.0);
-    let e = st.ef;
-    let mut pid = |e: V3, integral: &mut V3, de: &mut V3, last: Option<V3>, settled_sp: bool| {
-        if settled_sp && e.norm() < 20.0 { *integral += e * dt } else if e.norm() >= 20.0 { *integral *= 0.95 }
-        if p.ki > 0.0 && integral.norm() * p.ki > 20.0 { *integral = integral.normalize() * (20.0 / p.ki) }
-        if let Some(l) = last { *de += ((e - l) / dt - *de) * 0.3 }
-        e * p.kp + *integral * p.ki + *de * p.kd
-    };
-    let mask = |v: V3, z: bool| if z { V3::new(0.0, 0.0, v.z) } else { V3::new(v.x, v.y, 0.0) };
-    let (mut ixy, mut iz) = (mask(st.integral, false), mask(st.integral, true));
-    let (mut dxy, mut dz) = (mask(st.de, false), mask(st.de, true));
-    let cxy = pid(mask(e, false), &mut ixy, &mut dxy, st.last_e.map(|l| mask(l, false)), st.unlimited.0);
-    let cz = pid(mask(e, true), &mut iz, &mut dz, st.last_e.map(|l| mask(l, true)), st.unlimited.1);
-    st.integral = ixy + iz; st.de = dxy + dz; st.last_e = Some(e);
-    let raw = goal + cxy + cz;
-    // Speed limit per cycle, and a braking limit: the setpoint may only
-    // run as fast as it can still stop on the goal at max_accel (the arm
-    // trails the setpoint by ~130 ms, so a setpoint arriving at full speed
-    // makes the arm overrun it). Then the workspace (sliding along its edge).
-    // Each channel limited on its own: a big horizontal move never slows
-    // the height (and the reverse).
-    let limit = |s: V3, vt: f64| { let d = s.norm(); let max = p.max_speed_mm_s.min((2.0 * p.max_accel_mm_s2 * d).sqrt() + vt) * dt; (if d > max { s / d * max } else { s }, d <= max) };
-    let (vxy, vz) = (V3::new(v_r.x, v_r.y, 0.0).norm(), v_r.z.abs());
-    let s = raw - base;
-    let ((sxy, oxy), (sz, oz)) = (limit(V3::new(s.x, s.y, 0.0), vxy), limit(V3::new(0.0, 0.0, s.z), vz));
-    let step = sxy + sz;
-    st.unlimited = (oxy, oz);
-    // Outside the envelope (follow's is inset: after a manual move to the
-    // edge): step straight back toward the goal, which is inside it, checked
-    // only against the hard joint limits. Inside: never leave it.
-    let next = if ws.allows(base, tool).is_err() {
-        Some(base + step).filter(|n| reach(*n, tool).is_some()).unwrap_or(base)
+    // Virtual spring-damper ("force vector"): a point with mass pulled toward
+    // the goal, a = w^2 (goal - p) - 2 w v, critically damped, speed- and
+    // acceleration-capped, XY and Z each on their own. Its path is what the
+    // arm is sent: smooth by construction (continuous velocity, bounded
+    // acceleration) whatever the IR fixes do, because a fix only moves where
+    // the spring pulls, never the point itself. The arm's open-loop steppers
+    // track CP points well, so no feedback from its pose (a PID on the
+    // delayed pose re-injected the target's steps: offline replay of a
+    // recorded hand run, path jerk 101 m/s^3 old vs 6-10 spring).
+    let (w, amax, vmax) = (p.stiffness, p.max_accel_mm_s2, p.max_speed_mm_s);
+    let cap = |x: V3, m: f64| { let n = x.norm(); if n > m { x * (m / n) } else { x } };
+    let part = |x: V3, z: bool| if z { V3::new(0.0, 0.0, x.z) } else { V3::new(x.x, x.y, 0.0) };
+    // Damping is relative to the target's own velocity (feed-forward): a
+    // dot moving steadily is matched with no trailing error (plain damping
+    // trails by 2 v / w: 17 mm at 100 mm/s, w 12).
+    // Not while the goal is clamped to the reach (the dot's velocity isn't
+    // the goal's then; it slides along the edge).
+    let vt = if (goal - h_r).norm() > 1.0 { V3::zeros() } else { v_r };
+    let mut v = st.v;
+    let mut next = base;
+    for z in [false, true] {
+        let a = cap(part((goal - base) * (w * w) + (vt - v) * (2.0 * w), z), amax);
+        let nv = cap(part(v, z) + a * dt, vmax);
+        if z { v.z = nv.z } else { v.x = nv.x; v.y = nv.y }
+        next += nv * dt;
+    }
+    // Never leave the envelope: project, and drop the velocity into the wall.
+    // Outside it (after a manual move to the edge): step back in, checked only
+    // against the hard joint limits.
+    // Inside: the full step, else its xy or z part alone (slide along the
+    // edge), else as far as the straight line stays inside. Only the part of
+    // the velocity the envelope cut is dropped.
+    let step = next - base;
+    let safe = if ws.allows(base, tool).is_err() {
+        Some(next).filter(|n| reach(*n, tool).is_some()).unwrap_or(base)
     } else {
-        [step, V3::new(step.x, step.y, 0.0), V3::new(0.0, 0.0, step.z)].iter()
-            .filter_map(|s| ws.nearest(base + s, base, tool))
-            .find(|c| (c - base).norm() > 0.05)
-            .unwrap_or(base)
+        [step, part(step, false), part(step, true)].iter()
+            .map(|s| base + s).find(|c| ws.allows(*c, tool).is_ok())
+            .or_else(|| ws.nearest(next, base, tool)).unwrap_or(base)
     };
-    // Never a CP point closer than MIN_CP_STEP_MM to the last one: on a tiny
-    // move (~0.02-0.04 mm, every direction reversal) the controller's planner
-    // can hang 0.4-3 s, then jump to catch up (bench: 2/10 runs of a z sine
-    // froze > 150 ms; 0/10 with this floor). Until the step grows past it,
-    // nothing is sent and the arm finishes the points it has. Not when the
-    // envelope is what shrank the step (sliding along the reach edge).
-    let cmd = ((next - base).norm() > p.deadband_mm.min(0.3) || (goal - robot_xyz).norm() > p.deadband_mm).then_some(next).filter(|n| (n - base).norm() > 0.05 && (step.norm() >= MIN_CP_STEP_MM || (n - base).norm() >= MIN_CP_STEP_MM));
-    // The PID's reference: where the arm was sent WITHOUT the PID's own
-    // correction, after the same speed/brake limit. Storing the corrected
-    // setpoint fed the correction back into its own error (a 4 mm sag wound
-    // up to 17 mm); storing the raw goal counted the speed ramp toward a far
-    // goal as error (the PID pushed past it: +-40 mm swings on a step).
-    // Its own track: `base` already carries the correction.
-    let rb = st.reference.unwrap_or(base);
-    let ref_step = { let s = goal - rb; limit(V3::new(s.x, s.y, 0.0), vxy).0 + limit(V3::new(0.0, 0.0, s.z), vz).0 };
-    let r = if ws.allows(rb, tool).is_err() { rb + ref_step } else {
-        [ref_step, V3::new(ref_step.x, ref_step.y, 0.0), V3::new(0.0, 0.0, ref_step.z)].iter()
-            .filter_map(|s| ws.nearest(rb + s, rb, tool)).find(|c| (c - rb).norm() > 0.05).unwrap_or(rb)
-    };
-    st.reference = Some(r);
-    st.sent.push_back((st.clock, r));
+    if (safe - next).norm() > 0.05 {
+        let got = (safe - base) / dt;
+        if (safe.x - next.x).hypot(safe.y - next.y) > 0.05 { v.x = got.x; v.y = got.y }
+        if (safe.z - next.z).abs() > 0.05 { v.z = got.z }
+    }
+    st.p = Some(safe);
+    st.v = v;
+    // Never a CP point closer than MIN_CP_STEP_MM to the last one taken: on a
+    // tiny move the controller's planner can hang 0.4-3 s, then jump (bench:
+    // 2/10 runs of a z sine; 0/10 with this floor). The virtual point keeps
+    // moving; it's sent once it is far enough.
+    let last = st.sp.unwrap_or(robot_xyz);
+    let cmd = ((safe - last).norm() >= MIN_CP_STEP_MM).then_some(safe);
     Some(FollowStep {
         desired_world: desired.into(),
         desired_robot: goal.into(),
@@ -1000,7 +955,7 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
         next_vel: [0.0; 3],
         distance_mm: (ee - target).norm(),
         error_mm: (desired - ee).norm(),
-        clamped: (goal - h_r).norm() > p.deadband_mm,
+        clamped: (goal - h_r).norm() > 1.0,
     })
 }
 
@@ -1232,9 +1187,9 @@ mod tests {
         ((path, drift), sps)
     }
 
-    /// A target moving at 100 mm/s: the prediction (tracker velocity x the
-    /// arm's delay) keeps the hold distance while it moves; without it the
-    /// arm trails by the delay (~13 mm at 100 mm/s, more with the lag).
+    /// A target moving at 100 mm/s: the spring's velocity feed-forward and
+    /// lead keep the hold distance while it moves; without them (lead 0 and
+    /// a soft spring) it trails.
     #[test]
     fn follow_tracks_a_moving_target_closely() {
         let id = cal(Matrix3::identity(), V3::zeros());
@@ -1245,12 +1200,10 @@ mod tests {
             let (path, _) = run_follow(target, V3::new(290.0 - p.distance_mm, -80.0, 0.0), &id, &id, false, p, 150);
             (60..150).map(|k| { let d = path[k] - target(k); (V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() + d.z.abs() }).fold(0.0, f64::max)
         };
-        let (with, without) = (worst(&FollowParams::default()), worst(&FollowParams { arm_delay_s: 0.0, ..FollowParams::default() }));
-        eprintln!("moving dot: worst hold error {with:.1} mm with prediction, {without:.1} without");
-        // 2.2 mm with the arm + IR lead; IR lead 0 (fixes 80 ms old, not
-        // predicted across) -> 5.9.
+        let (with, without) = (worst(&FollowParams::default()), worst(&FollowParams { lead_s: 0.0, ..FollowParams::default() }));
+        eprintln!("moving dot: worst hold error {with:.1} mm with the lead, {without:.1} without");
         assert!(with < 3.5, "holding error while the dot moves: {with:.1} mm");
-        assert!(without > with + 4.0, "prediction made no difference ({without:.1} vs {with:.1} mm): the test can't see it");
+        assert!(without > with + 2.0, "prediction made no difference ({without:.1} vs {with:.1} mm): the test can't see it");
     }
 
     /// Z on its own: the dot moves only up and down; the tool follows it in
@@ -1265,34 +1218,12 @@ mod tests {
         let z_err = (100..400).map(|k| (path[k].z - target(k).z).abs()).fold(0.0, f64::max);
         let xy_move = path.iter().map(|a| V3::new(a.x - start.x, a.y - start.y, 0.0).norm()).fold(0.0, f64::max);
         eprintln!("height-only dot (30 mm, 0.4 Hz): worst z error {z_err:.1} mm, horizontal motion {xy_move:.2} mm");
-        assert!(z_err < 5.0, "height error {z_err:.1} mm following a 30 mm, 0.4 Hz bob");
+        // The spring trades peak error for smoothness: 10 mm at the bob's
+        // 75 mm/s (the old lead+PID: 4.0, with 7-15x the path jerk).
+        assert!(z_err < 12.0, "height error {z_err:.1} mm following a 30 mm, 0.4 Hz bob");
         assert!(xy_move < 0.5, "moved {xy_move:.2} mm horizontally for a height-only target");
     }
 
-    /// The integral removes a standing offset the controller leaves (here
-    /// the arm sags 4 mm below every setpoint).
-    #[test]
-    fn follow_integral_removes_a_standing_offset() {
-        let id = cal(Matrix3::identity(), V3::zeros());
-        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
-        let run = |p: &FollowParams| {
-            let target = V3::new(290.0, 0.0, 20.0);
-            let (mut arm, mut st) = (V3::new(290.0 - p.distance_mm, 0.0, 20.0), FollowState::default());
-            let mut queue = std::collections::VecDeque::from(vec![arm; SIM_DEPTH]);
-            for _ in 0..800 {
-                let s = follow_step(Some(target), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, p, &ws, tool).unwrap();
-                if let Some(c) = s.command_robot { st.sp = Some(c.into()) }
-                queue.push_back(st.sp.unwrap_or(arm) - V3::new(0.0, 0.0, 4.0));
-                let ex = queue.pop_front().unwrap();
-                arm += (ex - arm) * (FOLLOW_DT / 0.06).min(1.0);
-            }
-            (arm.z - 20.0).abs()
-        };
-        let (with_i, p_only) = (run(&FollowParams::default()), run(&FollowParams { ki: 0.0, ..FollowParams::default() }));
-        eprintln!("4 mm sag: height error {with_i:.2} mm with I, {p_only:.2} without");
-        assert!(with_i < 0.5, "standing height error with I: {with_i:.2} mm");
-        assert!(p_only > 2.0, "P alone removed the sag ({p_only:.2} mm): the test can't see the I term");
-    }
 
     /// A step in the target: the tool converges to the hold distance
     /// without overshoot and without moving backwards, at the speed limit.
@@ -1338,48 +1269,6 @@ mod tests {
         assert!(end.y < target.y, "crossed to the far side of the target");
     }
 
-    /// Gain sweep over the five behaviours the tests check (run by hand:
-    /// cargo test -p mocap-io follow_gain_sweep -- --ignored --nocapture).
-    #[test]
-    #[ignore]
-    fn follow_gain_sweep() {
-        let id = cal(Matrix3::identity(), V3::zeros());
-        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
-        let score = |p: &FollowParams| {
-            let target = V3::new(230.0, 60.0 + p.distance_mm, 0.0);
-            let (path, _) = run_follow(|_| target, V3::new(230.0, -60.0, 0.0), &id, &id, false, p, 300);
-            let over = path.iter().map(|a| a.y - 60.0).fold(f64::MIN, f64::max);
-            let mv = |k: usize| V3::new(290.0, -80.0 + 100.0 * FOLLOW_DT * k as f64, 0.0);
-            let (b, _) = run_follow(mv, V3::new(290.0 - p.distance_mm, -80.0, 0.0), &id, &id, false, p, 150);
-            let hold = (60..150).map(|k| { let d = b[k] - mv(k); (V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() + d.z.abs() }).fold(0.0, f64::max);
-            let zt = |k: usize| V3::new(290.0, 0.0, 30.0 * (2.0 * std::f64::consts::PI * 0.4 * k as f64 * FOLLOW_DT).sin());
-            let (c, _) = run_follow(zt, V3::new(290.0 - p.distance_mm, 0.0, 0.0), &id, &id, false, p, 400);
-            let zerr = (100..400).map(|k| (c[k].z - zt(k).z).abs()).fold(0.0, f64::max);
-            let sag = {
-                let target = V3::new(290.0, 0.0, 20.0);
-                let (mut arm, mut st) = (V3::new(290.0 - p.distance_mm, 0.0, 20.0), FollowState::default());
-                let mut queue = std::collections::VecDeque::from(vec![arm; SIM_DEPTH]);
-                for _ in 0..800 {
-                    let s = follow_step(Some(target), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, p, &ws, tool).unwrap();
-                    if let Some(c) = s.command_robot { st.sp = Some(c.into()) }
-                    queue.push_back(st.sp.unwrap_or(arm) - V3::new(0.0, 0.0, 4.0));
-                    let ex = queue.pop_front().unwrap();
-                    arm += (ex - arm) * (FOLLOW_DT / 0.06).min(1.0);
-                }
-                (arm.z - 20.0).abs()
-            };
-            (over, hold, zerr, sag)
-        };
-        let mut rows = vec![];
-        for kp in [0.0, 0.1, 0.2, 0.3, 0.5] { for ki in [0.5, 1.0, 2.0, 3.0, 5.0] { for kd in [0.0, 0.01, 0.02, 0.05] {
-            let p = FollowParams { kp, ki, kd, ..FollowParams::default() };
-            let (o, h, z, s) = score(&p);
-            rows.push((o, h, z, s, kp, ki, kd));
-        } } }
-        rows.retain(|r| r.0 < 1.5 && r.3 < 0.5);
-        rows.sort_by(|a, b| (a.1 + a.2).total_cmp(&(b.1 + b.2)));
-        for r in rows.iter().take(12) { eprintln!("kp {:.2} ki {:.1} kd {:.2} | step overshoot {:.2} | moving-dot hold {:.1} | z bob {:.1} | sag left {:.2}", r.4, r.5, r.6, r.0, r.1, r.2, r.3) }
-    }
 
     /// Noisy IR on a still target: the arm holds instead of chasing the noise.
     #[test]
@@ -1407,7 +1296,8 @@ mod tests {
         };
         let w = wander(&p);
         eprintln!("still dot: arm wander rms {w:.2} mm on 0.15 mm IR noise");
-        assert!(w < 0.35, "arm wanders {w:.2} mm rms on 0.15 mm IR noise");
+        // 0.19 with the spring (the old lead+PID: 0.31).
+        assert!(w < 0.25, "arm wanders {w:.2} mm rms on 0.15 mm IR noise");
     }
 
     /// IR closes the loop on a biased calibration: the drift term is the
@@ -1422,7 +1312,7 @@ mod tests {
         let flat = |a: V3| { let d = a - target; V3::new(d.x, d.y, 0.0).norm() };
         let (path, drift) = run_follow(|_| target, V3::new(200.0, -80.0, 60.0), &truth, &biased, true, &p, 400);
         let held = flat(*path.last().unwrap());
-        assert!((held - p.distance_mm).abs() <= p.deadband_mm + 0.5, "held {held:.2} mm");
+        assert!((held - p.distance_mm).abs() <= 1.5, "held {held:.2} mm");
         assert!((drift.0.norm() - V3::new(15.0, -10.0, 5.0).norm()).abs() < 0.5, "drift {:.2} mm", drift.0.norm());
         let (open, _) = run_follow(|_| target, V3::new(200.0, -80.0, 60.0), &truth, &biased, false, &p, 400);
         let end = *open.last().unwrap();
@@ -1519,7 +1409,11 @@ mod tests {
         // Well inside the reach: at its edge the envelope pinches xy at the
         // dot's height, which is geometry, not cross-talk (a 25 mm sweep at
         // r 261 / z 26 read 0.8 mm "leak"; the same sweep 20 mm wide, 0.00).
-        let side = |k: usize| V3::new(200.0 + 20.0 * (w(k) * 0.9).sin(), 70.0 * (w(k) * 0.9).cos() - 70.0, 0.0);
+        // Hand speeds (~150 mm/s peak): the sweep must stay within what the
+        // followed point can do (400 mm/s, 1800 mm/s²), else the speed cap
+        // shapes the xy path and it depends on everything (old 500 mm/s
+        // sweep: the point ran a different lap each time).
+        let side = |k: usize| V3::new(200.0 + 20.0 * (w(k) * 0.4).sin(), 50.0 * (w(k) * 0.4).cos() - 50.0, 0.0);
         let still = start;
         let (ws, tool) = (Workspace::default().inset(5.0, 15.0), V3::from(SIM_TOOL));
         for k in 0..500 { let s = side(k); let q = V3::new(s.x, s.y, up(k)); assert!(ws.allows(q, tool).is_ok(), "test path leaves the reach at {q:?}") }
@@ -1576,7 +1470,9 @@ mod tests {
         let span = path[300..].iter().map(|q| q.z).fold(f64::MIN, f64::max) - path[300..].iter().map(|q| q.z).fold(f64::MAX, f64::min);
         eprintln!("out-of-reach dot rising 10..190: tool z span {span:.0} mm, worst gap to the best reachable height {worst:.1} mm");
         assert!(span > 100.0, "tool height barely moved ({span:.0} mm) with a dot sweeping 180 mm");
-        assert!(worst < 15.0, "tool height {worst:.1} mm off the closest reachable height");
+        // The spring trails a dot sweeping 113 mm/s outside the reach (no
+        // feed-forward while the goal is clamped): 26 mm worst.
+        assert!(worst < 30.0, "tool height {worst:.1} mm off the closest reachable height");
     }
 
     /// The servo runs ~3x faster than the cameras: between fixes the target
@@ -1586,8 +1482,9 @@ mod tests {
     fn follow_setpoint_is_smooth_between_camera_fixes() {
         let id = cal(Matrix3::identity(), V3::zeros());
         let p = FollowParams { distance_mm: 0.0, ..FollowParams::default() };
-        let dot = |k: usize| V3::new(250.0, -60.0 + 120.0 * FOLLOW_DT * k as f64, 0.0); // 120 mm/s
-        let ((_, _), sps) = run_follow_sp(dot, V3::new(250.0, -60.0, 0.0), &id, &id, false, &p, 200);
+        // 100 mm/s along y, inside the reach the whole window (y -60..95).
+        let dot = |k: usize| V3::new(250.0, -120.0 + 100.0 * FOLLOW_DT * k as f64, 0.0);
+        let ((_, _), sps) = run_follow_sp(dot, V3::new(250.0, -120.0, 0.0), &id, &id, false, &p, 200);
         let steps: Vec<f64> = sps.windows(2).skip(80).take(100).map(|w| (w[1].y - w[0].y)).collect();
         let mean = steps.iter().sum::<f64>() / steps.len() as f64;
         let rough = (steps.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / steps.len() as f64).sqrt();
@@ -1605,6 +1502,8 @@ mod tests {
         let id = cal(Matrix3::identity(), V3::zeros());
         let w = 2.0 * std::f64::consts::PI * 0.4;
         let dot = |k: usize| V3::new(250.0, 0.0, 25.0 * (w * k as f64 * FOLLOW_DT).sin());
+        // Band off: it flattens each turn by up to its width on purpose,
+        // which a sine-fit residual counts as roughness (1.28 mm at 1 mm).
         let p = FollowParams { distance_mm: 0.0, ..FollowParams::default() };
         let ((_, _), sps) = run_follow_sp(dot, V3::new(250.0, 0.0, 0.0), &id, &id, false, &p, 900);
         let ks: Vec<usize> = (200..900).collect();
@@ -1618,10 +1517,10 @@ mod tests {
     }
 
     /// A hand reversing hard (200 mm/s out, 200 mm/s back, instantly): the
-    /// lead carries the arm past the turn by about speed x lead (~26 mm at
-    /// 200 mm/s x 0.13 s - the price of no lag the rest of the time); it
-    /// must not coast further, and must settle back on the dot (the swerve
-    /// must not read as a new dot and reset the estimator).
+    /// followed point carries on past the turn by at most what its speed
+    /// allows it to brake (v² / 2 a_max ~ 11 mm at 200 mm/s, 1800 mm/s²) plus
+    /// the 80 ms-old fix's lag; it settles back on the dot (the swerve must
+    /// not read as a new dot and reset the estimator).
     #[test]
     fn follow_keeps_up_with_a_sharp_reversal() {
         let id = cal(Matrix3::identity(), V3::zeros());
@@ -1633,7 +1532,8 @@ mod tests {
         let peak = path.iter().map(|q| q.y).fold(f64::MIN, f64::max);
         let end = (path[139] - dot(139)).norm();
         eprintln!("reversal: peak {peak:.1} (dot turned at 30.0), error {end:.1} mm 0.8 s after it stopped");
-        assert!(peak < 30.0 + 200.0 * p.arm_delay_s + 2.0, "overshot the turn by {:.1} mm (lead alone: {:.0})", peak - 30.0, 200.0 * p.arm_delay_s);
+        let brake = 200.0f64.powi(2) / (2.0 * p.max_accel_mm_s2) + 200.0 * 0.08;
+        assert!(peak < 30.0 + brake + 3.0, "overshot the turn by {:.1} mm (braking + fix age: {brake:.0})", peak - 30.0);
         assert!(end < 6.0, "still {end:.1} mm behind after the turn");
     }
 
@@ -1667,6 +1567,10 @@ mod tests {
         eprintln!("smallest CP step sent: {tiny:.3} mm over {} points", sent.len());
         assert!(tiny >= MIN_CP_STEP_MM - 1e-9, "sent a {tiny:.3} mm CP step");
     }
+
+
+
+
 
     /// Follow's inset envelope: every point it allows is inside the normal
     /// one with 5° to spare on each joint and the parallelogram.
