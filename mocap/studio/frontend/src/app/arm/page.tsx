@@ -265,7 +265,7 @@ export default function ArmPage() {
             <Stat label="Distance" value={mm(f?.distance_mm)} warning={f?.clamped ? "reach limit" : null} />
             <Stat label="Hold error" value={holdErr == null ? "—" : `${holdErr >= 0 ? "+" : ""}${holdErr.toFixed(1)} mm`} className={holdErr == null ? undefined : Math.abs(holdErr) > 10 ? "text-amber-400" : "text-emerald-400"} />
           </div>
-          <p className="text-xs text-muted-foreground">{s?.mode === "following" ? "Holding the tool on the line from the dot through the tool, at the set distance. The arm stops the moment the dot is lost; it never switches to another dot." : cal ? "The tool keeps the set distance from the dot, along the line from the dot to the tool. Out-of-reach holds are skipped, not forced." : "Calibrate first."}</p>
+          <p className="text-xs text-muted-foreground">{s?.mode === "following" ? "Holding the tool level with the dot, the set distance out horizontally on the tool's side. The arm stops the moment the dot is lost; it never switches to another dot." : cal ? "The tool matches the dot's height and keeps the set horizontal distance from it. Out of reach: the nearest reachable spot at that distance." : "Calibrate first."}</p>
           {cfg && <div className="space-y-2">
             <SliderField label="Hold distance" unit="mm" min={40} max={250} step={5} value={cfg.follow.distance_mm} onChange={(v) => setFollow("distance_mm", v)} />
             <SliderField label="Max step / tick" unit="mm" min={2} max={40} step={1} value={cfg.follow.max_step_mm} onChange={(v) => setFollow("max_step_mm", v)} />
