@@ -347,9 +347,14 @@ impl Worker {
                                 arm.jog_joint(jog, 400).map_err(e)?;
                                 arm.clear_alarms().map_err(e)?;
                             }
-                            let left: Vec<&str> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).map(|c| arm::alarm_name(c).1).collect();
+                            // Still latched (lost steps, a refused plan): the controller won't
+                            // home and won't clear it. Recover = centre J1, reset, then home.
+                            let left: Vec<u8> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).collect();
                             if !left.is_empty() {
-                                return Err(format!("the controller won't home with an alarm set ({}), and clearing didn't remove it. Jog that joint back the other way, or power-cycle the arm in its neutral pose (J2/J3 at 45°)", left.join(", ")));
+                                tracing::warn!(alarms = ?left, "arm: latched alarm survives clear; centring J1 and resetting the controller");
+                                arm.recover().map_err(e)?;
+                                let still: Vec<&str> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).map(|c| arm::alarm_name(c).1).collect();
+                                if !still.is_empty() { return Err(format!("the controller still reports {} after a reset; power-cycle the arm, then Home", still.join(", "))) }
                             }
                             arm.home().map_err(e)?; self.mode = Mode::Moving; self.homing = true; self.set(|s| { s.goal = None; s.alarms.clear() }) }
                         Cmd::Move { xyz, world } => {
@@ -448,18 +453,23 @@ impl Worker {
         // The controller refused the queued move (a planner/limit alarm): its
         // queue stalls on it, so "moving" would never end and every control
         // stays locked. Stop and say why.
-        if let (Mode::Moving, Some(codes)) = (&self.mode, &alarms) {
+        if let (Mode::Moving | Mode::Following { .. }, Some(codes)) = (&self.mode, &alarms) {
             if let Some(c) = codes.iter().find(|c| matches!(**c, 0x10..=0x22 | 0x40..=0x49)) {
                 self.homing = false;
                 // Name the refused target: the controller's limit model differs from ours somewhere, and this is the data to find where.
                 let goal = self.state.arm.status.lock().goal.map_or("Home".into(), |g| format!("({:.0}, {:.0}, {:.0})", g[0], g[1], g[2]));
                 tracing::warn!(%goal, joints = ?pose.joints, alarm = c, "arm: controller refused a move");
-                return Err(format!("the controller refused the move to {goal}: {}. Jog back the other way, or power-cycle the arm in its neutral pose (J2/J3 at 45°), then Home", arm::alarm_name(*c).1));
+                return Err(format!("the controller refused the move to {goal}: {}. Press Home to recover", arm::alarm_name(*c).1));
             }
         }
         if let Some(codes) = &alarms {
             let lost: Vec<&str> = codes.iter().map(|c| arm::alarm_name(*c)).filter(|a| a.0 == "lost_step").map(|a| a.1).collect();
-            if !lost.is_empty() && self.state.arm.status.lock().homed { self.distrust(format!("controller: {}", lost.join(", ")))? }
+            // Joints + goal in the message: the next trip shows what motion caused it.
+            if !lost.is_empty() && self.state.arm.status.lock().homed {
+                let goal = self.state.arm.status.lock().goal.map_or("none".into(), |g| format!("({:.0}, {:.0}, {:.0})", g[0], g[1], g[2]));
+                let j = pose.joints;
+                self.distrust(format!("controller: {} at J {:.0}/{:.0}/{:.0}, mode {}, goal {goal}", lost.join(", "), j[0], j[1], j[2], match self.mode { Mode::Idle => "idle", Mode::Moving => "moving", Mode::Following { .. } => "following", _ => "other" }))?
+            }
         }
         let xyz = V3::from(pose.xyz);
         if self.last_xyz.is_none_or(|l| (l - xyz).norm() > 0.5) { self.still_since = Instant::now() }
@@ -716,6 +726,31 @@ mod tests {
         }
         let (state, mut w) = sim_worker();
         w.arm = Some(Box::new(Latched { inner: arm::SimArm::new(), latched: true, jogs: Vec::new() }));
+        state.arm.status.lock().homed = false;
+        w.handle(Cmd::Home);
+        assert_eq!(state.arm.status.lock().error, None);
+        settle(&mut w);
+        assert!(state.arm.status.lock().homed);
+    }
+
+    /// Lost steps latch an alarm that only homing clears, and the controller
+    /// won't home while it is set: Home must recover (centre + reset) first.
+    #[test]
+    fn home_recovers_an_alarm_the_controller_wont_clear() {
+        type R<T> = arm::ArmResult<T>;
+        struct Stuck { inner: arm::SimArm, latched: bool, recovered: bool }
+        impl Arm for Stuck {
+            fn pose(&mut self) -> R<arm::ArmPose> { self.inner.pose() }
+            fn move_to(&mut self, p: [f64; 3]) -> R<()> { self.inner.move_to(p) }
+            fn stream_to(&mut self, p: [f64; 3]) -> R<bool> { self.inner.stream_to(p) }
+            fn idle(&mut self) -> R<bool> { self.inner.idle() }
+            fn home(&mut self) -> R<()> { assert!(!self.latched, "the controller ignores Home while latched"); self.inner.home() }
+            fn stop(&mut self) -> R<()> { self.inner.stop() }
+            fn alarms(&mut self) -> R<Vec<u8>> { Ok(if self.latched { vec![0x51] } else { vec![] }) }
+            fn recover(&mut self) -> R<()> { self.latched = false; self.recovered = true; Ok(()) }
+        }
+        let (state, mut w) = sim_worker();
+        w.arm = Some(Box::new(Stuck { inner: arm::SimArm::new(), latched: true, recovered: false }));
         state.arm.status.lock().homed = false;
         w.handle(Cmd::Home);
         assert_eq!(state.arm.status.lock().error, None);

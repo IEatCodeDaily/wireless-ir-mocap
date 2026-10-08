@@ -52,6 +52,10 @@ pub trait Arm: Send {
     /// stop. The controller's own way off a joint limit: it accepts jogs
     /// while a limit alarm blocks every queued move.
     fn jog_joint(&mut self, _cmd: u8, _ms: u64) -> Result<()> { Ok(()) }
+    /// Clear an alarm the controller won't clear (lost steps only clear by
+    /// homing, yet it won't home while one is set; a refused plan can stay
+    /// latched). Ends with a fresh, alarm-free controller that must be homed.
+    fn recover(&mut self) -> Result<()> { Ok(()) }
 }
 
 /// The jog that leaves a latched limit alarm, or None if we don't know one.
@@ -106,7 +110,7 @@ impl Arm for SimArm {
 /// Dobot Magician Communication Protocol v1.1.5 over the USB serial port.
 /// Every motion is a *queued* command; the controller reports how far
 /// through the queue it is, which is how `idle`/`stream_to` pace themselves.
-pub struct Dobot { port: Box<dyn serialport::SerialPort>, last_queued: u64, r: f64 }
+pub struct Dobot { port: Box<dyn serialport::SerialPort>, last_queued: u64, r: f64, speed_pct: f64, lost_step_deg: f64 }
 
 const RW: u8 = 0x01;
 const QUEUED: u8 = 0x02;
@@ -176,7 +180,13 @@ impl Dobot {
     /// a lost-step alarm (checked by `check_lost_steps`).
     pub fn open(port: &str, speed_pct: f64, lost_step_deg: f64) -> Result<Self> {
         let port = serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?;
-        let mut d = Self { port, last_queued: 0, r: 0.0 };
+        let mut d = Self { port, last_queued: 0, r: 0.0, speed_pct, lost_step_deg };
+        d.init()?;
+        Ok(d)
+    }
+
+    fn init(&mut self) -> Result<()> {
+        let (speed_pct, lost_step_deg, d) = (self.speed_pct, self.lost_step_deg, self);
         d.request(Q_CLEAR, RW, &[])?;
         d.request(Q_START, RW, &[])?;
         d.request(PTP_COMMON, RW, &f32s(&[speed_pct, speed_pct]))?;
@@ -188,7 +198,7 @@ impl Dobot {
         d.request(LOST_STEP_PARAMS, RW, &f32s(&[lost_step_deg]))?;
         d.last_queued = d.queue_index()?;
         d.pose()?;
-        Ok(d)
+        Ok(())
     }
 
     fn request(&mut self, id: u8, ctrl: u8, params: &[u8]) -> Result<Vec<u8>> {
@@ -250,6 +260,34 @@ impl Arm for Dobot {
     /// meaningful after a Home: before one, the step count starts from the
     /// power-on pose and every joint reads as lost (seen on the bench).
     fn check_lost_steps(&mut self) -> Result<()> { self.request(LOST_STEP_CMD, RW, &[]).map(|_| ()) }
+    /// Bring J1 to 0 by jogging (accepted while an alarm is latched), then
+    /// reset the controller with a DTR pulse. The reset clears every alarm
+    /// but re-zeroes J1's step count wherever the base sits (J2/J3 have
+    /// absolute angle sensors, J4 is a servo): resetting with J1 off-centre
+    /// made the arm drive past its limit. Centred, the error is <= 2 deg and
+    /// the Home that follows re-finds J1 on the base encoder.
+    fn recover(&mut self) -> Result<()> {
+        for _ in 0..40 {
+            let j1 = self.pose()?.joints[0];
+            if j1.abs() < 1.5 { break }
+            self.jog_joint(if j1 < 0.0 { 1 } else { 2 }, ((j1.abs() / 8.0 + 0.1).min(0.8) * 1000.0) as u64)?; // J1+ / J1-
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let j1 = self.pose()?.joints[0];
+        if j1.abs() >= 3.0 { bail!("couldn't bring J1 back to 0 (at {j1:.0}°); push the base to face forward, then Home") }
+        // ponytail: DTR edge = reset on this unit's CP210x (pyserial's default open does it; a DTR-off open doesn't).
+        self.port.write_data_terminal_ready(false)?;
+        std::thread::sleep(Duration::from_millis(100));
+        self.port.write_data_terminal_ready(true)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            std::thread::sleep(Duration::from_millis(1000));
+            if self.pose().is_ok() { break }
+            if Instant::now() >= deadline { bail!("the controller didn't come back after the reset; power-cycle it, then Home") }
+        }
+        self.init()?;
+        self.request(CLEAR_ALARMS, RW, &[]).map(|_| ())
+    }
     fn jog_joint(&mut self, cmd: u8, ms: u64) -> Result<()> {
         self.request(JOG_JOINT_PARAMS, RW, &f32s(&[8.0, 8.0, 8.0, 8.0, 20.0, 20.0, 20.0, 20.0]))?; // deg/s, deg/s^2
         self.request(JOG_COMMON, RW, &f32s(&[20.0, 20.0]))?;
