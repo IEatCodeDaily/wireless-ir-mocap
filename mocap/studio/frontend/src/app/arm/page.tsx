@@ -261,10 +261,10 @@ export default function ArmPage() {
             <Stat label="Distance" value={mm(f?.distance_mm)} warning={f?.clamped ? "reach limit" : null} />
             <Stat label="Hold error" value={holdErr == null ? "—" : `${holdErr >= 0 ? "+" : ""}${holdErr.toFixed(1)} mm`} className={holdErr == null ? undefined : Math.abs(holdErr) > 10 ? "text-amber-400" : "text-emerald-400"} />
           </div>
-          {s?.mode === "following" && <p className="text-xs tabular-nums text-muted-foreground">Control loop {s.loop_hz.toFixed(0)} Hz</p>}
+          {s?.mode === "following" && <p className="text-xs tabular-nums text-muted-foreground">Control loop {s.loop_hz.toFixed(0)} Hz · serial {s.serial_ms.toFixed(1)} ms</p>}
           <p className="text-xs text-muted-foreground">{s?.mode === "following" ? "Holding the tool level with the dot, the set distance out horizontally on the tool's side. The arm stops the moment the dot is lost; it never switches to another dot." : cal ? "The tool matches the dot's height and keeps the set horizontal distance from it. Out of reach: the nearest reachable spot at that distance." : "Calibrate first."}</p>
           {cfg && <div className="space-y-2">
-            <SliderField label="Hold distance" unit="mm" min={0} max={100} step={1} value={cfg.follow.distance_mm} onChange={(v) => setFollow("distance_mm", v)} />
+            <SliderField label="Hold distance" unit="mm" min={0} max={300} step={1} value={cfg.follow.distance_mm} onChange={(v) => setFollow("distance_mm", v)} />
             <SliderField label="Max speed" unit="mm/s" min={50} max={1000} step={10} value={cfg.follow.max_speed_mm_s} onChange={(v) => setFollow("max_speed_mm_s", v)} />
             <SliderField label="Braking" unit="mm/s²" min={200} max={5000} step={100} value={cfg.follow.max_accel_mm_s2} onChange={(v) => setFollow("max_accel_mm_s2", v)} />
             <SliderField label="Lead" unit="s" hint="how far ahead to predict the dot" min={0} max={0.4} step={0.01} value={cfg.follow.arm_delay_s} onChange={(v) => setFollow("arm_delay_s", v)} />

@@ -62,6 +62,8 @@ const RESIDUAL_HISTORY: usize = 200;
 /// few hundred ms; each hop was a 100-600 mm jump of the target.)
 const SWITCH_MM: f64 = 40.0;
 const SWITCH_HOLD: Duration = Duration::from_millis(300);
+/// A followed dot missing for less than this is coasted on the estimator.
+const COAST: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -101,7 +103,7 @@ impl ArmConfig {
         let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.kp, f.ki, f.kd, f.arm_delay_s, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
         if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.drift_gain) { return Err("drift gain must be 0..1".into()) }
-        if !(0.0..=100.0).contains(&f.distance_mm) || !(1.0..=1000.0).contains(&f.max_speed_mm_s) || !(100.0..=10000.0).contains(&f.max_accel_mm_s2) || f.deadband_mm < 0.0 { return Err("hold distance 0..100 mm, speed 1..1000 mm/s, deadband >= 0".into()) }
+        if !(0.0..=300.0).contains(&f.distance_mm) || !(1.0..=1000.0).contains(&f.max_speed_mm_s) || !(100.0..=10000.0).contains(&f.max_accel_mm_s2) || f.deadband_mm < 0.0 { return Err("hold distance 0..300 mm, speed 1..1000 mm/s, deadband >= 0".into()) }
         if [f.kp, f.ki, f.kd, f.arm_delay_s].iter().any(|v| !v.is_finite() || *v < 0.0) || f.arm_delay_s > 1.0 { return Err("PID gains >= 0, lead 0..1 s".into()) }
         // Per-arm joint limits may only tighten the manual's.
         for (k, ([lo, hi], [mlo, mhi])) in w.joint_limits.iter().zip(arm::JOINT_LIMITS).enumerate() {
@@ -130,7 +132,7 @@ fn load_saved() -> Saved {
     // too stiff here) and ring. Start from the new defaults, keeping the
     // hold distance.
     if v["config"]["follow"].get("max_speed_mm_s").is_none() {
-        config.follow = arm::FollowParams { distance_mm: config.follow.distance_mm.clamp(0.0, 100.0), ..Default::default() };
+        config.follow = arm::FollowParams { distance_mm: config.follow.distance_mm.clamp(0.0, 300.0), ..Default::default() };
     }
     Saved { config, calibration: serde_json::from_value(v["calibration"].clone()).ok() }
 }
@@ -173,6 +175,8 @@ pub struct ArmStatus {
     pub loop_hz: f64,
     /// A Home is running (homed is false until it completes).
     pub homing: bool,
+    /// Median serial exchange per servo cycle over the last second, ms.
+    pub serial_ms: f64,
     pub error: Option<String>,
     /// The last move was out of reach and went to the nearest reachable point instead.
     pub clamped_from: Option<[f64; 3]>,
@@ -223,7 +227,7 @@ impl ArmHub {
             tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None), probe: Mutex::new(None),
             status: Mutex::new(ArmStatus {
                 connected: None, sim_ee: false, homed: false, mode: "idle", pose: None, alarms: Vec::new(), trusted: true, untrusted_why: None,
-                residual_history: Vec::new(), loop_hz: 0.0, homing: false, error: None, clamped_from: None,
+                residual_history: Vec::new(), loop_hz: 0.0, homing: false, serial_ms: 0.0, error: None, clamped_from: None,
                 ee_ir: None, ee_seen: false, ee_reported_world: None, ee_error_mm: None, skeleton: None, candidates: Vec::new(),
                 target: None, target_id: None, target_lost: false, drift_mm: [0.0; 3], follow: None, goal: None, goal_view: None,
                 calibration: saved.calibration, calibration_progress: None, config: saved.config,
@@ -271,7 +275,7 @@ enum Mode {
     Moving,
     /// `pick`: the dot the user chose (None = nearest the tool, then keep
     /// it). `had_target`: a dot was held last tick (loss = transition, stop once).
-    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, at: Instant, next: Option<V3>, closer_since: Option<Instant> },
+    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, at: Instant, next: Option<V3>, closer_since: Option<Instant>, seen_at: Instant },
     Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, buf: Vec<(Matrix3<f64>, V3)>, samples: Vec<CalSample> },
 }
 
@@ -287,6 +291,8 @@ struct Worker {
     last_alarm_check: Instant,
     servo_errors: u32,
     seen_seq: Option<u64>,
+    /// Servo exchange durations over the last second, µs (for `serial_ms`).
+    serial_us: Vec<u32>,
     /// Probe: a fresh fix at the camera rate (~35 Hz), like a real dot.
     probe_fix_at: Instant,
     /// Sim only: add the demo target dot when no real tracks arrive.
@@ -297,7 +303,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now(), servo_errors: 0, seen_seq: None, probe_fix_at: Instant::now() }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now(), servo_errors: 0, seen_seq: None, serial_us: Vec::new(), probe_fix_at: Instant::now() }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -331,7 +337,14 @@ impl Worker {
             if homed != self.was_homed { tracing::info!(homed, mode, error = ?err, homing = self.homing, "arm homed changed"); self.was_homed = homed; }
             // 20 Hz to the UI, whatever the control rate.
             rate_n += 1;
-            if rate_at.elapsed() >= Duration::from_secs(1) { let hz = f64::from(rate_n) / rate_at.elapsed().as_secs_f64(); self.set(|s| s.loop_hz = hz); rate_at = Instant::now(); rate_n = 0; }
+            if rate_at.elapsed() >= Duration::from_secs(1) {
+                let hz = f64::from(rate_n) / rate_at.elapsed().as_secs_f64();
+                self.serial_us.sort_unstable();
+                let med = self.serial_us.get(self.serial_us.len() / 2).map_or(0.0, |v| f64::from(*v) / 1000.0);
+                self.serial_us.clear();
+                self.set(|s| { s.loop_hz = hz; s.serial_ms = med });
+                rate_at = Instant::now(); rate_n = 0;
+            }
             let homing = self.homing;
             self.set(|s| s.homing = homing);
             if published.elapsed() >= PUBLISH_EVERY { publish(&self.state, "arm", &*self.state.arm.status.lock()); published = Instant::now(); }
@@ -415,7 +428,7 @@ impl Worker {
                         Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true, pick) => {
                             if cal.is_none() { return Err("calibrate the arm before following".into()) }
-                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, at: Instant::now(), next: None, closer_since: None };
+                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, at: Instant::now(), next: None, closer_since: None, seen_at: Instant::now() };
                         }
                         Cmd::Calibrate => {
                             let pose = arm.pose().map_err(e)?;
@@ -442,7 +455,10 @@ impl Worker {
         let pose = match &mut self.mode {
             Mode::Following { fs, next, .. } => {
                 let n = next.take();
-                match arm.servo(n.map(Into::into)) {
+                let t0 = Instant::now();
+                let r = arm.servo(n.map(Into::into));
+                self.serial_us.push(t0.elapsed().as_micros() as u32);
+                match r {
                     Ok((pose, taken)) => { self.servo_errors = 0; if taken { fs.sp = n } pose }
                     // A garbled or missing reply in the pipelined exchange: the
                     // next cycle re-sends from the last taken setpoint. Only a
@@ -573,7 +589,7 @@ impl Worker {
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Moving => mode_name = "moving",
-            Mode::Following { fs, target_id, pick, had_target, at, next, closer_since } => {
+            Mode::Following { fs, target_id, pick, had_target, at, next, closer_since, seen_at } => {
                 mode_name = "following";
                 let (c, w) = cal.as_ref().zip(tool_world).ok_or("following without a calibration")?;
                 // A chosen dot is followed only while it lives (never swapped
@@ -581,6 +597,11 @@ impl Worker {
                 // nearest the tool now, switching only when another is
                 // SWITCH_MM nearer than the current one (no flapping between
                 // two equidistant dots).
+                // A dot that drops out for a few frames (occlusion, a missed
+                // detection: 14 in 25 s of the recorded run, most < 200 ms)
+                // keeps being followed on the estimator for COAST; only a
+                // longer loss stops the arm. (Before, every dropout was an
+                // emergency stop + queue reset: a jolt each time.)
                 let found = match pick {
                     Some(id) => free.iter().find(|t| t.id == *id),
                     None => {
@@ -597,7 +618,15 @@ impl Worker {
                         }
                     }
                 };
-                if let Some(t) = found {
+                let coasting = found.is_none() && *had_target && seen_at.elapsed() < COAST;
+                if found.is_some() { *seen_at = Instant::now() }
+                if coasting {
+                    let tool = arm::tool_offset(&pose);
+                    let ws = cfg.workspace.inset(FOLLOW_INSET_DEG, FOLLOW_INSET_MM);
+                    let s = arm::follow_step(None, xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &ws, tool);
+                    *next = s.as_ref().and_then(|s| s.command_robot).map(Into::into);
+                    follow = s;
+                } else if let Some(t) = found {
                     // Another dot: the estimator restarts on it (no velocity
                     // blended across the jump).
                     if *target_id != Some(t.id) { fs.reset_target() }
@@ -904,8 +933,12 @@ mod tests {
         let held = (d - up * d.dot(&up)).norm();
         assert!((held - st.config.follow.distance_mm).abs() < 10.0, "holding {held:.1} mm horizontally");
 
-        // The chosen dot vanishes mid-move while #99 stays: stop, don't switch.
+        // The chosen dot vanishes mid-move while #99 stays: coast for COAST
+        // (a dropout, not a loss), then stop; never switch to #99.
         tick(&mut w, &[(99, near), (7, truth.to_world(V3::new(150.0, 0.0, -10.0)))]);
+        tick(&mut w, &[(99, near)]);
+        assert!(!state.arm.status.lock().target_lost, "a one-frame dropout stopped follow");
+        std::thread::sleep(COAST);
         tick(&mut w, &[(99, near)]);
         let at_loss = V3::from(state.arm.status.lock().pose.unwrap().xyz);
         for _ in 0..10 { tick(&mut w, &[(99, near)]) }

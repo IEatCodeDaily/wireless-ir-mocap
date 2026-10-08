@@ -8,7 +8,7 @@
 //! controller's own (GetPose xyz); IR sees it through one tracked rigid body
 //! on the end effector, and `Calibration` maps between the two.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -109,7 +109,7 @@ impl Arm for SimArm {
 /// Dobot Magician Communication Protocol v1.1.5 over the USB serial port.
 /// Every motion is a *queued* command; the controller reports how far
 /// through the queue it is, which is how `idle`/`stream_to` pace themselves.
-pub struct Dobot { port: Box<dyn serialport::SerialPort>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64 }
+pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64 }
 /// Setpoints the follow loop keeps queued ahead of the arm (see `servo`).
 const SERVO_DEPTH: u64 = 3;
 
@@ -181,7 +181,10 @@ impl Dobot {
     /// `lost_step_deg`: step count vs angle sensor disagreement that raises
     /// a lost-step alarm (checked by `check_lost_steps`).
     pub fn open(port: &str, speed_pct: f64, lost_step_deg: f64) -> Result<Self> {
-        let port = serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?;
+        // Replies are read through a buffer, whatever has arrived per driver
+        // call, not a byte per call. (The timeout also bounds writes: 1 ms
+        // failed Home with "failed to write whole buffer".)
+        let port = std::io::BufReader::with_capacity(256, serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?);
         let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg };
         d.init()?;
         Ok(d)
@@ -205,9 +208,16 @@ impl Dobot {
         Ok(())
     }
 
+    /// Discard stale replies: the driver's input queue and our read buffer.
+    fn drop_input(&mut self) {
+        let _ = self.port.get_ref().clear(serialport::ClearBuffer::Input);
+        let n = self.port.buffer().len();
+        self.port.consume(n);
+    }
+
     fn request(&mut self, id: u8, ctrl: u8, params: &[u8]) -> Result<Vec<u8>> {
-        let _ = self.port.clear(serialport::ClearBuffer::Input);
-        self.port.write_all(&dobot_frame(id, ctrl, params))?;
+        self.drop_input();
+        self.port.get_mut().write_all(&dobot_frame(id, ctrl, params))?;
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             let (rid, payload) = read_frame(&mut self.port, deadline)?;
@@ -258,7 +268,7 @@ impl Arm for Dobot {
     /// 200 ms lag, 3: 130 ms, 4: 160, 6: 190; no overshoot at any).
     fn servo(&mut self, setpoint: Option<[f64; 3]>) -> Result<(ArmPose, bool)> {
         let send = setpoint.filter(|_| self.last_queued <= self.seen_index + SERVO_DEPTH);
-        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        self.drop_input();
         let mut out = dobot_frame(GET_POSE, 0, &[]);
         out.extend(dobot_frame(Q_INDEX, 0, &[]));
         if let Some(p) = send {
@@ -266,9 +276,9 @@ impl Arm for Dobot {
             params.extend(f32s(&[p[0], p[1], p[2], 0.0]));
             out.extend(dobot_frame(CP, RW | QUEUED, &params));
         }
-        self.port.write_all(&out)?;
+        self.port.get_mut().write_all(&out)?;
         let deadline = Instant::now() + Duration::from_millis(500);
-        let (mut pose, mut taken) = (None, false);
+        let (mut pose, mut taken, mut index) = (None, false, false);
         let want = 2 + usize::from(send.is_some());
         for _ in 0..want + 4 {
             let (id, payload) = read_frame(&mut self.port, deadline)?;
@@ -279,11 +289,14 @@ impl Arm for Dobot {
                     self.r = v[3];
                     pose = Some(ArmPose { xyz: [v[0], v[1], v[2]], joints: [v[4], v[5], v[6], v[7]] });
                 }
-                Q_INDEX => self.seen_index = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: short queue index"))?.try_into()?),
+                Q_INDEX => { self.seen_index = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: short queue index"))?.try_into()?); index = true }
                 CP => { self.last_queued = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: CP returned no index"))?.try_into()?); taken = true }
                 _ => continue,
             }
-            if pose.is_some() && (taken || send.is_none()) && self.seen_index > 0 { break }
+            // Every reply asked for, this exchange's own: stopping at the pose
+            // left the queue index unread, so `seen_index` went stale and
+            // streaming stalled (the next exchange's input flush dropped it).
+            if pose.is_some() && index && (taken || send.is_none()) { break }
         }
         Ok((pose.ok_or_else(|| anyhow!("dobot: no pose in servo reply"))?, taken))
     }
@@ -599,8 +612,20 @@ pub struct Workspace {
     pub elbow_inset_deg: f64,
 }
 
+/// The forearm angle the fitted end effector allows. The marker plate on the
+/// wrist closes on the forearm as J3 rises (mesh sweep, independent of J2:
+/// 7.7 mm clear at J3 40, 2.4 at 80, 1.4 at 85, 0.5 at 90), and every J3
+/// lost-step alarm so far came at J3 80-88: the plate pressing the forearm,
+/// not the joint limit. Different end effector, re-run
+/// docs/dobot/ee_collision_sweep.py and set its own limit here / per arm.
+pub const EE_J3_MAX_DEG: f64 = 80.0;
+
 impl Default for Workspace {
-    fn default() -> Self { Self { floor_z_mm: TABLE_Z_MM + 10.0, no_go_r_mm: 120.0, no_go_z_mm: TABLE_Z_MM + 55.0, joint_limits: JOINT_LIMITS, elbow_inset_deg: 0.0 } }
+    fn default() -> Self {
+        let mut joint_limits = JOINT_LIMITS;
+        joint_limits[2][1] = EE_J3_MAX_DEG;
+        Self { floor_z_mm: TABLE_Z_MM + 10.0, no_go_r_mm: 120.0, no_go_z_mm: TABLE_Z_MM + 55.0, joint_limits, elbow_inset_deg: 0.0 }
+    }
 }
 
 impl Workspace {
@@ -810,7 +835,9 @@ impl FollowState {
         // Extrapolate with the faded velocity: on a still dot the filter's
         // velocity is noise, and coasting on it would saw-tooth the goal.
         let v = fade_noise(kf.velocity());
-        Some((kf.position() + v * (self.clock - at).min(0.1), v))
+        // Between fixes (~28 ms) and through a short dropout: carry the
+        // dot on its velocity, but no further than 0.25 s ahead.
+        Some((kf.position() + v * (self.clock - at).min(0.25), v))
     }
 }
 
@@ -1001,7 +1028,8 @@ mod tests {
     #[test]
     fn reach_stops_exactly_at_each_joint_limit() {
         let tool = V3::from(SIM_TOOL);
-        let ws = Workspace { floor_z_mm: -1e9, no_go_r_mm: 0.0, ..Default::default() }; // joints only
+        // The manual's envelope (bare arm), joints only.
+        let ws = Workspace { floor_z_mm: -1e9, no_go_r_mm: 0.0, joint_limits: JOINT_LIMITS, ..Default::default() };
         let mid = [0.0, 40.0, 45.0];
         for k in 0..3 { for side in 0..2 {
             // The manual's numbers, literally: a test reading JOINT_LIMITS would pass whatever it holds.
@@ -1028,7 +1056,7 @@ mod tests {
     #[test]
     fn parallelogram_limit_matches_the_arm() {
         let tool = V3::from(SIM_TOOL);
-        let ws = Workspace { floor_z_mm: -1e9, no_go_r_mm: 0.0, ..Default::default() }; // joints only
+        let ws = Workspace { floor_z_mm: -1e9, no_go_r_mm: 0.0, joint_limits: JOINT_LIMITS, ..Default::default() }; // bare arm, joints only
         for (j2, j3, accepted) in [(20.0, 79.0, true), (5.0, 64.0, true), (35.0, 88.0, false), (16.7, 84.9, false), (5.8, 84.5, false),
             (33.7, 20.8, true), (41.1, 14.1, false), (50.1, -4.6 + 10.0, false)] {
             // (35, 88) was accepted at J3 - J2 = 53 but sits past our 2-degree J3 margin; checked separately.
@@ -1042,7 +1070,7 @@ mod tests {
     /// beyond it (closer in, higher). Nothing goes below the table.
     #[test]
     fn workspace_is_the_joint_envelope_above_the_table() {
-        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        let (ws, tool) = (Workspace { joint_limits: JOINT_LIMITS, ..Default::default() }, V3::from(SIM_TOOL));
         let mut passed = 0;
         let inside = JOINT_LIMITS.map(|[lo, hi]| [lo + LIMIT_MARGIN_DEG, hi - LIMIT_MARGIN_DEG]);
         for r in [150.0, 300.0] { for z in [-30.0, 130.0] { for yaw in [-85.0f64, 0.0, 85.0] {
@@ -1489,8 +1517,10 @@ mod tests {
             let j = joints_for(arm, tool).expect("left the hard limits");
             if k > 100 { worst = worst.max(j[2]) }
         }
-        assert!(ws.allows(arm, tool).is_ok(), "still outside the inset at {arm:?}");
-        assert!(worst <= JOINT_LIMITS[2][1] - LIMIT_MARGIN_DEG - 5.0 + 0.1, "J3 back at {worst:.1}°");
+        // On the inset's edge at most (the deadband stops it within 1 mm of a
+        // goal that sits on the boundary): 0.2° of slack.
+        assert!(Workspace::default().inset(4.8, 14.0).allows(arm, tool).is_ok(), "still outside the inset at {arm:?}");
+        assert!(worst <= EE_J3_MAX_DEG - LIMIT_MARGIN_DEG - 4.8, "J3 back at {worst:.1}°");
     }
 
     /// The recorded run: dot ~400 mm out (beyond the reach), moving up and
@@ -1572,6 +1602,22 @@ mod tests {
         eprintln!("reversal: peak {peak:.1} (dot turned at 30.0), error {end:.1} mm 0.8 s after it stopped");
         assert!(peak < 30.0 + 200.0 * p.arm_delay_s + 2.0, "overshot the turn by {:.1} mm (lead alone: {:.0})", peak - 30.0, 200.0 * p.arm_delay_s);
         assert!(end < 6.0, "still {end:.1} mm behind after the turn");
+    }
+
+    /// The fitted end effector's J3 limit is in the default envelope: the
+    /// poses where J3 lost steps (J 66/38/88, 66/40/83, 2/26/80, recorded)
+    /// are out of follow's reach now, with margin.
+    #[test]
+    fn default_envelope_keeps_the_end_effector_off_the_forearm() {
+        let tool = V3::from(SIM_TOOL);
+        let inner = Workspace::default().inset(5.0, 15.0);
+        for (x, y, z) in [(61.0, 135.0, -40.0), (67.0, 148.0, -50.0), (143.0, 5.0, -23.0)] {
+            let p = V3::new(x, y, z);
+            if let Ok(j) = inner.allows(p, tool) { panic!("{p:?} allowed at J3 {:.0}", j[2]) }
+        }
+        for x in (0..=350).step_by(10) { for z in (-140..=200).step_by(5) {
+            if let Ok(j) = inner.allows(V3::new(x as f64, 0.0, z as f64), tool) { assert!(j[2] <= EE_J3_MAX_DEG - LIMIT_MARGIN_DEG - 5.0 + 1e-6, "J3 {:.1}", j[2]) }
+        } }
     }
 
     /// Follow's inset envelope: every point it allows is inside the normal

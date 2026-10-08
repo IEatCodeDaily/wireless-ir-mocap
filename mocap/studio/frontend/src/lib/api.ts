@@ -65,8 +65,10 @@ export interface ArmStatus {
   untrusted_why: string | null;
   /* |IR - reported|, mm, last ~10 s; null = body not seen that tick (NaN on the wire). */
   residual_history: (number | null)[];
-  /** Control loop rate, Hz (~65 following on a Dobot). */
+  /** Control loop rate, Hz (following on a Dobot). */
   loop_hz: number;
+  /** Median serial exchange per control cycle, ms. */
+  serial_ms: number;
   /** A Home is running. */
   homing?: boolean;
   error: string | null;

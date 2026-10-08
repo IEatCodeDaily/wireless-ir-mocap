@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { SliderField } from "@/components/slider-field";
 
 /* Exposure is programmed in sensor rows but an operator reasons in shutter
  * time. row_period_ns comes from the node's live HTS/SCLK, so this is measured
@@ -69,13 +70,8 @@ export function PerCameraTuning({
   const state: TuningState[] = tuning.data ?? [];
   const [busy, setBusy] = useState(false);
 
-  const set = (node: number, field: keyof NodeTuning, raw: string) => {
-    const next = { ...value };
-    const entry = { ...(next[String(node)] ?? {}) };
-    if (raw === "") delete entry[field];
-    else entry[field] = Number(raw);
-    next[String(node)] = entry;
-    onChange(next);
+  const set = (node: number, field: keyof NodeTuning, v: number) => {
+    onChange({ ...value, [String(node)]: { ...(value[String(node)] ?? {}), [field]: v } });
   };
 
   const applyAll = async () => {
@@ -150,66 +146,17 @@ export function PerCameraTuning({
                   {live?.vts != null ? ` · VTS ${live.vts}` : ""}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <label className="text-xs">
-                  Exposure {maxRows ? <span className="text-muted-foreground">(&lt;{maxRows})</span> : null}
-                  <input
-                    type="number"
-                    min={1}
-                    max={maxRows}
-                    value={draft.exposure_lines ?? ""}
-                    placeholder={live?.exposure_rows?.toString() ?? "auto"}
-                    onChange={(e) => set(node, "exposure_lines", e.target.value)}
-                    aria-label={`Node ${node} exposure rows`}
-                    className={`mt-0.5 h-7 w-full rounded border bg-background px-1.5 text-xs ${
-                      over ? "border-red-500" : "border-input"
-                    }`}
-                  />
-                  <span className="mt-0.5 block tabular-nums text-muted-foreground">
-                    {draftShutter
-                      ? `${draftShutter.text} · ${draftShutter.fraction}`
-                      : shutter
-                        ? `now ${shutter.text}`
-                        : "shutter —"}
-                  </span>
-                </label>
-                <label className="text-xs">
-                  Gain
-                  <input
-                    type="number"
-                    min={0}
-                    max={64}
-                    value={draft.gain ?? ""}
-                    placeholder={live?.gain != null ? String(live.gain) : "auto"}
-                    onChange={(e) => set(node, "gain", e.target.value)}
-                    aria-label={`Node ${node} gain`}
-                    className="mt-0.5 h-7 w-full rounded border border-input bg-background px-1.5 text-xs"
-                  />
-                </label>
-                <label className="text-xs">
-                  Brightness
-                  <input
-                    type="number"
-                    min={-2}
-                    max={2}
-                    value={draft.brightness ?? ""}
-                    onChange={(e) => set(node, "brightness", e.target.value)}
-                    aria-label={`Node ${node} brightness`}
-                    className="mt-0.5 h-7 w-full rounded border border-input bg-background px-1.5 text-xs"
-                  />
-                </label>
-                <label className="text-xs">
-                  Contrast
-                  <input
-                    type="number"
-                    min={-2}
-                    max={2}
-                    value={draft.contrast ?? ""}
-                    onChange={(e) => set(node, "contrast", e.target.value)}
-                    aria-label={`Node ${node} contrast`}
-                    className="mt-0.5 h-7 w-full rounded border border-input bg-background px-1.5 text-xs"
-                  />
-                </label>
+              {/* Sliders start at the camera's own live value: nothing is sent until Apply. */}
+              <div className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+                <SliderField label={`Node ${node} exposure`} unit="rows" min={1} max={Math.max(1, (maxRows ?? 984) - 1)}
+                  value={draft.exposure_lines ?? live?.exposure_rows ?? 1}
+                  hint={draftShutter ? `${draftShutter.text} · ${draftShutter.fraction}` : shutter ? `now ${shutter.text}` : undefined}
+                  onChange={(v) => set(node, "exposure_lines", v)} />
+                <SliderField label={`Node ${node} gain`} min={0} max={64}
+                  value={draft.gain ?? (live?.gain != null ? Math.round(live.gain) : 0)}
+                  onChange={(v) => set(node, "gain", v)} />
+                <SliderField label={`Node ${node} brightness`} min={-2} max={2} value={draft.brightness ?? 0} onChange={(v) => set(node, "brightness", v)} />
+                <SliderField label={`Node ${node} contrast`} min={-2} max={2} value={draft.contrast ?? 0} onChange={(v) => set(node, "contrast", v)} />
               </div>
               {over && (
                 <p className="mt-1 text-xs text-red-400">

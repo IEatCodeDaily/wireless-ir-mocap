@@ -1206,6 +1206,38 @@ fn keep_stored_tuning(command: &str, reply: &str) -> Option<String> {
         field("contrast")?, field("saturation")?, field("sharpness")?))
 }
 
+/* The `cam tune set` fields a session start sends, per node: [quality,
+ * exposure, gain, wb, brightness, contrast, saturation, sharpness]. Exposure
+ * and gain only when the request gives a real number (or a per-node value):
+ * the -1 ("auto") every start request defaults to is None here, i.e. keep
+ * what the camera holds. A preview or calibration start never turns a tuned
+ * camera back to auto; changing exposure/gain is the tune endpoints' job. */
+fn explicit_tuning(config: &PreviewConfigSpec, node_id: u8) -> [Option<i32>; 8] {
+    let over = config.node_tuning.get(&node_id.to_string()).copied().unwrap_or_default();
+    let set = |v: i32| (v >= 0).then_some(v);
+    [
+        Some(i32::from(config.jpeg_quality)),
+        over.exposure_lines.and_then(set).or(set(config.exposure_lines)),
+        over.gain.and_then(set).or(set(config.gain)),
+        Some(i32::from(over.white_balance.unwrap_or(config.white_balance))),
+        Some(i32::from(over.brightness.unwrap_or(config.brightness))),
+        Some(i32::from(over.contrast.unwrap_or(config.contrast))),
+        Some(i32::from(over.saturation.unwrap_or(config.saturation))),
+        Some(i32::from(over.sharpness.unwrap_or(config.sharpness))),
+    ]
+}
+
+/* `cam tune set` from the explicit fields, every other field the node's
+ * stored value (its `tune:` line). */
+fn merge_stored_tuning(fields: &[Option<i32>; 8], reply: &str) -> Option<String> {
+    let line = reply.lines().find(|line| line.trim_start().starts_with("tune:"))?;
+    let stored = |name: &str| line.split_whitespace().find_map(|token| token.strip_prefix(&format!("{name}="))).and_then(|v| v.parse::<i32>().ok());
+    let names = ["quality", "exposure", "gain", "wb", "brightness", "contrast", "saturation", "sharpness"];
+    let values: Option<Vec<i32>> = names.iter().zip(fields).map(|(name, f)| f.or_else(|| stored(name))).collect();
+    let v = values?;
+    Some(format!("cam tune set {},{},{},{},{},{},{},{}", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]))
+}
+
 fn tuning_command_for_node(config: &PreviewConfigSpec, node_id: u8) -> String {
     let over = config.node_tuning.get(&node_id.to_string()).copied().unwrap_or_default();
     format!(
@@ -3534,6 +3566,11 @@ async fn configure_previews_locked(state: AppState, mut config: PreviewConfigSpe
     /* Tuning is sensor state shared by UVC, UDP preview, and native-Y8
      * tracking. Apply and persist it before starting a new session; changing
      * only tuning keeps compatible host graphs alive. */
+    /* The camera owns its sensor settings (stored on the node, survives
+     * reboots). Starting a preview or calibration must not rewrite them: only
+     * values the request explicitly sets are sent, every other field keeps
+     * what the node already holds (read back first). Auto (-1) is a
+     * deliberate choice only through the tune endpoints, never a default. */
     let channels: Vec<_> = state
         .registry
         .lock()
@@ -3550,7 +3587,7 @@ async fn configure_previews_locked(state: AppState, mut config: PreviewConfigSpe
                 node.usb_port.clone(),
                 node.ip.clone(),
                 id,
-                tuning_command_for_node(&config, id),
+                explicit_tuning(&config, id),
             )
         })
         .collect();
@@ -3593,7 +3630,12 @@ async fn configure_previews_locked(state: AppState, mut config: PreviewConfigSpe
                                     format!("node {id} rejected shutter mode: {error}")
                                 })?;
                         }
-                        send_idempotent_cmd_with_retry(usb, ip, &tuning)
+                        let stored = send_idempotent_cmd_with_retry(usb, ip, "cam tune")
+                            .map_err(|error| format!("node {id} tuning readback failed: {error}"))?;
+                        let Some(command) = merge_stored_tuning(&tuning, &stored) else {
+                            return Err(format!("node {id} returned no tune store: {stored}"));
+                        };
+                        send_idempotent_cmd_with_retry(usb, ip, &command)
                             .map(|_| ())
                             .map_err(|error| format!("node {id} rejected camera tuning: {error}"))
                     })
@@ -3733,7 +3775,7 @@ async fn start_intrinsic_calibration(
         u8::from(request.hmirror),
         u8::from(request.vflip)
     );
-    let tuning = tuning_command_for_node(&config, node_id);
+    let tuning = explicit_tuning(&config, node_id);
     let session = state.preview_epoch.fetch_add(1, Ordering::SeqCst) + 1;
     *state
         .preview_config
@@ -3778,7 +3820,9 @@ async fn start_intrinsic_calibration(
             return Err("camera detection returned sensor PID zero".to_string());
         }
         send_cmd_lockfree(&control_usb, &control_ip, &orientation)?;
-        send_cmd_lockfree(&control_usb, &control_ip, &tuning)?;
+        let stored = send_cmd_lockfree(&control_usb, &control_ip, "cam tune")?;
+        let command = merge_stored_tuning(&tuning, &stored).ok_or_else(|| format!("camera returned no tune store: {stored}"))?;
+        send_cmd_lockfree(&control_usb, &control_ip, &command)?;
         Ok::<u16, String>(sensor_pid)
     })
     .await
@@ -8786,6 +8830,21 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         let reply = "tune: quality=12 exposure=300 gain=8 wb=1 brightness=-1 contrast=2 saturation=0 sharpness=3\nlive: exposure_rows=300";
         assert_eq!(super::keep_stored_tuning("cam tune set 20,150,4,0,0,0,0,0", reply).as_deref(), Some("cam tune set 12,150,4,1,-1,2,0,3"));
         assert!(super::keep_stored_tuning("cam tune set 20,150,4,0,0,0,0,0", "live: only").is_none());
+    }
+
+    /// A preview/calibration start with the default exposure/gain (-1,
+    /// "auto") keeps what the camera holds; only real numbers are sent.
+    #[test]
+    fn session_start_keeps_the_cameras_exposure_and_gain() {
+        let reply = "tune: quality=12 exposure=338 gain=19 wb=1 brightness=0 contrast=0 saturation=0 sharpness=0\nlive: exposure_rows=338 gain=18.94";
+        let mut config: super::PreviewConfigSpec = serde_json::from_str(r#"{"jpeg_quality":20}"#).unwrap();
+        assert_eq!((config.exposure_lines, config.gain), (-1, -1), "default is auto");
+        let cmd = super::merge_stored_tuning(&super::explicit_tuning(&config, 0), reply).unwrap();
+        assert_eq!(cmd, "cam tune set 20,338,19,0,0,0,0,0", "start rewrote the camera's exposure/gain");
+        config.exposure_lines = 200;
+        assert_eq!(super::merge_stored_tuning(&super::explicit_tuning(&config, 0), reply).unwrap(), "cam tune set 20,200,19,0,0,0,0,0");
+        config.node_tuning.insert("0".into(), super::NodeTuning { gain: Some(6), ..Default::default() });
+        assert_eq!(super::merge_stored_tuning(&super::explicit_tuning(&config, 0), reply).unwrap(), "cam tune set 20,200,6,0,0,0,0,0");
     }
 
     /* The busy guard is what stops two activities reprogramming the same
