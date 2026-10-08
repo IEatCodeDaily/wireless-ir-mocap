@@ -349,12 +349,11 @@ impl Worker {
                             }
                             // Still latched (lost steps, a refused plan): the controller won't
                             // home and won't clear it. Recover = centre J1, reset, then home.
-                            let left: Vec<u8> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).collect();
+                            // A reset to clear it moved the arm past its limit twice (2026-10-07, -08):
+                            // never reset from here. Say so and stop; the power switch is the operator's.
+                            let left: Vec<&str> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).map(|c| arm::alarm_name(c).1).collect();
                             if !left.is_empty() {
-                                tracing::warn!(alarms = ?left, "arm: latched alarm survives clear; centring J1 and resetting the controller");
-                                arm.recover().map_err(e)?;
-                                let still: Vec<&str> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).map(|c| arm::alarm_name(c).1).collect();
-                                if !still.is_empty() { return Err(format!("the controller still reports {} after a reset; power-cycle the arm, then Home", still.join(", "))) }
+                                return Err(format!("the controller won't clear {} and won't home while it is set. Turn the arm off, put it in its neutral pose (base facing forward, J2/J3 at 45°), turn it on, then Home", left.join(", ")));
                             }
                             arm.home().map_err(e)?; self.mode = Mode::Moving; self.homing = true; self.set(|s| { s.goal = None; s.alarms.clear() }) }
                         Cmd::Move { xyz, world } => {
@@ -726,31 +725,6 @@ mod tests {
         }
         let (state, mut w) = sim_worker();
         w.arm = Some(Box::new(Latched { inner: arm::SimArm::new(), latched: true, jogs: Vec::new() }));
-        state.arm.status.lock().homed = false;
-        w.handle(Cmd::Home);
-        assert_eq!(state.arm.status.lock().error, None);
-        settle(&mut w);
-        assert!(state.arm.status.lock().homed);
-    }
-
-    /// Lost steps latch an alarm that only homing clears, and the controller
-    /// won't home while it is set: Home must recover (centre + reset) first.
-    #[test]
-    fn home_recovers_an_alarm_the_controller_wont_clear() {
-        type R<T> = arm::ArmResult<T>;
-        struct Stuck { inner: arm::SimArm, latched: bool, recovered: bool }
-        impl Arm for Stuck {
-            fn pose(&mut self) -> R<arm::ArmPose> { self.inner.pose() }
-            fn move_to(&mut self, p: [f64; 3]) -> R<()> { self.inner.move_to(p) }
-            fn stream_to(&mut self, p: [f64; 3]) -> R<bool> { self.inner.stream_to(p) }
-            fn idle(&mut self) -> R<bool> { self.inner.idle() }
-            fn home(&mut self) -> R<()> { assert!(!self.latched, "the controller ignores Home while latched"); self.inner.home() }
-            fn stop(&mut self) -> R<()> { self.inner.stop() }
-            fn alarms(&mut self) -> R<Vec<u8>> { Ok(if self.latched { vec![0x51] } else { vec![] }) }
-            fn recover(&mut self) -> R<()> { self.latched = false; self.recovered = true; Ok(()) }
-        }
-        let (state, mut w) = sim_worker();
-        w.arm = Some(Box::new(Stuck { inner: arm::SimArm::new(), latched: true, recovered: false }));
         state.arm.status.lock().homed = false;
         w.handle(Cmd::Home);
         assert_eq!(state.arm.status.lock().error, None);
