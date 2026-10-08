@@ -217,6 +217,24 @@
   "WhYield": "83",
   "WhYieldLogged": "91",
   "WhErr": "12",
+  "LoadSD": "0.89",
+  "LoadMax": "2.75",
+  "LoadN": "180",
+  "HwDelayRange": "9.4",
+  "RowHalfMs": "2.5",
+  "XrowHalf": "234",
+  "TsfSdRatio": "32",
+  "TsfPnRatio": "30",
+  "TsfMaxRatio": "108",
+  "TsfN": "358",
+  "LiveN": "180",
+  "BkSdRatio": "50",
+  "BkIqrRatio": "24",
+  "BkMadRatio": "25",
+  "BkN": "75",
+  "RefSdLo": "0.36",
+  "RefSdHi": "0.46",
+  "LiveSD": "0.67",
   "LatReady": "27.9",
   "LatDet": "0.12",
   "LatSend": "28.3",
@@ -230,7 +248,18 @@
   "LatTotPnn": "84",
   "LatReadyTwenty": "49",
   "LatRttLo": "1",
-  "LatRttHi": "15"
+  "LatRttHi": "15",
+  "LatTotMedB": "42",
+  "LatReadyTen": "66",
+  "ArmPoses": "18",
+  "ArmVisits": "36",
+  "ArmCalRms": "1.2",
+  "ArmCalN": "12",
+  "ArmErrMed": "1.5",
+  "ArmErrRms": "1.7",
+  "ArmErrMax": "2.7",
+  "ArmStaticSd": "0.07",
+  "ArmRepeat": "1.2"
  },
  "follower_means": {
   "20260909-065110-campaign/00-00-mcpwm-ftm|0": 0.08118333303201257,
@@ -341,12 +370,12 @@
   }
  },
  "nosync_drift_us_per_s": [
-  0.39007730976032523,
-  6.050304600288335,
-  5.7681870134715965,
   0.37932312736324997,
   6.019834743869181,
-  5.80516354516716
+  5.80516354516716,
+  0.39007730976032523,
+  6.050304600288335,
+  5.7681870134715965
  ],
  "short_mcpwm_max": 2.375000001109129
 }
