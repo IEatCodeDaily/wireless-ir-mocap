@@ -695,10 +695,12 @@ pub struct FollowParams {
     /// reported pose by 78-84 ms. Added to the prediction only: the PID's
     /// reference delay is the arm's alone.
     pub ir_delay_s: f64,
+    /// Send a new setpoint every Nth servo cycle (~10 ms each): 1 = ~98 Hz.
+    pub send_every: u32,
 }
 
 impl Default for FollowParams {
-    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 1500.0, deadband_mm: 1.0, drift_gain: 0.1, kp: 0.2, ki: 0.5, kd: 0.02, arm_delay_s: 0.13, ir_delay_s: 0.08 } }
+    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 1500.0, deadband_mm: 1.0, drift_gain: 0.1, kp: 0.2, ki: 0.5, kd: 0.02, arm_delay_s: 0.13, ir_delay_s: 0.08, send_every: 1 } }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -851,6 +853,8 @@ impl FollowState {
 /// Sim sweep 100..3000: still-dot wander 0.59 mm at <=300, 1.2 mm at 3000;
 /// tracking (moving, height, slow bob) the same throughout.
 const EST_ACCEL_STD: f64 = 300.0;
+/// Smallest CP point-to-point move follow sends (see `follow_step`).
+pub const MIN_CP_STEP_MM: f64 = 0.3;
 const EST_MEAS_STD: f64 = 0.3;
 
 /// Tracker velocity is noise below ~30 mm/s on a still dot (live: median
@@ -968,7 +972,13 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
             .find(|c| (c - base).norm() > 0.05)
             .unwrap_or(base)
     };
-    let cmd = ((next - base).norm() > p.deadband_mm.min(0.3) || (goal - robot_xyz).norm() > p.deadband_mm).then_some(next).filter(|n| (n - base).norm() > 0.05);
+    // Never a CP point closer than MIN_CP_STEP_MM to the last one: on a tiny
+    // move (~0.02-0.04 mm, every direction reversal) the controller's planner
+    // can hang 0.4-3 s, then jump to catch up (bench: 2/10 runs of a z sine
+    // froze > 150 ms; 0/10 with this floor). Until the step grows past it,
+    // nothing is sent and the arm finishes the points it has. Not when the
+    // envelope is what shrank the step (sliding along the reach edge).
+    let cmd = ((next - base).norm() > p.deadband_mm.min(0.3) || (goal - robot_xyz).norm() > p.deadband_mm).then_some(next).filter(|n| (n - base).norm() > 0.05 && (step.norm() >= MIN_CP_STEP_MM || (n - base).norm() >= MIN_CP_STEP_MM));
     // The PID's reference: where the arm was sent WITHOUT the PID's own
     // correction, after the same speed/brake limit. Storing the corrected
     // setpoint fed the correction back into its own error (a 4 mm sag wound
@@ -1641,6 +1651,21 @@ mod tests {
         for x in (0..=350).step_by(10) { for z in (-140..=200).step_by(5) {
             if let Ok(j) = inner.allows(V3::new(x as f64, 0.0, z as f64), tool) { assert!(j[2] <= EE_J3_MAX_DEG - LIMIT_MARGIN_DEG - 5.0 + 1e-6, "J3 {:.1}", j[2]) }
         } }
+    }
+
+    /// The controller's planner can hang on a tiny CP move (every reversal
+    /// of a slow bob makes some): follow never sends a point closer than
+    /// MIN_CP_STEP_MM to the last one, inside the reach.
+    #[test]
+    fn follow_never_sends_a_tiny_cp_step() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams { distance_mm: 0.0, ..FollowParams::default() };
+        let dot = |k: usize| V3::new(250.0, 0.0, 25.0 * (k as f64 * FOLLOW_DT * 2.0 * std::f64::consts::PI * 0.4).sin());
+        let ((_, _), sps) = run_follow_sp(dot, V3::new(250.0, 0.0, 0.0), &id, &id, false, &p, 600);
+        let mut sent = sps.clone(); sent.dedup_by(|a, b| (*a - *b).norm() < 1e-9);
+        let tiny = sent.windows(2).map(|w| (w[1] - w[0]).norm()).fold(f64::MAX, f64::min);
+        eprintln!("smallest CP step sent: {tiny:.3} mm over {} points", sent.len());
+        assert!(tiny >= MIN_CP_STEP_MM - 1e-9, "sent a {tiny:.3} mm CP step");
     }
 
     /// Follow's inset envelope: every point it allows is inside the normal

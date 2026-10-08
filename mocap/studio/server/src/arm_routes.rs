@@ -100,6 +100,7 @@ impl Default for ArmConfig {
 impl ArmConfig {
     fn validate(&self) -> Result<(), String> {
         let (f, w, t) = (&self.follow, &self.workspace, &self.trust);
+        if !(1..=20).contains(&f.send_every) { return Err("send every 1..20 cycles".into()) }
         let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.kp, f.ki, f.kd, f.arm_delay_s, f.ir_delay_s, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
         if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.drift_gain) { return Err("drift gain must be 0..1".into()) }
@@ -309,6 +310,7 @@ struct Worker {
     serial_us: Vec<u32>,
     /// Probe: a fresh fix at the camera rate (~35 Hz), like a real dot.
     probe_fix_at: Instant,
+    probe_noise: V3,
     /// Sim only: add the demo target dot when no real tracks arrive.
     sim_dot: bool,
 }
@@ -317,7 +319,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now(), servo_errors: 0, seen_seq: None, serial_us: Vec::new(), probe_fix_at: Instant::now() }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now(), servo_errors: 0, seen_seq: None, serial_us: Vec::new(), probe_fix_at: Instant::now(), probe_noise: V3::zeros() }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -565,7 +567,9 @@ impl Worker {
         if let (Some((p, t0)), Some(c)) = (*self.state.arm.probe.lock(), cal.as_ref()) {
             let t = t0.elapsed().as_secs_f64();
             let w = 2.0 * std::f64::consts::PI * p.hz;
-            let r = V3::from(p.center) + V3::from(p.amp) * (w * t).sin();
+            // Optional fix noise (a real dot's wobble, ~0.15 mm), new per fix.
+            if probe_fresh { self.probe_noise = { let mut x = self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1; V3::from_fn(|_, _| (0..12).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) as f64 / (1u64 << 53) as f64 }).sum::<f64>() - 6.0) * p.noise_mm } }
+            let r = V3::from(p.center) + V3::from(p.amp) * (w * t).sin() + self.probe_noise;
             let v = c.rot() * (V3::from(p.amp) * (w * (w * t).cos()));
             tracks.push(TrackedMarker { id: PROBE_ID, position: c.to_world(r).into(), hits: 100, velocity: v.into(), state: "confirmed", quality: 1.0, age_s: t });
         }
@@ -638,7 +642,7 @@ impl Worker {
                     let tool = arm::tool_offset(&pose);
                     let ws = cfg.workspace.inset(FOLLOW_INSET_DEG, FOLLOW_INSET_MM);
                     let s = arm::follow_step(None, xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &ws, tool);
-                    *next = s.as_ref().and_then(|s| s.command_robot).map(Into::into);
+                    *next = s.as_ref().and_then(|s| s.command_robot).filter(|_| self.tick % cfg.follow.send_every.max(1) as u64 == 0).map(Into::into);
                     follow = s;
                 } else if let Some(t) = found {
                     // Another dot: the estimator restarts on it (no velocity
@@ -659,7 +663,7 @@ impl Worker {
                     let s = arm::follow_step(is_fresh.then(|| t.position.into()), xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &ws, tool);
                     // The setpoint advances only when the controller took it.
                     // Sent with the next cycle's pose read (one serial exchange).
-                    *next = s.as_ref().and_then(|s| s.command_robot).map(Into::into);
+                    *next = s.as_ref().and_then(|s| s.command_robot).filter(|_| self.tick % cfg.follow.send_every.max(1) as u64 == 0).map(Into::into);
                     follow = s;
                 } else {
                     // Target lost: flush the queued setpoints so the arm stops now,
@@ -803,7 +807,7 @@ pub struct FollowRequest { enabled: bool, #[serde(default)] target_id: Option<u6
 /// robot frame, `center + amp * sin(2π f t)` per axis, fed in as dot #999
 /// with its true velocity, mapped through the calibration like IR.
 #[derive(Debug, Clone, Copy, Deserialize)]
-pub struct Probe { center: [f64; 3], amp: [f64; 3], hz: f64 }
+pub struct Probe { center: [f64; 3], amp: [f64; 3], hz: f64, #[serde(default)] noise_mm: f64 }
 
 pub async fn follow(State(state): State<AppState>, Json(r): Json<FollowRequest>) -> &'static str {
     *state.arm.probe.lock() = r.probe.filter(|_| r.enabled).map(|p| (p, Instant::now()));
