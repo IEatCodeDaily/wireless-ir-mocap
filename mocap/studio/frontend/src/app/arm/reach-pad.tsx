@@ -22,8 +22,15 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
   const dragging = useRef(false);
   const wheelTimer = useRef<number | undefined>(undefined);
   const target = draft ?? goal ?? pose;
-  const z = target?.[2] ?? 0;
-  const yawT = target ? Math.atan2(target[1], target[0]) : 0;
+  // The outlines below run ~10^5 reach checks: key them on values rounded to
+  // what the drawing resolves (1 mm, 1 deg), not on every 10 Hz status push
+  // (a fresh `tool` array each time made them recompute every tick: 50% CPU).
+  const z = Math.round(target?.[2] ?? 0);
+  const yawT = target ? Math.round((Math.atan2(target[1], target[0]) * 180) / Math.PI) * Math.PI / 180 : 0;
+  const toolKey = tool?.map((v) => Math.round(v)).join(",") ?? "";
+  const toolR = useMemo(() => tool && tool.map((v) => Math.round(v)) as V3, [toolKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const wsKey = JSON.stringify(ws);
+  const wsR = useMemo(() => ws, [wsKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [j1lo, j1hi] = ws.joint_limits[0];
   // Top view: per yaw (1° steps, inside J1) the nearest and farthest reachable radius at this height.
   const area = useMemo(() => {
@@ -31,24 +38,24 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
     for (let deg = j1lo; deg <= j1hi; deg += 1) {
       const a = (deg * Math.PI) / 180, at = (r: number): V3 => [r * Math.cos(a), r * Math.sin(a), z];
       let lo: number | null = null, hi: number | null = null;
-      for (let r = 0; r <= R; r += 1) if (!reachable(at(r), ws, tool)) { lo ??= r; hi = r; }
+      for (let r = 0; r <= R; r += 1) if (!reachable(at(r), wsR, toolR)) { lo ??= r; hi = r; }
       if (lo == null || hi == null) continue;
       const pt = (r: number) => { const p = at(r); return `${(-p[1]).toFixed(1)},${(-p[0]).toFixed(1)}`; };
       far.push(pt(hi)); near.unshift(pt(lo));
     }
     return far.length ? `M${far.join("L")}L${near.join("L")}Z` : "";
-  }, [z, ws, tool, j1lo, j1hi]);
+  }, [z, wsR, toolR, j1lo, j1hi]);
   // Side view at the target's yaw, the same way: per radius (1 mm) the lowest and highest reachable z.
   // ponytail: one z span per radius; true of this arm's envelope (the rim notch sits at its bottom edge).
   const slice = useMemo(() => {
     const upper: string[] = [], lower: string[] = [];
     for (let r = 0; r <= R; r += 1) {
       let lo: number | null = null, hi: number | null = null;
-      for (let h = ws.floor_z_mm; h <= Z_TOP; h += 1) if (!reachable([r * Math.cos(yawT), r * Math.sin(yawT), h], ws, tool)) { lo ??= h; hi = h; }
+      for (let h = wsR.floor_z_mm; h <= Z_TOP; h += 1) if (!reachable([r * Math.cos(yawT), r * Math.sin(yawT), h], wsR, toolR)) { lo ??= h; hi = h; }
       if (lo != null && hi != null) { upper.push(`${r},${-hi}`); lower.unshift(`${r},${-lo}`); }
     }
     return upper.length ? `M${upper.join("L")}L${lower.join("L")}Z` : "";
-  }, [yawT, ws, tool]);
+  }, [yawT, wsR, toolR]);
 
   const pad = useRef<SVGSVGElement>(null);
   const side = useRef<SVGSVGElement>(null);

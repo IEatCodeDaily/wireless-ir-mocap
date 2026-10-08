@@ -14,7 +14,6 @@
 //! - POST /api/arm/disconnect | stop | home | calibrate | clear-alarms
 //! - POST /api/arm/move          {xyz, frame?: "robot"|"world"}  out of reach = snapped to the nearest reachable point
 //! - POST /api/arm/follow        {enabled, target_id?}
-//! - POST /api/arm/touch         {target_id}  tool tip resting on that dot: pins the tip height
 //! - PUT  /api/arm/config        ArmConfig
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -180,7 +179,7 @@ pub struct ArmStatus {
     pub config: ArmConfig,
 }
 
-enum Cmd { Connect { driver: String, port: Option<String> }, Disconnect, Stop, Home, ClearAlarms, Move { xyz: [f64; 3], world: bool }, Calibrate, Follow(bool, Option<u64>), Touch(u64), Config(ArmConfig) }
+enum Cmd { Connect { driver: String, port: Option<String> }, Disconnect, Stop, Home, ClearAlarms, Move { xyz: [f64; 3], world: bool }, Calibrate, Follow(bool, Option<u64>), Config(ArmConfig) }
 
 /// Newest tracking group, written by the pose pipeline.
 struct Frame { at: Instant, tracks: Vec<TrackedMarker>, bodies: Vec<BodyPose> }
@@ -252,6 +251,7 @@ struct Worker {
     last_xyz: Option<V3>, still_since: Instant, tick: u64,
     /// A Home is the move in flight (homed is set when it drains).
     homing: bool,
+    was_homed: bool,
     /// Consecutive ticks IR disagreed with the reported pose.
     over: u32,
     last_lost_step_check: Instant,
@@ -263,7 +263,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, over: 0, last_lost_step_check: Instant::now() }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now() }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -290,7 +290,11 @@ impl Worker {
             while let Ok(cmd) = rx.try_recv() { self.handle(cmd) }
             if let Err(e) = self.step() { self.fail(e) }
             self.tick += 1;
-            if self.tick % 2 == 0 { publish(&self.state, "arm", &*self.state.arm.status.lock()); }
+            // Every homed flip, with why: "Press Home" mid-follow must be attributable.
+            let (homed, mode, err) = { let s = self.state.arm.status.lock(); (s.homed, s.mode, s.error.clone()) };
+            if homed != self.was_homed { tracing::info!(homed, mode, error = ?err, homing = self.homing, "arm homed changed"); self.was_homed = homed; }
+            // Every tick (20 Hz): the 3D view and pads draw from this.
+            publish(&self.state, "arm", &*self.state.arm.status.lock());
             std::thread::sleep(TICK.saturating_sub(started.elapsed()));
         }
     }
@@ -371,26 +375,6 @@ impl Worker {
                         Cmd::Follow(true, pick) => {
                             if cal.is_none() { return Err("calibrate the arm before following".into()) }
                             self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, last: None };
-                        }
-                        Cmd::Touch(id) => {
-                            let mut c = cal.ok_or("calibrate first, then touch the tip to a dot")?;
-                            let pose = arm.pose().map_err(e)?;
-                            let frame = self.state.arm.frame.lock().as_ref().filter(|f| f.at.elapsed() < STALE).map(|f| (f.tracks.clone(), f.bodies.clone()));
-                            let (tracks, bodies) = frame.unwrap_or_default();
-                            let dot = match self.sim.as_ref() {
-                                // Sim: the dot is where the true tip is.
-                                Some(sim) if id == 900 => sim.truth.to_world(V3::from(pose.xyz)),
-                                _ => V3::from(tracks.iter().find(|t| t.id == id).ok_or(format!("dot #{id} is not tracked right now"))?.position),
-                            };
-                            let body_r = match self.sim.as_mut() {
-                                Some(sim) => (0..20).find_map(|_| sim.body(&pose)).map(|b| b.0),
-                                None => bodies.iter().find(|b| b.name == cfg.ee_body).map(|b| body_pose(b).0),
-                            }.ok_or("the end-effector body is not in view")?;
-                            let shift = c.set_tip(dot, V3::from(pose.xyz), &body_r).map_err(e)?;
-                            tracing::info!(shift_mm = shift, "arm tip touch-off");
-                            self.drift = Drift::default();
-                            self.set(|s| s.calibration = Some(c));
-                            self.save();
                         }
                         Cmd::Calibrate => {
                             let pose = arm.pose().map_err(e)?;
@@ -685,10 +669,6 @@ pub struct FollowRequest { enabled: bool, #[serde(default)] target_id: Option<u6
 
 pub async fn follow(State(state): State<AppState>, Json(r): Json<FollowRequest>) -> &'static str { state.arm.send(Cmd::Follow(r.enabled, r.target_id)); "ok" }
 
-#[derive(Deserialize)]
-pub struct TouchRequest { target_id: u64 }
-
-pub async fn touch(State(state): State<AppState>, Json(r): Json<TouchRequest>) -> &'static str { state.arm.send(Cmd::Touch(r.target_id)); "ok" }
 
 pub async fn config(State(state): State<AppState>, Json(c): Json<ArmConfig>) -> ApiResult<Json<ArmConfig>> {
     c.validate().map_err(ApiError)?;
@@ -800,12 +780,6 @@ mod tests {
         for _ in 0..20 { tick(&mut w, &[]); errs.extend(state.arm.status.lock().ee_error_mm) }
         assert!(errs.len() >= 15 && errs.iter().all(|e| *e < 2.0), "IR vs reported tool {errs:?}");
         let st = state.arm.status.lock().clone();
-        assert!(!st.calibration.as_ref().unwrap().tip_set);
-        // Touch-off: the tip rests on a dot (the sim's #900 is the true tip).
-        w.handle(Cmd::Touch(900));
-        assert!(state.arm.status.lock().error.is_none(), "{:?}", state.arm.status.lock().error);
-        assert!(state.arm.status.lock().calibration.as_ref().unwrap().tip_set);
-
         // Two dots: the user picks #7 although #99 sits right next to the tool.
         let wander = |s: f64| truth.to_world(V3::new(140.0 + 40.0 * s.sin(), 30.0 * s.cos(), 40.0));
         let near = truth.to_world(V3::from(st.pose.unwrap().xyz) + V3::new(0.0, 0.0, 30.0));
@@ -820,9 +794,13 @@ mod tests {
         let _ = std::fs::remove_file(rrd);
         let st = state.arm.status.lock().clone();
         assert_eq!((st.mode, st.target_id, st.candidates.len()), ("following", Some(7), 2));
-        // Distance measured the way the user would: the TRUE tool to the dot.
-        let held = (truth.to_world(V3::from(st.pose.unwrap().xyz)) - V3::from(st.target.unwrap())).norm();
-        assert!((held - st.config.follow.distance_mm).abs() < 10.0, "holding {held:.1} mm");
+        // Measured on the TRUE tool, horizontally (the hold rule: level with
+        // the dot, the hold distance out). The tip's height below the tracked
+        // body is invisible to IR, so height is checked on the body frame.
+        let up = truth.rot() * V3::z();
+        let d = truth.to_world(V3::from(st.pose.unwrap().xyz)) - V3::from(st.target.unwrap());
+        let held = (d - up * d.dot(&up)).norm();
+        assert!((held - st.config.follow.distance_mm).abs() < 10.0, "holding {held:.1} mm horizontally");
 
         // The chosen dot vanishes mid-move while #99 stays: stop, don't switch.
         tick(&mut w, &[(99, near), (7, truth.to_world(V3::new(150.0, 0.0, -10.0)))]);
@@ -881,7 +859,7 @@ mod tests {
         assert!(state.arm.status.lock().error.as_deref().unwrap_or("").contains("calibrate"));
 
         // World frame through a calibration lands on the same robot point.
-        let c = Calibration { r: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], t: [500.0, 20.0, 100.0], tool_offset_mm: [0.0; 3], rms_mm: 0.0, max_mm: 0.0, points: 12, body: SIM_EE.into(), tip_set: true };
+        let c = Calibration { r: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], t: [500.0, 20.0, 100.0], tool_offset_mm: [0.0; 3], rms_mm: 0.0, max_mm: 0.0, points: 12, body: SIM_EE.into() };
         let goal = V3::new(200.0, -50.0, 60.0);
         state.arm.status.lock().calibration = Some(c.clone());
         w.handle(Cmd::Move { xyz: c.to_world(goal).into(), world: true });

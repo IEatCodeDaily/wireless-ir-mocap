@@ -51,7 +51,7 @@ export interface ArmConfig {
   trust: { residual_mm: number; frames: number; lost_step_deg: number };
 }
 /* world = r * robot + t (mm). */
-export interface ArmCalibration { r: [V3, V3, V3]; t: V3; tool_offset_mm: V3; rms_mm: number; max_mm: number; points: number; body: string; tip_set: boolean }
+export interface ArmCalibration { r: [V3, V3, V3]; t: V3; tool_offset_mm: V3; rms_mm: number; max_mm: number; points: number; body: string }
 export interface ArmStatus {
   connected: string | null;
   sim_ee: boolean;
@@ -878,7 +878,6 @@ export const api = {
   armCalibrate: () => postText("/api/arm/calibrate"),
   armFollow: (enabled: boolean, target_id?: number) => postText("/api/arm/follow", { enabled, target_id }),
   armMove: (xyz: [number, number, number], frame: "robot" | "world" = "robot") => postText("/api/arm/move", { xyz, frame }),
-  armTouch: (target_id: number) => postText("/api/arm/touch", { target_id }),
   armConfig: async (config: ArmConfig) => JSON.parse(await responseText(await fetch("/api/arm/config", {
     method: "PUT",
     headers: { "Content-Type": "application/json", "X-Mocap-Studio": "1" },

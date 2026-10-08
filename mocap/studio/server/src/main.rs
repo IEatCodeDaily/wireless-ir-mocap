@@ -7330,7 +7330,6 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/arm/calibrate", post(arm_routes::calibrate))
         .route("/api/arm/clear-alarms", post(arm_routes::clear_alarms))
         .route("/api/arm/follow", post(arm_routes::follow))
-        .route("/api/arm/touch", post(arm_routes::touch))
         .route("/api/arm/config", axum::routing::put(arm_routes::config))
         .route("/api/calibration", get(saved_calibration))
         .route("/api/firmware/uart", post(flash_uart))

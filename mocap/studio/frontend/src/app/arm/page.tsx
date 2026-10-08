@@ -223,8 +223,8 @@ export default function ArmPage() {
             </NativeSelect>
             <span className={`whitespace-nowrap font-semibold ${s?.ee_seen ? "text-emerald-400" : "text-red-400"}`}>{s?.ee_seen ? "● seen" : "○ not seen"}</span>
           </label>}
-          <ol className="grid grid-cols-3 gap-1 text-center text-xs">
-            {([["1 Stops", !!cal && !progress, !!progress], ["2 Solve", !!cal && !progress, false], ["3 Touch tip", !!cal?.tip_set, false]] as const).map(([label, done, active], i) =>
+          <ol className="grid grid-cols-2 gap-1 text-center text-xs">
+            {([["1 Stops", !!cal && !progress, !!progress], ["2 Solve", !!cal && !progress, false]] as const).map(([label, done, active], i) =>
               <li key={i} className={`whitespace-nowrap rounded px-1 py-1 ${active ? "bg-blue-500/25 font-semibold text-blue-200 ring-1 ring-blue-400/50" : done ? "bg-emerald-500/15 text-emerald-300" : "bg-muted text-muted-foreground"}`}>{done && !active ? "✓ " : ""}{label}</li>)}
           </ol>
           {progress
@@ -237,11 +237,7 @@ export default function ArmPage() {
                 <Stat label="IR vs reported" value={mm(s?.ee_error_mm, 1)} className={s?.ee_error_mm != null ? (s.ee_error_mm < 2 ? "text-emerald-400" : s.ee_error_mm < 5 ? "text-amber-400" : "text-red-400") : undefined} />
                 <Stat label="Stops" value={cal ? String(cal.points) : "—"} />
               </div>}
-          {cal && !progress && <div className="flex items-center gap-2 border-t border-border/50 pt-3">
-            <Button size="sm" variant={cal.tip_set ? "outline" : "default"} disabled={!connected || busy || picked == null} onClick={() => picked != null && run.mutate(() => api.armTouch(picked))}>{picked == null ? "Tip is on a dot" : `Tip is on #${picked}`}</Button>
-            <span className="text-xs text-muted-foreground">{picked == null ? "Pick a dot in the 3D view, jog the tool tip onto it, then press." : `Jog the tool tip onto #${picked}, then press: pins the tip height.`}</span>
-          </div>}
-          <p className="text-xs text-muted-foreground">{progress ? "The arm visits the stops on its own. STOP aborts; the previous calibration stays until this one solves." : cal ? (cal.tip_set ? "Calibrated and tip pinned. IR keeps trimming drift while the arm is still." : "Calibrated. Touch the tip to a dot once: the stops can't see how far the tip sits below the tracked body.") : "Needs the end-effector body in view. The arm visits up to 12 stops in its workspace and solves arm → IR world and the tool point on the body."}</p>
+          <p className="text-xs text-muted-foreground">{progress ? "The arm visits the stops on its own. STOP aborts; the previous calibration stays until this one solves." : cal ? "Calibrated. IR keeps trimming drift while the arm is still." : "Needs the end-effector body in view. The arm visits up to 12 stops in its workspace and solves arm → IR world and the tool point on the body."}</p>
         </Card>
 
         <Card className="shrink-0 gap-3 p-4">

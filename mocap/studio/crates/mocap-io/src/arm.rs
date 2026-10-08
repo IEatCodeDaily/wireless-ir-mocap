@@ -403,10 +403,6 @@ pub struct Calibration {
     /// The tracked rigid body it was solved for.
     #[serde(default)]
     pub body: String,
-    /// Tip height anchored by a touch-off (`set_tip`); until then the whole
-    /// mapping may sit off along the robot's vertical (see `fit_calibration`).
-    #[serde(default)]
-    pub tip_set: bool,
 }
 
 fn mat(r: &Matrix3<f64>) -> [[f64; 3]; 3] { [[r[(0, 0)], r[(0, 1)], r[(0, 2)]], [r[(1, 0)], r[(1, 1)], r[(1, 2)]], [r[(2, 0)], r[(2, 1)], r[(2, 2)]]] }
@@ -417,24 +413,6 @@ impl Calibration {
     pub fn to_robot(&self, world: V3) -> V3 { self.rot().transpose() * (world - V3::from(self.t)) }
     /// Tool point in world from the end-effector body's pose.
     pub fn tool(&self, body_r: &Matrix3<f64>, body_t: &V3) -> V3 { body_r * V3::from(self.tool_offset_mm) + body_t }
-    /// Touch-off: the tool tip is resting on the tracked dot `dot` (world)
-    /// with the arm at `robot_xyz` and the end-effector body at `body_r`.
-    /// Fixes the one number calibration can't see (tip height along the
-    /// robot's vertical) by sliding the mapping and the tool point along it
-    /// together, so IR and the reported pose stay consistent. Returns the
-    /// shift, mm. Refuses when the tip is visibly not over the dot.
-    pub fn set_tip(&mut self, dot: V3, robot_xyz: V3, body_r: &Matrix3<f64>) -> Result<f64> {
-        let up = self.rot() * V3::z();
-        let d = dot - self.to_world(robot_xyz);
-        let a = d.dot(&up);
-        let side = (d - up * a).norm();
-        if side > 15.0 { bail!("the tip is {side:.0} mm sideways from the dot: jog it onto the dot first") }
-        if a.abs() > 80.0 { bail!("the dot is {a:.0} mm above/below the tip: jog it onto the dot first") }
-        self.t = (V3::from(self.t) + up * a).into();
-        self.tool_offset_mm = (V3::from(self.tool_offset_mm) + body_r.transpose() * up * a).into();
-        self.tip_set = true;
-        Ok(a)
-    }
 }
 
 /// Where the arm said its tool was, and the end-effector body pose the
@@ -446,10 +424,10 @@ pub struct CalSample { pub robot: V3, pub body_r: Matrix3<f64>, pub body_t: V3 }
 /// the closed-form offset (each body_r is orthonormal, so the offset's least
 /// squares solve is a mean). With a static wrist the body only yaws with J1,
 /// so the offset along that axis is unobservable: it stays at the body
-/// origin's height and the transform absorbs it. IR and the reported pose
-/// then agree with each other but both may sit off the physical tip along
-/// the vertical, which a distance to an outside dot does see: `set_tip`
-/// (touch the tip to a dot) pins it.
+/// origin's height and the transform absorbs it: the controlled point sits
+/// at the height of the body frame's z = 0. That is what follow levels with
+/// a target, and both are IR-measured, so no touch-off is needed (a tip
+/// resting on a marker would hide it).
 pub fn fit_calibration(samples: &[CalSample], body: &str) -> Result<Calibration> {
     if samples.len() < 4 { bail!("calibration needs at least 4 stops with the end-effector body \"{body}\" seen, got {}", samples.len()) }
     let n = samples.len() as f64;
@@ -468,7 +446,7 @@ pub fn fit_calibration(samples: &[CalSample], body: &str) -> Result<Calibration>
         r: mat(&r), t: t.into(), tool_offset_mm: o.into(),
         rms_mm: (res.iter().map(|e| e * e).sum::<f64>() / n).sqrt(),
         max_mm: res.iter().copied().fold(0.0, f64::max),
-        points: samples.len(), body: body.into(), tip_set: false,
+        points: samples.len(), body: body.into(),
     })
 }
 
@@ -527,7 +505,7 @@ impl SimEe {
     pub fn new(seed: u64, noise_mm: f64, dropout: f64) -> Self {
         let r = UnitQuaternion::from_euler_angles(0.02, -0.015, 0.45).to_rotation_matrix().into_inner();
         let tilt = UnitQuaternion::from_euler_angles(0.3, -0.2, 1.1).to_rotation_matrix().into_inner();
-        let truth = Calibration { r: mat(&r), t: [420.0, -260.0, -TABLE_Z_MM], tool_offset_mm: [12.0, -30.0, -45.0], rms_mm: 0.0, max_mm: 0.0, points: 0, body: String::new(), tip_set: true };
+        let truth = Calibration { r: mat(&r), t: [420.0, -260.0, -TABLE_Z_MM], tool_offset_mm: [12.0, -30.0, -45.0], rms_mm: 0.0, max_mm: 0.0, points: 0, body: String::new() };
         Self { truth, tilt, rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), noise_mm, dropout, moved: V3::zeros() }
     }
     /// Test hook: someone pushes the arm by `d` (robot frame, mm). The real
@@ -757,7 +735,7 @@ mod tests {
     }
 
     fn cal(r: Matrix3<f64>, t: V3) -> Calibration {
-        Calibration { r: mat(&r), t: t.into(), tool_offset_mm: [0.0; 3], rms_mm: 0.0, max_mm: 0.0, points: 0, body: String::new(), tip_set: true }
+        Calibration { r: mat(&r), t: t.into(), tool_offset_mm: [0.0; 3], rms_mm: 0.0, max_mm: 0.0, points: 0, body: String::new() }
     }
 
     fn pose(xyz: V3) -> ArmPose {
@@ -914,23 +892,6 @@ mod tests {
             worst = worst.max((c.tool(&br, &bt) - c.to_world(p)).norm());
         }
         assert!(c.rms_mm < 0.5 && worst < 1.0, "rms {} tool vs mapped {worst:.2} mm", c.rms_mm);
-
-        // ...but vs the PHYSICAL tip it can be off along the vertical, until a
-        // touch-off on one dot pins it. Then it holds everywhere.
-        let truth = sim.truth.clone();
-        let phys_err = |c: &Calibration| [V3::new(230.0, 60.0, 40.0), V3::new(180.0, -120.0, 90.0), V3::new(280.0, 30.0, -20.0)]
-            .iter().map(|p| (c.to_world(*p) - truth.to_world(*p)).norm()).fold(0.0, f64::max);
-        let before = phys_err(&c);
-        let mut c = c;
-        let at = V3::new(220.0, -40.0, 0.0);
-        let (br, _) = clean.body(&pose(at)).unwrap();
-        assert!(c.set_tip(truth.to_world(at) + V3::new(0.0, 6.0, 0.0), at, &br).is_ok(), "6 mm sideways is a touch");
-        let after = phys_err(&c);
-        eprintln!("physical tip error: before touch-off {before:.1} mm, after {after:.2} mm");
-        assert!(before > 5.0 && after < 7.0 && c.tip_set, "before {before:.1} after {after:.2}");
-        let (br, bt) = clean.body(&pose(at)).unwrap();
-        assert!((c.tool(&br, &bt) - c.to_world(at)).norm() < 1.0, "IR and reported still agree after the shift");
-        assert!(c.clone().set_tip(truth.to_world(at) + V3::new(40.0, 0.0, 0.0), at, &br).is_err(), "40 mm sideways is not a touch");
     }
 
     #[test]
