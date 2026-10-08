@@ -12,6 +12,8 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
+/// The arm trait's error type, for implementors outside this crate.
+pub type ArmResult<T> = Result<T>;
 use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector3, Vector4};
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +48,18 @@ pub trait Arm: Send {
     /// Ask the controller to compare its step count with the joint angle
     /// sensors now; a mismatch over the threshold raises a lost-step alarm.
     fn check_lost_steps(&mut self) -> Result<()> { Ok(()) }
+    /// Slow joint jog (Dobot jog cmd: 3/4 = J2+/-, 5/6 = J3+/-) for `ms`, then
+    /// stop. The controller's own way off a joint limit: it accepts jogs
+    /// while a limit alarm blocks every queued move.
+    fn jog_joint(&mut self, _cmd: u8, _ms: u64) -> Result<()> { Ok(()) }
 }
+
+/// The jog that leaves a latched limit alarm, or None if we don't know one.
+/// Measured on the arm: it powers on folded (J2 4, J3 85 -> J3 - J2 = 81 >
+/// the parallelogram's ~59) with 0x49 set, and J3- (forearm up, tool rises,
+/// away from the table) clears it.
+/// ponytail: only the limits seen on the bench; add J2 ones if they latch.
+pub fn jog_off(code: u8) -> Option<u8> { matches!(code, 0x44 | 0x49).then_some(6) }
 
 // ---------------------------------------------------------------- simulator
 
@@ -103,6 +116,9 @@ const CLEAR_ALARMS: u8 = 21;
 const LOST_STEP_PARAMS: u8 = 170;
 const LOST_STEP_CMD: u8 = 171;
 const HOME: u8 = 31;
+const JOG_JOINT_PARAMS: u8 = 70;
+const JOG_COMMON: u8 = 72;
+const JOG: u8 = 73;
 const PTP_COMMON: u8 = 83;
 const PTP: u8 = 84;
 const CP_PARAMS: u8 = 90;
@@ -234,6 +250,13 @@ impl Arm for Dobot {
     /// meaningful after a Home: before one, the step count starts from the
     /// power-on pose and every joint reads as lost (seen on the bench).
     fn check_lost_steps(&mut self) -> Result<()> { self.request(LOST_STEP_CMD, RW, &[]).map(|_| ()) }
+    fn jog_joint(&mut self, cmd: u8, ms: u64) -> Result<()> {
+        self.request(JOG_JOINT_PARAMS, RW, &f32s(&[8.0, 8.0, 8.0, 8.0, 20.0, 20.0, 20.0, 20.0]))?; // deg/s, deg/s^2
+        self.request(JOG_COMMON, RW, &f32s(&[20.0, 20.0]))?;
+        self.request(JOG, RW, &[1, cmd])?;
+        std::thread::sleep(Duration::from_millis(ms));
+        self.request(JOG, RW, &[1, 0]).map(|_| ())
+    }
 }
 
 /// GetAlarmsState payload: 16 bytes, bit i of byte i/8 = alarm code i.

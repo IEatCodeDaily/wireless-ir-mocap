@@ -338,6 +338,15 @@ impl Worker {
                         Cmd::Home => {
                             arm.clear_alarms().map_err(e)?;
                             // 0x00 "reset" is set by every controller boot and is harmless.
+                            // A latched limit (the arm powers on folded past the parallelogram
+                            // limit) blocks Home; jog off it in short slow steps (~3 deg each, <= ~36).
+                            for _ in 0..12 {
+                                let codes: Vec<u8> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).collect();
+                                let Some(jog) = codes.first().and_then(|&c| arm::jog_off(c)) else { break };
+                                tracing::info!(alarm = codes[0], "arm: jogging off a latched limit before Home");
+                                arm.jog_joint(jog, 400).map_err(e)?;
+                                arm.clear_alarms().map_err(e)?;
+                            }
                             let left: Vec<&str> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).map(|c| arm::alarm_name(c).1).collect();
                             if !left.is_empty() {
                                 return Err(format!("the controller won't home with an alarm set ({}), and clearing didn't remove it. Jog that joint back the other way, or power-cycle the arm in its neutral pose (J2/J3 at 45°)", left.join(", ")));
@@ -687,6 +696,31 @@ mod tests {
         assert!(state.arm.status.lock().homed, "a finished Home unlocks motion");
         w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
         assert_eq!(state.arm.status.lock().error, None);
+    }
+
+    /// Powers on folded past the parallelogram limit (0x49 latched, clear does
+    /// nothing): Home must jog J3- off it, then home. Seen on every cold boot.
+    #[test]
+    fn home_jogs_off_a_latched_parallelogram_limit() {
+        type R<T> = arm::ArmResult<T>;
+        struct Latched { inner: arm::SimArm, latched: bool, jogs: Vec<u8> }
+        impl Arm for Latched {
+            fn pose(&mut self) -> R<arm::ArmPose> { self.inner.pose() }
+            fn move_to(&mut self, p: [f64; 3]) -> R<()> { assert!(!self.latched, "queued move while latched"); self.inner.move_to(p) }
+            fn stream_to(&mut self, p: [f64; 3]) -> R<bool> { self.inner.stream_to(p) }
+            fn idle(&mut self) -> R<bool> { self.inner.idle() }
+            fn home(&mut self) -> R<()> { assert!(!self.latched, "the controller ignores Home while latched"); self.inner.home() }
+            fn stop(&mut self) -> R<()> { self.inner.stop() }
+            fn alarms(&mut self) -> R<Vec<u8>> { Ok(if self.latched { vec![0x00, 0x49] } else { vec![0x00] }) }
+            fn jog_joint(&mut self, cmd: u8, _ms: u64) -> R<()> { self.jogs.push(cmd); if self.jogs.len() >= 2 && cmd == 6 { self.latched = false } Ok(()) }
+        }
+        let (state, mut w) = sim_worker();
+        w.arm = Some(Box::new(Latched { inner: arm::SimArm::new(), latched: true, jogs: Vec::new() }));
+        state.arm.status.lock().homed = false;
+        w.handle(Cmd::Home);
+        assert_eq!(state.arm.status.lock().error, None);
+        settle(&mut w);
+        assert!(state.arm.status.lock().homed);
     }
 
     /// Someone pushes the arm: the steppers don't notice (GetPose unchanged),
