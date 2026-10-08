@@ -215,7 +215,7 @@ fn h_pos() -> Matrix3x6<f64> {
 
 /// Constant-velocity Kalman filter for one 3D marker.
 /// State x = [px py pz vx vy vz].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct KalmanMarker3D {
     pub x: Vector6<f64>,
     pub p: Matrix6<f64>,
@@ -267,6 +267,8 @@ impl KalmanMarker3D {
         let ikh = Matrix6::identity() - &k * &h;
         self.p = ikh * self.p * ikh.transpose() + k * self.r * k.transpose();
     }
+
+    pub fn velocity(&self) -> Vector3<f64> { self.x.fixed_view::<3, 1>(3, 0).into_owned() }
 
     pub fn position(&self) -> Vector3<f64> {
         self.x.fixed_view::<3, 1>(0, 0).into_owned()

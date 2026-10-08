@@ -57,8 +57,11 @@ const PROBE_ID: u64 = 999;
 /// Live residual history kept for the page's sparkline (20 Hz ticks: 10 s).
 const RESIDUAL_HISTORY: usize = 200;
 /// "Follow nearest" switches to another dot only when it is this much
-/// nearer the tool than the current one.
-const SWITCH_MM: f64 = 15.0;
+/// nearer the tool than the current one AND has been for SWITCH_HOLD.
+/// (Recorded run: 15 mm alone hopped between four out-of-reach dots every
+/// few hundred ms; each hop was a 100-600 mm jump of the target.)
+const SWITCH_MM: f64 = 40.0;
+const SWITCH_HOLD: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -206,7 +209,7 @@ pub struct ArmStatus {
 enum Cmd { Connect { driver: String, port: Option<String> }, Disconnect, Stop, Home, ClearAlarms, Move { xyz: [f64; 3], world: bool }, Calibrate, Follow(bool, Option<u64>), Config(ArmConfig) }
 
 /// Newest tracking group, written by the pose pipeline.
-struct Frame { at: Instant, tracks: Vec<TrackedMarker>, bodies: Vec<BodyPose> }
+struct Frame { at: Instant, seq: u64, tracks: Vec<TrackedMarker>, bodies: Vec<BodyPose> }
 
 pub struct ArmHub { tx: Mutex<Sender<Cmd>>, rx: Mutex<Option<Receiver<Cmd>>>, frame: Mutex<Option<Frame>>, status: Mutex<ArmStatus>, probe: Mutex<Option<(Probe, Instant)>> }
 
@@ -230,7 +233,9 @@ impl ArmHub {
 
     /// Called once per closed tracking group. Cheap: a clone of a few tracks.
     pub fn observe(&self, tracks: &[TrackedMarker], bodies: &[BodyPose]) {
-        *self.frame.lock() = Some(Frame { at: Instant::now(), tracks: tracks.to_vec(), bodies: bodies.to_vec() });
+        let mut f = self.frame.lock();
+        let seq = f.as_ref().map_or(0, |f| f.seq + 1);
+        *f = Some(Frame { at: Instant::now(), seq, tracks: tracks.to_vec(), bodies: bodies.to_vec() });
     }
 
     fn send(&self, cmd: Cmd) { let _ = self.tx.lock().send(cmd); }
@@ -266,7 +271,7 @@ enum Mode {
     Moving,
     /// `pick`: the dot the user chose (None = nearest the tool, then keep
     /// it). `had_target`: a dot was held last tick (loss = transition, stop once).
-    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, at: Instant, next: Option<V3> },
+    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, at: Instant, next: Option<V3>, closer_since: Option<Instant> },
     Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, buf: Vec<(Matrix3<f64>, V3)>, samples: Vec<CalSample> },
 }
 
@@ -281,6 +286,9 @@ struct Worker {
     last_lost_step_check: Instant,
     last_alarm_check: Instant,
     servo_errors: u32,
+    seen_seq: Option<u64>,
+    /// Probe: a fresh fix at the camera rate (~35 Hz), like a real dot.
+    probe_fix_at: Instant,
     /// Sim only: add the demo target dot when no real tracks arrive.
     sim_dot: bool,
 }
@@ -289,7 +297,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now(), servo_errors: 0 }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now(), servo_errors: 0, seen_seq: None, probe_fix_at: Instant::now() }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -407,7 +415,7 @@ impl Worker {
                         Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true, pick) => {
                             if cal.is_none() { return Err("calibrate the arm before following".into()) }
-                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, at: Instant::now(), next: None };
+                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, at: Instant::now(), next: None, closer_since: None };
                         }
                         Cmd::Calibrate => {
                             let pose = arm.pose().map_err(e)?;
@@ -512,12 +520,18 @@ impl Worker {
         self.last_xyz = Some(xyz);
         let still = self.still_since.elapsed() >= STILL;
 
-        let (mut tracks, bodies) = self.state.arm.frame.lock().as_ref()
+        let (mut tracks, bodies, seq) = self.state.arm.frame.lock().as_ref()
             .filter(|f| f.at.elapsed() < STALE)
-            .map(|f| (f.tracks.clone(), f.bodies.clone()))
+            .map(|f| (f.tracks.clone(), f.bodies.clone(), Some(f.seq)))
             .unwrap_or_default();
+        // A camera frame the follow controller hasn't seen yet: its fixes
+        // are measurements; between frames the estimator carries the target.
+        let fresh = seq.is_some() && seq != self.seen_seq;
+        if fresh { self.seen_seq = seq }
         let (cfg, cal) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone()) };
         // Bench probe: a virtual dot on a known path (robot frame -> world).
+        let probe_fresh = self.probe_fix_at.elapsed() >= Duration::from_secs_f64(1.0 / 35.0);
+        if probe_fresh { self.probe_fix_at = Instant::now() }
         if let (Some((p, t0)), Some(c)) = (*self.state.arm.probe.lock(), cal.as_ref()) {
             let t = t0.elapsed().as_secs_f64();
             let w = 2.0 * std::f64::consts::PI * p.hz;
@@ -559,7 +573,7 @@ impl Worker {
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Moving => mode_name = "moving",
-            Mode::Following { fs, target_id, pick, had_target, at, next } => {
+            Mode::Following { fs, target_id, pick, had_target, at, next, closer_since } => {
                 mode_name = "following";
                 let (c, w) = cal.as_ref().zip(tool_world).ok_or("following without a calibration")?;
                 // A chosen dot is followed only while it lives (never swapped
@@ -573,10 +587,20 @@ impl Worker {
                         let dist = |t: &&TrackedMarker| (V3::from(t.position) - w).norm();
                         let best = free.iter().min_by(|a, b| dist(a).total_cmp(&dist(b)));
                         let cur = free.iter().find(|t| Some(t.id) == *target_id);
-                        match (cur, best) { (Some(c), Some(b)) if dist(c) - dist(b) < SWITCH_MM => Some(c), (_, b) => b }
+                        match (cur, best) {
+                            (Some(c), Some(b)) if dist(c) - dist(b) < SWITCH_MM => { *closer_since = None; Some(c) }
+                            (Some(c), Some(_)) => {
+                                let since = *closer_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= SWITCH_HOLD { *closer_since = None; best } else { Some(c) }
+                            }
+                            (_, b) => b,
+                        }
                     }
                 };
                 if let Some(t) = found {
+                    // Another dot: the estimator restarts on it (no velocity
+                    // blended across the jump).
+                    if *target_id != Some(t.id) { fs.reset_target() }
                     *target_id = Some(t.id);
                     *had_target = true;
                     target = Some((t.id, t.position));
@@ -588,11 +612,12 @@ impl Worker {
                     // the arm stay at the edge, which is how it got to 88).
                     let tool = arm::tool_offset(&pose);
                     let ws = cfg.workspace.inset(FOLLOW_INSET_DEG, FOLLOW_INSET_MM);
-                    let s = arm::follow_step(t.position.into(), t.velocity.into(), xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &ws, tool);
+                    let is_fresh = if t.id == PROBE_ID { probe_fresh } else { fresh };
+                    let s = arm::follow_step(is_fresh.then(|| t.position.into()), xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &ws, tool);
                     // The setpoint advances only when the controller took it.
                     // Sent with the next cycle's pose read (one serial exchange).
-                    *next = s.command_robot.map(Into::into);
-                    follow = Some(s);
+                    *next = s.as_ref().and_then(|s| s.command_robot).map(Into::into);
+                    follow = s;
                 } else {
                     // Target lost: flush the queued setpoints so the arm stops now,
                     // not after finishing the motion it was streaming.
@@ -913,9 +938,13 @@ mod tests {
         // Dot 2 moves in, 5 mm nearer than dot 1: within SWITCH_MM, keep dot 1.
         let id = tick(&[(1, at(V3::new(0.0, 40.0, 0.0))), (2, at(V3::new(0.0, -35.0, 0.0)))]);
         assert_eq!(id, Some(1), "switched on a near-tie");
-        // Now clearly nearer: follow it, without dot 1 having to vanish first.
-        let id = tick(&[(1, at(V3::new(0.0, 80.0, 0.0))), (2, at(V3::new(0.0, -10.0, 0.0)))]);
-        assert_eq!(id, Some(2), "kept the old dot although another is far nearer");
+        // Clearly nearer for one frame (a glint / a pass-by): keep dot 1.
+        let far = [(1, at(V3::new(0.0, 80.0, 0.0))), (2, at(V3::new(0.0, -10.0, 0.0)))];
+        assert_eq!(tick(&far), Some(1), "hopped on a single frame");
+        // Still clearly nearer after SWITCH_HOLD: follow it, without dot 1
+        // having to vanish first.
+        std::thread::sleep(SWITCH_HOLD);
+        assert_eq!(tick(&far), Some(2), "kept the old dot although another is far nearer");
     }
 
     /// Moves: reachable ones run (robot or world frame); unreachable ones are
