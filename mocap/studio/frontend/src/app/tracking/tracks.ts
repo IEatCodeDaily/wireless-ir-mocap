@@ -118,3 +118,17 @@ export function bodyError(points: number[][], name: string, others: string[]): s
 // Stable per-ID colour: golden-angle hue steps keep neighbouring IDs far apart.
 // Comma syntax: THREE.Color.setStyle does not parse the space-separated form.
 export const trackColor = (id: number) => `hsl(${Math.round((id * 137.508 + 25) % 360)}, 90%, 60%)`;
+
+/* Pasted JSON -> name + point rows. Accepts a body {name, points_mm}, a bare
+ * [[x,y,z],...], or any object whose values are [x,y,z] (e.g. the LED file's
+ * {"leds_dome_centre": {"T1": [..], ...}}), searched one level deep. */
+export function parseObjectJson(text: string): { name?: string; rows: string[][] } {
+  const v: unknown = JSON.parse(text);
+  const isPt = (p: unknown): p is number[] => Array.isArray(p) && p.length === 3 && p.every((x) => typeof x === "number" && Number.isFinite(x));
+  const pts = (o: unknown): number[][] | null =>
+    Array.isArray(o) && o.length && o.every(isPt) ? o : o && typeof o === "object" && !Array.isArray(o) && Object.values(o).length && Object.values(o).every(isPt) ? Object.values(o) as number[][] : null;
+  const rec = v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+  const found = pts(rec.points_mm) ?? pts(v) ?? Object.values(rec).map(pts).find(Boolean);
+  if (!found) throw new Error("no [x, y, z] points found");
+  return { name: typeof rec.name === "string" ? rec.name : undefined, rows: found.map((p) => p.map((x) => String(Math.round(x * 100) / 100))) };
+}

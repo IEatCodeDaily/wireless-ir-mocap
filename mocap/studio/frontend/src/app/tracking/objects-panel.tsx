@@ -10,7 +10,7 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { bodyError, BODY_DROP_MS, type Bodies, type Track } from "./tracks";
+import { bodyError, BODY_DROP_MS, parseObjectJson, type Bodies, type Track } from "./tracks";
 
 type Draft = { index: number | null; name: string; enabled: boolean; rows: string[][] };
 const toRows = (points: number[][]) => points.map((p) => p.map((v) => String(Math.round(v * 100) / 100)));
@@ -37,6 +37,14 @@ export function ObjectEditor({ draft, setDraft, tracks, onSaved }: { draft: Draf
   const error = draft && bodyError(points, draft.name, list.filter((_, i) => i !== draft.index).map((b) => b.name));
   const setRow = (r: number, c: number, v: string) => draft && setDraft({ ...draft, rows: draft.rows.map((row, i) => (i === r ? row.map((x, j) => (j === c ? v : x)) : row)) });
   const confirmed = tracks?.filter((t) => t.state !== "tentative").length ?? 0;
+  const [pasteError, setPasteError] = useState("");
+  const paste = async () => {
+    try {
+      const { name, rows } = parseObjectJson(await navigator.clipboard.readText());
+      if (draft) setDraft({ ...draft, name: draft.name || name || "", rows });
+      setPasteError("");
+    } catch (e) { setPasteError(`Paste JSON: ${e instanceof Error ? e.message : String(e)}`); }
+  };
   return <Dialog open={draft !== null} onOpenChange={(open) => { if (!open) { setDraft(null); save.reset(); } }}>
     <DialogContent className="sm:max-w-md">
       <DialogHeader><DialogTitle>{draft?.index === null ? "New object" : `Edit ${list[draft?.index ?? 0]?.name}`}</DialogTitle></DialogHeader>
@@ -57,7 +65,10 @@ export function ObjectEditor({ draft, setDraft, tracks, onSaved }: { draft: Draf
           <Button type="button" size="sm" variant="secondary" disabled={draft.rows.length >= 8} onClick={() => setDraft({ ...draft, rows: [...draft.rows, ["", "", ""]] })}>Add point</Button>
           {tracks && <Button type="button" size="sm" variant="secondary" disabled={confirmed < 3 || confirmed > 8} title="Place only the object's markers in view; uses every confirmed track"
             onClick={() => setDraft({ ...draft, rows: capture(tracks) })}>Capture from tracks ({confirmed})</Button>}
+          <Button type="button" size="sm" variant="secondary" title='Body {"name","points_mm"}, [[x,y,z],...], or {"T1":[x,y,z],...}' onClick={() => void paste()}>Paste JSON</Button>
+          <Button type="button" size="sm" variant="ghost" disabled={!!error} onClick={() => void navigator.clipboard.writeText(JSON.stringify({ name: draft.name, enabled: draft.enabled, points_mm: points }, null, 1))}>Copy JSON</Button>
         </div>
+        {pasteError && <p role="alert" className="text-xs text-destructive">{pasteError}</p>}
         {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
         {save.error && <p role="alert" className="text-xs text-destructive">{String(save.error)}</p>}
         <DialogFooter>
