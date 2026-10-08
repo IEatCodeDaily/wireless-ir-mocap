@@ -690,10 +690,15 @@ pub struct FollowParams {
     /// How far ahead to predict the target: when a setpoint sent now
     /// executes. Bench (3 queued CP setpoints at 65 Hz): ~0.13 s lag.
     pub arm_delay_s: f64,
+    /// How old an IR fix is when it arrives (capture -> Wi-Fi -> grouping ->
+    /// triangulation). Measured: the IR-seen tool trails the arm's own
+    /// reported pose by 78-84 ms. Added to the prediction only: the PID's
+    /// reference delay is the arm's alone.
+    pub ir_delay_s: f64,
 }
 
 impl Default for FollowParams {
-    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 1500.0, deadband_mm: 1.0, drift_gain: 0.1, kp: 0.2, ki: 0.5, kd: 0.02, arm_delay_s: 0.13 } }
+    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 1500.0, deadband_mm: 1.0, drift_gain: 0.1, kp: 0.2, ki: 0.5, kd: 0.02, arm_delay_s: 0.13, ir_delay_s: 0.08 } }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -855,7 +860,7 @@ const EST_MEAS_STD: f64 = 0.3;
 /// through the band isn't switched in and out (a hard 30-60 mm/s ramp put
 /// 1.9 mm bumps on a 25 mm, 0.4 Hz bob; this keeps ~0.3).
 fn fade_noise(v: V3) -> V3 {
-    const V0: f64 = 25.0;
+    const V0: f64 = 20.0; // sim, 80 ms IR delay: V0 15 -> still-dot wander 0.37 mm rms, 25 -> slow-bob bumps 1.04
     let soft = |s: f64| s * s / (s * s + V0 * V0);
     let (fxy, fz) = (soft(V3::new(v.x, v.y, 0.0).norm()), soft(v.z.abs()));
     V3::new(v.x * fxy, v.y * fxy, v.z * fz)
@@ -894,7 +899,7 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
     let ee = cal.to_world(robot_xyz) + drift.0;
     // Predict the target to when this setpoint runs.
     let v_r = cal.rot().transpose() * v_w;
-    let t_r = cal.to_robot(target - drift.0) + v_r * p.arm_delay_s;
+    let t_r = cal.to_robot(target - drift.0) + v_r * (p.arm_delay_s + p.ir_delay_s);
     // The bearing (which side of the target to hold on) comes from the
     // commanded setpoint, not the reported pose: the pose trails by the
     // arm's delay, and a bearing that follows a lagging pose has no
@@ -1185,6 +1190,9 @@ mod tests {
     fn run_follow(target: impl Fn(usize) -> V3, start: V3, truth: &Calibration, believed: &Calibration, use_ir: bool, p: &FollowParams, ticks: usize) -> (Vec<V3>, Drift) {
         run_follow_sp(target, start, truth, believed, use_ir, p, ticks).0
     }
+    /// The IR fix's age in servo ticks (80 ms, measured live).
+    const SIM_IR_DELAY_TICKS: usize = (0.08 / FOLLOW_DT) as usize;
+
     fn run_follow_sp(target: impl Fn(usize) -> V3, start: V3, truth: &Calibration, believed: &Calibration, use_ir: bool, p: &FollowParams, ticks: usize) -> ((Vec<V3>, Drift), Vec<V3>) {
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
         let (mut arm, mut sp, mut st, mut drift) = (start, start, FollowState::default(), Drift::default());
@@ -1197,7 +1205,8 @@ mod tests {
         let mut next_fix = 0.0;
         for k in 0..ticks {
             if use_ir { drift.update(truth.to_world(arm), arm, believed, p.drift_gain) }
-            let tw = truth.to_world(target(k)); // the target is given in the true robot frame
+            // The target as the cameras saw it SIM_IR_DELAY ago (live: 78-84 ms).
+            let tw = truth.to_world(target(k.saturating_sub(SIM_IR_DELAY_TICKS))); // true robot frame
             let now = k as f64 * FOLLOW_DT;
             let kf = kf.get_or_insert_with(|| crate::tracking::KalmanMarker3D::new(tw, 1500.0, 0.3));
             let mut fix = None;
@@ -1228,7 +1237,9 @@ mod tests {
         };
         let (with, without) = (worst(&FollowParams::default()), worst(&FollowParams { arm_delay_s: 0.0, ..FollowParams::default() }));
         eprintln!("moving dot: worst hold error {with:.1} mm with prediction, {without:.1} without");
-        assert!(with < 6.0, "holding error while the dot moves: {with:.1} mm");
+        // 2.2 mm with the arm + IR lead; IR lead 0 (fixes 80 ms old, not
+        // predicted across) -> 5.9.
+        assert!(with < 3.5, "holding error while the dot moves: {with:.1} mm");
         assert!(without > with + 4.0, "prediction made no difference ({without:.1} vs {with:.1} mm): the test can't see it");
     }
 
@@ -1365,17 +1376,28 @@ mod tests {
     fn follow_ignores_ir_jitter() {
         let id = cal(Matrix3::identity(), V3::zeros());
         let p = FollowParams::default();
-        let base = V3::new(230.0, 60.0 + p.distance_mm, 0.0);
         // Gaussian, std 0.15 mm per axis: the noise measured on still dots
-        // live (0.10-0.17 mm). Its Kalman velocity reads 16 mm/s median here
-        // (live: 6-8): the feed-forward fade must keep that from moving the arm.
-        let mut seed = 999u64;
-        let mut g = || { let mut s = 0.0; for _ in 0..12 { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s += (seed >> 11) as f64 / (1u64 << 53) as f64; } s - 6.0 };
-        let noise: Vec<V3> = (0..400).map(|_| V3::new(g(), g(), g()) * 0.15).collect();
-        let (path, _) = run_follow(|k| base + noise[k], V3::new(230.0, 60.0, 0.0), &id, &id, false, &p, 400);
-        let tail = &path[200..];
-        let spread = tail.iter().map(|a| (a - tail[0]).norm()).fold(0.0, f64::max);
-        assert!(spread < 1.0, "arm wandered {spread:.2} mm on 0.15 mm IR noise");
+        // live (0.10-0.17 mm), through the 35 Hz tracker and the 80 ms IR
+        // delay. Wander = rms of the arm about its mean, over 12 noise seeds
+        // (a single seed's peak is luck). Lead 0 -> 0.21 mm (lead noise is
+        // what feed-forward costs).
+        let wander = |p: &FollowParams| {
+            let mut v: Vec<f64> = (1..=12u64).map(|s0| {
+                let mut seed = s0 * 7919;
+                let mut g = || { let mut s = 0.0; for _ in 0..12 { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s += (seed >> 11) as f64 / (1u64 << 53) as f64; } s - 6.0 };
+                let noise: Vec<V3> = (0..400).map(|_| V3::new(g(), g(), g()) * 0.15).collect();
+                let base = V3::new(230.0, 60.0 + p.distance_mm, 0.0);
+                let (path, _) = run_follow(|k| base + noise[k], V3::new(230.0, 60.0, 0.0), &id, &id, false, p, 400);
+                let tail = &path[200..];
+                let mean = tail.iter().fold(V3::zeros(), |a, b| a + b) / tail.len() as f64;
+                (tail.iter().map(|a| (a - mean).norm_squared()).sum::<f64>() / tail.len() as f64).sqrt()
+            }).collect();
+            v.sort_by(f64::total_cmp);
+            v[6]
+        };
+        let w = wander(&p);
+        eprintln!("still dot: arm wander rms {w:.2} mm on 0.15 mm IR noise");
+        assert!(w < 0.35, "arm wanders {w:.2} mm rms on 0.15 mm IR noise");
     }
 
     /// IR closes the loop on a biased calibration: the drift term is the
@@ -1484,10 +1506,11 @@ mod tests {
         // the tool's height must follow the same path either way (and the
         // reverse for xy).
         let up = |k: usize| 25.0 * (w(k) * 0.6).sin();
-        let side = |k: usize| V3::new(200.0 + 25.0 * (w(k) * 0.9).sin(), 80.0 * (w(k) * 0.9).cos() - 80.0, 0.0);
+        // Well inside the reach: at its edge the envelope pinches xy at the
+        // dot's height, which is geometry, not cross-talk (a 25 mm sweep at
+        // r 261 / z 26 read 0.8 mm "leak"; the same sweep 20 mm wide, 0.00).
+        let side = |k: usize| V3::new(200.0 + 20.0 * (w(k) * 0.9).sin(), 70.0 * (w(k) * 0.9).cos() - 70.0, 0.0);
         let still = start;
-        // Precondition: the whole combined path is reachable (else z is
-        // clamped by geometry, which is right, not cross-talk).
         let (ws, tool) = (Workspace::default().inset(5.0, 15.0), V3::from(SIM_TOOL));
         for k in 0..500 { let s = side(k); let q = V3::new(s.x, s.y, up(k)); assert!(ws.allows(q, tool).is_ok(), "test path leaves the reach at {q:?}") }
         let (z_alone, _) = run_follow(|k| V3::new(still.x, still.y, up(k)), start, &id, &id, false, &p, 500);

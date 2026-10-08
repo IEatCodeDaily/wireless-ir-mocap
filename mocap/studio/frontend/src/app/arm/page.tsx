@@ -267,7 +267,8 @@ export default function ArmPage() {
             <SliderField label="Hold distance" unit="mm" min={0} max={300} step={1} value={cfg.follow.distance_mm} onChange={(v) => setFollow("distance_mm", v)} />
             <SliderField label="Max speed" unit="mm/s" min={50} max={1000} step={10} value={cfg.follow.max_speed_mm_s} onChange={(v) => setFollow("max_speed_mm_s", v)} />
             <SliderField label="Braking" unit="mm/s²" min={200} max={5000} step={100} value={cfg.follow.max_accel_mm_s2} onChange={(v) => setFollow("max_accel_mm_s2", v)} />
-            <SliderField label="Lead" unit="s" hint="how far ahead to predict the dot" min={0} max={0.4} step={0.01} value={cfg.follow.arm_delay_s} onChange={(v) => setFollow("arm_delay_s", v)} />
+            <SliderField label="Arm lead" unit="s" hint="the arm's own delay" min={0} max={0.4} step={0.01} value={cfg.follow.arm_delay_s} onChange={(v) => setFollow("arm_delay_s", v)} />
+            <SliderField label="IR delay" unit="s" hint="camera fix age (measured ~0.08)" min={0} max={0.2} step={0.005} value={cfg.follow.ir_delay_s} onChange={(v) => setFollow("ir_delay_s", v)} />
             <SliderField label="kp" min={0} max={1} step={0.05} value={cfg.follow.kp} onChange={(v) => setFollow("kp", v)} />
             <SliderField label="ki" unit="/s" min={0} max={5} step={0.1} value={cfg.follow.ki} onChange={(v) => setFollow("ki", v)} />
             <SliderField label="kd" unit="s" min={0} max={0.1} step={0.005} value={cfg.follow.kd} onChange={(v) => setFollow("kd", v)} />

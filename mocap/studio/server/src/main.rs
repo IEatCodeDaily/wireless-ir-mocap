@@ -6907,7 +6907,14 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
             None => Vec::new(),
         }
     };
-    if group_s.is_some() { state.arm.observe(&pose3d, &bodies); }
+    if let Some(g) = group_s {
+        // Group close delay: this packet's arrival minus the group's capture
+        // instant, relative to the first packet's own capture->arrival (the
+        // hub offset is set from it). So: extra delay the grouping adds on
+        // top of one packet's transit, ms; Wi-Fi transit itself is unknown here.
+        state.arm.observe_age(host_s - g);
+        state.arm.observe(&pose3d, &bodies);
+    }
     if let Some(tm) = pose3d.first().copied() {
         let now = Instant::now();
         let mut rate = state.pose_rate.lock();

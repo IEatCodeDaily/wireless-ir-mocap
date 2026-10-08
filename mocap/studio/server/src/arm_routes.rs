@@ -100,11 +100,11 @@ impl Default for ArmConfig {
 impl ArmConfig {
     fn validate(&self) -> Result<(), String> {
         let (f, w, t) = (&self.follow, &self.workspace, &self.trust);
-        let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.kp, f.ki, f.kd, f.arm_delay_s, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
+        let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.kp, f.ki, f.kd, f.arm_delay_s, f.ir_delay_s, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
         if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.drift_gain) { return Err("drift gain must be 0..1".into()) }
         if !(0.0..=300.0).contains(&f.distance_mm) || !(1.0..=1000.0).contains(&f.max_speed_mm_s) || !(100.0..=10000.0).contains(&f.max_accel_mm_s2) || f.deadband_mm < 0.0 { return Err("hold distance 0..300 mm, speed 1..1000 mm/s, deadband >= 0".into()) }
-        if [f.kp, f.ki, f.kd, f.arm_delay_s].iter().any(|v| !v.is_finite() || *v < 0.0) || f.arm_delay_s > 1.0 { return Err("PID gains >= 0, lead 0..1 s".into()) }
+        if [f.kp, f.ki, f.kd, f.arm_delay_s, f.ir_delay_s].iter().any(|v| !v.is_finite() || *v < 0.0) || f.arm_delay_s > 1.0 || f.ir_delay_s > 0.5 { return Err("PID gains >= 0, lead 0..1 s, IR delay 0..0.5 s".into()) }
         // Per-arm joint limits may only tighten the manual's.
         for (k, ([lo, hi], [mlo, mhi])) in w.joint_limits.iter().zip(arm::JOINT_LIMITS).enumerate() {
             if lo >= hi || *lo < mlo || *hi > mhi { return Err(format!("J{} limits must lie inside {mlo}…{mhi}° and not be inverted", k + 1)) }
@@ -177,6 +177,8 @@ pub struct ArmStatus {
     pub homing: bool,
     /// Median serial exchange per servo cycle over the last second, ms.
     pub serial_ms: f64,
+    /// Median age of the IR fix when the arm gets it (capture -> group closed), ms.
+    pub ir_age_ms: f64,
     pub error: Option<String>,
     /// The last move was out of reach and went to the nearest reachable point instead.
     pub clamped_from: Option<[f64; 3]>,
@@ -215,7 +217,7 @@ enum Cmd { Connect { driver: String, port: Option<String> }, Disconnect, Stop, H
 /// Newest tracking group, written by the pose pipeline.
 struct Frame { at: Instant, seq: u64, tracks: Vec<TrackedMarker>, bodies: Vec<BodyPose> }
 
-pub struct ArmHub { tx: Mutex<Sender<Cmd>>, rx: Mutex<Option<Receiver<Cmd>>>, frame: Mutex<Option<Frame>>, status: Mutex<ArmStatus>, probe: Mutex<Option<(Probe, Instant)>> }
+pub struct ArmHub { tx: Mutex<Sender<Cmd>>, rx: Mutex<Option<Receiver<Cmd>>>, frame: Mutex<Option<Frame>>, status: Mutex<ArmStatus>, probe: Mutex<Option<(Probe, Instant)>>, ages: Mutex<Vec<f64>> }
 
 fn path() -> std::path::PathBuf { crate::studio_dir().join("arm.json") }
 
@@ -224,14 +226,26 @@ impl ArmHub {
         let saved = load_saved();
         let (tx, rx) = channel();
         Self {
-            tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None), probe: Mutex::new(None),
+            tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None), probe: Mutex::new(None), ages: Mutex::new(Vec::new()),
             status: Mutex::new(ArmStatus {
                 connected: None, sim_ee: false, homed: false, mode: "idle", pose: None, alarms: Vec::new(), trusted: true, untrusted_why: None,
-                residual_history: Vec::new(), loop_hz: 0.0, homing: false, serial_ms: 0.0, error: None, clamped_from: None,
+                residual_history: Vec::new(), loop_hz: 0.0, homing: false, serial_ms: 0.0, ir_age_ms: 0.0, error: None, clamped_from: None,
                 ee_ir: None, ee_seen: false, ee_reported_world: None, ee_error_mm: None, skeleton: None, candidates: Vec::new(),
                 target: None, target_id: None, target_lost: false, drift_mm: [0.0; 3], follow: None, goal: None, goal_view: None,
                 calibration: saved.calibration, calibration_progress: None, config: saved.config,
             }),
+        }
+    }
+
+    /// Group capture -> handed to the arm, seconds (median of the last 64, ms in status).
+    pub fn observe_age(&self, age_s: f64) {
+        let mut a = self.ages.lock();
+        a.push(age_s);
+        if a.len() >= 64 {
+            a.sort_by(f64::total_cmp);
+            let med = a[a.len() / 2] * 1000.0;
+            a.clear();
+            self.status.lock().ir_age_ms = med;
         }
     }
 
