@@ -48,18 +48,9 @@ pub trait Arm: Send {
     /// Ask the controller to compare its step count with the joint angle
     /// sensors now; a mismatch over the threshold raises a lost-step alarm.
     fn check_lost_steps(&mut self) -> Result<()> { Ok(()) }
-    /// Slow joint jog (Dobot jog cmd: 3/4 = J2+/-, 5/6 = J3+/-) for `ms`, then
-    /// stop. The controller's own way off a joint limit: it accepts jogs
-    /// while a limit alarm blocks every queued move.
-    fn jog_joint(&mut self, _cmd: u8, _ms: u64) -> Result<()> { Ok(()) }
 }
 
-/// The jog that leaves a latched limit alarm, or None if we don't know one.
-/// Measured on the arm: it powers on folded (J2 4, J3 85 -> J3 - J2 = 81 >
-/// the parallelogram's ~59) with 0x49 set, and J3- (forearm up, tool rises,
-/// away from the table) clears it.
-/// ponytail: only the limits seen on the bench; add J2 ones if they latch.
-pub fn jog_off(code: u8) -> Option<u8> { matches!(code, 0x44 | 0x49).then_some(6) }
+
 
 // ---------------------------------------------------------------- simulator
 
@@ -112,13 +103,14 @@ const RW: u8 = 0x01;
 const QUEUED: u8 = 0x02;
 const GET_POSE: u8 = 10;
 const GET_ALARMS: u8 = 20;
-const CLEAR_ALARMS: u8 = 21;
+/// ClearAllAlarmsState is ID 20 with the write bit (DobotDll ProtocolAlarmsState,
+/// rw=1). The protocol PDFs print 21: that ID is acknowledged and clears
+/// nothing, which is why every alarm looked "latched". Verified on the arm:
+/// 0x22 survived ID 21 and cleared at once with ID 20 + write.
+const CLEAR_ALARMS: u8 = 20;
 const LOST_STEP_PARAMS: u8 = 170;
 const LOST_STEP_CMD: u8 = 171;
 const HOME: u8 = 31;
-const JOG_JOINT_PARAMS: u8 = 70;
-const JOG_COMMON: u8 = 72;
-const JOG: u8 = 73;
 const PTP_COMMON: u8 = 83;
 const PTP: u8 = 84;
 const CP_PARAMS: u8 = 90;
@@ -256,13 +248,6 @@ impl Arm for Dobot {
     /// meaningful after a Home: before one, the step count starts from the
     /// power-on pose and every joint reads as lost (seen on the bench).
     fn check_lost_steps(&mut self) -> Result<()> { self.request(LOST_STEP_CMD, RW, &[]).map(|_| ()) }
-    fn jog_joint(&mut self, cmd: u8, ms: u64) -> Result<()> {
-        self.request(JOG_JOINT_PARAMS, RW, &f32s(&[8.0, 8.0, 8.0, 8.0, 20.0, 20.0, 20.0, 20.0]))?; // deg/s, deg/s^2
-        self.request(JOG_COMMON, RW, &f32s(&[20.0, 20.0]))?;
-        self.request(JOG, RW, &[1, cmd])?;
-        std::thread::sleep(Duration::from_millis(ms));
-        self.request(JOG, RW, &[1, 0]).map(|_| ())
-    }
 }
 
 /// GetAlarmsState payload: 16 bytes, bit i of byte i/8 = alarm code i.
@@ -329,6 +314,12 @@ pub const JOINT_LIMITS: [[f64; 2]; 3] = [[-90.0, 90.0], [0.0, 85.0], [-10.0, 90.
 /// refused at 68.2, alarm at 78.7. (J2 + J3, the earlier guess, never bound.)
 /// ponytail: upper side only, the side we hit; add a lower bound if 0x48 shows up.
 pub const ELBOW_MAX_DEG: f64 = 59.0;
+/// ...and not below this (forearm tilted up past the rear arm). Measured:
+/// accepted at -12.9 (260,80,60); refused at -27.0 (245,-157,66, "plan:
+/// target past a joint limit"); follow stopped with "motion: past a joint
+/// limit" at -54.7. -15 keeps a margin above the refusal.
+/// ponytail: the true edge lies in (-27, -12.9); bisect it on the bench if reach matters.
+pub const ELBOW_MIN_DEG: f64 = -15.0;
 /// Commands stay this far inside every joint limit. The controller runs its
 /// own IK (its own link lengths and rounding): a target snapped exactly onto
 /// our limit can land a hair past its limit, and it refuses the move and
@@ -375,7 +366,7 @@ pub fn reach_within(p: V3, tool: V3, limits: &[[f64; 2]; 3]) -> Result<Joints, S
         return Err(format!("J{} would be {:.0}° (limit {}…{}°)", k + 1, j[k], limits[k][0], limits[k][1]));
     }
     let elbow = j[2] - j[1];
-    if elbow > ELBOW_MAX_DEG + 1e-9 { return Err(format!("J3 − J2 would be {elbow:.0}° (parallelogram limit {ELBOW_MAX_DEG}°)")) }
+    if elbow > ELBOW_MAX_DEG + 1e-9 || elbow < ELBOW_MIN_DEG - 1e-9 { return Err(format!("J3 − J2 would be {elbow:.0}° (parallelogram limit {ELBOW_MIN_DEG}…{ELBOW_MAX_DEG}°)")) }
     Ok(j)
 }
 
@@ -730,6 +721,10 @@ mod tests {
             let m = if side == 0 { 2.0 } else { -2.0 };
             let lim = [[-90.0, 90.0], [0.0, 85.0], [-10.0, 90.0]][k][side] + m;
             let inward = if side == 0 { 0.2 } else { -0.2 };
+            // Partner joint picked so the parallelogram (J3 - J2 in -15..59) stays satisfied.
+            let mut mid = mid;
+            if k == 1 && side == 1 { mid[2] = 75.0 }
+            if k == 2 && side == 0 { mid[1] = 5.0 }
             let at = |d: f64| { let mut j = mid; j[k] = lim + d; dobot_xyz(j, tool) };
             assert!(ws.allows(at(inward), tool).is_ok(), "J{} just inside {lim}", k + 1);
             assert!(ws.allows(at(-inward), tool).is_err(), "J{} just outside {lim}", k + 1);
@@ -746,7 +741,8 @@ mod tests {
     fn parallelogram_limit_matches_the_arm() {
         let tool = V3::from(SIM_TOOL);
         let ws = Workspace { floor_z_mm: -1e9, no_go_r_mm: 0.0, ..Default::default() }; // joints only
-        for (j2, j3, accepted) in [(20.0, 79.0, true), (5.0, 64.0, true), (35.0, 88.0, false), (16.7, 84.9, false), (5.8, 84.5, false)] {
+        for (j2, j3, accepted) in [(20.0, 79.0, true), (5.0, 64.0, true), (35.0, 88.0, false), (16.7, 84.9, false), (5.8, 84.5, false),
+            (33.7, 20.8, true), (41.1, 14.1, false), (50.1, -4.6 + 10.0, false)] {
             // (35, 88) was accepted at J3 - J2 = 53 but sits past our 2-degree J3 margin; checked separately.
             if (j2, j3) == (35.0, 88.0) { continue }
             assert_eq!(ws.allows(dobot_xyz([0.0, j2, j3], tool), tool).is_ok(), accepted, "J2 {j2} J3 {j3}: {:?}", ws.allows(dobot_xyz([0.0, j2, j3], tool), tool));
@@ -766,11 +762,13 @@ mod tests {
             assert_eq!(ws.allows(p, tool).is_ok(), reach_within(p, tool, &inside).is_ok(), "{p}: the box no longer gates");
             passed += ws.allows(p, tool).is_ok() as usize;
         } } }
-        assert!(passed >= 6, "{passed} of the 12 old box corners reachable");
+        // The parallelogram's lower limit (forearm can't tilt far above the rear
+        // arm) takes the far-high corners: 3 of 12 remain.
+        assert!(passed >= 3, "{passed} of the 12 old box corners reachable");
         // Past the old box (envelope at y = 0): in at r 140 (z 0; closer in
-        // the parallelogram stops it), up at z 150 (r 220), out at r 335
+        // the parallelogram stops it), up at z 150 (r 220), out at r 280
         // (z 0), down to z -120 (r 220).
-        for p in [V3::new(140.0, 0.0, 0.0), V3::new(220.0, 0.0, 150.0), V3::new(335.0, 0.0, 0.0), V3::new(220.0, 0.0, -120.0)] { assert!(ws.allows(p, tool).is_ok(), "{p}: {:?}", ws.allows(p, tool)) }
+        for p in [V3::new(140.0, 0.0, 0.0), V3::new(220.0, 0.0, 150.0), V3::new(280.0, 0.0, 0.0), V3::new(220.0, 0.0, -120.0)] { assert!(ws.allows(p, tool).is_ok(), "{p}: {:?}", ws.allows(p, tool)) }
         // The table: with a tip hanging 60 mm below the wrist (a pen), the
         // joints reach under the table top; the floor refuses it.
         let pen = V3::new(59.7, 0.0, -60.0);
@@ -796,10 +794,17 @@ mod tests {
 
     /// Golden reach table for the page's client-side check
     /// (frontend app/arm/reach.check.ts asserts the same answers).
+    /// Exact wire bytes, from DobotDll (the PDFs are wrong about clear).
+    #[test]
+    fn clear_alarms_and_home_packets_match_the_sdk() {
+        assert_eq!(dobot_frame(CLEAR_ALARMS, RW, &[]), [0xAA, 0xAA, 0x02, 0x14, 0x01, 0xEB]);
+        assert_eq!(dobot_frame(HOME, RW | QUEUED, &[0; 4]), [0xAA, 0xAA, 0x06, 0x1F, 0x03, 0, 0, 0, 0, 0xDE]);
+    }
+
     #[test]
     fn reach_golden_table_for_the_page() {
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
-        let golden = [((230.0, 60.0, 40.0), true), ((175.0, 0.0, 105.0), false), ((300.0, 0.0, 100.0), true), ((150.0, -150.0, -30.0), true),
+        let golden = [((230.0, 60.0, 40.0), true), ((175.0, 0.0, 105.0), false), ((300.0, 0.0, 100.0), false), ((240.0, 0.0, 60.0), true), ((150.0, -150.0, -30.0), true),
             ((140.0, 0.0, 0.0), true), ((125.0, 0.0, 0.0), false), ((160.0, 0.0, 120.0), false), ((220.0, 0.0, 150.0), true), ((260.0, 0.0, -133.0), false), ((400.0, 0.0, 0.0), false), ((100.0, 0.0, -120.0), false),
             ((10.0, -250.0, 0.0), true), ((-10.0, -250.0, 0.0), false)];
         for ((x, y, z), want) in golden { assert_eq!(ws.allows(V3::new(x, y, z), tool).is_ok(), want, "({x}, {y}, {z}): {:?}", ws.allows(V3::new(x, y, z), tool)) }

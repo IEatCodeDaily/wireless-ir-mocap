@@ -81,7 +81,10 @@ export function PerCameraTuning({
   const applyAll = async () => {
     setBusy(true);
     try {
-      await api.tuneCamerasPerNode(value);
+      // Only nodes with an override: the server would otherwise re-tune every node
+      // and fall the rest back to auto exposure (measured: 885 rows / gain 15.5).
+      const ids = Object.keys(value).filter((id) => Object.keys(value[id] ?? {}).length).map(Number);
+      if (ids.length) await api.tuneCamerasPerNode(value, ids);
     } finally {
       setBusy(false);
     }

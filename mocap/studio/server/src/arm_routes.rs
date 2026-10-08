@@ -263,6 +263,7 @@ impl Worker {
     fn fail(&mut self, e: impl std::fmt::Display) {
         if let Some(a) = self.arm.as_mut() { let _ = a.stop(); }
         self.mode = Mode::Idle;
+        if std::mem::take(&mut self.homing) { self.set(|s| s.homed = false) } // an aborted Home leaves the reference unknown
         let msg = e.to_string();
         tracing::warn!(error = %msg, "arm");
         self.set(|s| { s.error = Some(msg); s.mode = "idle"; s.calibration_progress = None; s.goal = None; });
@@ -291,7 +292,7 @@ impl Worker {
         self.set(|s| s.error = None);
         let r: Result<(), String> = (|| {
             match cmd {
-                Cmd::Stop => { self.mode = Mode::Idle; self.homing = false; if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)?; a.clear_alarms().map_err(e)?; } }
+                Cmd::Stop => { self.mode = Mode::Idle; if std::mem::take(&mut self.homing) { self.set(|s| s.homed = false) } if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)?; a.clear_alarms().map_err(e)?; } }
                 // Clears the controller's alarms only: a lost trust needs a re-home.
                 Cmd::ClearAlarms => { if let Some(a) = self.arm.as_mut() { a.clear_alarms().map_err(e)?; self.set(|s| s.alarms.clear()) } }
                 Cmd::Connect { driver, port } => {
@@ -338,24 +339,14 @@ impl Worker {
                         Cmd::Home => {
                             arm.clear_alarms().map_err(e)?;
                             // 0x00 "reset" is set by every controller boot and is harmless.
-                            // A latched limit (the arm powers on folded past the parallelogram
-                            // limit) blocks Home; jog off it in short slow steps (~3 deg each, <= ~36).
-                            for _ in 0..12 {
-                                let codes: Vec<u8> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).collect();
-                                let Some(jog) = codes.first().and_then(|&c| arm::jog_off(c)) else { break };
-                                tracing::info!(alarm = codes[0], "arm: jogging off a latched limit before Home");
-                                arm.jog_joint(jog, 400).map_err(e)?;
-                                arm.clear_alarms().map_err(e)?;
-                            }
-                            // Still latched (lost steps, a refused plan): the controller won't
-                            // home and won't clear it. Recover = centre J1, reset, then home.
                             // A reset to clear it moved the arm past its limit twice (2026-10-07, -08):
                             // never reset from here. Say so and stop; the power switch is the operator's.
                             let left: Vec<&str> = arm.alarms().map_err(e)?.into_iter().filter(|c| *c != 0).map(|c| arm::alarm_name(c).1).collect();
                             if !left.is_empty() {
                                 return Err(format!("the controller won't clear {} and won't home while it is set. Turn the arm off, put it in its neutral pose (base facing forward, J2/J3 at 45°), turn it on, then Home", left.join(", ")));
                             }
-                            arm.home().map_err(e)?; self.mode = Mode::Moving; self.homing = true; self.set(|s| { s.goal = None; s.alarms.clear() }) }
+                            // Homing re-finds the reference: until it completes, the pose isn't known.
+                            arm.home().map_err(e)?; self.mode = Mode::Moving; self.homing = true; self.set(|s| { s.goal = None; s.alarms.clear(); s.homed = false }) }
                         Cmd::Move { xyz, world } => {
                             let pose = arm.pose().map_err(e)?;
                             let p = if world {
@@ -441,10 +432,11 @@ impl Worker {
     fn distrust(&mut self, why: String) -> Result<(), String> {
         if !self.state.arm.status.lock().trusted { return Ok(()) }
         tracing::warn!(why = %why, "arm position no longer trusted");
-        if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)? }
-        if !matches!(self.mode, Mode::Idle) { self.mode = Mode::Idle }
-        self.homing = false;
+        // Latch distrust BEFORE any I/O: a failing stop must not leave it trusted.
+        self.mode = Mode::Idle;
+        if std::mem::take(&mut self.homing) { self.set(|s| s.homed = false) }
         self.set(|s| { s.trusted = false; s.untrusted_why = Some(why); s.goal = None; s.follow = None; });
+        if let Some(a) = self.arm.as_mut() { a.stop().map_err(e)? }
         Ok(())
     }
 
@@ -454,11 +446,15 @@ impl Worker {
         // stays locked. Stop and say why.
         if let (Mode::Moving | Mode::Following { .. }, Some(codes)) = (&self.mode, &alarms) {
             if let Some(c) = codes.iter().find(|c| matches!(**c, 0x10..=0x22 | 0x40..=0x49)) {
-                self.homing = false;
+                if std::mem::take(&mut self.homing) { self.set(|s| s.homed = false) }
                 // Name the refused target: the controller's limit model differs from ours somewhere, and this is the data to find where.
                 let goal = self.state.arm.status.lock().goal.map_or("Home".into(), |g| format!("({:.0}, {:.0}, {:.0})", g[0], g[1], g[2]));
-                tracing::warn!(%goal, joints = ?pose.joints, alarm = c, "arm: controller refused a move");
-                return Err(format!("the controller refused the move to {goal}: {}. Press Home to recover", arm::alarm_name(*c).1));
+                let j = pose.joints;
+                tracing::warn!(%goal, joints = ?j, xyz = ?pose.xyz, alarm = c, "arm: controller refused a move");
+                // Planner/motion refusals clear (ClearAllAlarms is ID 20); the arm stays where it is, still homed.
+                // A physical limit (0x40..) is real: stop and say so.
+                if let Some(a) = self.arm.as_mut() { let _ = a.stop(); let _ = a.clear_alarms(); }
+                return Err(format!("the controller refused the move to {goal} at J {:.0}/{:.0}/{:.0} ({}); the arm stopped where it is", j[0], j[1], j[2], arm::alarm_name(*c).1));
             }
         }
         if let Some(codes) = &alarms {
@@ -705,31 +701,6 @@ mod tests {
         assert!(state.arm.status.lock().homed, "a finished Home unlocks motion");
         w.handle(Cmd::Move { xyz: [230.0, 60.0, 40.0], world: false });
         assert_eq!(state.arm.status.lock().error, None);
-    }
-
-    /// Powers on folded past the parallelogram limit (0x49 latched, clear does
-    /// nothing): Home must jog J3- off it, then home. Seen on every cold boot.
-    #[test]
-    fn home_jogs_off_a_latched_parallelogram_limit() {
-        type R<T> = arm::ArmResult<T>;
-        struct Latched { inner: arm::SimArm, latched: bool, jogs: Vec<u8> }
-        impl Arm for Latched {
-            fn pose(&mut self) -> R<arm::ArmPose> { self.inner.pose() }
-            fn move_to(&mut self, p: [f64; 3]) -> R<()> { assert!(!self.latched, "queued move while latched"); self.inner.move_to(p) }
-            fn stream_to(&mut self, p: [f64; 3]) -> R<bool> { self.inner.stream_to(p) }
-            fn idle(&mut self) -> R<bool> { self.inner.idle() }
-            fn home(&mut self) -> R<()> { assert!(!self.latched, "the controller ignores Home while latched"); self.inner.home() }
-            fn stop(&mut self) -> R<()> { self.inner.stop() }
-            fn alarms(&mut self) -> R<Vec<u8>> { Ok(if self.latched { vec![0x00, 0x49] } else { vec![0x00] }) }
-            fn jog_joint(&mut self, cmd: u8, _ms: u64) -> R<()> { self.jogs.push(cmd); if self.jogs.len() >= 2 && cmd == 6 { self.latched = false } Ok(()) }
-        }
-        let (state, mut w) = sim_worker();
-        w.arm = Some(Box::new(Latched { inner: arm::SimArm::new(), latched: true, jogs: Vec::new() }));
-        state.arm.status.lock().homed = false;
-        w.handle(Cmd::Home);
-        assert_eq!(state.arm.status.lock().error, None);
-        settle(&mut w);
-        assert!(state.arm.status.lock().homed);
     }
 
     /// Someone pushes the arm: the steppers don't notice (GetPose unchanged),

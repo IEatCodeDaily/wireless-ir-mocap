@@ -4,7 +4,7 @@
  * The server re-checks on its own; reach.check.ts keeps the two in agreement. */
 type V3 = [number, number, number];
 export type Ws = { floor_z_mm: number; no_go_r_mm: number; no_go_z_mm: number; joint_limits: [number, number][] };
-const L1 = 135, L2 = 147, ELBOW_MAX = 59; // arm.rs ELBOW_MAX_DEG
+const L1 = 135, L2 = 147, ELBOW_MAX = 59, ELBOW_MIN = -15; // arm.rs ELBOW_MAX_DEG / ELBOW_MIN_DEG
 const MARGIN = 2; // deg inside every joint limit (arm.rs LIMIT_MARGIN_DEG)
 export const TABLE_Z = -138; // robot frame, mm (arm.rs TABLE_Z_MM)
 
@@ -32,7 +32,7 @@ export function reachable(p: V3, ws: Ws, tool: V3 | null): string | null {
   const bad = j.findIndex((a, k) => a < L[k][0] - 1e-9 || a > L[k][1] + 1e-9);
   if (bad >= 0) return `J${bad + 1} would be ${j[bad].toFixed(0)}° (limit ${L[bad][0]}…${L[bad][1]}°)`;
   const elbow = j[2] - j[1];
-  return elbow > ELBOW_MAX + 1e-9 ? `J3 − J2 would be ${elbow.toFixed(0)}° (parallelogram limit ${ELBOW_MAX}°)` : null;
+  return elbow > ELBOW_MAX + 1e-9 || elbow < ELBOW_MIN - 1e-9 ? `J3 − J2 would be ${elbow.toFixed(0)}° (parallelogram limit ${ELBOW_MIN}…${ELBOW_MAX}°)` : null;
 }
 
 /* p if allowed, else the allowed point nearest it on the line from `from` (arm.rs Workspace::nearest). */
