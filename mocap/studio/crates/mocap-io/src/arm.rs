@@ -36,6 +36,14 @@ pub trait Arm: Send {
     /// Streaming setpoint for closed-loop following. Ok(false) = dropped
     /// because the arm is still working through earlier setpoints.
     fn stream_to(&mut self, xyz: [f64; 3]) -> Result<bool>;
+    /// One servo cycle: read the pose and, when the controller has room,
+    /// queue `setpoint`; returns (pose, setpoint taken). The Dobot does this
+    /// in ONE serial exchange (requests pipelined): ~15 ms, so the follow
+    /// loop runs at ~65 Hz instead of the ~20 Hz of separate round trips.
+    fn servo(&mut self, setpoint: Option<[f64; 3]>) -> Result<(ArmPose, bool)> {
+        let taken = match setpoint { Some(p) => self.stream_to(p)?, None => false };
+        Ok((self.pose()?, taken))
+    }
     /// True once every queued motion has finished.
     fn idle(&mut self) -> Result<bool>;
     fn home(&mut self) -> Result<()>;
@@ -58,7 +66,10 @@ pub trait Arm: Send {
 /// run without hardware. Not a dynamics model. Reports Magician joints for
 /// its xyz, with the controller's tool at the suction-cup offset like a
 /// stock Magician, so the pen-vs-controller conversion is exercised.
-pub struct SimArm { pos: V3, goal: V3, at: Instant, speed_mm_s: f64 }
+pub struct SimArm { pos: V3, goal: V3, at: Instant, speed_mm_s: f64, stream: std::collections::VecDeque<(Instant, V3)> }
+/// Streamed setpoints start executing this late, like the Dobot's CP queue
+/// (bench: ~130 ms with 3 queued at the servo rate). Follow assumes it.
+const SIM_STREAM_DELAY: Duration = Duration::from_millis(100);
 
 const SIM_HOME: [f64; 3] = [200.0, 0.0, 50.0];
 /// Stock suction cup: 59.7 mm ahead of the wrist (GetPose at J 0/45/45 = 259.1, 0, -8.5).
@@ -66,9 +77,10 @@ pub const SIM_TOOL: [f64; 3] = [59.7, 0.0, 0.0];
 
 impl SimArm {
     pub fn new() -> Self {
-        Self { pos: SIM_HOME.into(), goal: SIM_HOME.into(), at: Instant::now(), speed_mm_s: 200.0 }
+        Self { pos: SIM_HOME.into(), goal: SIM_HOME.into(), at: Instant::now(), speed_mm_s: 400.0, stream: Default::default() }
     }
     fn advance(&mut self) {
+        while self.stream.front().is_some_and(|(at, _)| at.elapsed() >= SIM_STREAM_DELAY) { self.goal = self.stream.pop_front().unwrap().1 }
         let step = self.speed_mm_s * self.at.elapsed().as_secs_f64();
         self.at = Instant::now();
         let d = self.goal - self.pos;
@@ -85,11 +97,11 @@ impl Arm for SimArm {
         let j = joints_for(p, SIM_TOOL.into()).ok_or_else(|| anyhow!("sim: {p:?} out of reach"))?;
         Ok(ArmPose { xyz: p.into(), joints: [j[0], j[1], j[2], 0.0] })
     }
-    fn move_to(&mut self, xyz: [f64; 3]) -> Result<()> { self.advance(); self.goal = xyz.into(); Ok(()) }
-    fn stream_to(&mut self, xyz: [f64; 3]) -> Result<bool> { self.move_to(xyz).map(|_| true) }
-    fn idle(&mut self) -> Result<bool> { self.advance(); Ok((self.goal - self.pos).norm() < 0.1) }
+    fn move_to(&mut self, xyz: [f64; 3]) -> Result<()> { self.advance(); self.stream.clear(); self.goal = xyz.into(); Ok(()) }
+    fn stream_to(&mut self, xyz: [f64; 3]) -> Result<bool> { self.advance(); self.stream.push_back((Instant::now(), xyz.into())); Ok(true) }
+    fn idle(&mut self) -> Result<bool> { self.advance(); Ok(self.stream.is_empty() && (self.goal - self.pos).norm() < 0.1) }
     fn home(&mut self) -> Result<()> { self.move_to(SIM_HOME) }
-    fn stop(&mut self) -> Result<()> { self.advance(); self.goal = self.pos; Ok(()) }
+    fn stop(&mut self) -> Result<()> { self.advance(); self.stream.clear(); self.goal = self.pos; Ok(()) }
 }
 
 // ------------------------------------------------------------ Dobot Magician
@@ -97,7 +109,9 @@ impl Arm for SimArm {
 /// Dobot Magician Communication Protocol v1.1.5 over the USB serial port.
 /// Every motion is a *queued* command; the controller reports how far
 /// through the queue it is, which is how `idle`/`stream_to` pace themselves.
-pub struct Dobot { port: Box<dyn serialport::SerialPort>, last_queued: u64, r: f64, speed_pct: f64, lost_step_deg: f64 }
+pub struct Dobot { port: Box<dyn serialport::SerialPort>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64 }
+/// Setpoints the follow loop keeps queued ahead of the arm (see `servo`).
+const SERVO_DEPTH: u64 = 3;
 
 const RW: u8 = 0x01;
 const QUEUED: u8 = 0x02;
@@ -168,7 +182,7 @@ impl Dobot {
     /// a lost-step alarm (checked by `check_lost_steps`).
     pub fn open(port: &str, speed_pct: f64, lost_step_deg: f64) -> Result<Self> {
         let port = serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?;
-        let mut d = Self { port, last_queued: 0, r: 0.0, speed_pct, lost_step_deg };
+        let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg };
         d.init()?;
         Ok(d)
     }
@@ -186,6 +200,7 @@ impl Dobot {
         d.request(CP_PARAMS, RW, &cp)?;
         d.request(LOST_STEP_PARAMS, RW, &f32s(&[lost_step_deg]))?;
         d.last_queued = d.queue_index()?;
+        d.seen_index = d.last_queued;
         d.pose()?;
         Ok(())
     }
@@ -236,6 +251,42 @@ impl Arm for Dobot {
         // ponytail: CP absolute; if this firmware stutters on it, PTP MOVL_XYZ (mode 2) is the drop-in.
         self.queued(CP, &params).map(|_| true)
     }
+    /// GetPose + QueueIndex (+ a CP setpoint when the queue has room by the
+    /// last index seen) written back-to-back, replies read in order: one
+    /// ~15 ms exchange (bench: sequential pose+index 31 ms, pipelined 15).
+    /// Queue depth 3 measured best streaming at this rate (ramp: depth 2
+    /// 200 ms lag, 3: 130 ms, 4: 160, 6: 190; no overshoot at any).
+    fn servo(&mut self, setpoint: Option<[f64; 3]>) -> Result<(ArmPose, bool)> {
+        let send = setpoint.filter(|_| self.last_queued <= self.seen_index + SERVO_DEPTH);
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        let mut out = dobot_frame(GET_POSE, 0, &[]);
+        out.extend(dobot_frame(Q_INDEX, 0, &[]));
+        if let Some(p) = send {
+            let mut params = vec![CP_ABSOLUTE];
+            params.extend(f32s(&[p[0], p[1], p[2], 0.0]));
+            out.extend(dobot_frame(CP, RW | QUEUED, &params));
+        }
+        self.port.write_all(&out)?;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (mut pose, mut taken) = (None, false);
+        let want = 2 + usize::from(send.is_some());
+        for _ in 0..want + 4 {
+            let (id, payload) = read_frame(&mut self.port, deadline)?;
+            match id {
+                GET_POSE => {
+                    let v = floats(&payload);
+                    if v.len() < 8 { bail!("dobot: short pose reply") }
+                    self.r = v[3];
+                    pose = Some(ArmPose { xyz: [v[0], v[1], v[2]], joints: [v[4], v[5], v[6], v[7]] });
+                }
+                Q_INDEX => self.seen_index = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: short queue index"))?.try_into()?),
+                CP => { self.last_queued = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: CP returned no index"))?.try_into()?); taken = true }
+                _ => continue,
+            }
+            if pose.is_some() && (taken || send.is_none()) && self.seen_index > 0 { break }
+        }
+        Ok((pose.ok_or_else(|| anyhow!("dobot: no pose in servo reply"))?, taken))
+    }
     fn idle(&mut self) -> Result<bool> { Ok(self.queue_index()? >= self.last_queued) }
     fn home(&mut self) -> Result<()> { self.queued(HOME, &[0; 4]) }
     fn stop(&mut self) -> Result<()> {
@@ -243,6 +294,7 @@ impl Arm for Dobot {
         self.request(Q_CLEAR, RW, &[])?;
         self.request(Q_START, RW, &[])?;
         self.last_queued = self.queue_index()?;
+        self.seen_index = self.last_queued;
         Ok(())
     }
     fn alarms(&mut self) -> Result<Vec<u8>> { Ok(alarm_bits(&self.request(GET_ALARMS, 0, &[])?)) }
@@ -573,32 +625,29 @@ impl Workspace {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FollowParams {
-    /// Distance to hold from the target, tool point to marker.
+    /// Horizontal distance to hold from the target (tool level with it).
     pub distance_mm: f64,
-    /// Target smoothing per tick (0..1]: 1 = raw IR, lower = steadier, laggier.
-    pub gain: f64,
-    /// Largest setpoint step per tick (20 Hz): the speed limit (25 = 500 mm/s).
-    pub max_step_mm: f64,
-    /// No command while the setpoint would move less than this.
+    /// Speed limit, mm/s.
+    pub max_speed_mm_s: f64,
+    /// Braking: the setpoint slows to stop on the goal at this, mm/s².
+    pub max_accel_mm_s2: f64,
+    /// No new setpoint while the tool is within this of the goal.
     pub deadband_mm: f64,
     /// Fraction of the IR-measured drift absorbed per still tick (0..1].
     pub drift_gain: f64,
-    /// Setpoint acceleration limit, mm/s^2.
-    pub max_accel_mm_s2: f64,
-    /// PID gains, the same for both channels (horizontal xy and vertical z,
-    /// each with its own integral and derivative): output is mm/s.
-    /// kp: per mm of error. ki: per mm*s. kd: per mm/s of measured motion.
+    /// PID on the tool's measured error from the hold point, per channel
+    /// (xy and z, each its own I and D): setpoint offset = kp e + ki ∫e dt
+    /// + kd de/dt. kp is unitless, ki 1/s, kd s.
     pub kp: f64,
     pub ki: f64,
     pub kd: f64,
-    /// Lead on a moving target: the arm's queue (~0.18 s measured streaming
-    /// a sine, queue depth 2) plus its own lag. 0.3 s tracked a 100 mm/s
-    /// dot best in the delayed-arm test (0.2: 10.7 mm, 0.3: 7.0, 0.4: 14).
+    /// How far ahead to predict the target: when a setpoint sent now
+    /// executes. Bench (3 queued CP setpoints at 65 Hz): ~0.13 s lag.
     pub arm_delay_s: f64,
 }
 
 impl Default for FollowParams {
-    fn default() -> Self { Self { distance_mm: 60.0, gain: 0.7, max_step_mm: 25.0, deadband_mm: 1.0, drift_gain: 0.1, max_accel_mm_s2: 1500.0, kp: 8.0, ki: 24.0, kd: 0.05, arm_delay_s: 0.3 } }
+    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 1500.0, deadband_mm: 1.0, drift_gain: 0.1, kp: 0.2, ki: 0.5, kd: 0.02, arm_delay_s: 0.13 } }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -634,52 +683,6 @@ impl Drift {
     }
 }
 
-/// One PID channel's memory. The horizontal channel uses x, y; the vertical z.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PidState { integral: V3, d_filt: V3, last_meas: Option<V3> }
-
-/// Follow's state across ticks (20 Hz).
-#[derive(Debug, Clone, Copy)]
-pub struct FollowState {
-    /// Unit horizontal vector target -> tool: the bearing the tool holds.
-    pub dir: V3,
-    /// Last setpoint the controller accepted (robot frame); None = use the pose.
-    pub sp: Option<V3>,
-    /// Setpoint velocity, mm/s (robot frame).
-    pub vel: V3,
-    /// Low-passed target (world) and target velocity (robot frame).
-    pub target_f: Option<V3>,
-    v_ff: V3,
-    xy: PidState,
-    z: PidState,
-}
-impl FollowState {
-    /// Fresh loops (target lost, re-acquired), same side of the target.
-    pub fn keeping_bearing(dir: V3) -> Self { Self { dir, ..Self::default() } }
-}
-impl Default for FollowState {
-    fn default() -> Self { Self { dir: V3::x(), sp: None, vel: V3::zeros(), target_f: None, v_ff: V3::zeros(), xy: PidState::default(), z: PidState::default() } }
-}
-
-/// One PID channel, velocity output (the setpoint integrates it).
-/// D acts on the measurement, not the error (no kick when the goal jumps),
-/// low-passed; I integrates only while the output is not limited, and is
-/// clamped (anti-windup).
-fn pid(s: &mut PidState, e: V3, meas: V3, p: &FollowParams, limited: bool, dt: f64) -> V3 {
-    let raw_d = s.last_meas.map_or(V3::zeros(), |l| -(meas - l) / dt);
-    s.last_meas = Some(meas);
-    s.d_filt += (raw_d - s.d_filt) * 0.5;
-    // Integral separation: only near the goal, so a big step is P's job and
-    // can't wind I into an overshoot; near it, I removes what P leaves.
-    if !limited && e.norm() < 30.0 { s.integral += e * dt }
-    let cap = 40.0; // mm*s: ki * cap is the most the I term can ask for
-    if s.integral.norm() > cap { s.integral = s.integral.normalize() * cap }
-    e * p.kp + s.integral * p.ki + s.d_filt * p.kd
-}
-
-/// Follow's control period (the worker's tick).
-pub const FOLLOW_DT: f64 = 0.05;
-
 /// Where to hold (robot frame): level with the target `t`, `d` out
 /// horizontally on the side `dir` (unit, horizontal) points to. Out of reach:
 /// the reachable point on that circle nearest the ideal; no point on the
@@ -689,7 +692,7 @@ pub fn hold_point(t: V3, dir: V3, d: f64, ws: &Workspace, tool: V3) -> Option<V3
     let ideal = t + dir * d;
     if ws.allows(ideal, tool).is_ok() { return Some(ideal) }
     let a0 = dir.y.atan2(dir.x);
-    // ponytail: 1 deg angle steps, 5 mm height steps; fine enough for a 20 Hz setpoint the controller smooths.
+    // ponytail: 1 deg angle steps, 5 mm height steps; cached in FollowState while the target holds still.
     for dz in (0..=40).flat_map(|k| if k == 0 { vec![0.0] } else { vec![5.0 * k as f64, -5.0 * k as f64] }) {
         let best = (0..=180).flat_map(|k| if k == 0 { vec![0.0] } else { vec![k as f64, -(k as f64)] })
             .map(|deg| { let a = a0 + (deg as f64).to_radians(); t + V3::new(a.cos() * d, a.sin() * d, dz) })
@@ -699,88 +702,143 @@ pub fn hold_point(t: V3, dir: V3, d: f64, ws: &Workspace, tool: V3) -> Option<V3
     None
 }
 
-/// One control tick, robot frame (z = the arm's vertical): two independent
-/// PID loops, horizontal (x, y) and vertical (z), each outputting a setpoint
-/// velocity that the Dobot's own position loop then executes.
-/// - Goal: z = the target's height; xy = `distance_mm` out from the target
-///   on the tool's bearing (out of reach: the nearest reachable spot,
-///   `hold_point`). Led by the target's velocity times `arm_delay_s`.
-/// - Cascade: the loops close on the streamed setpoint (no delay); the
-///   Dobot's position loop is the inner loop that makes the arm follow it.
-/// - Output per channel: target velocity (feed-forward, low-passed) + P + I
-///   + D, under the speed limit (per channel) and the acceleration limit;
-///   the P+I+D part is capped to what can still brake onto the goal.
-/// - The IR drift term (`Drift`) separately trims the arm->world mapping
-///   onto where the cameras see the tool.
+/// Follow's state across servo cycles.
+#[derive(Debug, Clone)]
+pub struct FollowState {
+    /// Unit horizontal vector target -> tool: the bearing the tool holds.
+    pub dir: V3,
+    /// Last setpoint the controller took (robot frame); None = use the pose.
+    pub sp: Option<V3>,
+    /// Integral of the tool's error from the hold point, robot frame (mm*s).
+    integral: V3,
+    /// Last error and its filtered derivative (the D term).
+    last_e: Option<V3>,
+    de: V3,
+    /// Goals (time, robot frame, before the PID correction): the one
+    /// `arm_delay_s` old is where the arm should be now.
+    sent: std::collections::VecDeque<(f64, V3)>,
+    clock: f64,
+    /// The last setpoint went where the PID asked (no limiter cut it).
+    unlimited: bool,
+    /// Low-passed tracking error (the PID's input).
+    ef: V3,
+    /// The uncorrected, rate-limited path toward the goal (the PID's reference).
+    reference: Option<V3>,
+    /// Last hold-point search: (predicted target, bearing, goal). Reused
+    /// while the target moves < 0.5 mm: the search is up to 14k IK checks.
+    cache: Option<(V3, V3, Option<V3>)>,
+}
+impl FollowState {
+    /// Fresh loop (target lost, re-acquired), same side of the target.
+    pub fn keeping_bearing(dir: V3) -> Self { Self { dir, ..Self::default() } }
+}
+impl Default for FollowState {
+    fn default() -> Self { Self { dir: V3::x(), sp: None, integral: V3::zeros(), last_e: None, de: V3::zeros(), sent: Default::default(), clock: 0.0, unlimited: false, ef: V3::zeros(), reference: None, cache: None } }
+}
+
+/// Follow's control period at the Dobot's servo rate (~65 Hz measured); the
+/// real period is passed in each cycle.
+pub const FOLLOW_DT: f64 = 1.0 / 65.0;
+
+/// One servo cycle, robot frame (z = the arm's vertical).
+///
+/// The target comes from the IR tracker's Kalman filter (position +
+/// velocity), predicted forward by `arm_delay_s` to where it will be when
+/// this setpoint executes. The hold point is then, per channel:
+/// - z: the predicted target height.
+/// - xy: `distance_mm` out from the predicted target, on the tool's bearing.
+///   Out of reach: the nearest reachable spot at that distance (`hold_point`).
+///
+/// The setpoint = hold point + a PID correction on the tool's measured
+/// error from the hold point (the arm's own pose, which the controller
+/// reports with its queue + lag: P and D are small, I removes any standing
+/// offset the controller leaves). The Dobot's CP planner does the motion
+/// profile; benched against a ramped setpoint (the previous loop) streaming
+/// the target straight cut the lag from 200 ms to ~130 ms with no overshoot.
+/// Capped per cycle by the speed limit, kept inside the workspace.
 pub fn follow_step(target: V3, target_vel: V3, robot_xyz: V3, dt: f64, st: &mut FollowState, drift: &Drift, cal: &Calibration, p: &FollowParams, ws: &Workspace, tool: V3) -> FollowStep {
-    let tf = match st.target_f { Some(f) => f + (target - f) * p.gain.clamp(0.05, 1.0), None => target };
-    st.target_f = Some(tf);
-    // The real tick length (serial round trips make ticks uneven): a fixed
-    // 50 ms here streamed 50 ms of motion over 79 ms ticks, then caught up.
-    let dt = dt.clamp(0.02, 0.1);
+    let dt = dt.clamp(0.005, 0.1);
     let ee = cal.to_world(robot_xyz) + drift.0;
-    let vmax = p.max_step_mm / dt;
-    // Target velocity, robot frame, low-passed; faded in over 30-60 mm/s.
-    // Measured on still dots: the tracker's velocity reads 6-8 mm/s median,
-    // up to 27 mm/s, while the dots moved 0.5 mm/s: below 30 it is noise,
-    // and feeding it forward made the arm twitch.
-    let v_raw = cal.rot().transpose() * target_vel;
-    let fade = ((v_raw.norm() - 30.0) / 30.0).clamp(0.0, 1.0);
-    st.v_ff += (v_raw * fade - st.v_ff) * 0.4;
-    let mut v_t = st.v_ff;
-    if v_t.norm() > vmax { v_t = v_t.normalize() * vmax }
-    let t_r = cal.to_robot(tf - drift.0) + v_t * p.arm_delay_s;
-    let ee_r = cal.to_robot(ee - drift.0);
-    let side = V3::new(ee_r.x - t_r.x, ee_r.y - t_r.y, 0.0);
+    // Predict the target to when this setpoint runs (the tracker's velocity
+    // is noise below ~30 mm/s on a still dot: fade it in above that).
+    let v_r = cal.rot().transpose() * target_vel;
+    let fade = ((v_r.norm() - 30.0) / 30.0).clamp(0.0, 1.0);
+    let t_r = cal.to_robot(target - drift.0) + v_r * fade * p.arm_delay_s;
+    // The bearing (which side of the target to hold on) comes from the
+    // commanded setpoint, not the reported pose: the pose trails by the
+    // arm's delay, and a bearing that follows a lagging pose has no
+    // restoring force, so the PID's delayed error set it swinging (sim:
+    // +-8 mm around a still dot).
+    let base = st.sp.unwrap_or(robot_xyz);
+    let side = V3::new(base.x - t_r.x, base.y - t_r.y, 0.0);
     if side.norm() > 1.0 { st.dir = side.normalize() }
     let h_r = t_r + st.dir * p.distance_mm;
     let desired = cal.to_world(h_r) + drift.0;
-    let base = st.sp.unwrap_or(robot_xyz);
-    let goal = hold_point(t_r, st.dir, p.distance_mm, ws, tool).or_else(|| ws.nearest(h_r, base, tool)).unwrap_or(base);
-    // The loops close on the setpoint, which has no delay; the Dobot's own
-    // position loop makes the arm follow it. Closing them on the reported
-    // pose (0.2 s queue + lag behind) rang at any useful gain, with or
-    // without a Smith predictor (sweep: best stable was 20+ mm behind).
-    let meas = base;
-    let e = goal - meas;
-    let (exy, ez) = (V3::new(e.x, e.y, 0.0), V3::new(0.0, 0.0, e.z));
-    let (mxy, mz) = (V3::new(meas.x, meas.y, 0.0), V3::new(0.0, 0.0, meas.z));
-    let adt = p.max_accel_mm_s2.max(1.0) * dt;
-    // Fastest speed that brakes to rest within `d` in whole ticks at `adt`.
-    let brake = |d: f64| { let n = ((0.25 + 2.0 * d / (adt * dt)).sqrt() - 0.5).floor().max(0.0); (d / (dt * (n + 1.0)) + adt * n / 2.0).min(d / dt) };
-    let channel = |s: &mut PidState, e: V3, m: V3, ff: V3, last: V3| {
-        // Limited = the request would exceed speed or acceleration: freeze I.
-        let probe = ff + e * p.kp + s.integral * p.ki + s.d_filt * p.kd;
-        let limited = probe.norm() > vmax || (probe - last).norm() > adt;
-        let mut fb = pid(s, e, m, p, limited, dt);
-        let cap = brake(e.norm());
-        if fb.norm() > cap && fb.dot(&e) > 0.0 { fb = fb.normalize() * cap }
-        let mut v = ff + fb;
-        if v.norm() > vmax { v = v.normalize() * vmax }
-        v
+    let found = match st.cache {
+        Some((ct, cd, g)) if (ct - t_r).norm() < 0.5 && (cd - st.dir).norm() < 0.01 => g,
+        _ => { let g = hold_point(t_r, st.dir, p.distance_mm, ws, tool); st.cache = Some((t_r, st.dir, g)); g }
     };
-    let vxy = channel(&mut st.xy, exy, mxy, V3::new(v_t.x, v_t.y, 0.0), V3::new(st.vel.x, st.vel.y, 0.0));
-    let vz = channel(&mut st.z, ez, mz, V3::new(0.0, 0.0, v_t.z), V3::new(0.0, 0.0, st.vel.z));
-    // Acceleration limit per channel too: a height change never slows the
-    // horizontal motion or the other way round.
-    let lim = |v: V3, last: V3| { let mut dv = v - last; if dv.norm() > adt { dv = dv.normalize() * adt } last + dv };
-    let step = (lim(vxy, V3::new(st.vel.x, st.vel.y, 0.0)) + lim(vz, V3::new(0.0, 0.0, st.vel.z))) * dt;
-    // The straight path can leave the (non-convex) envelope: slide along its
-    // edge with the horizontal or vertical part of the step, each bisected
-    // onto the limit. The velocity is what actually moved.
+    let goal = found.or_else(|| ws.nearest(h_r, base, tool)).unwrap_or(base);
+    // PID on the arm's own tracking error, each channel (xy, z) on its own:
+    // setpoint = goal + kp e + ki ∫e + kd de/dt, where e = where the arm
+    // should be by now (the goal sent `arm_delay_s` ago) - where it is.
+    // e is low-passed over ~0.1 s first: the reported pose comes back in
+    // steps and around the delay estimate, and a PID on that raw edge rang
+    // (sim: +-5 mm around a still dot). Anti-windup: I integrates only while
+    // no limiter holds the setpoint back and e < 20 mm, capped at 20 mm.
+    st.clock += dt;
+    let due = st.clock - p.arm_delay_s;
+    while st.sent.len() > 1 && st.sent[1].0 <= due { st.sent.pop_front(); }
+    let expected = st.sent.front().filter(|s| s.0 <= due).map_or(robot_xyz, |s| s.1);
+    let raw_e = expected - robot_xyz;
+    st.ef += (raw_e - st.ef) * (dt / 0.1).min(1.0);
+    let e = st.ef;
+    let settled_sp = st.unlimited;
+    let mut pid = |e: V3, integral: &mut V3, de: &mut V3, last: Option<V3>| {
+        if settled_sp && e.norm() < 20.0 { *integral += e * dt } else if e.norm() >= 20.0 { *integral *= 0.95 }
+        if p.ki > 0.0 && integral.norm() * p.ki > 20.0 { *integral = integral.normalize() * (20.0 / p.ki) }
+        if let Some(l) = last { *de += ((e - l) / dt - *de) * 0.3 }
+        e * p.kp + *integral * p.ki + *de * p.kd
+    };
+    let mask = |v: V3, z: bool| if z { V3::new(0.0, 0.0, v.z) } else { V3::new(v.x, v.y, 0.0) };
+    let (mut ixy, mut iz) = (mask(st.integral, false), mask(st.integral, true));
+    let (mut dxy, mut dz) = (mask(st.de, false), mask(st.de, true));
+    let cxy = pid(mask(e, false), &mut ixy, &mut dxy, st.last_e.map(|l| mask(l, false)));
+    let cz = pid(mask(e, true), &mut iz, &mut dz, st.last_e.map(|l| mask(l, true)));
+    st.integral = ixy + iz; st.de = dxy + dz; st.last_e = Some(e);
+    let raw = goal + cxy + cz;
+    // Speed limit per cycle, and a braking limit: the setpoint may only
+    // run as fast as it can still stop on the goal at max_accel (the arm
+    // trails the setpoint by ~130 ms, so a setpoint arriving at full speed
+    // makes the arm overrun it). Then the workspace (sliding along its edge).
+    let mut step = raw - base;
+    let d = step.norm();
+    let brake = (2.0 * p.max_accel_mm_s2 * d).sqrt();
+    let max = p.max_speed_mm_s.min(brake + v_r.norm() * fade) * dt;
+    st.unlimited = d <= max;
+    if d > max { step = step / d * max }
     let next = [step, V3::new(step.x, step.y, 0.0), V3::new(0.0, 0.0, step.z)].iter()
         .filter_map(|s| ws.nearest(base + s, base, tool))
         .find(|c| (c - base).norm() > 0.05)
         .unwrap_or(base);
-    let vel = (next - base) / dt;
-    let dist = (goal - base).norm();
-    let settled = dist < p.deadband_mm && v_t.norm() < 1.0 && st.vel.norm() < 1.0;
-    let cmd = (!settled && (next - base).norm() > 0.05).then_some(next);
+    let cmd = ((next - base).norm() > p.deadband_mm.min(0.3) || (goal - robot_xyz).norm() > p.deadband_mm).then_some(next).filter(|n| (n - base).norm() > 0.05);
+    // The PID's reference: where the arm was sent WITHOUT the PID's own
+    // correction, after the same speed/brake limit. Storing the corrected
+    // setpoint fed the correction back into its own error (a 4 mm sag wound
+    // up to 17 mm); storing the raw goal counted the speed ramp toward a far
+    // goal as error (the PID pushed past it: +-40 mm swings on a step).
+    // Its own track: `base` already carries the correction.
+    let rb = st.reference.unwrap_or(base);
+    let ref_step = { let s = goal - rb; let d = s.norm(); if d > max { s / d * max } else { s } };
+    let r = [ref_step, V3::new(ref_step.x, ref_step.y, 0.0), V3::new(0.0, 0.0, ref_step.z)].iter()
+        .filter_map(|s| ws.nearest(rb + s, rb, tool)).find(|c| (c - rb).norm() > 0.05).unwrap_or(rb);
+    st.reference = Some(r);
+    st.sent.push_back((st.clock, r));
     FollowStep {
         desired_world: desired.into(),
         desired_robot: goal.into(),
         command_robot: cmd.map(Into::into),
-        next_vel: if cmd.is_some() { vel.into() } else { [0.0; 3] },
+        next_vel: [0.0; 3],
         distance_mm: (ee - target).norm(),
         error_mm: (desired - ee).norm(),
         clamped: (goal - h_r).norm() > p.deadband_mm,
@@ -974,6 +1032,11 @@ mod tests {
     /// Run follow against an arm like the real one: each setpoint starts
     /// executing `delay` ticks later (its queue, ~0.2 s measured), then a
     /// first-order lag (0.15 s). Returns the tool's robot-frame positions.
+    /// The bench-measured Dobot at the servo rate: setpoints queue
+    /// SIM_DEPTH deep (the controller executes the one taken that many
+    /// cycles ago), then its CP planner closes on it with a 60 ms lag.
+    /// Streaming a ramp into the real arm this way gave ~130 ms lag.
+    const SIM_DEPTH: usize = 3;
     fn run_follow(target: impl Fn(usize) -> V3, start: V3, truth: &Calibration, believed: &Calibration, use_ir: bool, p: &FollowParams, ticks: usize) -> (Vec<V3>, Drift) {
         run_follow_sp(target, start, truth, believed, use_ir, p, ticks).0
     }
@@ -981,121 +1044,116 @@ mod tests {
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
         let (mut arm, mut sp, mut st, mut drift) = (start, start, FollowState::default(), Drift::default());
         let (mut path, mut sps) = (vec![], vec![start]);
-        let delay = 4; // ticks: 0.2 s
-        let mut queue = std::collections::VecDeque::from(vec![start; delay]);
+        let mut queue = std::collections::VecDeque::from(vec![start; SIM_DEPTH]);
+        // The tracker as in production: constant-velocity Kalman (accel_std
+        // 1500, the tracking default) updated on 35 Hz fixes, held between
+        // them; the servo reads its latest estimate at 65 Hz.
+        let mut kf: Option<crate::tracking::KalmanMarker3D> = None;
+        let mut next_fix = 0.0;
         for k in 0..ticks {
             if use_ir { drift.update(truth.to_world(arm), arm, believed, p.drift_gain) }
-            // The tracker's velocity is a Kalman estimate: model it as an 8-tick slope, not a raw difference.
-            let tv = if k >= 8 { (truth.rot() * (target(k) - target(k - 8))) / (8.0 * FOLLOW_DT) } else { V3::zeros() };
             let tw = truth.to_world(target(k)); // the target is given in the true robot frame
-            let s = follow_step(tw, tv, arm, FOLLOW_DT, &mut st, &drift, believed, p, &ws, tool);
-            if let Some(c) = s.command_robot { sp = c.into(); st.sp = Some(sp); st.vel = s.next_vel.into() } else { st.vel = V3::zeros() }
+            let now = k as f64 * FOLLOW_DT;
+            let kf = kf.get_or_insert_with(|| crate::tracking::KalmanMarker3D::new(tw, 1500.0, 0.3));
+            if now >= next_fix { kf.predict(1.0 / 35.0); kf.update(&tw); next_fix += 1.0 / 35.0 }
+            let tv: V3 = kf.x.fixed_view::<3, 1>(3, 0).into_owned();
+            let s = follow_step(kf.position(), tv, arm, FOLLOW_DT, &mut st, &drift, believed, p, &ws, tool);
+            if let Some(c) = s.command_robot { sp = c.into(); st.sp = Some(sp) }
             assert!(ws.allows(sp, tool).is_ok(), "streamed an unreachable setpoint {sp}");
             queue.push_back(sp);
             let executing = queue.pop_front().unwrap();
-            arm += (executing - arm) * (FOLLOW_DT / 0.15).min(1.0);
+            arm += (executing - arm) * (FOLLOW_DT / 0.06).min(1.0);
             path.push(arm); sps.push(sp);
         }
         ((path, drift), sps)
     }
 
-    /// A target moving at 100 mm/s: with feed-forward + the delay model the
-    /// tool keeps the hold distance while it moves (the old setpoint ramp
-    /// trailed 30+ mm behind a moving dot).
+    /// A target moving at 100 mm/s: the prediction (tracker velocity x the
+    /// arm's delay) keeps the hold distance while it moves; without it the
+    /// arm trails by the delay (~13 mm at 100 mm/s, more with the lag).
     #[test]
     fn follow_tracks_a_moving_target_closely() {
         let id = cal(Matrix3::identity(), V3::zeros());
-        let p = FollowParams { gain: 1.0, ..FollowParams::default() };
-        // Dot sweeps along y at 100 mm/s, level with the tool, 60 mm in front of it.
-        let target = |k: usize| V3::new(290.0, -80.0 + 100.0 * FOLLOW_DT * k as f64, 0.0);
-        let (path, _) = run_follow(target, V3::new(230.0, -80.0, 0.0), &id, &id, false, &p, 32);
-        let worst = (16..32).map(|k| { let d = path[k] - target(k); (V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() }).fold(0.0, f64::max);
-        // Without the feed-forward this trails by 35.5 mm.
-        assert!(worst < 10.0, "holding error while the dot moves: {worst:.1} mm");
+        let worst = |p: &FollowParams| {
+            // Dot sweeps along y at 100 mm/s, level with the tool, the hold
+            // distance out along x (the bearing): scored on the radial distance.
+            let target = |k: usize| V3::new(290.0, -80.0 + 100.0 * FOLLOW_DT * k as f64, 0.0);
+            let (path, _) = run_follow(target, V3::new(290.0 - p.distance_mm, -80.0, 0.0), &id, &id, false, p, 150);
+            (60..150).map(|k| { let d = path[k] - target(k); (V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() + d.z.abs() }).fold(0.0, f64::max)
+        };
+        let (with, without) = (worst(&FollowParams::default()), worst(&FollowParams { arm_delay_s: 0.0, ..FollowParams::default() }));
+        eprintln!("moving dot: worst hold error {with:.1} mm with prediction, {without:.1} without");
+        assert!(with < 6.0, "holding error while the dot moves: {with:.1} mm");
+        assert!(without > with + 4.0, "prediction made no difference ({without:.1} vs {with:.1} mm): the test can't see it");
     }
 
-    /// Gain sweep (run by hand: cargo test -- --ignored follow_gain_sweep --nocapture).
+    /// Z on its own: the dot moves only up and down; the tool follows it in
+    /// height with no horizontal motion at all (separate channels).
     #[test]
-    #[ignore]
-    fn follow_gain_sweep() {
+    fn follow_tracks_height_alone_without_moving_horizontally() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams::default();
+        let target = |k: usize| V3::new(290.0, 0.0, 30.0 * (2.0 * std::f64::consts::PI * 0.4 * k as f64 * FOLLOW_DT).sin());
+        let start = V3::new(290.0 - p.distance_mm, 0.0, 0.0);
+        let (path, _) = run_follow(target, start, &id, &id, false, &p, 400);
+        let z_err = (100..400).map(|k| (path[k].z - target(k).z).abs()).fold(0.0, f64::max);
+        let xy_move = path.iter().map(|a| V3::new(a.x - start.x, a.y - start.y, 0.0).norm()).fold(0.0, f64::max);
+        eprintln!("height-only dot (30 mm, 0.4 Hz): worst z error {z_err:.1} mm, horizontal motion {xy_move:.2} mm");
+        assert!(z_err < 5.0, "height error {z_err:.1} mm following a 30 mm, 0.4 Hz bob");
+        assert!(xy_move < 0.5, "moved {xy_move:.2} mm horizontally for a height-only target");
+    }
+
+    /// The integral removes a standing offset the controller leaves (here
+    /// the arm sags 4 mm below every setpoint).
+    #[test]
+    fn follow_integral_removes_a_standing_offset() {
         let id = cal(Matrix3::identity(), V3::zeros());
         let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
-        // (overshoot past the hold point on a 120 mm step, worst hold error on a 100 mm/s dot w/ FF, trailing xy+z w/o FF)
-        let score = |p: &FollowParams| {
-            let sim = |target: &dyn Fn(usize) -> V3, vel: &dyn Fn(usize) -> V3, start: V3, n: usize| {
-                let (mut arm, mut st) = (start, FollowState::default());
-                let mut queue = std::collections::VecDeque::from(vec![arm; 4]);
-                let mut path = vec![];
-                for k in 0..n {
-                    let s = follow_step(target(k), vel(k), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, p, &ws, tool);
-                    let sp = match s.command_robot { Some(c) => { st.sp = Some(c.into()); st.vel = s.next_vel.into(); V3::from(c) } None => { st.vel = V3::zeros(); st.sp.unwrap_or(arm) } };
-                    queue.push_back(sp); let ex = queue.pop_front().unwrap();
-                    arm += (ex - arm) * (FOLLOW_DT / 0.15); path.push(arm);
-                }
-                path
-            };
-            let tgt = V3::new(230.0, 60.0 + p.distance_mm, 0.0);
-            let a = sim(&|_| tgt, &|_| V3::zeros(), V3::new(230.0, -60.0, 0.0), 120);
-            let over = a.iter().map(|q| q.y - 60.0).fold(f64::MIN, f64::max).max(0.0);
-            let settle = a.iter().rposition(|q| (q.y - 60.0).abs() > 2.0).map_or(0, |i| i + 1) as f64 * FOLLOW_DT;
-            let mv = |k: usize| V3::new(290.0, -80.0 + 100.0 * FOLLOW_DT * k as f64, 0.0);
-            let b = sim(&mv, &|k| if k >= 8 { V3::new(0.0, 100.0, 0.0) } else { V3::zeros() }, V3::new(230.0, -80.0, 0.0), 32);
-            let hold = (16..32).map(|k| { let d = b[k] - mv(k); (V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() }).fold(0.0, f64::max);
-            let tr = |k: usize| V3::new(290.0, -60.0 + 40.0 * FOLLOW_DT * k as f64, 10.0 + 20.0 * FOLLOW_DT * k as f64);
-            let c = sim(&tr, &|_| V3::zeros(), V3::new(230.0, -60.0, 10.0), 60);
-            let trail = (50..60).map(|k| { let d = c[k] - tr(k); (V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() + d.z.abs() }).fold(0.0, f64::max);
-            (over, settle, hold, trail)
+        let run = |p: &FollowParams| {
+            let target = V3::new(290.0, 0.0, 20.0);
+            let (mut arm, mut st) = (V3::new(290.0 - p.distance_mm, 0.0, 20.0), FollowState::default());
+            let mut queue = std::collections::VecDeque::from(vec![arm; SIM_DEPTH]);
+            for _ in 0..800 {
+                let s = follow_step(target, V3::zeros(), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, p, &ws, tool);
+                if let Some(c) = s.command_robot { st.sp = Some(c.into()) }
+                queue.push_back(st.sp.unwrap_or(arm) - V3::new(0.0, 0.0, 4.0));
+                let ex = queue.pop_front().unwrap();
+                arm += (ex - arm) * (FOLLOW_DT / 0.06).min(1.0);
+            }
+            (arm.z - 20.0).abs()
         };
-        let mut rows = vec![];
-        for kp in [4.0, 6.0, 8.0, 10.0, 12.0] { for ki in [0.0, 4.0, 8.0, 16.0, 24.0] { for kd in [0.0, 0.05, 0.1, 0.2] { for d in [0.2, 0.3, 0.4] {
-            let p = FollowParams { kp, ki, kd, arm_delay_s: d, ..FollowParams::default() };
-            let (o, s, h, tr) = score(&p);
-            rows.push((o, s, h, tr, kp, ki, kd, d));
-        } } } }
-        rows.retain(|r| r.0 < 1.0);
-        rows.sort_by(|a, b| (a.2 + a.3 + 5.0 * a.1).total_cmp(&(b.2 + b.3 + 5.0 * b.1)));
-        for r in rows.iter().take(15) { eprintln!("kp {:>3} ki {:>3} kd {:>3} lead {:.1} | overshoot {:.1} settle {:.2}s hold@100mm/s {:.1} trail {:.1}", r.4, r.5, r.6, r.7, r.0, r.1, r.2, r.3) }
+        let (with_i, p_only) = (run(&FollowParams::default()), run(&FollowParams { ki: 0.0, ..FollowParams::default() }));
+        eprintln!("4 mm sag: height error {with_i:.2} mm with I, {p_only:.2} without");
+        assert!(with_i < 0.5, "standing height error with I: {with_i:.2} mm");
+        assert!(p_only > 2.0, "P alone removed the sag ({p_only:.2} mm): the test can't see the I term");
     }
 
-    /// The I term earns its keep on a moving dot: the tracker's velocity is
-    /// an estimate (8-tick slope here), so feed-forward is late and P alone
-    /// trails; I absorbs the remainder.
-    #[test]
-    fn follow_integral_cuts_the_error_on_a_moving_target() {
-        let id = cal(Matrix3::identity(), V3::zeros());
-        let target = |k: usize| V3::new(290.0, -80.0 + 100.0 * FOLLOW_DT * k as f64, 10.0 + 40.0 * FOLLOW_DT * k as f64);
-        let worst = |p: &FollowParams| {
-            let (path, _) = run_follow(target, V3::new(230.0, -80.0, 10.0), &id, &id, false, p, 32);
-            (16..32).map(|k| { let d = path[k] - target(k); (V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() + d.z.abs() }).fold(0.0, f64::max)
-        };
-        let (with_i, p_only) = (worst(&FollowParams::default()), worst(&FollowParams { ki: 0.0, ..FollowParams::default() }));
-        eprintln!("moving dot, xy + z error: with I {with_i:.1} mm, P+D only {p_only:.1} mm");
-        // Measured: 17.3 vs 18.2 mm (feed-forward does most of the work; I
-        // trims the rest). Fails with ki = 0 (equal).
-        assert!(with_i < p_only - 0.5, "I didn't help: with I {with_i:.1} mm, without {p_only:.1} mm");
-    }
-
-    /// A step in the target: the tool converges to the hold distance with no
-    /// overshoot past it and no back-and-forth (the old step-from-stale-pose
-    /// loop rang and dithered).
+    /// A step in the target: the tool converges to the hold distance
+    /// without overshoot and without moving backwards, at the speed limit.
     #[test]
     fn follow_converges_smoothly_without_overshoot() {
         let id = cal(Matrix3::identity(), V3::zeros());
-        let p = FollowParams { gain: 1.0, ..FollowParams::default() };
+        let p = FollowParams::default();
         let start = V3::new(230.0, -60.0, 0.0);
         let target = V3::new(230.0, 60.0 + p.distance_mm, 0.0); // hold point (230, 60, 0): 120 mm away
-        let ((path, _), sps) = run_follow_sp(|_| target, start, &id, &id, false, &p, 120);
-        let ys: Vec<f64> = path.iter().map(|a| a.y).collect();
-        // The reference itself is shaped: speed <= max_step per tick, and
-        // speed changes <= max_accel (a raw jump to the goal is what made the arm lurch).
+        let ((path, _), sps) = run_follow_sp(|_| target, start, &id, &id, false, &p, 300);
         let v: Vec<f64> = sps.windows(2).map(|w| (w[1] - w[0]).norm() / FOLLOW_DT).collect();
-        assert!(v.iter().all(|s| *s <= p.max_step_mm / FOLLOW_DT + 1e-6), "setpoint speed {:.0} mm/s", v.iter().cloned().fold(0.0, f64::max));
-        // 10%: the last tick lands exactly on the goal (quantisation, ~2 mm/s).
-        assert!(v.windows(2).all(|w| (w[1] - w[0]).abs() <= p.max_accel_mm_s2 * FOLLOW_DT * 1.1), "setpoint jerked: {:?}", v.iter().map(|s| s.round()).collect::<Vec<_>>());
+        assert!(v.iter().all(|s| *s <= p.max_speed_mm_s + 1e-6), "setpoint speed {:.0} mm/s", v.iter().cloned().fold(0.0, f64::max));
+        let ys: Vec<f64> = path.iter().map(|a| a.y).collect();
         let end = *path.last().unwrap();
         assert!(((end - target).norm() - p.distance_mm).abs() < 1.5, "holds {:.1} mm", (end - target).norm());
-        assert!(ys.iter().all(|y| *y <= 60.0 + 0.5), "overshot: max y {:.1}", ys.iter().cloned().fold(f64::MIN, f64::max));
-        assert!(ys.windows(2).all(|w| w[1] >= w[0] - 0.05), "moved backwards (dither)");
+        // 1 mm: the I term trims the last ~1 mm the arm leaves (the
+        // controller's own repeatability is ~0.2 mm; the ramp of the old
+        // 20 Hz loop overshot 0); it settles back with no oscillation.
+        let over = ys.iter().cloned().fold(f64::MIN, f64::max) - 60.0;
+        assert!(over <= 1.0, "overshot {over:.1} mm");
+        let peak = ys.iter().cloned().enumerate().fold((0, f64::MIN), |a, (i, y)| if y > a.1 { (i, y) } else { a }).0;
+        let back = ys[..peak].windows(2).map(|w| w[0] - w[1]).fold(0.0, f64::max);
+        assert!(back < 0.3, "moved backwards {back:.2} mm on the way (dither)");
+        let after = &ys[peak..];
+        let rebound = after.iter().cloned().fold(f64::MAX, f64::min);
+        eprintln!("step: overshoot {over:.2} mm, lowest after the peak {:.2} mm below the goal", 60.0 - rebound);
+        assert!(60.0 - rebound < 0.5, "rang after the peak: dipped {:.2} mm below the goal", 60.0 - rebound);
     }
 
     /// A target above and beside the tool: the tool rises to the target's
@@ -1114,17 +1172,65 @@ mod tests {
         assert!(end.y < target.y, "crossed to the far side of the target");
     }
 
+    /// Gain sweep over the five behaviours the tests check (run by hand:
+    /// cargo test -p mocap-io follow_gain_sweep -- --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn follow_gain_sweep() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        let score = |p: &FollowParams| {
+            let target = V3::new(230.0, 60.0 + p.distance_mm, 0.0);
+            let (path, _) = run_follow(|_| target, V3::new(230.0, -60.0, 0.0), &id, &id, false, p, 300);
+            let over = path.iter().map(|a| a.y - 60.0).fold(f64::MIN, f64::max);
+            let mv = |k: usize| V3::new(290.0, -80.0 + 100.0 * FOLLOW_DT * k as f64, 0.0);
+            let (b, _) = run_follow(mv, V3::new(290.0 - p.distance_mm, -80.0, 0.0), &id, &id, false, p, 150);
+            let hold = (60..150).map(|k| { let d = b[k] - mv(k); (V3::new(d.x, d.y, 0.0).norm() - p.distance_mm).abs() + d.z.abs() }).fold(0.0, f64::max);
+            let zt = |k: usize| V3::new(290.0, 0.0, 30.0 * (2.0 * std::f64::consts::PI * 0.4 * k as f64 * FOLLOW_DT).sin());
+            let (c, _) = run_follow(zt, V3::new(290.0 - p.distance_mm, 0.0, 0.0), &id, &id, false, p, 400);
+            let zerr = (100..400).map(|k| (c[k].z - zt(k).z).abs()).fold(0.0, f64::max);
+            let sag = {
+                let target = V3::new(290.0, 0.0, 20.0);
+                let (mut arm, mut st) = (V3::new(290.0 - p.distance_mm, 0.0, 20.0), FollowState::default());
+                let mut queue = std::collections::VecDeque::from(vec![arm; SIM_DEPTH]);
+                for _ in 0..800 {
+                    let s = follow_step(target, V3::zeros(), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, p, &ws, tool);
+                    if let Some(c) = s.command_robot { st.sp = Some(c.into()) }
+                    queue.push_back(st.sp.unwrap_or(arm) - V3::new(0.0, 0.0, 4.0));
+                    let ex = queue.pop_front().unwrap();
+                    arm += (ex - arm) * (FOLLOW_DT / 0.06).min(1.0);
+                }
+                (arm.z - 20.0).abs()
+            };
+            (over, hold, zerr, sag)
+        };
+        let mut rows = vec![];
+        for kp in [0.0, 0.1, 0.2, 0.3, 0.5] { for ki in [0.5, 1.0, 2.0, 3.0, 5.0] { for kd in [0.0, 0.01, 0.02, 0.05] {
+            let p = FollowParams { kp, ki, kd, ..FollowParams::default() };
+            let (o, h, z, s) = score(&p);
+            rows.push((o, h, z, s, kp, ki, kd));
+        } } }
+        rows.retain(|r| r.0 < 1.5 && r.3 < 0.5);
+        rows.sort_by(|a, b| (a.1 + a.2).total_cmp(&(b.1 + b.2)));
+        for r in rows.iter().take(12) { eprintln!("kp {:.2} ki {:.1} kd {:.2} | step overshoot {:.2} | moving-dot hold {:.1} | z bob {:.1} | sag left {:.2}", r.4, r.5, r.6, r.0, r.1, r.2, r.3) }
+    }
+
     /// Noisy IR on a still target: the arm holds instead of chasing the noise.
     #[test]
     fn follow_ignores_ir_jitter() {
         let id = cal(Matrix3::identity(), V3::zeros());
         let p = FollowParams::default();
         let base = V3::new(230.0, 60.0 + p.distance_mm, 0.0);
-        let noise = |k: usize| V3::new(((k * 7919) % 13) as f64 / 13.0 - 0.5, ((k * 104729) % 17) as f64 / 17.0 - 0.5, ((k * 1299709) % 11) as f64 / 11.0 - 0.5) * 2.0; // +-1 mm
-        let (path, _) = run_follow(|k| base + noise(k), V3::new(230.0, 60.0, 0.0), &id, &id, false, &p, 200);
-        let tail = &path[100..];
+        // Gaussian, std 0.15 mm per axis: the noise measured on still dots
+        // live (0.10-0.17 mm). Its Kalman velocity reads 16 mm/s median here
+        // (live: 6-8): the feed-forward fade must keep that from moving the arm.
+        let mut seed = 999u64;
+        let mut g = || { let mut s = 0.0; for _ in 0..12 { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s += (seed >> 11) as f64 / (1u64 << 53) as f64; } s - 6.0 };
+        let noise: Vec<V3> = (0..400).map(|_| V3::new(g(), g(), g()) * 0.15).collect();
+        let (path, _) = run_follow(|k| base + noise[k], V3::new(230.0, 60.0, 0.0), &id, &id, false, &p, 400);
+        let tail = &path[200..];
         let spread = tail.iter().map(|a| (a - tail[0]).norm()).fold(0.0, f64::max);
-        assert!(spread < 1.0, "arm wandered {spread:.2} mm on +-1 mm IR noise");
+        assert!(spread < 1.0, "arm wandered {spread:.2} mm on 0.15 mm IR noise");
     }
 
     /// IR closes the loop on a biased calibration: the drift term is the

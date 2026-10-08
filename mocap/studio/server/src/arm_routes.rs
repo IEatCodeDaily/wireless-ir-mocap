@@ -27,7 +27,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{publish, ApiError, ApiResult, AppState};
 
+/// Tick while not following (moves, homing, idle): 20 Hz is plenty.
 const TICK: Duration = Duration::from_millis(50);
+/// While following the loop runs as fast as the arm answers: one pipelined
+/// serial exchange per cycle (~15 ms on the Dobot, ~65 Hz). This only
+/// floors it (the sim answers instantly).
+const SERVO_TICK: Duration = Duration::from_millis(5);
+/// The status event (3D view, pads) goes out at this rate regardless.
+const PUBLISH_EVERY: Duration = Duration::from_millis(50);
 /// Older tracking than this is "target lost": the arm stops.
 const STALE: Duration = Duration::from_millis(250);
 /// Arm motionless this long = its IR fix is no longer lagging it.
@@ -40,6 +47,9 @@ const COLLECT: Duration = Duration::from_millis(800);
 const SIM_EE: &str = "sim end effector";
 /// While idle, ask the controller for a lost-step check this often.
 const LOST_STEP_EVERY: Duration = Duration::from_secs(2);
+const ALARMS_EVERY: Duration = Duration::from_millis(500);
+/// Track id of the bench probe dot (`Probe`).
+const PROBE_ID: u64 = 999;
 /// Live residual history kept for the page's sparkline (20 Hz ticks: 10 s).
 const RESIDUAL_HISTORY: usize = 200;
 /// "Follow nearest" switches to another dot only when it is this much
@@ -81,11 +91,11 @@ impl Default for ArmConfig {
 impl ArmConfig {
     fn validate(&self) -> Result<(), String> {
         let (f, w, t) = (&self.follow, &self.workspace, &self.trust);
-        let nums = [f.distance_mm, f.gain, f.max_step_mm, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
+        let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.kp, f.ki, f.kd, f.arm_delay_s, f.deadband_mm, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
         if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
-        if !(0.0..=1.0).contains(&f.gain) || !(0.0..=1.0).contains(&f.drift_gain) { return Err("gains must be 0..1".into()) }
-        if f.distance_mm < 0.0 || f.max_step_mm <= 0.0 || f.deadband_mm < 0.0 { return Err("distance >= 0, max step > 0, deadband >= 0".into()) }
-        if [f.kp, f.ki, f.kd, f.arm_delay_s].iter().any(|v| !v.is_finite() || *v < 0.0) { return Err("PID gains and arm delay must be >= 0".into()) }
+        if !(0.0..=1.0).contains(&f.drift_gain) { return Err("drift gain must be 0..1".into()) }
+        if !(0.0..=100.0).contains(&f.distance_mm) || !(1.0..=1000.0).contains(&f.max_speed_mm_s) || !(100.0..=10000.0).contains(&f.max_accel_mm_s2) || f.deadband_mm < 0.0 { return Err("hold distance 0..100 mm, speed 1..1000 mm/s, deadband >= 0".into()) }
+        if [f.kp, f.ki, f.kd, f.arm_delay_s].iter().any(|v| !v.is_finite() || *v < 0.0) || f.arm_delay_s > 1.0 { return Err("PID gains >= 0, lead 0..1 s".into()) }
         // Per-arm joint limits may only tighten the manual's.
         for (k, ([lo, hi], [mlo, mhi])) in w.joint_limits.iter().zip(arm::JOINT_LIMITS).enumerate() {
             if lo >= hi || *lo < mlo || *hi > mhi { return Err(format!("J{} limits must lie inside {mlo}…{mhi}° and not be inverted", k + 1)) }
@@ -107,10 +117,15 @@ struct Saved { config: ArmConfig, calibration: Option<Calibration> }
 /// model) is dropped, not allowed to take the config down with it.
 fn load_saved() -> Saved {
     let v: serde_json::Value = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    Saved {
-        config: serde_json::from_value(v["config"].clone()).unwrap_or_default(),
-        calibration: serde_json::from_value(v["calibration"].clone()).ok(),
+    let mut config: ArmConfig = serde_json::from_value(v["config"].clone()).unwrap_or_default();
+    // Follow settings saved by the old 20 Hz loop (no `max_speed_mm_s`):
+    // its gains mean something else to this controller (kp 8 there ~ 40x
+    // too stiff here) and ring. Start from the new defaults, keeping the
+    // hold distance.
+    if v["config"]["follow"].get("max_speed_mm_s").is_none() {
+        config.follow = arm::FollowParams { distance_mm: config.follow.distance_mm.clamp(0.0, 100.0), ..Default::default() };
     }
+    Saved { config, calibration: serde_json::from_value(v["calibration"].clone()).ok() }
 }
 
 /// A dot the arm could follow: a confirmed track no rigid body claimed.
@@ -147,6 +162,8 @@ pub struct ArmStatus {
     pub untrusted_why: Option<String>,
     /// Recent |IR - mapped reported| (mm, oldest first; NaN = body not seen).
     pub residual_history: Vec<f64>,
+    /// Control loop rate over the last second, Hz (~65 following on a Dobot).
+    pub loop_hz: f64,
     pub error: Option<String>,
     /// The last move was out of reach and went to the nearest reachable point instead.
     pub clamped_from: Option<[f64; 3]>,
@@ -185,7 +202,7 @@ enum Cmd { Connect { driver: String, port: Option<String> }, Disconnect, Stop, H
 /// Newest tracking group, written by the pose pipeline.
 struct Frame { at: Instant, tracks: Vec<TrackedMarker>, bodies: Vec<BodyPose> }
 
-pub struct ArmHub { tx: Mutex<Sender<Cmd>>, rx: Mutex<Option<Receiver<Cmd>>>, frame: Mutex<Option<Frame>>, status: Mutex<ArmStatus> }
+pub struct ArmHub { tx: Mutex<Sender<Cmd>>, rx: Mutex<Option<Receiver<Cmd>>>, frame: Mutex<Option<Frame>>, status: Mutex<ArmStatus>, probe: Mutex<Option<(Probe, Instant)>> }
 
 fn path() -> std::path::PathBuf { crate::studio_dir().join("arm.json") }
 
@@ -194,10 +211,10 @@ impl ArmHub {
         let saved = load_saved();
         let (tx, rx) = channel();
         Self {
-            tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None),
+            tx: Mutex::new(tx), rx: Mutex::new(Some(rx)), frame: Mutex::new(None), probe: Mutex::new(None),
             status: Mutex::new(ArmStatus {
                 connected: None, sim_ee: false, homed: false, mode: "idle", pose: None, alarms: Vec::new(), trusted: true, untrusted_why: None,
-                residual_history: Vec::new(), error: None, clamped_from: None,
+                residual_history: Vec::new(), loop_hz: 0.0, error: None, clamped_from: None,
                 ee_ir: None, ee_seen: false, ee_reported_world: None, ee_error_mm: None, skeleton: None, candidates: Vec::new(),
                 target: None, target_id: None, target_lost: false, drift_mm: [0.0; 3], follow: None, goal: None, goal_view: None,
                 calibration: saved.calibration, calibration_progress: None, config: saved.config,
@@ -243,7 +260,7 @@ enum Mode {
     Moving,
     /// `pick`: the dot the user chose (None = nearest the tool, then keep
     /// it). `had_target`: a dot was held last tick (loss = transition, stop once).
-    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, at: Instant },
+    Following { fs: arm::FollowState, target_id: Option<u64>, pick: Option<u64>, had_target: bool, at: Instant, next: Option<V3> },
     Calibrating { stops: Vec<[f64; 3]>, i: usize, sent: bool, reached: Option<Instant>, buf: Vec<(Matrix3<f64>, V3)>, samples: Vec<CalSample> },
 }
 
@@ -256,6 +273,7 @@ struct Worker {
     /// Consecutive ticks IR disagreed with the reported pose.
     over: u32,
     last_lost_step_check: Instant,
+    last_alarm_check: Instant,
     /// Sim only: add the demo target dot when no real tracks arrive.
     sim_dot: bool,
 }
@@ -264,7 +282,7 @@ fn e(err: impl std::fmt::Display) -> String { err.to_string() }
 
 impl Worker {
     fn new(state: AppState) -> Self {
-        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now() }
+        Self { state, arm: None, sim: None, mode: Mode::Idle, drift: Drift::default(), last_xyz: None, still_since: Instant::now(), tick: 0, sim_dot: true, homing: false, was_homed: false, over: 0, last_lost_step_check: Instant::now(), last_alarm_check: Instant::now() }
     }
 
     fn set<F: FnOnce(&mut ArmStatus)>(&self, f: F) { f(&mut self.state.arm.status.lock()) }
@@ -286,6 +304,8 @@ impl Worker {
     }
 
     fn run(mut self, rx: Receiver<Cmd>) {
+        let mut published = Instant::now();
+        let (mut rate_at, mut rate_n) = (Instant::now(), 0u32);
         loop {
             let started = Instant::now();
             while let Ok(cmd) = rx.try_recv() { self.handle(cmd) }
@@ -294,9 +314,12 @@ impl Worker {
             // Every homed flip, with why: "Press Home" mid-follow must be attributable.
             let (homed, mode, err) = { let s = self.state.arm.status.lock(); (s.homed, s.mode, s.error.clone()) };
             if homed != self.was_homed { tracing::info!(homed, mode, error = ?err, homing = self.homing, "arm homed changed"); self.was_homed = homed; }
-            // Every tick (20 Hz): the 3D view and pads draw from this.
-            publish(&self.state, "arm", &*self.state.arm.status.lock());
-            std::thread::sleep(TICK.saturating_sub(started.elapsed()));
+            // 20 Hz to the UI, whatever the control rate.
+            rate_n += 1;
+            if rate_at.elapsed() >= Duration::from_secs(1) { let hz = f64::from(rate_n) / rate_at.elapsed().as_secs_f64(); self.set(|s| s.loop_hz = hz); rate_at = Instant::now(); rate_n = 0; }
+            if published.elapsed() >= PUBLISH_EVERY { publish(&self.state, "arm", &*self.state.arm.status.lock()); published = Instant::now(); }
+            let tick = if matches!(self.mode, Mode::Following { .. }) { SERVO_TICK } else { TICK };
+            std::thread::sleep(tick.saturating_sub(started.elapsed()));
         }
     }
 
@@ -375,7 +398,7 @@ impl Worker {
                         Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true, pick) => {
                             if cal.is_none() { return Err("calibrate the arm before following".into()) }
-                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, at: Instant::now() };
+                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, at: Instant::now(), next: None };
                         }
                         Cmd::Calibrate => {
                             let pose = arm.pose().map_err(e)?;
@@ -396,7 +419,18 @@ impl Worker {
     fn step(&mut self) -> Result<(), String> {
         let homed = self.state.arm.status.lock().homed;
         let Some(arm) = self.arm.as_mut() else { return Ok(()) };
-        let pose = arm.pose().map_err(e)?;
+        // Following: read the pose and send the setpoint computed last cycle
+        // in ONE serial exchange (pipelined); the setpoint advances only
+        // when the controller took it.
+        let pose = match &mut self.mode {
+            Mode::Following { fs, next, .. } => {
+                let n = next.take();
+                let (pose, taken) = arm.servo(n.map(Into::into)).map_err(e)?;
+                if taken { fs.sp = n }
+                pose
+            }
+            _ => arm.pose().map_err(e)?,
+        };
         // Lost-step check: when a move finishes and every 2 s while idle,
         // once homed (before a Home every joint reads as lost).
         let mut check = false;
@@ -415,7 +449,8 @@ impl Worker {
             arm.check_lost_steps().map_err(e)?;
             self.last_lost_step_check = Instant::now();
         }
-        let alarms = if self.tick % 10 == 0 || check { Some(arm.alarms().map_err(e)?) } else { None };
+        // Alarms twice a second (one more serial round trip: not every servo cycle).
+        let alarms = if self.last_alarm_check.elapsed() >= ALARMS_EVERY || check { self.last_alarm_check = Instant::now(); Some(arm.alarms().map_err(e)?) } else { None };
         self.step_with(pose, alarms)
     }
 
@@ -468,6 +503,14 @@ impl Worker {
             .map(|f| (f.tracks.clone(), f.bodies.clone()))
             .unwrap_or_default();
         let (cfg, cal) = { let s = self.state.arm.status.lock(); (s.config.clone(), s.calibration.clone()) };
+        // Bench probe: a virtual dot on a known path (robot frame -> world).
+        if let (Some((p, t0)), Some(c)) = (*self.state.arm.probe.lock(), cal.as_ref()) {
+            let t = t0.elapsed().as_secs_f64();
+            let w = 2.0 * std::f64::consts::PI * p.hz;
+            let r = V3::from(p.center) + V3::from(p.amp) * (w * t).sin();
+            let v = c.rot() * (V3::from(p.amp) * (w * (w * t).cos()));
+            tracks.push(TrackedMarker { id: PROBE_ID, position: c.to_world(r).into(), hits: 100, velocity: v.into(), state: "confirmed", quality: 1.0, age_s: t });
+        }
         // End effector: the configured body, or the sim's own.
         let ee_body: Option<(Matrix3<f64>, V3)> = match self.sim.as_mut() {
             Some(sim) => {
@@ -502,7 +545,7 @@ impl Worker {
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Moving => mode_name = "moving",
-            Mode::Following { fs, target_id, pick, had_target, at } => {
+            Mode::Following { fs, target_id, pick, had_target, at, next } => {
                 mode_name = "following";
                 let (c, w) = cal.as_ref().zip(tool_world).ok_or("following without a calibration")?;
                 // A chosen dot is followed only while it lives (never swapped
@@ -525,15 +568,13 @@ impl Worker {
                     target = Some((t.id, t.position));
                     let s = arm::follow_step(t.position.into(), t.velocity.into(), xyz, std::mem::replace(at, Instant::now()).elapsed().as_secs_f64(), fs, &self.drift, c, &cfg.follow, &cfg.workspace, arm::tool_offset(&pose));
                     // The setpoint advances only when the controller took it.
-                    match s.command_robot {
-                        Some(cmd) => if arm.stream_to(cmd).map_err(e)? { fs.sp = Some(cmd.into()); fs.vel = s.next_vel.into() },
-                        None => fs.vel = V3::zeros(),
-                    }
+                    // Sent with the next cycle's pose read (one serial exchange).
+                    *next = s.command_robot.map(Into::into);
                     follow = Some(s);
                 } else {
                     // Target lost: flush the queued setpoints so the arm stops now,
                     // not after finishing the motion it was streaming.
-                    if *had_target { arm.stop().map_err(e)?; *had_target = false; *fs = arm::FollowState::keeping_bearing(fs.dir); }
+                    if *had_target { arm.stop().map_err(e)?; *had_target = false; *fs = arm::FollowState::keeping_bearing(fs.dir); *next = None; }
                     lost = true;
                 }
             }
@@ -666,9 +707,19 @@ pub async fn move_to(State(state): State<AppState>, Json(r): Json<MoveRequest>) 
 }
 
 #[derive(Deserialize)]
-pub struct FollowRequest { enabled: bool, #[serde(default)] target_id: Option<u64> }
+pub struct FollowRequest { enabled: bool, #[serde(default)] target_id: Option<u64>, #[serde(default)] probe: Option<Probe> }
 
-pub async fn follow(State(state): State<AppState>, Json(r): Json<FollowRequest>) -> &'static str { state.arm.send(Cmd::Follow(r.enabled, r.target_id)); "ok" }
+/// A virtual dot for bench-testing follow on the real arm without a marker:
+/// robot frame, `center + amp * sin(2π f t)` per axis, fed in as dot #999
+/// with its true velocity, mapped through the calibration like IR.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Probe { center: [f64; 3], amp: [f64; 3], hz: f64 }
+
+pub async fn follow(State(state): State<AppState>, Json(r): Json<FollowRequest>) -> &'static str {
+    *state.arm.probe.lock() = r.probe.filter(|_| r.enabled).map(|p| (p, Instant::now()));
+    state.arm.send(Cmd::Follow(r.enabled, if r.probe.is_some() { Some(PROBE_ID) } else { r.target_id }));
+    "ok"
+}
 
 
 pub async fn config(State(state): State<AppState>, Json(c): Json<ArmConfig>) -> ApiResult<Json<ArmConfig>> {
@@ -690,7 +741,8 @@ mod tests {
         // studio_dir() is per process: an arm.json from an earlier run may have loaded.
         state.arm.status.lock().calibration = None;
         // Straight into the status, not Cmd::Config: that would save arm.json.
-        state.arm.status.lock().config.speed_pct = 100.0;
+        // A fresh config: an arm.json left by an earlier run may hold other gains.
+        state.arm.status.lock().config = ArmConfig { speed_pct: 100.0, ..ArmConfig::default() };
         let mut w = Worker::new(state.clone());
         w.handle(Cmd::Connect { driver: "sim".into(), port: None });
         (state, w)
@@ -787,7 +839,9 @@ mod tests {
         w.handle(Cmd::Follow(true, Some(7)));
         state.recorder.start(&std::env::temp_dir(), "tracking").expect("start recording");
         let before = state.recorder.recorded();
-        for i in 0..400 { tick(&mut w, &[(99, near), (7, wander(f64::from(i) * 0.02))]) }
+        // ~30 mm/s: these markers carry no velocity (prediction is covered in
+        // arm::tests), so a faster dot is trailed by the sim's 100 ms queue.
+        for i in 0..400 { tick(&mut w, &[(99, near), (7, wander(f64::from(i) * 0.005))]) }
         let recorded = state.recorder.recorded() - before;
         let rrd = state.recorder.stop().expect("stop recording");
         assert!(recorded >= 300, "arm ticks recorded: {recorded}");
@@ -899,7 +953,7 @@ mod tests {
     fn config_rejects_unsafe_values() {
         assert!(ArmConfig::default().validate().is_ok());
         let mut c = ArmConfig::default();
-        c.follow.gain = 3.0;
+        c.follow.drift_gain = 3.0;
         assert!(c.validate().is_err());
         let mut c = ArmConfig::default();
         c.workspace.joint_limits[2][1] = 95.0;

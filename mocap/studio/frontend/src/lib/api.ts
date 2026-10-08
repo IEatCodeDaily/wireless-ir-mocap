@@ -41,7 +41,7 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
 /* Robot arm (server: arm_routes.rs). Robot-frame mm unless named _world / world. */
 export type V3 = [number, number, number];
 export interface ArmConfig {
-  follow: { distance_mm: number; gain: number; max_step_mm: number; deadband_mm: number; drift_gain: number; max_accel_mm_s2: number; kp: number; ki: number; kd: number; arm_delay_s: number };
+  follow: { distance_mm: number; max_speed_mm_s: number; max_accel_mm_s2: number; deadband_mm: number; drift_gain: number; kp: number; ki: number; kd: number; arm_delay_s: number };
   /* Joint envelope above floor_z_mm, off the base rim; joint_limits only tighten the manual's. */
   workspace: { floor_z_mm: number; no_go_r_mm: number; no_go_z_mm: number; joint_limits: [number, number][] };
   speed_pct: number;
@@ -65,6 +65,8 @@ export interface ArmStatus {
   untrusted_why: string | null;
   /* |IR - reported|, mm, last ~10 s; null = body not seen that tick (NaN on the wire). */
   residual_history: (number | null)[];
+  /** Control loop rate, Hz (~65 following on a Dobot). */
+  loop_hz: number;
   error: string | null;
   /* The last move was out of reach: this is what was asked, `goal` where it went. */
   clamped_from: V3 | null;
