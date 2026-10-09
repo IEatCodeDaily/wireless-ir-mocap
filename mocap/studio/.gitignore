@@ -14,3 +14,8 @@
 /frontend/node_modules
 /frontend/.next
 /frontend/out
+
+# Per-studio runtime state (this machine's rig): arm config/calibration, last tracking knobs, logs
+/arm.json
+/tracking_start.json
+/logs/
