@@ -4,7 +4,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { api, type NodeState } from "@/lib/api";
-import { useStore, STUDIO_EVENT, type StudioEvent, type Detection } from "@/lib/store";
+import { useStore, STUDIO_EVENT, UI_FLUSH_MS, type StudioEvent, type Detection } from "@/lib/store";
 import { effectiveIntrinsic } from "@/components/calibration/records";
 import { RecordToggle } from "@/components/record-toggle";
 import { CadenceSelect } from "@/components/cadence-select";
@@ -193,7 +193,7 @@ export default function TrackingPage() {
     return () => clearInterval(id);
   }, [feeding, status.data?.generation]);
   /* pose3d events land in the query cache (setQueryData, no fetch), coalesced
-   * to one write per animation frame like the centroid store. */
+   * to one write per UI_FLUSH_MS like the centroid store. */
   const trackData = useQuery<Tracks>({ queryKey: ["tracking-tracks"], queryFn: async () => ({}), enabled: false, initialData: {} });
   const bodyData = useQuery<Bodies>({ queryKey: ["tracking-bodies"], queryFn: async () => ({}), enabled: false, initialData: {} });
   useEffect(() => {
@@ -204,15 +204,15 @@ export default function TrackingPage() {
       const event = (raw as CustomEvent<StudioEvent<unknown>>).detail;
       if (event.event !== "pose3d") return;
       pending.push([event.payload, Date.now()]); // arrival time: a batch holds several updates per track
-      frame ??= requestAnimationFrame(() => {
+      frame ??= window.setTimeout(() => {
         frame = undefined;
         const batch = pending; pending = [];
         queryClient.setQueryData<Tracks>(["tracking-tracks"], (old = {}) => batch.reduce<Tracks>((tracks, [payload, at]) => ingest(tracks, payload, at), old));
         queryClient.setQueryData<Bodies>(["tracking-bodies"], (old = {}) => batch.reduce<Bodies>((bodies, [payload, at]) => ingestBodies(bodies, payload, at), old));
-      });
+      }, UI_FLUSH_MS);
     };
     window.addEventListener(STUDIO_EVENT, listener);
-    return () => { window.removeEventListener(STUDIO_EVENT, listener); if (frame !== undefined) cancelAnimationFrame(frame); };
+    return () => { window.removeEventListener(STUDIO_EVENT, listener); if (frame !== undefined) window.clearTimeout(frame); };
   }, [queryClient, feeding]);
   const tracks = visibleTracks(trackData.data, now);
   const liveBodies = Object.values(bodyData.data).filter((body) => now - body.lastMs <= BODY_DROP_MS);

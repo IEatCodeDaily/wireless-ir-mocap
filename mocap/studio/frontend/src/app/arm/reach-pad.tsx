@@ -28,13 +28,16 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
   // The outlines follow the target only while someone can drag it: during
   // follow (disabled) the pose moves every push, and re-running ~10^5 reach
   // checks per change took a whole core. 5 mm / 3 deg otherwise.
-  const live = useRef<V3 | null>(null);
-  if (!disabled || !live.current) live.current = target;
-  const anchor = live.current;
+  const live = useRef<{ at: V3 | null; tool: V3 | null }>({ at: null, tool: null });
+  if (!disabled || !live.current.at) live.current = { at: target, tool };
+  const anchor = live.current.at;
   const z = Math.round((anchor?.[2] ?? 0) / 5) * 5;
   const yawT = anchor ? Math.round((Math.atan2(anchor[1], anchor[0]) * 180) / Math.PI / 3) * 3 * Math.PI / 180 : 0;
-  const toolKey = tool?.map((v) => Math.round(v / 2) * 2).join(",") ?? "";
-  const toolR = useMemo(() => tool && tool.map((v) => Math.round(v / 2) * 2) as V3, [toolKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The tool offset is solved from the live pose: it jitters across rounding
+  // edges while the arm moves, so it's frozen with the anchor too.
+  const toolA = live.current.tool;
+  const toolKey = toolA?.map((v) => Math.round(v / 2) * 2).join(",") ?? "";
+  const toolR = useMemo(() => toolA && toolA.map((v) => Math.round(v / 2) * 2) as V3, [toolKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const wsKey = JSON.stringify(ws);
   const wsR = useMemo(() => ws, [wsKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [j1lo, j1hi] = ws.joint_limits[0];

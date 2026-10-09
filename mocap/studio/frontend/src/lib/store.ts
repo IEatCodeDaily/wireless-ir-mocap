@@ -103,6 +103,9 @@ const PUSHED_QUERIES: Record<string, string[]> = {
   arm: ["arm"],
 };
 
+/* High-rate pushes (centroids, poses) reach React at most this often. */
+export const UI_FLUSH_MS = 50;
+
 // Mounted once via the layout's <WebSocketProvider>.
 export function useWebSocket() {
   const setNodes = useStore((s) => s.setNodes);
@@ -154,16 +157,17 @@ export function useWebSocket() {
         } else if (event.event === "calibration") {
           setCalibration(event.payload as CalibrationProgress);
         } else if (event.event === "centroids") {
-          /* ~cameras x fps events/s: coalesce into one store write per
-           * animation frame so React renders at display rate, not packet rate. */
+          /* ~cameras x fps events/s (~120): coalesce into one store write per
+           * UI_FLUSH_MS. Per animation frame (60/s) re-rendered the tracking
+           * page ~3400 DOM changes/s; 20/s is more than anyone reads. */
           const packet = event.payload as { camera_id: number; sequence: number; width: number; height: number; fps: number; markers: Detection["markers"] };
           pendingDetections[packet.camera_id] = { node_id: packet.camera_id, sequence: packet.sequence, width: packet.width, height: packet.height, fps: packet.fps, markers: packet.markers, marker_count: packet.markers.length, received_ms: Date.now() };
-          flush ??= requestAnimationFrame(() => {
+          flush ??= window.setTimeout(() => {
             flush = undefined;
             const batch = pendingDetections;
             pendingDetections = {};
             useStore.setState((state) => ({ detections: { ...state.detections, ...batch } }));
-          });
+          }, UI_FLUSH_MS);
         }
         window.dispatchEvent(new CustomEvent(STUDIO_EVENT, { detail: event }));
       };
@@ -180,6 +184,7 @@ export function useWebSocket() {
     return () => {
       mounted = false;
       if (reconnect !== undefined) window.clearTimeout(reconnect);
+      if (flush !== undefined) window.clearTimeout(flush);
       socket?.close();
     };
   }, [queryClient, setCalibration, setNodes, setWsConnected]);
