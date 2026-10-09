@@ -179,16 +179,21 @@ export function VolumeLegend({ children }: { children?: ReactNode }) {
  * instead (time constant EASE_S, about one update period of lag); jumps
  * beyond SNAP_M are taken at once so a re-acquired marker never sweeps. */
 const EASE_S = 0.025, SNAP_M = 0.15;
+/* The canvas draws on demand (frameloop="demand"): a new pose asks for a
+ * frame, and each eased step asks for the next until it has landed. */
 export function useEased(ref: RefObject<THREE.Object3D | null>, position: THREE.Vector3, quaternion?: THREE.Quaternion) {
   const target = useRef({ position, quaternion });
   target.current = { position, quaternion };
+  const invalidate = useThree((s) => s.invalidate);
   useLayoutEffect(() => { ref.current?.position.copy(position); if (quaternion) ref.current?.quaternion.copy(quaternion); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => { invalidate(); });
   useFrame((_, dt) => {
     const o = ref.current, t = target.current;
     if (!o) return;
-    const k = o.position.distanceTo(t.position) > SNAP_M ? 1 : 1 - Math.exp(-dt / EASE_S);
+    const k = o.position.distanceTo(t.position) > SNAP_M ? 1 : 1 - Math.exp(-Math.min(dt, 0.1) / EASE_S);
     o.position.lerp(t.position, k);
     if (t.quaternion) o.quaternion.slerp(t.quaternion, k);
+    if (o.position.distanceToSquared(t.position) > 1e-10 || (t.quaternion && o.quaternion.angleTo(t.quaternion) > 1e-4)) invalidate();
   });
 }
 
@@ -317,7 +322,7 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
   if (!cams.length) return <p className="grid h-full place-items-center p-8 text-center text-sm text-muted-foreground">No extrinsic solution saved. Solve extrinsics first.</p>;
   // R3F's Canvas measures its parent, so a full-height parent is all the resize wiring needed.
   return <div className="h-full min-h-0" aria-label="Calibrated 3D tracking area">
-    <Canvas gl={{ powerPreference: "high-performance" /* dGPU on hybrid laptops */ }} camera={{ position: layout.orbit.position.toArray(), fov: 50, up: [0, 0, 1], near: 0.005 }}>
+    <Canvas frameloop="demand" gl={{ powerPreference: "high-performance" /* dGPU on hybrid laptops */ }} camera={{ position: layout.orbit.position.toArray(), fov: 50, up: [0, 0, 1], near: 0.005 }}>
       <ambientLight intensity={0.7} /><directionalLight position={[2, 3, 2]} />
       {/* Board frame: the checkerboard is the XY plane. */}
       {/* Demoted (slate, near background) so the data wins. */}

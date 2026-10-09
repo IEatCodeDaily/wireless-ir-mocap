@@ -17,14 +17,23 @@ const m = (p: V3) => new THREE.Vector3(p[0] / 1000, p[1] / 1000, p[2] / 1000);
 export const residualColor = (mm: number | null | undefined) => mm == null ? "#64748b" : mm < 2 ? "#34d399" : mm < 5 ? "#fbbf24" : "#f87171";
 const TABLE_Z = -138; // robot frame, mm (arm.rs TABLE_Z_MM)
 
-/* Status arrives at 20 Hz; ease what moves toward it every drawn frame
- * (25 ms time constant) so the tool glides instead of stepping. */
+/* Status arrives at 20 Hz; ease what moves toward it (25 ms time constant)
+ * so the tool glides instead of stepping. The canvas only draws on demand:
+ * each step asks for the next frame until the glide has landed (a 60 fps
+ * render loop with nothing moving cost 60% of a core). */
 function Eased({ at, children }: { at: THREE.Vector3; children: ReactNode }) {
   const ref = useRef<THREE.Group>(null);
   const target = useRef(at);
   target.current = at;
+  const invalidate = useThree((s) => s.invalidate);
   useLayoutEffect(() => { ref.current?.position.copy(at); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  useFrame((_, dt) => { ref.current?.position.lerp(target.current, 1 - Math.exp(-dt / 0.025)); });
+  useLayoutEffect(() => { invalidate(); }, [at.x, at.y, at.z, invalidate]);
+  useFrame((_, dt) => {
+    const g = ref.current;
+    if (!g) return;
+    g.position.lerp(target.current, 1 - Math.exp(-Math.min(dt, 0.1) / 0.025));
+    if (g.position.distanceToSquared(target.current) > 1e-10) invalidate();
+  });
   return <group ref={ref}>{children}</group>;
 }
 
@@ -86,7 +95,7 @@ export function ArmScene({ s, pick, onPick }: { s: ArmStatus; pick: number | nul
   const shown = cal ? s.candidates : [];
   // Everything the arm can reach (the J1 swing at full reach, up to the envelope's top) plus the base: fixed per frame.
   const fitPoints = [table, ...swing.filter((_, i) => i % 6 === 0), origin.clone().addScaledVector(up, 0.17)];
-  return <Canvas camera={{ fov: 40, near: 0.005, position: [1, -1, 1] }}>
+  return <Canvas frameloop="demand" camera={{ fov: 40, near: 0.005, position: [1, -1, 1] }}>
     <Fit points={fitPoints} up={up} x={x} fitKey={key} />
     <gridHelper args={[0.8, 16, "#334155", "#1e293b"]} position={table} quaternion={new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), up)} />
     {/* Base orientation: robot +x (J1 = 0) and +y on the table, the J1 swing, the base. */}

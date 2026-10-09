@@ -25,10 +25,16 @@ export function ReachPad({ pose, goal, ws, tool, disabled, onMove }: {
   // The outlines below run ~10^5 reach checks: key them on values rounded to
   // what the drawing resolves (1 mm, 1 deg), not on every 10 Hz status push
   // (a fresh `tool` array each time made them recompute every tick: 50% CPU).
-  const z = Math.round(target?.[2] ?? 0);
-  const yawT = target ? Math.round((Math.atan2(target[1], target[0]) * 180) / Math.PI) * Math.PI / 180 : 0;
-  const toolKey = tool?.map((v) => Math.round(v)).join(",") ?? "";
-  const toolR = useMemo(() => tool && tool.map((v) => Math.round(v)) as V3, [toolKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The outlines follow the target only while someone can drag it: during
+  // follow (disabled) the pose moves every push, and re-running ~10^5 reach
+  // checks per change took a whole core. 5 mm / 3 deg otherwise.
+  const live = useRef<V3 | null>(null);
+  if (!disabled || !live.current) live.current = target;
+  const anchor = live.current;
+  const z = Math.round((anchor?.[2] ?? 0) / 5) * 5;
+  const yawT = anchor ? Math.round((Math.atan2(anchor[1], anchor[0]) * 180) / Math.PI / 3) * 3 * Math.PI / 180 : 0;
+  const toolKey = tool?.map((v) => Math.round(v / 2) * 2).join(",") ?? "";
+  const toolR = useMemo(() => tool && tool.map((v) => Math.round(v / 2) * 2) as V3, [toolKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const wsKey = JSON.stringify(ws);
   const wsR = useMemo(() => ws, [wsKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [j1lo, j1hi] = ws.joint_limits[0];
