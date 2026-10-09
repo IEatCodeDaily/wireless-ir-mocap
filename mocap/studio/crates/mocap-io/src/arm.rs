@@ -109,9 +109,28 @@ impl Arm for SimArm {
 /// Dobot Magician Communication Protocol v1.1.5 over the USB serial port.
 /// Every motion is a *queued* command; the controller reports how far
 /// through the queue it is, which is how `idle`/`stream_to` pace themselves.
-pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64 }
+pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64, stall: Stall }
 /// Setpoints the follow loop keeps queued ahead of the arm (see `servo`).
 const SERVO_DEPTH: u64 = 3;
+/// The CP planner can hang on a queued point (live: 10 s, the pose frozen
+/// while follow kept sending; bench: 0.1-3 s). A streamed point takes
+/// ~10-40 ms, so a queue index AND pose unchanged this long with points
+/// waiting is a hang (a long move keeps the index but moves the pose):
+/// `servo` restarts the queue and streaming carries on.
+const SERVO_STALL: Duration = Duration::from_millis(300);
+#[derive(Default)]
+struct Stall(Option<(u64, [f64; 3], Instant)>);
+impl Stall {
+    /// Points are waiting (`queued` > `index`), and neither the executing
+    /// index nor the pose (0.2 mm) has moved for SERVO_STALL.
+    fn check(&mut self, index: u64, queued: u64, xyz: [f64; 3], now: Instant) -> bool {
+        if index >= queued { self.0 = None; return false }
+        match self.0 {
+            Some((i, at, since)) if i == index && (V3::from(at) - V3::from(xyz)).norm() < 0.2 => now - since >= SERVO_STALL,
+            _ => { self.0 = Some((index, xyz, now)); false }
+        }
+    }
+}
 
 const RW: u8 = 0x01;
 const QUEUED: u8 = 0x02;
@@ -185,7 +204,7 @@ impl Dobot {
         // call, not a byte per call. (The timeout also bounds writes: 1 ms
         // failed Home with "failed to write whole buffer".)
         let port = std::io::BufReader::with_capacity(256, serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?);
-        let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg };
+        let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg, stall: Stall::default() };
         d.init()?;
         Ok(d)
     }
@@ -198,10 +217,10 @@ impl Dobot {
         // CP: planned acc, junction velocity, acc; non-real-time planner.
         // Measured on the arm (30 mm step at Home, to 90%): 200 -> 630-955 ms,
         // 400 -> 460-680 ms, 800 -> 495-511 ms, no alarms; realtime mode no better.
-        // Junction velocity 300 (was 800): a clean 25 mm z sine streamed raw,
-        // 4-5 runs each: residual 0.41-0.65 mm, lag 75-80 ms vs 0.51-0.95 mm,
-        // 100-115 ms; 100-200 no better and less repeatable.
-        let mut cp = f32s(&[800.0, 300.0, 800.0]);
+        // Junction velocity 800, not 300: 300 was a little smoother on a clean
+        // sine (0.41-0.65 vs 0.51-0.95 mm) but with 0.15 mm of dot noise it
+        // froze (309 ms, 1/10 runs; 800: 0/10) and a live run hung 10 s.
+        let mut cp = f32s(&[800.0, 800.0, 800.0]);
         cp.push(0);
         d.request(CP_PARAMS, RW, &cp)?;
         d.request(LOST_STEP_PARAMS, RW, &f32s(&[lost_step_deg]))?;
@@ -301,7 +320,12 @@ impl Arm for Dobot {
             // streaming stalled (the next exchange's input flush dropped it).
             if pose.is_some() && index && (taken || send.is_none()) { break }
         }
-        Ok((pose.ok_or_else(|| anyhow!("dobot: no pose in servo reply"))?, taken))
+        let pose = pose.ok_or_else(|| anyhow!("dobot: no pose in servo reply"))?;
+        if self.stall.check(self.seen_index, self.last_queued, pose.xyz, Instant::now()) {
+            tracing::warn!(index = self.seen_index, queued = self.last_queued, "dobot: CP planner stalled; restarting the queue");
+            self.stop()?;
+        }
+        Ok((pose, taken))
     }
     fn idle(&mut self) -> Result<bool> { Ok(self.queue_index()? >= self.last_queued) }
     /// After a lost-step alarm the controller's queue stays halted: a Home
@@ -315,6 +339,7 @@ impl Arm for Dobot {
         self.request(Q_START, RW, &[])?;
         self.last_queued = self.queue_index()?;
         self.seen_index = self.last_queued;
+        self.stall = Stall::default();
         Ok(())
     }
     fn alarms(&mut self) -> Result<Vec<u8>> { Ok(alarm_bits(&self.request(GET_ALARMS, 0, &[])?)) }
@@ -1558,6 +1583,25 @@ mod tests {
         for x in (0..=350).step_by(10) { for z in (-140..=200).step_by(5) {
             if let Ok(j) = inner.allows(V3::new(x as f64, 0.0, z as f64), tool) { assert!(j[2] <= EE_J3_MAX_DEG - LIMIT_MARGIN_DEG - 5.0 + 1e-6, "J3 {:.1}", j[2]) }
         } }
+    }
+
+    /// A planner hang (index and pose frozen with points waiting) is caught
+    /// after SERVO_STALL; a slow move (pose moving), an empty queue, or an
+    /// advancing index is not.
+    #[test]
+    fn servo_stall_detects_a_frozen_queue_only() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = Stall::default();
+        assert!(!s.check(5, 8, [250.0, 0.0, 0.0], at(0)));
+        assert!(!s.check(5, 8, [250.0, 0.0, 0.1], at(200)));
+        assert!(s.check(5, 8, [250.0, 0.0, 0.1], at(300)), "frozen 300 ms with points waiting");
+        let mut s = Stall::default();
+        for k in 0..20 { assert!(!s.check(5, 8, [250.0, 0.0, k as f64 * 0.5], at(k * 50)), "pose moving: a long move, not a hang") }
+        let mut s = Stall::default();
+        for k in 0..20 { assert!(!s.check(5 + k, 8 + k, [250.0, 0.0, 0.0], at(k * 50)), "index advancing") }
+        let mut s = Stall::default();
+        for k in 0..20 { assert!(!s.check(8, 8, [250.0, 0.0, 0.0], at(k * 50)), "queue empty: idle, not stalled") }
     }
 
     /// The controller's planner can hang on a tiny CP move (every reversal
