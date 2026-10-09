@@ -346,8 +346,6 @@ impl Worker {
             let started = Instant::now();
             while let Ok(cmd) = rx.try_recv() { self.handle(cmd) }
             if let Err(e) = self.step() { self.fail(e) }
-            // Diagnostic: a slow control tick (normal ~10 ms) pauses streaming.
-            if started.elapsed() > Duration::from_millis(60) { tracing::warn!(ms = started.elapsed().as_millis() as u64, mode = ?std::mem::discriminant(&self.mode), "arm: slow control tick") }
             self.tick += 1;
             // Every homed flip, with why: "Press Home" mid-follow must be attributable.
             let (homed, mode, err) = { let s = self.state.arm.status.lock(); (s.homed, s.mode, s.error.clone()) };

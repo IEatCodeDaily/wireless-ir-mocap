@@ -1599,17 +1599,6 @@ mod tests {
         } }
     }
 
-    #[test]
-    #[ignore]
-    fn debug_hold_point_cost() {
-        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
-        for t in [V3::new(269.4, -50.3, 26.4), V3::new(268.5, -49.2, 27.0), V3::new(250.0, 0.0, 0.0), V3::new(259.8, -7.5, -19.9), V3::new(240.6, 20.2, 20.9)] {
-            let t0 = Instant::now();
-            let g = hold_point(t, V3::x(), 0.0, &ws, tool, V3::new(250.0, 0.0, 0.0));
-            eprintln!("{t:?}: allowed {:?} -> {g:?} in {:.1} ms", ws.allows(t, tool).is_ok(), t0.elapsed().as_secs_f64() * 1e3);
-        }
-    }
-
     /// A planner hang (index and pose frozen with points waiting) is caught
     /// after SERVO_STALL; a slow move (pose moving), an empty queue, or an
     /// advancing index is not.
