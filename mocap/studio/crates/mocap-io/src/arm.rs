@@ -114,19 +114,23 @@ pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, la
 const SERVO_DEPTH: u64 = 3;
 /// The CP planner can hang on a queued point (live: 10 s, the pose frozen
 /// while follow kept sending; bench: 0.1-3 s). A streamed point takes
-/// ~10-40 ms, so a queue index AND pose unchanged this long with points
-/// waiting is a hang (a long move keeps the index but moves the pose):
-/// `servo` restarts the queue and streaming carries on.
+/// ~10-40 ms, so a queue index unchanged this long with points waiting, the
+/// pose within STALL_CREEP_MM, is a hang: `servo` restarts the queue and
+/// streaming carries on. Not "pose frozen": a hung planner can also creep
+/// (live: ~2 mm/s for 23 s, off on its own heading until it hit a joint
+/// limit), and 0.2 mm let that through. A real point is a few mm at most and
+/// moves faster than 5 mm/s.
 const SERVO_STALL: Duration = Duration::from_millis(300);
+const STALL_CREEP_MM: f64 = 1.5;
 #[derive(Default)]
 struct Stall(Option<(u64, [f64; 3], Instant)>);
 impl Stall {
-    /// Points are waiting (`queued` > `index`), and neither the executing
-    /// index nor the pose (0.2 mm) has moved for SERVO_STALL.
+    /// Points are waiting (`queued` > `index`), the executing index hasn't
+    /// moved for SERVO_STALL, and the pose moved less than STALL_CREEP_MM.
     fn check(&mut self, index: u64, queued: u64, xyz: [f64; 3], now: Instant) -> bool {
         if index >= queued { self.0 = None; return false }
         match self.0 {
-            Some((i, at, since)) if i == index && (V3::from(at) - V3::from(xyz)).norm() < 0.2 => now - since >= SERVO_STALL,
+            Some((i, at, since)) if i == index && (V3::from(at) - V3::from(xyz)).norm() < STALL_CREEP_MM => now - since >= SERVO_STALL,
             _ => { self.0 = Some((index, xyz, now)); false }
         }
     }
@@ -220,7 +224,13 @@ impl Dobot {
         // Junction velocity 800, not 300: 300 was a little smoother on a clean
         // sine (0.41-0.65 vs 0.51-0.95 mm) but with 0.15 mm of dot noise it
         // froze (309 ms, 1/10 runs; 800: 0/10) and a live run hung 10 s.
-        let mut cp = f32s(&[800.0, 800.0, 800.0]);
+        // Planned acc / acc 1400, not 800: 800 capped a streamed line at
+        // ~180-240 mm/s whatever was commanded (the arm trailed the command
+        // 80-160 mm half the time live); 1400 reaches 210-275. Noisy sine +
+        // 20 mm step, 9 runs each: residual 0.61-1.18 vs 0.96-1.24 mm, step
+        // 90% at 205-244 vs 254-284 ms. 2000-3000 were faster still but
+        // 1 run in 4 jumped (residual 3-14 mm).
+        let mut cp = f32s(&[1400.0, 800.0, 1400.0]);
         cp.push(0);
         d.request(CP_PARAMS, RW, &cp)?;
         d.request(LOST_STEP_PARAMS, RW, &f32s(&[lost_step_deg]))?;
@@ -1668,7 +1678,10 @@ mod tests {
         assert!(!s.check(5, 8, [250.0, 0.0, 0.1], at(200)));
         assert!(s.check(5, 8, [250.0, 0.0, 0.1], at(300)), "frozen 300 ms with points waiting");
         let mut s = Stall::default();
-        for k in 0..20 { assert!(!s.check(5, 8, [250.0, 0.0, k as f64 * 0.5], at(k * 50)), "pose moving: a long move, not a hang") }
+        for k in 0..20 { assert!(!s.check(5, 8, [250.0, 0.0, k as f64 * 0.5], at(k * 50)), "pose moving 10 mm/s: a long move, not a hang") }
+        // A hung planner creeping 2 mm/s on its own (live, until a joint limit).
+        let mut s = Stall::default();
+        assert!((0..8).any(|k| s.check(5, 8, [250.0, 0.0, k as f64 * 0.1], at(k * 50))), "a 2 mm/s creep with the index frozen is a hang");
         let mut s = Stall::default();
         for k in 0..20 { assert!(!s.check(5 + k, 8 + k, [250.0, 0.0, 0.0], at(k * 50)), "index advancing") }
         let mut s = Stall::default();
