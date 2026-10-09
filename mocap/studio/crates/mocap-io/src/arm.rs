@@ -696,6 +696,18 @@ impl Workspace {
         Ok(j)
     }
 
+    /// How far `p` is past this envelope: summed degrees past each joint
+    /// limit (with the command margin) and the elbow bounds, plus mm below
+    /// the floor. 0 = allowed by the joints and floor; None = out of reach.
+    pub fn excess(&self, p: V3, tool: V3) -> Option<f64> {
+        let j = joints_for(p, tool)?;
+        let m = LIMIT_MARGIN_DEG;
+        let past = |x: f64, lo: f64, hi: f64| (lo - x).max(0.0) + (x - hi).max(0.0);
+        let joints: f64 = (0..3).map(|k| past(j[k], self.joint_limits[k][0] + m, self.joint_limits[k][1] - m)).sum();
+        let e = self.elbow_inset_deg;
+        Some(joints + past(j[2] - j[1], ELBOW_MIN_DEG + e, ELBOW_MAX_DEG - e) + (self.floor_z_mm - p.z).max(0.0))
+    }
+
     /// `p` if allowed, else the allowed point nearest it on the straight
     /// line from `from` (which must be allowed): bisected to 0.1 mm.
     pub fn nearest(&self, p: V3, from: V3, tool: V3) -> Option<V3> {
@@ -964,14 +976,32 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
         next += nv * dt;
     }
     // Never leave the envelope: project, and drop the velocity into the wall.
-    // Outside it (after a manual move to the edge): step back in, checked only
-    // against the hard joint limits.
+    // Outside it (after a manual move to the edge, or a hair past the floor):
+    // a step may only shrink how far past it is, never grow it. (It used to
+    // take any step inside the manual's limits, J3 90: from the floor edge a
+    // straight run toward an inside goal crossed J3 81 against a configured
+    // 80, and J3 lost steps.)
     // Inside: the full step, else its xy or z part alone (slide along the
     // edge), else as far as the straight line stays inside. Only the part of
     // the velocity the envelope cut is dropped.
     let step = next - base;
     let safe = if ws.allows(base, tool).is_err() {
-        Some(next).filter(|n| reach(*n, tool).is_some()).unwrap_or(base)
+        // The spring's step if it doesn't go further out, else a step of the
+        // same length straight down the excess (numeric gradient): the way
+        // back in, without crossing a limit to get there.
+        let now = ws.excess(base, tool).unwrap_or(f64::INFINITY);
+        let ok = |c: &V3| ws.excess(*c, tool).is_some_and(|x| x <= now + 1e-9) && reach(*c, tool).is_some();
+        let back = || {
+            let h = 0.05;
+            let g = V3::from_fn(|i, _| { let mut e = V3::zeros(); e[i] = h; ws.excess(base + e, tool).unwrap_or(now) - ws.excess(base - e, tool).unwrap_or(now) });
+            let len = step.norm().max(0.2);
+            (g.norm() > 1e-12).then(|| base - g.normalize() * len).filter(ok)
+        };
+        // Prefer whatever gets back in; a step that only holds the excess
+        // (a zero step does) would leave it parked outside forever.
+        let cands = [step, part(step, false), part(step, true)].map(|s| base + s);
+        cands.iter().copied().find(|c| ok(c) && ws.excess(*c, tool).is_some_and(|x| x < now - 1e-6))
+            .or_else(back).or_else(|| cands.iter().copied().find(ok)).unwrap_or(base)
     } else {
         [step, part(step, false), part(step, true)].iter()
             .map(|s| base + s).find(|c| ws.allows(*c, tool).is_ok())
@@ -1597,6 +1627,33 @@ mod tests {
         for x in (0..=350).step_by(10) { for z in (-140..=200).step_by(5) {
             if let Ok(j) = inner.allows(V3::new(x as f64, 0.0, z as f64), tool) { assert!(j[2] <= EE_J3_MAX_DEG - LIMIT_MARGIN_DEG - 5.0 + 1e-6, "J3 {:.1}", j[2]) }
         } }
+    }
+
+    /// Recorded: following from just under the floor edge (z -92, J2 73, J3
+    /// 63) toward a dot low on the far side, the spring's straight path ran
+    /// through J3 81 (configured limit 80) and J3 lost steps. A step from
+    /// outside the envelope may never take any joint further past its limit.
+    #[test]
+    fn follow_from_outside_never_goes_further_past_a_limit() {
+        let tool = V3::new(59.8, 0.2, 0.0);
+        let ws = Workspace { joint_limits: [[-90.0, 90.0], [0.0, 85.0], [-10.0, 80.0]], ..Workspace::default() }.inset(5.0, 15.0);
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams { distance_mm: 0.0, stiffness: 7.0, max_speed_mm_s: 200.0, ..FollowParams::default() };
+        let start = V3::new(97.0, 202.0, -93.0);
+        assert!(ws.allows(start, tool).is_err(), "the start must be outside the follow envelope");
+        let dot = V3::new(250.0, -40.0, -92.0);
+        let mut st = FollowState::default();
+        let mut arm = start;
+        let worst = |x: V3| { let j = joints_for(x, tool).unwrap(); j[2] };
+        let mut j3max = worst(start);
+        for k in 0..400 {
+            let s = follow_step((k % 3 == 0).then_some(dot), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, &p, &ws, tool).unwrap();
+            if let Some(c) = s.command_robot { arm = c.into(); st.sp = Some(arm) }
+            let j3 = worst(arm);
+            assert!(j3 <= j3max.max(80.0 - 5.0 - LIMIT_MARGIN_DEG) + 1e-6, "step {k}: J3 {j3:.2} past {j3max:.2} at {arm:?}");
+            j3max = j3max.min(j3.max(80.0 - 5.0 - LIMIT_MARGIN_DEG));
+        }
+        assert!(ws.allows(arm, tool).is_ok(), "never got back inside: {arm:?} {:?}", ws.allows(arm, tool));
     }
 
     /// A planner hang (index and pose frozen with points waiting) is caught

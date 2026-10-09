@@ -3059,7 +3059,23 @@ fn reject_if_camera_busy(state: &AppState, starting: CameraActivity) -> ApiResul
 
 async fn start_tracking_route(State(state): State<AppState>, body: Option<Json<TrackingStartSpec>>) -> ApiResult<String> {
     reject_if_camera_busy(&state, CameraActivity::Tracking)?;
-    start_tracking(State(state), body).await
+    let spec = body.map(|Json(s)| s).unwrap_or_default();
+    let started = start_tracking(State(state), Some(Json(spec.clone()))).await?;
+    // The operator's knobs survive a reload or restart: the page starts from
+    // the last ones that started tracking (autotune's own starts don't count).
+    let path = tracking_settings_path();
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = serde_json::to_vec_pretty(&spec).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|_| std::fs::rename(&tmp, &path)) {
+        tracing::warn!(error = %e, "save tracking_start.json");
+    }
+    Ok(started)
+}
+
+fn tracking_settings_path() -> std::path::PathBuf { studio_dir().join("tracking_start.json") }
+
+/// The last tracking start knobs (resolution, fps, detector, tracker); empty before the first start.
+async fn tracking_settings() -> Json<TrackingStartSpec> {
+    Json(std::fs::read(tracking_settings_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
 }
 
 async fn autotune_cadence_route(State(state): State<AppState>, body: Json<CadenceAutoTuneSpec>) -> ApiResult<Json<CadenceAutoTuneReport>> {
@@ -6214,7 +6230,7 @@ async fn tracking_detections(State(state): State<AppState>) -> ApiResult<Json<De
     cameras.sort_by_key(|view| view.detection.node_id);
     Ok(Json(DetectionSnapshot { cameras }))
 }
-#[derive(Default, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct TrackingStartSpec {
     #[serde(default)]
     target_node_ids: Vec<u8>,
@@ -7382,6 +7398,7 @@ fn studio_router(state: AppState) -> Router {
         .route("/api/tracking/start", post(start_tracking_route))
         .route("/api/tracking/stop", post(stop_tracking))
         .route("/api/tracking/status", get(tracking_status))
+        .route("/api/tracking/settings", get(tracking_settings))
         .route("/api/tracking/bodies", get(get_rigid_bodies).put(put_rigid_bodies))
         .route("/api/tracking/detections", get(tracking_detections))
         .route("/api/extrinsics/solve", post(solve_extrinsics))

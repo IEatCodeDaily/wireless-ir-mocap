@@ -141,6 +141,20 @@ export default function TrackingPage() {
   const [minCameras, setMinCameras] = useState<"2" | "3">("2");
   // Two rays always meet somewhere: this residual cap is the only 2-camera ghost filter.
   const [twoRayGate, setTwoRayGate] = useState(5);
+  // Start from this studio's last-used knobs (saved server-side at Start), once.
+  const saved = useQuery({ queryKey: ["tracking-settings"], queryFn: api.trackingSettings, staleTime: Infinity });
+  const seeded = useRef(false);
+  useEffect(() => {
+    const k = saved.data;
+    if (!k || seeded.current) return;
+    seeded.current = true;
+    if (k.resolution) setResolution(k.resolution);
+    if (k.fps != null) setFps(k.fps);
+    if (k.min_area != null) setMinArea(k.min_area);
+    if (k.threshold != null) setThreshold(k.threshold);
+    if (k.min_cameras === 2 || k.min_cameras === 3) setMinCameras(String(k.min_cameras) as "2" | "3");
+    if (k.two_ray_gate_mm != null) setTwoRayGate(k.two_ray_gate_mm);
+  }, [saved.data]);
   const [listWidth, setListWidth] = useState(() => clampWidth(Number(localStorage.getItem(LIST_WIDTH_KEY)) || 260));
   const drag = useRef<{ x: number; width: number } | null>(null);
   useEffect(() => { localStorage.setItem(LIST_WIDTH_KEY, String(listWidth)); }, [listWidth]);

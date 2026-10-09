@@ -577,6 +577,8 @@ export const api = {
   startTracking: (spec?: { target_node_ids?: number[]; resolution?: string; fps?: number; min_area?: number; threshold?: number; min_cameras?: number; two_ray_gate_mm?: number }) =>
     postText("/api/tracking/start", spec),
   stopTracking: () => postText("/api/tracking/stop"),
+  /* The knobs of the last start (saved by the server per studio); fields absent before the first. */
+  trackingSettings: () => getJson<{ resolution?: string; fps?: number; min_area?: number; threshold?: number; min_cameras?: number; two_ray_gate_mm?: number }>("/api/tracking/settings"),
   /* Live per-camera marker detections. Poll while tracking to answer "is this
    * camera seeing the markers right now"; age_ms distinguishes "detecting
    * nothing" from "node stopped sending". */
