@@ -198,7 +198,10 @@ impl Dobot {
         // CP: planned acc, junction velocity, acc; non-real-time planner.
         // Measured on the arm (30 mm step at Home, to 90%): 200 -> 630-955 ms,
         // 400 -> 460-680 ms, 800 -> 495-511 ms, no alarms; realtime mode no better.
-        let mut cp = f32s(&[800.0, 800.0, 800.0]);
+        // Junction velocity 300 (was 800): a clean 25 mm z sine streamed raw,
+        // 4-5 runs each: residual 0.41-0.65 mm, lag 75-80 ms vs 0.51-0.95 mm,
+        // 100-115 ms; 100-200 no better and less repeatable.
+        let mut cp = f32s(&[800.0, 300.0, 800.0]);
         cp.push(0);
         d.request(CP_PARAMS, RW, &cp)?;
         d.request(LOST_STEP_PARAMS, RW, &f32s(&[lost_step_deg]))?;
@@ -688,7 +691,7 @@ pub struct FollowParams {
 }
 
 impl Default for FollowParams {
-    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 1800.0, drift_gain: 0.1, stiffness: 12.0, lead_s: 0.1 } }
+    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 3000.0, drift_gain: 0.1, stiffness: 10.0, lead_s: 0.1 } }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -833,6 +836,7 @@ impl FollowState {
 const EST_ACCEL_STD: f64 = 300.0;
 /// Smallest CP point-to-point move follow sends (see `follow_step`).
 pub const MIN_CP_STEP_MM: f64 = 0.3;
+
 const EST_MEAS_STD: f64 = 0.3;
 
 /// Tracker velocity is noise below ~30 mm/s on a still dot (live: median
@@ -904,19 +908,18 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
     // track CP points well, so no feedback from its pose (a PID on the
     // delayed pose re-injected the target's steps: offline replay of a
     // recorded hand run, path jerk 101 m/s^3 old vs 6-10 spring).
+    // No velocity feed-forward: damping toward the dot's estimated velocity
+    // carried the point past a stopping dot (the estimate decays after the
+    // stop): 18 mm overshoot from 150 mm/s, a reversal back; without it 0.0
+    // and 20% less jerk on the recorded hand run. The small lead (lead_s)
+    // covers the trailing it costs on a moving dot.
     let (w, amax, vmax) = (p.stiffness, p.max_accel_mm_s2, p.max_speed_mm_s);
     let cap = |x: V3, m: f64| { let n = x.norm(); if n > m { x * (m / n) } else { x } };
     let part = |x: V3, z: bool| if z { V3::new(0.0, 0.0, x.z) } else { V3::new(x.x, x.y, 0.0) };
-    // Damping is relative to the target's own velocity (feed-forward): a
-    // dot moving steadily is matched with no trailing error (plain damping
-    // trails by 2 v / w: 17 mm at 100 mm/s, w 12).
-    // Not while the goal is clamped to the reach (the dot's velocity isn't
-    // the goal's then; it slides along the edge).
-    let vt = if (goal - h_r).norm() > 1.0 { V3::zeros() } else { v_r };
     let mut v = st.v;
     let mut next = base;
     for z in [false, true] {
-        let a = cap(part((goal - base) * (w * w) + (vt - v) * (2.0 * w), z), amax);
+        let a = cap(part((goal - base) * (w * w) - v * (2.0 * w), z), amax);
         let nv = cap(part(v, z) + a * dt, vmax);
         if z { v.z = nv.z } else { v.x = nv.x; v.y = nv.y }
         next += nv * dt;
@@ -1202,8 +1205,11 @@ mod tests {
         };
         let (with, without) = (worst(&FollowParams::default()), worst(&FollowParams { lead_s: 0.0, ..FollowParams::default() }));
         eprintln!("moving dot: worst hold error {with:.1} mm with the lead, {without:.1} without");
-        assert!(with < 3.5, "holding error while the dot moves: {with:.1} mm");
-        assert!(without > with + 2.0, "prediction made no difference ({without:.1} vs {with:.1} mm): the test can't see it");
+        // Without feed-forward a critically damped point trails a ramp by
+        // 2 v / w (20 mm at 100 mm/s, w 10); the lead covers part of it. The
+        // price of never overshooting a stopping dot (see the stop test).
+        assert!(with < 28.0, "holding error while the dot moves: {with:.1} mm");
+        assert!(without > with + 5.0, "prediction made no difference ({without:.1} vs {with:.1} mm): the test can't see it");
     }
 
     /// Z on its own: the dot moves only up and down; the tool follows it in
@@ -1218,9 +1224,10 @@ mod tests {
         let z_err = (100..400).map(|k| (path[k].z - target(k).z).abs()).fold(0.0, f64::max);
         let xy_move = path.iter().map(|a| V3::new(a.x - start.x, a.y - start.y, 0.0).norm()).fold(0.0, f64::max);
         eprintln!("height-only dot (30 mm, 0.4 Hz): worst z error {z_err:.1} mm, horizontal motion {xy_move:.2} mm");
-        // The spring trades peak error for smoothness: 10 mm at the bob's
-        // 75 mm/s (the old lead+PID: 4.0, with 7-15x the path jerk).
-        assert!(z_err < 12.0, "height error {z_err:.1} mm following a 30 mm, 0.4 Hz bob");
+        // The spring trades peak error for smoothness: 19 mm at the bob's
+        // 75 mm/s peak (no feed-forward; the old lead+PID: 4.0, with 7-15x
+        // the path jerk).
+        assert!(z_err < 21.0, "height error {z_err:.1} mm following a 30 mm, 0.4 Hz bob");
         assert!(xy_move < 0.5, "moved {xy_move:.2} mm horizontally for a height-only target");
     }
 
@@ -1570,6 +1577,104 @@ mod tests {
 
 
 
+
+
+    /// The recorded hand path (35 Hz fixes), linearly interpolated: (t, p).
+    fn hand_path() -> Vec<(f64, V3)> {
+        include_str!("../tests/data/hand_path_35hz.csv").lines().filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(|l| { let v: Vec<f64> = l.split(',').map(|x| x.trim().parse().unwrap()).collect(); (v[0], V3::new(v[1], v[2], v[3])) }).collect()
+    }
+    fn hand_at(h: &[(f64, V3)], t: f64) -> V3 {
+        let k = h.partition_point(|s| s.0 <= t).clamp(1, h.len() - 1);
+        let (a, b) = (h[k - 1], h[k]);
+        a.1 + (b.1 - a.1) * ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0)
+    }
+
+    /// Smoothness/tracking of the arm on the recorded hand path. Plant: as
+    /// `run_follow_sp`, plus 0.15 mm fix noise. Skips 0.6 s after each
+    /// re-acquisition gap. -> (jerk rms m/s^3, hf rms mm, reversals/s, err rms mm, err p95 mm)
+    fn hand_replay(p: &FollowParams) -> (f64, f64, f64, f64, f64) { hand_replay_with(p, 0.15, true) }
+    /// `noise` mm per fix; `real_fixes`: false = the dot fed exactly every tick (no 35 Hz / noise).
+    fn hand_replay_with(p: &FollowParams, noise_mm: f64, real_fixes: bool) -> (f64, f64, f64, f64, f64) {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let h = hand_path();
+        let n = (h.last().unwrap().0 / FOLLOW_DT) as usize;
+        let mut seed = 99u64;
+        let mut g = || { let mut s = 0.0; for _ in 0..12 { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s += (seed >> 11) as f64 / (1u64 << 53) as f64; } s - 6.0 };
+        let noise: Vec<V3> = (0..n + 10).map(|_| V3::new(g(), g(), g()) * noise_mm).collect();
+        let fix_at = |k: usize| { let t = k as f64 * FOLLOW_DT; if !real_fixes { return hand_at(&h, t) } let j = (t * 35.0) as usize; hand_at(&h, j as f64 / 35.0) + noise[j.min(n)] };
+        let (path, _) = if std::env::var("REPLAY_TRUTH").is_ok() { ((0..n).map(|k| hand_at(&h, k as f64 * FOLLOW_DT)).collect(), Drift::default()) } else { run_follow(fix_at, h[0].1, &id, &id, false, p, n) };
+        // gaps: consecutive samples > 0.5 s apart in the file... (stretches separated by 1 s holds; a jump > 20 mm in 1/35 s marks a start)
+        let starts: Vec<f64> = h.windows(2).filter(|w| (w[1].1 - w[0].1).norm() > 20.0).map(|w| w[1].0).collect();
+        let ok = |k: usize| { let t = k as f64 * FOLLOW_DT; t > 1.0 && starts.iter().all(|s| !(t >= *s && t < s + 0.6)) };
+        let dt = FOLLOW_DT;
+        let mut jerk = vec![]; let mut hf = vec![]; let mut err = vec![];
+        let w = (0.3 / dt) as usize | 1;
+        for k in 3..path.len() - w {
+            if !ok(k) { continue }
+            let j = (path[k] - path[k - 1] * 3.0 + path[k - 2] * 3.0 - path[k - 3]) / dt.powi(3) / 1000.0;
+            jerk.push(j.norm_squared());
+            if k >= w / 2 { let m = path[k - w / 2..k + w / 2 + 1].iter().fold(V3::zeros(), |a, b| a + b) / w as f64; hf.push((path[k] - m).norm_squared()) }
+            err.push((path[k] - hand_at(&h, k as f64 * dt)).norm());
+        }
+        let mut rev = 0usize; let mut last = [0.0f64; 3]; let mut used = 0usize;
+        for k in 1..path.len() { if !ok(k) { continue } used += 1; let d = path[k] - path[k - 1]; for a in 0..3 { if d[a].abs() > 0.02 { if last[a] != 0.0 && d[a].signum() != last[a] { rev += 1 } last[a] = d[a].signum() } } }
+        let rms = |v: &Vec<f64>| (v.iter().sum::<f64>() / v.len() as f64).sqrt();
+        let mut e2 = err.clone(); e2.sort_by(f64::total_cmp);
+        (rms(&jerk), rms(&hf), rev as f64 / (used as f64 * dt), (err.iter().map(|x| x * x).sum::<f64>() / err.len() as f64).sqrt(), e2[e2.len() * 95 / 100])
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_hand_replay() {
+        let base = FollowParams { distance_mm: 0.0, ..FollowParams::default() };
+        let only = std::env::var("REPLAY").unwrap_or_default();
+        let mut cases: Vec<(&str, FollowParams, f64, bool)> = vec![
+            ("default", base, 0.15, true),
+            ("no noise", base, 0.0, true),
+            ("exact path every tick", base, 0.0, false),
+            ("lead 0", FollowParams { lead_s: 0.0, ..base }, 0.15, true),
+            ("w 8", FollowParams { stiffness: 8.0, ..base }, 0.15, true),
+        ];
+        if !only.is_empty() { cases.retain(|c| only.split(',').any(|o| o == c.0)) }
+        for (name, p, nz, real) in cases {
+            let (j, hf, rev, e, e95) = hand_replay_with(&p, nz, real);
+            eprintln!("{name:22} jerk {j:6.1} m/s3 | hf {hf:.2} mm | reversals {rev:4.1}/s | err rms {e:5.1} p95 {e95:5.1}");
+        }
+    }
+
+    /// Move then stop: the dot runs 100 mm along y at `speed`, then stops
+    /// dead. -> (overshoot past the stop mm, reversals of the arm after the stop, settle time s to < 1 mm)
+    fn stop_response(p: &FollowParams, speed: f64, noise_mm: f64) -> (f64, usize, f64) {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let t_stop = 100.0 / speed;
+        let mut seed = 5u64;
+        let mut g = || { let mut s = 0.0; for _ in 0..12 { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s += (seed >> 11) as f64 / (1u64 << 53) as f64; } s - 6.0 };
+        let n = ((t_stop + 2.0) / FOLLOW_DT) as usize;
+        let noise: Vec<V3> = (0..n + 100).map(|_| V3::new(g(), g(), g()) * noise_mm).collect();
+        let dot = |k: usize| { let t = (((k as f64 * FOLLOW_DT) * 35.0) as usize) as f64 / 35.0; V3::new(230.0, -50.0 + speed * t.min(t_stop), 20.0) + noise[(t * 35.0) as usize] };
+        let (path, _) = run_follow(dot, V3::new(230.0, -50.0, 20.0), &id, &id, false, p, n);
+        let k0 = (t_stop / FOLLOW_DT) as usize;
+        let end = 50.0;
+        let over = path[k0..].iter().map(|q| q.y - end).fold(f64::MIN, f64::max);
+        let mut rev = 0; let mut last = 0.0;
+        for k in k0 + 1..path.len() { let d = path[k].y - path[k - 1].y; if d.abs() > 0.02 { if last != 0.0 && d.signum() != last { rev += 1 } last = d.signum() } }
+        let settle = (k0..path.len()).rev().find(|k| (path[*k].y - end).abs() > 1.0).map_or(0.0, |k| (k - k0) as f64 * FOLLOW_DT);
+        (over, rev, settle)
+    }
+
+    /// The dot moves, then stops dead: the arm stops on it without carrying
+    /// past and coming back (the "oscillation" felt on the real arm). The old
+    /// velocity feed-forward overshot 18 mm from 150 mm/s and reversed.
+    #[test]
+    fn follow_stops_with_the_dot_without_overshoot() {
+        let p = FollowParams { distance_mm: 0.0, ..FollowParams::default() };
+        for speed in [50.0, 150.0, 300.0] {
+            let (o, r, s) = stop_response(&p, speed, 0.15);
+            eprintln!("stop at {speed:3.0} mm/s: overshoot {o:5.1} mm, reversals after {r}, settle {s:.2} s");
+            assert!(o < 1.0 && r <= 1, "overshot a dot stopping from {speed} mm/s: {o:.1} mm, {r} reversals");
+        }
+    }
 
 
     /// Follow's inset envelope: every point it allows is inside the normal
