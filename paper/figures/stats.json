@@ -54,7 +54,7 @@
    "p99": 1.5619999942373397,
    "max": 1.937000000395983
   },
-  "Live FTM, camera tracking load (provisional)": {
+  "Live FTM, camera tracking load": {
    "n": 180,
    "mean": 0.47668888860714137,
    "sd": 0.8855016857045851,
@@ -264,7 +264,8 @@
   "DynBig": "3",
   "DynErrMax": "187",
   "DynNoise": "0.55",
-  "DynSkewDetMs": "1.0"
+  "DynSkewDetMs": "1.0",
+  "QuantRange": "0.6"
  },
  "follower_means": {
   "20260909-065110-campaign/00-00-mcpwm-ftm|0": 0.08118333303201257,
