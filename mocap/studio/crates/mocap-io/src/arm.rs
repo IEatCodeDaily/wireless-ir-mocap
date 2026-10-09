@@ -109,7 +109,7 @@ impl Arm for SimArm {
 /// Dobot Magician Communication Protocol v1.1.5 over the USB serial port.
 /// Every motion is a *queued* command; the controller reports how far
 /// through the queue it is, which is how `idle`/`stream_to` pace themselves.
-pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64, stall: Stall }
+pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64, stall: Stall, sent: std::collections::VecDeque<(u64, [f64; 3])> }
 /// Setpoints the follow loop keeps queued ahead of the arm (see `servo`).
 const SERVO_DEPTH: u64 = 3;
 /// The CP planner can hang on a queued point (live: 10 s, the pose frozen
@@ -204,7 +204,7 @@ impl Dobot {
         // call, not a byte per call. (The timeout also bounds writes: 1 ms
         // failed Home with "failed to write whole buffer".)
         let port = std::io::BufReader::with_capacity(256, serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?);
-        let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg, stall: Stall::default() };
+        let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg, stall: Stall::default(), sent: Default::default() };
         d.init()?;
         Ok(d)
     }
@@ -299,7 +299,8 @@ impl Arm for Dobot {
             out.extend(dobot_frame(CP, RW | QUEUED, &params));
         }
         self.port.get_mut().write_all(&out)?;
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(500);
         let (mut pose, mut taken, mut index) = (None, false, false);
         let want = 2 + usize::from(send.is_some());
         for _ in 0..want + 4 {
@@ -312,7 +313,11 @@ impl Arm for Dobot {
                     pose = Some(ArmPose { xyz: [v[0], v[1], v[2]], joints: [v[4], v[5], v[6], v[7]] });
                 }
                 Q_INDEX => { self.seen_index = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: short queue index"))?.try_into()?); index = true }
-                CP => { self.last_queued = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: CP returned no index"))?.try_into()?); taken = true }
+                CP => {
+                    self.last_queued = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: CP returned no index"))?.try_into()?);
+                    taken = true;
+                    if let Some(p) = send { self.sent.push_back((self.last_queued, p)); if self.sent.len() > 8 { self.sent.pop_front(); } }
+                }
                 _ => continue,
             }
             // Every reply asked for, this exchange's own: stopping at the pose
@@ -321,8 +326,17 @@ impl Arm for Dobot {
             if pose.is_some() && index && (taken || send.is_none()) { break }
         }
         let pose = pose.ok_or_else(|| anyhow!("dobot: no pose in servo reply"))?;
+        // Diagnostic: a normal exchange is ~10 ms; a slow one is the
+        // controller busy (planning), which is when the arm pauses.
+        let took = started.elapsed();
+        if took > Duration::from_millis(40) {
+            let pts: Vec<String> = self.sent.iter().map(|(i, p)| format!("{i}:{:.2},{:.2},{:.2}", p[0], p[1], p[2])).collect();
+            tracing::warn!(ms = took.as_millis() as u64, index = self.seen_index, queued = self.last_queued, sent = send.is_some(), taken, pose = ?pose.xyz, points = %pts.join(" "), "dobot: slow servo exchange");
+        }
         if self.stall.check(self.seen_index, self.last_queued, pose.xyz, Instant::now()) {
-            tracing::warn!(index = self.seen_index, queued = self.last_queued, "dobot: CP planner stalled; restarting the queue");
+            // The points around the hang (queue index, xyz): what to avoid next time.
+            let pts: Vec<String> = self.sent.iter().map(|(i, p)| format!("{i}:{:.2},{:.2},{:.2}", p[0], p[1], p[2])).collect();
+            tracing::warn!(index = self.seen_index, queued = self.last_queued, pose = ?pose.xyz, points = %pts.join(" "), "dobot: CP planner stalled; restarting the queue");
             self.stop()?;
         }
         Ok((pose, taken))
@@ -1583,6 +1597,17 @@ mod tests {
         for x in (0..=350).step_by(10) { for z in (-140..=200).step_by(5) {
             if let Ok(j) = inner.allows(V3::new(x as f64, 0.0, z as f64), tool) { assert!(j[2] <= EE_J3_MAX_DEG - LIMIT_MARGIN_DEG - 5.0 + 1e-6, "J3 {:.1}", j[2]) }
         } }
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_hold_point_cost() {
+        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        for t in [V3::new(269.4, -50.3, 26.4), V3::new(268.5, -49.2, 27.0), V3::new(250.0, 0.0, 0.0), V3::new(259.8, -7.5, -19.9), V3::new(240.6, 20.2, 20.9)] {
+            let t0 = Instant::now();
+            let g = hold_point(t, V3::x(), 0.0, &ws, tool, V3::new(250.0, 0.0, 0.0));
+            eprintln!("{t:?}: allowed {:?} -> {g:?} in {:.1} ms", ws.allows(t, tool).is_ok(), t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
     /// A planner hang (index and pose frozen with points waiting) is caught

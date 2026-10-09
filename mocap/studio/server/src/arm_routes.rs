@@ -346,6 +346,8 @@ impl Worker {
             let started = Instant::now();
             while let Ok(cmd) = rx.try_recv() { self.handle(cmd) }
             if let Err(e) = self.step() { self.fail(e) }
+            // Diagnostic: a slow control tick (normal ~10 ms) pauses streaming.
+            if started.elapsed() > Duration::from_millis(60) { tracing::warn!(ms = started.elapsed().as_millis() as u64, mode = ?std::mem::discriminant(&self.mode), "arm: slow control tick") }
             self.tick += 1;
             // Every homed flip, with why: "Press Home" mid-follow must be attributable.
             let (homed, mode, err) = { let s = self.state.arm.status.lock(); (s.homed, s.mode, s.error.clone()) };
@@ -568,8 +570,19 @@ impl Worker {
             let w = 2.0 * std::f64::consts::PI * p.hz;
             // Optional fix noise (a real dot's wobble, ~0.15 mm), new per fix.
             if probe_fresh { self.probe_noise = { let mut x = self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1; V3::from_fn(|_, _| (0..12).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) as f64 / (1u64 << 53) as f64 }).sum::<f64>() - 6.0) * p.noise_mm } }
-            let r = V3::from(p.center) + V3::from(p.amp) * (w * t).sin() + self.probe_noise;
-            let v = c.rot() * (V3::from(p.amp) * (w * (w * t).cos()));
+            let (r, v) = if p.hand {
+                // Looped; the 1 s re-acquisition gaps in the recording are jumps, as with a real lost dot.
+                let h = hand_path();
+                let tl = t % h.last().unwrap().0;
+                let i = h.partition_point(|(ht, _)| *ht <= tl).clamp(1, h.len() - 1);
+                let ((t0, a), (t1, b)) = (h[i - 1], h[i]);
+                let k = ((tl - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                (a + (b - a) * k, if t1 - t0 < 0.1 { (b - a) / (t1 - t0) } else { V3::zeros() })
+            } else {
+                (V3::from(p.center) + V3::from(p.amp) * (w * t).sin(), V3::from(p.amp) * (w * (w * t).cos()))
+            };
+            let r = r + self.probe_noise;
+            let v = c.rot() * v;
             tracks.push(TrackedMarker { id: PROBE_ID, position: c.to_world(r).into(), hits: 100, velocity: v.into(), state: "confirmed", quality: 1.0, age_s: t });
         }
         // End effector: the configured body, or the sim's own.
@@ -805,8 +818,19 @@ pub struct FollowRequest { enabled: bool, #[serde(default)] target_id: Option<u6
 /// A virtual dot for bench-testing follow on the real arm without a marker:
 /// robot frame, `center + amp * sin(2π f t)` per axis, fed in as dot #999
 /// with its true velocity, mapped through the calibration like IR.
+/// `hand: true` replays the recorded hand path instead (looped, 35 Hz,
+/// robot frame; `center`/`amp`/`hz` ignored) for soak tests.
 #[derive(Debug, Clone, Copy, Deserialize)]
-pub struct Probe { center: [f64; 3], amp: [f64; 3], hz: f64, #[serde(default)] noise_mm: f64 }
+pub struct Probe { center: [f64; 3], amp: [f64; 3], hz: f64, #[serde(default)] noise_mm: f64, #[serde(default)] hand: bool }
+
+/// The recorded hand path the `hand` probe replays: (t_s, robot xyz).
+fn hand_path() -> &'static [(f64, V3)] {
+    static P: std::sync::OnceLock<Vec<(f64, V3)>> = std::sync::OnceLock::new();
+    P.get_or_init(|| include_str!("../../crates/mocap-io/tests/data/hand_path_35hz.csv").lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| { let v: Vec<f64> = l.split(',').map(|x| x.trim().parse().unwrap()).collect(); (v[0], V3::new(v[1], v[2], v[3])) })
+        .collect())
+}
 
 pub async fn follow(State(state): State<AppState>, Json(r): Json<FollowRequest>) -> &'static str {
     *state.arm.probe.lock() = r.probe.filter(|_| r.enabled).map(|p| (p, Instant::now()));
