@@ -5,7 +5,7 @@
  * could follow (click one to pick it), the held distance as a sphere around
  * the target, the move goal, and the base-rim no-go zone. World mm in (robot
  * frame before calibration), Three.js metres out; z up like Tracking. */
-import { useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Html, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
@@ -68,6 +68,35 @@ function Fit({ points, up, x, fitKey }: { points: THREE.Vector3[]; up: THREE.Vec
   return null;
 }
 
+/* Table, axes, J1 swing, base rim: only the robot frame and the workspace
+ * move them, so they're memoised off the 20 Hz status (each re-render
+ * re-uploaded every Line and re-laid out every label). */
+type Frame = { x: THREE.Vector3; y: THREE.Vector3; up: THREE.Vector3; origin: THREE.Vector3 };
+const Base = memo(function Base({ frame, ws }: { frame: Frame; ws: ArmStatus["config"]["workspace"]; fkey: string }) {
+  const { x, y, up, origin } = frame;
+  const table = origin.clone().addScaledVector(up, TABLE_Z / 1000);
+  const at = (h: number, fx: number, fy: number) => table.clone().addScaledVector(up, h).addScaledVector(x, fx).addScaledVector(y, fy);
+  const rimH = (ws.no_go_z_mm - TABLE_Z) / 1000;
+  const ring = Array.from({ length: 65 }, (_, i) => { const a = (i / 64) * Math.PI * 2, rr = ws.no_go_r_mm / 1000; return at(rimH, rr * Math.cos(a), rr * Math.sin(a)); });
+  const [j1lo, j1hi] = ws.joint_limits?.[0] ?? [-90, 90];
+  const swing = Array.from({ length: 49 }, (_, i) => { const a = THREE.MathUtils.degToRad(j1lo + ((j1hi - j1lo) * i) / 48); return at(0, 0.34 * Math.cos(a), 0.34 * Math.sin(a)); });
+  const flat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), up);
+  return <>
+    <gridHelper args={[0.8, 16, "#334155", "#1e293b"]} position={table} quaternion={flat} />
+    {/* Base orientation: robot +x (J1 = 0) and +y on the table, the J1 swing, the base. */}
+    <Line points={[table, at(0, 0.16, 0)]} color="#fb923c" lineWidth={3} />
+    <Line points={[table, at(0, 0, 0.16)]} color="#4ade80" lineWidth={3} />
+    <Label at={at(0, 0.16, 0)} text="+x · J1 0°" color="#fdba74" />
+    <Label at={at(0, 0, 0.16)} text="+y" color="#86efac" left />
+    <Line points={swing} color="#94a3b8" lineWidth={1.5} dashed dashSize={0.012} gapSize={0.008} transparent opacity={0.6} />
+    <Label at={swing[0]} text={`J1 ${j1lo}°`} color="#94a3b8" />
+    <Label at={swing[48]} text={`J1 ${j1hi}°`} color="#94a3b8" left />
+    <mesh position={at(0.01, 0, 0)} quaternion={flat}><cylinderGeometry args={[0.07, 0.07, 0.02, 32]} /><meshBasicMaterial color="#475569" transparent opacity={0.6} /></mesh>
+    <Line points={ring} color="#f87171" lineWidth={2} dashed dashSize={0.012} gapSize={0.008} />
+    <Line points={[table, at(rimH, 0, 0)]} color="#f87171" lineWidth={1} transparent opacity={0.5} />
+  </>;
+}, (a, b) => a.fkey === b.fkey && a.frame === b.frame);
+
 export function ArmScene({ s, pick, onPick }: { s: ArmStatus; pick: number | null; onPick: (id: number) => void }) {
   const sk = s.skeleton;
   const cal = s.calibration;
@@ -85,8 +114,6 @@ export function ArmScene({ s, pick, onPick }: { s: ArmStatus; pick: number | nul
   const { x, y, up, origin } = frame;
   const table = origin.clone().addScaledVector(up, TABLE_Z / 1000);
   const at = (h: number, fx: number, fy: number) => table.clone().addScaledVector(up, h).addScaledVector(x, fx).addScaledVector(y, fy);
-  const rimH = (ws.no_go_z_mm - TABLE_Z) / 1000;
-  const ring = Array.from({ length: 65 }, (_, i) => { const a = (i / 64) * Math.PI * 2, rr = ws.no_go_r_mm / 1000; return at(rimH, rr * Math.cos(a), rr * Math.sin(a)); });
   // J1 swing on the table: front half-circle from -90 to +90 at full reach.
   const [j1lo, j1hi] = ws.joint_limits?.[0] ?? [-90, 90];
   const swing = Array.from({ length: 49 }, (_, i) => { const a = THREE.MathUtils.degToRad(j1lo + ((j1hi - j1lo) * i) / 48); return at(0, 0.34 * Math.cos(a), 0.34 * Math.sin(a)); });
@@ -97,18 +124,7 @@ export function ArmScene({ s, pick, onPick }: { s: ArmStatus; pick: number | nul
   const fitPoints = [table, ...swing.filter((_, i) => i % 6 === 0), origin.clone().addScaledVector(up, 0.17)];
   return <Canvas frameloop="demand" camera={{ fov: 40, near: 0.005, position: [1, -1, 1] }}>
     <Fit points={fitPoints} up={up} x={x} fitKey={key} />
-    <gridHelper args={[0.8, 16, "#334155", "#1e293b"]} position={table} quaternion={new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), up)} />
-    {/* Base orientation: robot +x (J1 = 0) and +y on the table, the J1 swing, the base. */}
-    <Line points={[table, at(0, 0.16, 0)]} color="#fb923c" lineWidth={3} />
-    <Line points={[table, at(0, 0, 0.16)]} color="#4ade80" lineWidth={3} />
-    <Label at={at(0, 0.16, 0)} text="+x · J1 0°" color="#fdba74" />
-    <Label at={at(0, 0, 0.16)} text="+y" color="#86efac" left />
-    <Line points={swing} color="#94a3b8" lineWidth={1.5} dashed dashSize={0.012} gapSize={0.008} transparent opacity={0.6} />
-    <Label at={swing[0]} text={`J1 ${j1lo}°`} color="#94a3b8" />
-    <Label at={swing[48]} text={`J1 ${j1hi}°`} color="#94a3b8" left />
-    <mesh position={at(0.01, 0, 0)} quaternion={new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), up)}><cylinderGeometry args={[0.07, 0.07, 0.02, 32]} /><meshBasicMaterial color="#475569" transparent opacity={0.6} /></mesh>
-    <Line points={ring} color="#f87171" lineWidth={2} dashed dashSize={0.012} gapSize={0.008} />
-    <Line points={[table, at(rimH, 0, 0)]} color="#f87171" lineWidth={1} transparent opacity={0.5} />
+    <Base frame={frame} ws={ws} fkey={`${key}|${JSON.stringify(ws)}`} />
 
     <Line points={sk.map(m)} color="#60a5fa" lineWidth={8} transparent opacity={0.55} />
     {sk.slice(1, 4).map((p, i) => <mesh key={i} position={m(p)}><sphereGeometry args={[0.01, 14, 14]} /><meshBasicMaterial color="#60a5fa" /></mesh>)}
