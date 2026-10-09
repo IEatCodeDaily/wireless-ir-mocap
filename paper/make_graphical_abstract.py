@@ -12,7 +12,7 @@ _here = Path(__file__).resolve().parent
 DATA = next(d for d in (_here.parent, Path("/mnt/e/Projects/ftm-camera-timesync-dataset")) if (d / "timesync-2026-09-09").is_dir())
 rows = list(csv.DictReader((DATA / "timesync-2026-09-09/analysis/offsets.csv").open()))
 CAMPAIGN = "20260909-065110-campaign"
-src = {"NTP-style UDP\n(unfiltered)": "mcpwm:ntp", "AP beacon\n(TSF)": "mcpwm:tsf", "Live FTM": "mcpwm:ftm"}
+src = {"NTP-style UDP\n(unfiltered)": "mcpwm:ntp", "AP TSF via\nESP-IDF API": "mcpwm:tsf", "Live FTM": "mcpwm:ftm"}   # rev10 M2: TSF as exposed by the API
 worst = {k: max(abs(float(r["offset_us"])) for r in rows if CAMPAIGN in r["run"] and r["method"] == m) for k, m in src.items()}
 assert [round(v, 1) for v in worst.values()] == [55503.1, 182.2, 1.7], worst
 
@@ -23,9 +23,8 @@ cap = {"software path, delay-\nremoved spread, med.": AB["sw"]["jitter_fixed_rem
        "software path, p95": AB["sw"]["jitter_fixed_removed_us"]["p95"],
        "hardware timing, delay-\nremoved spread, med.": AB["hw"]["jitter_fixed_removed_us"]["median"],
        "hardware timing, p95": AB["hw"]["jitter_fixed_removed_us"]["p95"],
-       "row readout after global\nreset, med. (1/2 slope)": row / 2,
-       "row readout, med.\n(full slope)": row}
-assert [round(v, 1) for v in cap.values()] == [40.7, 236.0, 2.1, 4.1, 2492.9, 4985.8], cap   # rev9: M2 delay-removed, M3 half..full slope
+       "row-readout residual after\nhost correction, med. (up to)": row / 2}
+assert [round(v, 1) for v in cap.values()] == [40.7, 236.0, 2.1, 4.1, 2492.9], cap   # rev10 M6: residual = half the corrected row offset
 
 plt.rcParams.update({"font.family": "serif", "font.serif": ["STIXGeneral", "DejaVu Serif"], "mathtext.fontset": "stix", "pdf.fonttype": 42})
 fig = plt.figure(figsize=(6, 3), dpi=200)
@@ -49,10 +48,10 @@ def panel(x0, title, note, items, hi, color):
 
 
 panel(0, "1  Clock layer (GPIO, logic analyzer)",
-      "largest observed follower-to-reference GPIO offset\n(campaign 60-s records), cameras idle",
+      "largest observed follower-to-reference GPIO offset\n(campaign 60-s records), cameras idle; separate build",
       worst, 2, "#1f77b4")
 panel(.5, "2  Capture layer (4-camera tracking)",
-      "in each node's own clock estimate (blind to clock error);\nVSYNC edges, not exposure; one paired 600-s run, VGA 35 frames/s",
+      "in each node's own clock estimate; trigger + stamp switched together;\nframe-start edges, not exposure; one paired 600-s run, VGA 35 frames/s",
       cap, 2, "#d62728")
 out = Path(__file__).parent / "figures"
 fig.savefig(out / "graphical_abstract.png"); fig.savefig(out / "graphical_abstract.pdf")
