@@ -1,92 +1,176 @@
-"""Graphical abstract for the IEEE Sensors Letters submission (IEEE spec: 660x295 px landscape, labels only,
-sans-serif >= 16 px). Rendered at 4x (2640x1180 px, 400 dpi) so it downsamples cleanly.
-Panels: (1) the real bench - four ESP32-S3 + OV5640 nodes and the logic analyzer, (2) Wi-Fi FTM clock alignment,
-(3) IR tracking of the robot-arm LED calibrator. Every number comes from figures/numbers.tex (make_figures.py,
-asserted there) or from the dataset file it plots; nothing is typed by hand.
-Output: figures/graphical_abstract.{png,pdf,jpg}."""
-import json, re
+"""Graphical abstract (IEEE: 660x295 landscape, labels only, sans-serif). Hand-built SVG in one illustration style,
+read left -> right:
+  (1) wireless IR camera nodes around a tracked LED, Wi-Fi FTM clock alignment to a reference node
+  (2) per-node trigger -> frame-start lanes at a shared slot, software vs hardware path (schematic, not to scale)
+  (3) the real tracked LED path from the robot-arm sweep (dataset arm-reference/dynamic)
+Every printed number is read from figures/numbers.tex (make_figures.py). Drawn in a 1320x590 viewBox (2x IEEE),
+rasterised at 2640x1180. Output: figures/graphical_abstract.{svg,png,pdf}."""
+import json, math, re
 from pathlib import Path
-import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
-from PIL import Image
+import cairosvg
 
 HERE = Path(__file__).resolve().parent
-DATA = next(d for d in (HERE.parent, Path("/mnt/e/Projects/ftm-camera-timesync-dataset")) if (d / "timesync-2026-09-09").is_dir())
+DATA = next(d for d in (HERE.parent, Path("/mnt/e/Projects/ftm-camera-timesync-dataset")) if (d / "arm-reference").is_dir())
 N = dict(re.findall(r"\\newcommand\{\\(\w+)\}\{([^}]*)\}", (HERE / "figures/numbers.tex").read_text()))
-for k in ("LiveFourSdLo", "LiveFourSdHi", "HwJitMed", "SwJitMed", "DynVmax"):
-    assert k in N, k
-PHOTO = HERE / "figures/bench_photo.png"          # timesync bench (4 nodes + 24 MHz logic analyzer), Thesis v2 timesync-report
+SD = f"{N['LiveFourSdLo']}–{N['LiveFourSdHi']}"
+HW, SW, VMAX, DERR = N["HwJitMed"], N["SwJitMed"], N["DynVmax"], N["DynErrMed"]
 
-plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["DejaVu Sans", "Arial"], "pdf.fonttype": 42})
-fig = plt.figure(figsize=(6.6, 2.95), dpi=400)
-BLUE, RED, INK, GREY = "#1f5fa8", "#b03a2e", "#1a1a1a", "#4d4d4d"
-FS_HEAD, FS_LAB, FS_BIG = 10, 7.2, 14
-PW = 1 / 3                                                              # three equal panels
-cx = [PW * (k + .5) for k in range(3)]
+W, H = 1320, 590
+NAVY, BLUE, TEAL, IR, RED, GREY, INK = "#14365d", "#2563a8", "#0f766e", "#f97316", "#c0392b", "#6b7280", "#111827"
+FONT = "DejaVu Sans, Arial, sans-serif"
+S = []
 
 
-def head(k, l1, l2, color):
-    fig.text(cx[k], .955, l1, ha="center", va="top", fontsize=FS_HEAD, weight="bold", color=color)
-    fig.text(cx[k], .875, l2, ha="center", va="top", fontsize=FS_LAB, color=GREY)
+def text(x, y, s, size=22, fill=INK, weight="normal", anchor="middle", extra=""):
+    S.append(f'<text x="{x:.1f}" y="{y:.1f}" font-family="{FONT}" font-size="{size}" fill="{fill}" '
+             f'font-weight="{weight}" text-anchor="{anchor}" {extra}>{s}</text>')
 
 
-def foot(k, text, color=GREY, bold=False):
-    fig.text(cx[k], .045, text, ha="center", va="center", fontsize=FS_LAB, color=color, weight="bold" if bold else "normal")
+def camera(x, y, ang, ref=False):
+    """Node glyph: board + lens with IR-pass (dark red) filter, looking along ang (deg, SVG coords)."""
+    S.append(f'<g transform="translate({x},{y}) rotate({ang:.1f})">'
+             f'<rect x="-26" y="-31" width="42" height="62" rx="7" fill="{NAVY if ref else "#334155"}"/>'
+             f'<rect x="12" y="-17" width="16" height="34" rx="4" fill="#0b0f19"/>'
+             f'<circle cx="27" cy="0" r="11" fill="#4a0e0e" stroke="#cbd5e1" stroke-width="3"/>'
+             f'<circle cx="24" cy="-3" r="3" fill="#fff" opacity=".6"/></g>')
 
 
-# ---- panel 1: real bench photo -------------------------------------------------------------------------------
-im = Image.open(PHOTO).convert("RGB"); w, h = im.size
-im = im.crop((int(.115 * w), int(.315 * h), int(.835 * w), int(.895 * h)))
-a1 = fig.add_axes([.012, .13, PW - .024, .66]); a1.imshow(im, aspect="auto"); a1.set_axis_off()
-head(0, "Low-cost camera nodes", "ESP32-S3 + OV5640", INK)
-cw, ch = im.size
-for i, fx in enumerate((.065, .335, .635, .895)):                      # node labels on each board (x from the photo)
-    a1.text(fx * cw, .03 * ch, f"N{i + 1}", ha="center", va="top", fontsize=FS_LAB, weight="bold", color="white",
-            bbox=dict(boxstyle="round,pad=.18", fc=BLUE, ec="none"))
-a1.annotate("logic analyzer", xy=(.84 * cw, .86 * ch), xytext=(.40 * cw, .80 * ch), ha="center", va="center",
-            fontsize=FS_LAB - .5, color="white", weight="bold", bbox=dict(boxstyle="round,pad=.2", fc="0.12", ec="none"),
-            arrowprops=dict(arrowstyle="-|>", color="white", lw=1, mutation_scale=8))
-foot(0, "wires: USB power + analyzer probes only")
+def wifi(x, y, col=BLUE):
+    for i in range(3):
+        r = 12 + 11 * i
+        S.append(f'<path d="M{x - r * .7:.1f},{y - r * .7:.1f} A{r},{r} 0 0 1 {x + r * .7:.1f},{y - r * .7:.1f}" '
+                 f'fill="none" stroke="{col}" stroke-width="4.5" stroke-linecap="round"/>')
+    S.append(f'<circle cx="{x}" cy="{y}" r="4.5" fill="{col}"/>')
 
-# ---- panel 2: Wi-Fi FTM clock alignment ------------------------------------------------------------------------
-a2 = fig.add_axes([PW + .01, .13, PW - .02, .66]); a2.set_xlim(0, 1); a2.set_ylim(0, 1); a2.set_axis_off()
-head(1, "Wi-Fi FTM clock sync", "802.11 FTM hardware time stamps", BLUE)
-a2.add_patch(FancyBboxPatch((.25, .80), .5, .16, boxstyle="round,pad=.015", fc=BLUE, ec="none"))
-a2.text(.5, .88, "reference node", ha="center", va="center", color="white", fontsize=FS_LAB, weight="bold")
-xs = (.12, .37, .63, .88)
-for i, x in enumerate(xs):
-    a2.add_patch(FancyBboxPatch((x - .095, .40), .19, .14, boxstyle="round,pad=.01", fc="white", ec=BLUE, lw=1.3))
-    a2.text(x, .47, f"N{i + 1}", ha="center", va="center", color=BLUE, fontsize=FS_LAB, weight="bold")
-    a2.add_patch(FancyArrowPatch((.5 + (x - .5) * .45, .79), (x, .555), arrowstyle="<|-|>", mutation_scale=8, lw=1,
-                                 color=BLUE, linestyle=(0, (3, 1.5))))
-a2.text(.5, .66, "Wi-Fi", ha="center", va="center", fontsize=FS_LAB, color=BLUE, weight="bold", bbox=dict(fc="white", ec="none", pad=.5))
-a2.text(.5, .19, f"SD {N['LiveFourSdLo']}–{N['LiveFourSdHi']} µs", ha="center", va="center", fontsize=FS_BIG, weight="bold", color=BLUE)
-foot(1, "offset vs reference")
 
-# ---- panel 3: IR tracking of the robot-arm calibrator ---------------------------------------------------------
-dyn = json.load((DATA / "arm-reference/dynamic/dynamic.json").open())["rows"]
-P = np.array([r["pos"] for r in dyn["0.0"]]); S = np.array([r["speed_mm_s"] for r in dyn["0.0"]])
-a3 = fig.add_axes([2 * PW - .005, .17, PW + .01, .66], projection="3d")
-order = np.argsort(S)
-sc = a3.scatter(P[order, 0], P[order, 1], P[order, 2], c=S[order], cmap="viridis", s=.3, vmin=0, vmax=float(N["DynVmax"]),
-                depthshade=False, rasterized=True)
-a3.view_init(elev=28, azim=-62); a3.set_box_aspect(np.ptp(P, axis=0)); a3.set_proj_type("ortho")
-for ax in (a3.xaxis, a3.yaxis, a3.zaxis):
-    ax.pane.set_alpha(0); ax.line.set_color("0.75")
-a3.grid(False); a3.set_xticks([]); a3.set_yticks([]); a3.set_zticks([])
-head(2, "Synchronized IR tracking", "LED path of a robot-arm sweep", RED)
-cb = fig.add_axes([2 * PW + .06, .22, PW - .12, .02]); c = fig.colorbar(sc, cax=cb, orientation="horizontal")
-c.outline.set_linewidth(.4); c.set_ticks([0, 200, 400, float(N["DynVmax"])]); c.ax.tick_params(labelsize=FS_LAB - 1.5, length=2, pad=1)
-c.set_label("LED speed (mm/s)", fontsize=FS_LAB - 1, labelpad=1)
-foot(2, f"capture spread {N['HwJitMed']} vs {N['SwJitMed']} µs", RED, bold=True)
-fig.text(cx[2], .105, "hardware vs software trigger", ha="center", va="center", fontsize=FS_LAB - 1, color=GREY)
+def chevron(x, y):
+    S.append(f'<path d="M{x},{y - 34} L{x + 26},{y} L{x},{y + 34}" fill="none" stroke="#94a3b8" stroke-width="8" '
+             f'stroke-linecap="round" stroke-linejoin="round"/>')
 
-for x in (PW, 2 * PW):                                                 # panel dividers
-    fig.add_artist(plt.Line2D([x, x], [.03, .97], color="0.82", lw=.7))
+
+def head(x, title, sub):
+    text(x, 96, title, 25, INK, "bold")
+    text(x, 124, sub, 20, GREY)
+
+
+S.append(f'<rect width="{W}" height="{H}" fill="white"/>')
+text(W / 2, 46, "Low-cost wireless infrared motion capture, synchronized over Wi-Fi", 32, INK, "bold")
+for x in (470, 925):
+    chevron(x, 330)
+
+# ---------------- (1) scene ------------------------------------------------------------------------------------
+head(235, "Wireless IR camera nodes", "ESP32-S3 + OV5640, on-board detection")
+cx, cy = 235, 330
+nodes = [(95, 232, "N1"), (375, 232, "N2"), (95, 420, "N3"), (375, 420, "N0")]
+for x, y, _ in nodes:                                                       # view cones under everything
+    a = math.atan2(cy - y, cx - x); d = math.hypot(cx - x, cy - y) - 4
+    (x1, y1), (x2, y2) = [(x + d * math.cos(a + s), y + d * math.sin(a + s)) for s in (.2, -.2)]
+    S.append(f'<path d="M{x},{y} L{x1:.1f},{y1:.1f} L{x2:.1f},{y2:.1f} Z" fill="{IR}" opacity=".11"/>')
+rx, ry = nodes[3][:2]
+for x, y, lab in nodes:
+    camera(x, y, math.degrees(math.atan2(cy - y, cx - x)), ref=lab == "N0")
+    ly = y - 50 if y < cy else y + 66
+    text(x, ly, lab, 21, NAVY, "bold")
+    wifi(x + (-44 if x < cx else 44), ly - 6, NAVY if lab == "N0" else BLUE)
+S.append(f'<circle cx="{cx}" cy="{cy}" r="32" fill="{IR}" opacity=".16"/><circle cx="{cx}" cy="{cy}" r="18" fill="{IR}" opacity=".35"/>'
+         f'<circle cx="{cx}" cy="{cy}" r="8.5" fill="{IR}"/>')
+S.append(f'<rect x="{cx - 44}" y="{cy + 40}" width="88" height="28" rx="6" fill="white" opacity=".9"/>')
+text(cx, cy + 61, "IR LED", 20, "#9a3412", "bold")
+text(cx, 534, "802.11 FTM clock alignment to N0", 21, BLUE, "bold")
+text(cx, 562, f"offset SD {SD} µs", 21, BLUE)
+
+# ---------------- (2) timing lanes -----------------------------------------------------------------------------
+X0, X1 = 520, 890
+head((X0 + X1) / 2, "Trigger at a shared slot", "frame start of each node")
+XS = X0 + 165                                                               # slot instant
+
+
+def lanes(y0, offs, col, name, num):
+    text(X0, y0 - 12, name, 20, col, "bold", "start")
+    for i, o in enumerate(offs):
+        yy = y0 + 30 * i
+        e = XS + o
+        S.append(f'<path d="M{X0 + 4},{yy + 20} L{e},{yy + 20} L{e},{yy + 2} L{X0 + 225},{yy + 2}" fill="none" '
+                 f'stroke="{col}" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>')
+    lo, hi = XS + min(offs), XS + max(offs)
+    yb = y0 + 134
+    if hi - lo > 10:
+        S.append(f'<path d="M{lo},{yb - 8} L{lo},{yb} L{hi},{yb} L{hi},{yb - 8}" fill="none" stroke="{col}" stroke-width="3"/>')
+    text(X1, y0 + 62, f"{num} µs", 36, col, "bold", "end")
+    text(X1, y0 + 90, "spread", 20, "#374151", "normal", "end")
+
+
+S.append(f'<line x1="{XS}" y1="150" x2="{XS}" y2="512" stroke="{INK}" stroke-width="2.5" stroke-dasharray="6 6"/>')
+lanes(166, [-34, 22, -10, 38], RED, "software", SW)
+lanes(358, [-2, 1, 0, 2], TEAL, "hardware", HW)
+text(XS, 534, "slot", 20, INK)
+text((X0 + X1) / 2, 562, "median, per-camera delay removed · not to scale", 18, "#374151", "normal", "middle", 'font-style="italic"')
+
+# ---------------- (3) real tracked LED path --------------------------------------------------------------------
+head(1140, "Tracked robot-arm LED", "one recorded sweep")
+dyn = json.load((DATA / "arm-reference/dynamic/dynamic.json").open())["rows"]["0.0"]
+P = [(r["pos"], r["speed_mm_s"]) for r in dyn]
+az, el = math.radians(-35), math.radians(40)
+
+
+def proj(p):
+    x, y, z = p
+    xr, yr = x * math.cos(az) - y * math.sin(az), x * math.sin(az) + y * math.cos(az)
+    return xr, -(z * math.cos(el) + yr * math.sin(el))
+
+
+segs = [[0]]                                                               # split the recording into sweeps at gaps
+for n in range(1, len(P)):
+    (segs[-1].append(n) if math.dist(P[n - 1][0], P[n][0]) < 40 else segs.append([n]))
+plen = lambda g: sum(math.dist(P[a][0], P[b][0]) for a, b in zip(g, g[1:]))
+clean = sorted((g for g in segs if len(g) > 40 and max(P[n][1] for n in g) <= float(VMAX)), key=plen, reverse=True)
+hero, ghosts = clean[0], clean[1:4]                                         # longest clean sweep + 3 more for context
+Q = {n: proj(P[n][0]) for g in [hero] + ghosts for n in g}
+ux, uy = [q[0] for q in Q.values()], [q[1] for q in Q.values()]
+bx0, bx1, by0, by1 = 990, 1290, 160, 425
+k = min((bx1 - bx0) / (max(ux) - min(ux)), (by1 - by0) / (max(uy) - min(uy)))
+ox = bx0 + ((bx1 - bx0) - k * (max(ux) - min(ux))) / 2 - k * min(ux)
+oy = by0 + ((by1 - by0) - k * (max(uy) - min(uy))) / 2 - k * min(uy)
+VIR = [(0, (68, 1, 84)), (.25, (59, 82, 139)), (.5, (33, 145, 140)), (.75, (94, 201, 98)), (1, (253, 231, 37))]
+
+
+def vcol(t):
+    t = min(max(t, 0), 1)
+    for (t0, c0), (t1, c1) in zip(VIR, VIR[1:]):
+        if t <= t1:
+            f = (t - t0) / (t1 - t0)
+            return "#%02x%02x%02x" % tuple(int(a + (b - a) * f) for a, b in zip(c0, c1))
+
+
+def seg(a, b, stroke, w):
+    qa, qb = Q[a], Q[b]
+    S.append(f'<line x1="{ox + k * qa[0]:.1f}" y1="{oy + k * qa[1]:.1f}" x2="{ox + k * qb[0]:.1f}" y2="{oy + k * qb[1]:.1f}" '
+             f'stroke="{stroke}" stroke-width="{w}" stroke-linecap="round"/>')
+
+
+for g in ghosts:
+    for a, b in zip(g, g[1:]):
+        seg(a, b, "#d1d5db", 2.5)
+for a, b in zip(hero, hero[1:]):
+    seg(a, b, vcol(P[a][1] / float(VMAX)), 6.5)
+gx0, gx1, gy = 1020, 1260, 462
+S.append('<defs><linearGradient id="vir">' + "".join(f'<stop offset="{t}" stop-color="{vcol(t)}"/>' for t, _ in VIR)
+         + "</linearGradient></defs>")
+S.append(f'<rect x="{gx0}" y="{gy}" width="{gx1 - gx0}" height="13" rx="6.5" fill="url(#vir)"/>')
+text(gx0, gy + 36, "0", 19, "#374151")
+text((gx0 + gx1) / 2, gy - 12, "speed", 19, "#374151")
+text(gx1, gy + 36, f"{VMAX} mm/s", 19, "#374151", "normal", "end")
+text(1140, 534, f"{DERR} mm", 26, INK, "bold")
+text(1140, 562, "median inter-LED deviation", 20, "#374151")
+
+from PIL import ImageFont                                                  # self-check: real-font text extents
+for m in re.finditer(r'<text x="([\d.]+)" y="[\d.]+"[^>]*font-size="([\d.]+)"[^>]*font-weight="(\w+)" text-anchor="(\w+)"[^>]*>([^<]*)</text>', "".join(S)):
+    w = ImageFont.truetype(f"DejaVuSans{'-Bold' if m[3] == 'bold' else ''}.ttf", int(float(m[2]))).getlength(m[5])
+    x0 = float(m[1]) - {"middle": w / 2, "start": 0, "end": w}[m[4]]
+    assert 6 <= x0 and x0 + w <= W - 6, f"text off canvas: {m[5]!r} {x0:.0f}..{x0 + w:.0f}"
+svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">' + "".join(S) + "</svg>"
 out = HERE / "figures"
-fig.savefig(out / "graphical_abstract.png", dpi=400); fig.savefig(out / "graphical_abstract.pdf")
-Image.open(out / "graphical_abstract.png").convert("RGB").save(out / "graphical_abstract.jpg", quality=92)
-print("graphical abstract ->", out, Image.open(out / "graphical_abstract.png").size)
+(out / "graphical_abstract.svg").write_text(svg)
+cairosvg.svg2png(bytestring=svg.encode(), write_to=str(out / "graphical_abstract.png"), output_width=2 * W, output_height=2 * H)
+cairosvg.svg2pdf(bytestring=svg.encode(), write_to=str(out / "graphical_abstract.pdf"))
+print("graphical abstract ->", out / "graphical_abstract.png")
