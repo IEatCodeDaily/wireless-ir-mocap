@@ -35,3 +35,8 @@ Source: WhatsApp notes and the annotated PDF `REVIEW_faqihza_2026-10-15.pdf`. Pr
 - Removed "Pulses are serially dependent."
 - Removed the per-node I²C-error wording.
 - Shortened future work to "trigger and exposure skew".
+
+## Follow-up (same day, after review of rev11)
+- **Citations mid-sentence**: 6 remaining cases fixed. The citation is now at the end of the sentence, or the sentence is split. A scripted check found 0 mid-sentence `\cite` in the prose (tables excluded).
+- **Timing diagram**: Fig. 1(b) is redrawn as a four-node diagram on one time axis. Each node triggers at its own estimate of slot kP (clock SD), waits the trigger-to-frame-start delay, and the VSYNC edges line up within the measured spread (9 µs, 2.1 µs delay-removed). The rolling readout (rows 0–479, 12.36 ms, t = t0 + y t_row) follows. Node 0 is marked as the reference. Offsets are exaggerated and labelled.
+- **Layout guard**: make_figures.py now asserts that Fig. 1 has no text/text overlap, no line or arrow crossing text, and no text straddling a shape edge.

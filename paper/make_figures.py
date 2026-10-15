@@ -441,7 +441,7 @@ print("figures ->", OUT)
 
 # ---- Fig 1: (a) system and clock-layer test setup, (b) one capture slot on one node (schematic, durations from N) ----
 D = "\u2013"                                                                     # en dash in figure text
-fig, (a, b) = plt.subplots(2, 1, figsize=(3.5, 2.85), gridspec_kw=dict(height_ratios=[1.1, 1.6]))
+fig, (a, b) = plt.subplots(2, 1, figsize=(3.5, 3.0), gridspec_kw=dict(height_ratios=[.95, 1.85]))
 for ax in (a, b):
     ax.set_axis_off()
 a.set_xlim(0, 10); a.set_ylim(0, 6.1)
@@ -463,33 +463,85 @@ for i, x in enumerate([.15, 2.65, 5.15, 7.65]):
 box(.15, .1, 9.7, .9, "logic analyzer, 16 MS/s", "0.93")
 a.text(-.15, 6.1, "(a)", fontsize=8, ha="left", va="top")
 
-b.set_xlim(0, 10); b.set_ylim(-.45, 5.6)
-X0, XV, XE = 2.55, 6.6, 9.55                       # slot kP, frame start t0, last row read
-LY = dict(clk=4.85, trg=3.6, vs=2.8, st=1.8, row=.75)
-for k, t in (("clk", "shared clock"), ("trg", "trigger"), ("vs", "VSYNC"), ("st", "stamp"), ("row", "rows")):
-    b.text(0, LY[k], t, fontsize=7.5, ha="left", va="center")
-for x in (X0, XV):                                                              # event guides
-    b.plot([x, x], [LY["row"] - .45, LY["clk"]], ls=":", color="0.55", lw=.7, zorder=0)
-b.plot([X0 - .5, 9.9], [LY["clk"]] * 2, color="k", lw=.8)
-for x, t in ((X0, "slot $kP$"), (XV, "$t_0$")):
-    b.plot([x, x], [LY["clk"] - .13, LY["clk"] + .13], color="k", lw=.9)
-    b.text(x, LY["clk"] + .22, t, fontsize=7.5, ha="center", va="bottom")
-b.annotate("", (XV, LY["clk"] - .55), (X0, LY["clk"] - .55), arrowprops=dict(arrowstyle="<|-|>", lw=.6, mutation_scale=6, shrinkA=0, shrinkB=0))
-b.text((X0 + XV) / 2, LY["clk"] - .45, f"HW delay {N['HwDelayLo']}{D}{N['HwDelayHi']} \u00b5s", fontsize=7, ha="center", va="bottom", bbox=dict(fc="white", ec="none", pad=.3))
-b.plot([X0 - .5, X0, X0, X0 + .12, X0 + .12, 9.9], [LY["trg"] - .15] * 2 + [LY["trg"] + .15] * 2 + [LY["trg"] - .15] * 2, color="k", lw=.8)
-b.text(X0 + .2, LY["trg"] + .22, f"FREX write after {N['FireLo']}{D}{N['FireHi']} \u00b5s", fontsize=6.5, ha="left", va="bottom", bbox=dict(fc="white", ec="none", pad=.2), zorder=3)
-b.plot([X0 - .5, XV, XV, 9.9], [LY["vs"] + .15] * 2 + [LY["vs"] - .15] * 2, color="k", lw=.8)
-b.text(XV + .12, LY["vs"], "frame start", fontsize=7, ha="left", va="center")
-b.plot([XV], [LY["st"] + .1], marker="v", ms=4.5, color="#0f766e", ls="none")
-b.text(XV - .28, LY["st"], "HW latch", fontsize=7, ha="right", va="center", color="#0f766e")
-sw0, sw1 = XV + .3, XV + 1.2                                                  # SW read band (schematic width)
-b.add_patch(plt.Rectangle((sw0, LY["st"] - .15), sw1 - sw0, .3, fc="#f5c6c0", ec="#c0392b", lw=.6))
-b.plot([XV, sw0], [LY["st"]] * 2, color="#c0392b", lw=.6)
-b.text(sw1 + .12, LY["st"], f"SW +{N['LagLo']}{D}{N['LagHi']} \u00b5s", fontsize=7, ha="left", va="center", color="#c0392b")
-b.add_patch(plt.Polygon([(XV, LY["row"] + .3), (XV + .12, LY["row"] + .3), (XE, LY["row"] - .3), (XE - .12, LY["row"] - .3)], fc="0.55", ec="none"))
-b.text(XV - .3, LY["row"] + .25, "row 0", fontsize=7, ha="right", va="center")
-b.text(XE, LY["row"] - .5, f"row 479, +{N['RowSpanMs']} ms", fontsize=7, ha="right", va="top")
-b.text(XV + 1.7, LY["row"] + .22, "marker time $t_0 + y\\,t_\\mathrm{row}$", fontsize=7, ha="left", va="bottom")
-b.text(0, -.38, "not to scale", fontsize=6.5, ha="left", va="center", style="italic", color="0.35")
-b.text(-.15, 5.6, "(b)", fontsize=8, ha="left", va="top")
-fig.tight_layout(pad=.1, h_pad=.3); fig.savefig(OUT / "system.pdf"); plt.close(fig)
+# (b) one capture slot across the four nodes on the shared time axis. Offsets are exaggerated (not to scale);
+# every printed duration is a measured macro from N.
+b.set_xlim(0, 10.6); b.set_ylim(-.15, 7.0)
+XK, XT, XR = 3.25, 6.3, 9.9                        # slot kP, nominal frame start, right edge (schematic)
+eps = [-.12, .08, -.06, .14]                       # each node's clock error in hitting kP (exaggerated, small)
+dly = [.04, -.2, .32, -.1]                         # per-camera fixed delay difference (exaggerated, larger)
+TOP, LX, FS = 5.3, 1.05, 6.5
+b.text(0, 7.0, "(b)", fontsize=8, ha="left", va="top")
+b.text(10.6, 7.0, "offsets exaggerated, readout compressed", fontsize=6.5, ha="right", va="top", style="italic", color="0.35")
+b.plot([LX, XR], [TOP, TOP], color="k", lw=.8)
+b.text(0, TOP, "time", fontsize=7, ha="left", va="center")
+b.plot([XK, XK], [TOP - .12, TOP + .12], color="k", lw=.9)
+b.text(XK - .1, TOP + .2, "slot $kP$", fontsize=7, ha="right", va="bottom")
+ys = [4.4, 3.65, 2.9, 2.15]
+starts = []
+for i, (y, e, d) in enumerate(zip(ys, eps, dly)):
+    b.text(0, y, f"node {i}" + (" (ref.)" if i == 0 else ""), fontsize=7 if i else 6.5, ha="left", va="center")
+    xs, xf = XK + e, XT + e + d
+    starts.append(xf)
+    b.add_patch(plt.Rectangle((xs, y - .1), xf - xs, .2, fc="#dbe9f6", ec="none"))
+    b.plot([xs, xs], [y - .24, y + .24], color="#1f77b4", lw=1.4)               # trigger at the node's own estimate of kP
+lo, hi = min(starts), max(starts)
+b.plot([XK, XK], [TOP + .55, TOP + .85], color="k", lw=.6)
+b.annotate("", (lo, TOP + .7), (XK, TOP + .7), arrowprops=dict(arrowstyle="-|>", lw=.6, mutation_scale=6, shrinkA=0, shrinkB=0))
+b.plot([lo, lo], [TOP + .55, TOP + .85], color="k", lw=.6)
+b.text(hi + .1, TOP + .7, f"delay {N['HwDelayLo']}{D}{N['HwDelayHi']} \u00b5s", fontsize=FS, ha="left", va="center")
+for y, xf in zip(ys, starts):
+    b.plot([LX, xf, xf, hi + .2], [y + .15, y + .15, y - .15, y - .15], color="k", lw=.8)   # VSYNC falls at frame start
+    b.plot([xf], [y + .34], marker="v", ms=3.5, color="#0f766e", ls="none")      # hardware stamp of that edge
+b.plot([XK, XK], [ys[-1] - .3, TOP - .12], ls=":", color="0.6", lw=.7, zorder=0)
+b.text(XK - .2, ys[-1] - .45, f"triggers (clock SD {N['LiveFourSdLo']}{D}{N['LiveFourSdHi']} \u00b5s)", fontsize=FS, ha="center",
+       va="top", color="#1f77b4")
+b.text(hi + .45, ys[0], "VSYNC edges $t_0$,\nHW-stamped", fontsize=FS, ha="left", va="center", color="#0f766e", linespacing=1)
+yb = ys[-1] - .55
+b.annotate("", (hi, yb), (lo, yb), arrowprops=dict(arrowstyle="|-|", lw=.9, mutation_scale=2.5, color="#0f766e", shrinkA=0, shrinkB=0))
+b.text(hi + .45, yb + .15, f"spread {N['HwSpMed']} \u00b5s,\n{N['HwJitMed']} \u00b5s after removing\nfixed per-camera delays",
+       fontsize=FS, ha="left", va="center", color="#0f766e", linespacing=1)
+YR = .45                                                                           # rolling readout after the frame start
+b.text(0, YR, "readout", fontsize=7, ha="left", va="center")
+b.add_patch(plt.Polygon([(lo, YR + .3), (lo + .25, YR + .3), (XR - .3, YR - .3), (XR - .55, YR - .3)], fc="0.35", ec="none"))
+b.text(lo + .3, YR + .5, "row 0", fontsize=6.5, ha="left", va="bottom", color="0.15")
+b.text(XR - .25, YR - .3, "row 479", fontsize=6.5, ha="left", va="center", color="0.15")
+b.plot([lo, lo], [YR + .3, yb - .08], color="0.5", lw=.6, ls="--")
+b.text(lo - .35, YR + .08, f"rows 0{D}479 in {N['RowSpanMs']} ms,", fontsize=FS, ha="right", va="bottom")
+b.text(lo - .35, YR - .05, "marker time $t_0 + y\\,t_\\mathrm{row}$", fontsize=FS, ha="right", va="top")
+fig.tight_layout(pad=.1, h_pad=.3)
+
+
+def layout_clashes(fig):
+    """Text/text overlaps and lines passing through text, in display pixels (assert-checked below)."""
+    fig.canvas.draw(); r = fig.canvas.get_renderer()
+    from matplotlib.transforms import Bbox
+    T = [(t.get_text(), t.get_window_extent(r).shrunk(.97, .8)) for ax in fig.axes for t in ax.texts if t.get_text().strip()]
+    bad = [(a, b) for n, (a, A) in enumerate(T) for b, B in T[n + 1:] if A.overlaps(B)]
+    for ax in fig.axes:
+        for ln in ax.lines:
+            P = ln.get_transform().transform(ln.get_xydata())
+            for t, B in T:
+                if any(B.count_contains(P) for _ in [0]) or any(
+                        Bbox([[min(p[0], q[0]), min(p[1], q[1])], [max(p[0], q[0]) + .01, max(p[1], q[1]) + .01]]).overlaps(B)
+                        and _seg_hits(p, q, B) for p, q in zip(P, P[1:])):
+                    bad.append((t, "line"))
+        for tx in ax.texts:                                                    # annotation arrows vs other text
+            ap = getattr(tx, "arrow_patch", None)
+            if ap is not None:
+                AB = ap.get_window_extent(r)
+                bad += [(t, "arrow") for t, B in T if t != tx.get_text() and AB.overlaps(B)]
+        for pa in ax.patches:
+            PB = pa.get_window_extent(r)
+            for t, B in T:
+                if PB.overlaps(B) and not (PB.x0 <= B.x0 and B.x1 <= PB.x1 and PB.y0 <= B.y0 and B.y1 <= PB.y1):
+                    bad.append((t, "patch edge"))
+    return bad
+
+
+def _seg_hits(p, q, B, n=40):
+    return any(B.contains(p[0] + (q[0] - p[0]) * k / n, p[1] + (q[1] - p[1]) * k / n) for k in range(n + 1))
+
+
+clash = layout_clashes(fig)
+assert not clash, f"Fig. 1 layout clashes: {clash}"
+fig.savefig(OUT / "system.pdf"); plt.close(fig)
