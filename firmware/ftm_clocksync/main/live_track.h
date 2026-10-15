@@ -83,6 +83,7 @@ typedef struct {
     uint32_t stream_frames;
     uint32_t stream_fallbacks;
     uint32_t stale_dropped;   /* lowlat: frames from before their trigger, dropped */
+    uint32_t early_sent;      /* frames sent at readout end, before their grab */
     uint32_t stream_verified;
     uint32_t stream_mismatches;
     uint32_t detection_us;

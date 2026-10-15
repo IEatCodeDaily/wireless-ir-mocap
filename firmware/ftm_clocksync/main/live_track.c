@@ -274,6 +274,7 @@ static void row_stream_abort(row_stream_t *rs)
     rs->active = rs->complete = false;
 }
 
+static volatile uint32_t s_row_arr[3];
 /* Feed every row that has landed. False: the buffer was restarted. */
 static bool row_stream_pump(row_stream_t *rs, uint16_t width, uint16_t height)
 {
@@ -282,6 +283,12 @@ static bool row_stream_pump(row_stream_t *rs, uint16_t width, uint16_t height)
     if (seq != rs->seq || buf != rs->buf) return false;
     size_t avail = len / width;
     if (avail > height) avail = height;
+    const int64_t now_us = esp_timer_get_time();
+    /* Row-arrival profile (diagnostic): when rows 1 / mid / last land after
+     * the frame-start stamp, in the last streamed frame. */
+    if (rs->rows < 1 && avail >= 1) s_row_arr[0] = (uint32_t)(now_us - rs->start_us);
+    if (rs->rows < height / 2 && avail >= height / 2) s_row_arr[1] = (uint32_t)(now_us - rs->start_us);
+    if (rs->rows < height && avail >= height) s_row_arr[2] = (uint32_t)(now_us - rs->start_us);
     while (rs->rows < avail) {
         const uint8_t *row = rs->buf + (size_t)rs->rows * width;
         if (!centroid_stream_row(rs->rows, row)) return false;
@@ -315,6 +322,171 @@ static void row_stream_run(row_stream_t *rs, int64_t trig_us, int64_t deadline_u
     }
 }
 
+/* Undistort, stamp in the hub clock and send one frame's centroids, then
+ * account for it. Shared by the early send (rows complete) and the grab path. */
+static void emit_frame(live_track_stats_t *st, centroid_t *centroids, int count,
+                       int64_t capture_us, uint64_t frame_ready_us,
+                       uint64_t detect_start_us, uint64_t scan_end_us,
+                       uint32_t capture_wait)
+{
+    if (centroid_detector_last_overflow()) {
+        /* Incomplete component analysis is not a valid zero-marker
+         * observation. Drop it so sequence gaps expose overload to the
+         * host instead of silently poisoning tracking accuracy. */
+        st->detector_overflows++;
+        stats_publish(st);
+        if (st->detector_overflows == 1 ||
+            (st->detector_overflows % 60U) == 0U) {
+            ESP_LOGW(TAG, "centroid run workspace overflow; adjust exposure/threshold");
+        }
+        return;
+    }
+    if (s_intrinsic.valid) {
+        int calibrated_count = 0;
+        for (int i = 0; i < count; i++) {
+            if (intrinsic_undistort_q4(&s_intrinsic,
+                                       &centroids[i].x_q4,
+                                       &centroids[i].y_q4)) {
+                centroids[i].flags |= 0x02; /* calibrated coordinate */
+                if (calibrated_count != i) centroids[calibrated_count] = centroids[i];
+                calibrated_count++;
+            }
+        }
+        count = calibrated_count;
+    }
+    uint64_t correction_end_us = (uint64_t)esp_timer_get_time();
+
+    bool reference_clock = false; /* no node master; model is the authority */
+    clock_model_t model = tracking_clock_model();
+    bool clock_valid = model.valid;
+    /* Ship the capture instant in the shared hub domain, not raw local
+     * time. `capture_us` comes from the camera driver's own esp_timer
+     * stamp, which is boot-relative: recorded side by side the nodes'
+     * epochs differed by minutes (measured 180 s across four nodes), so
+     * capture_us could not be compared between cameras at all.
+     *
+     * Triangulation is unaffected either way - the server groups on packet
+     * arrival time (main.rs ingests host_s) - but a recording whose
+     * timestamps only make sense per-node cannot be reprocessed offline,
+     * which is exactly what an MCAP is for. The model already maps
+     * local -> hub, and on the FTM reference node it is the identity, so
+     * one conversion puts every node on one timeline.
+     *
+     * Falls back to the raw value when no model is valid, so a node that
+     * has not yet ranged still reports something monotonic rather than 0;
+     * IRP1_FLAG_CLOCK_VALID already tells the consumer which it is. */
+    tracking_clock_pair_t capture_pair;
+    bool clock_bridge_valid = clock_valid && sample_tracking_clock(
+        &model, wifi_is_master(), &capture_pair);
+    uint64_t capture_hub_us = (uint64_t)capture_us;
+    if (clock_bridge_valid) {
+        capture_hub_us = strobe_capture_timer_to_hub_us(
+            capture_us, capture_pair.mac_us, capture_pair.timer_us,
+            model.slope, model.offset_ps);
+    }
+    uint64_t send_start_us = (uint64_t)esp_timer_get_time();
+    bool sent = centroid_packet_send(
+        centroids, count, clock_bridge_valid ? IRP1_FLAG_CLOCK_VALID : 0,
+        capture_hub_us,
+        /* These stay in local time on purpose: they are durations measured
+         * on this node, and mapping both endpoints would only add the
+         * model's noise to an interval that is already correct. */
+        clamp_u16(frame_ready_us > (uint64_t)capture_us
+                      ? frame_ready_us - (uint64_t)capture_us : 0),
+        clamp_u16(correction_end_us - scan_end_us),
+        clamp_u16(scan_end_us - detect_start_us),
+        reference_clock ? 0 : model.model_rev,
+        reference_clock ? 0 : clamp_u16((model.resid_ns_std + 999U) / 1000U),
+        /* Rolling shutter: capture_us stamps row 0, so the host needs the
+         * row period to place each marker's own instant. Read live rather
+         * than cached - a preview can reprogram HTS underneath tracking. */
+        camera_row_period_ns());
+    if (!sent) st->transport_drops++;
+    uint64_t send_end_us = (uint64_t)esp_timer_get_time();
+
+    uint32_t detect_time = (uint32_t)(scan_end_us - detect_start_us);
+    uint32_t correction_time = (uint32_t)(correction_end_us - scan_end_us);
+    uint32_t send_time = (uint32_t)(send_end_us - send_start_us);
+    st->frames++;
+    st->markers_total += (uint32_t)count;
+    /* A truncated frame carries the same marker count as a genuinely full
+     * one, so count it explicitly rather than letting the cap hide load. */
+    if (centroid_detector_last_discarded()) st->marker_truncations++;
+    st->capture_wait_us = capture_wait;
+    st->detection_us = detect_time;
+    st->correction_us = correction_time;
+    st->send_us = send_time;
+    if (capture_wait > st->capture_wait_max_us)
+        st->capture_wait_max_us = capture_wait;
+    if (detect_time > st->detection_max_us)
+        st->detection_max_us = detect_time;
+    if (correction_time > st->correction_max_us)
+        st->correction_max_us = correction_time;
+    if (send_time > st->send_max_us)
+        st->send_max_us = send_time;
+    bool age_valid = capture_us > 0 && frame_ready_us >= (uint64_t)capture_us &&
+                     send_start_us >= frame_ready_us;
+    uint64_t ready_age = age_valid ? frame_ready_us - (uint64_t)capture_us : 0;
+    uint64_t send_age = age_valid ? send_start_us - (uint64_t)capture_us : 0;
+    if (age_valid && ready_age <= UINT32_MAX && send_age <= UINT32_MAX) {
+        ++st->age_samples;
+        st->capture_ready_us = (uint32_t)ready_age;
+        st->capture_send_start_us = (uint32_t)send_age;
+        st->capture_ready_total_us += ready_age;
+        st->capture_send_start_total_us += send_age;
+        if (ready_age > st->capture_ready_max_us)
+            st->capture_ready_max_us = (uint32_t)ready_age;
+        if (send_age > st->capture_send_start_max_us)
+            st->capture_send_start_max_us = (uint32_t)send_age;
+    } else {
+        ++st->age_invalid;
+    }
+    /* Keep exact counters local to the detector task. Cross-core command
+     * readers need a coherent snapshot, but copying it under a spinlock on
+     * every frame steals hot-path cycles. Eight-frame publication bounds
+     * observability staleness while reducing that cost by 87.5%. */
+    if ((st->frames & 7U) == 0U) stats_publish(st);
+}
+
+/* Early send: stream this slot's frame and send its centroids the moment its
+ * last row lands (~readout end), instead of after the next slot's grab, which
+ * held every frame a whole slot (49.6 ms at 20 fps; the last row lands
+ * ~26 ms after the VSYNC stamp, since the 480 image rows end a 984-row frame).
+ * The rows are final once published (copy mode), and a restarted buffer
+ * aborts the stream, so the result equals a full-frame detect of that frame
+ * (`cam rowstream verify` re-checks it at the grab). The grab then only
+ * releases the frame: *sent_us remembers its start stamp to skip it. */
+static centroid_t s_sent[IRP1_MAX_MARKERS];
+static int s_sent_n;
+static void stream_and_send(row_stream_t *rs, live_track_stats_t *st, int64_t *sent_us,
+                            int64_t trig_us, int64_t deadline_us, uint16_t width, uint16_t height)
+{
+    row_stream_run(rs, trig_us, deadline_us, width, height);
+    /* Sending costs a clock sample and a UDP send: too close to the next
+     * trigger, leave the finished stream to the grab path instead.
+     * ponytail: 1 ms margin, measured send ~0.1-0.3 ms. */
+    if (!rs->active || !rs->complete || esp_timer_get_time() > deadline_us - 1000) return;
+    uint64_t ready_us = (uint64_t)esp_timer_get_time();
+    centroid_t c[IRP1_MAX_MARKERS];
+    int n = centroid_stream_end(c, IRP1_MAX_MARKERS);
+    uint64_t end_us = (uint64_t)esp_timer_get_time();
+    const int64_t start_us = rs->start_us;
+    const uint8_t streamed_peak = rs->peak;
+    rs->active = rs->complete = false;
+    st->stream_frames++;
+    st->early_sent++;
+    uint8_t peak = streamed_peak;
+    for (int i = 0; i < n; i++) if (c[i].peak_luma > peak) peak = c[i].peak_luma;
+    if (peak > st->frame_peak_luma) st->frame_peak_luma = peak;
+    st->frame_peak_last = peak;
+    st->frames_scanned++;
+    if (peak >= s_cfg.threshold) st->frames_above_threshold++;
+    s_sent_n = n > 0 ? n : 0;
+    memcpy(s_sent, c, (size_t)s_sent_n * sizeof(centroid_t));
+    *sent_us = start_us;
+    emit_frame(st, c, n, start_us, ready_us, ready_us, end_us, 0);
+}
+
 static void loop_task(void *arg)
 {
     const uint32_t generation = (uint32_t)(uintptr_t)arg;
@@ -330,6 +502,7 @@ static void loop_task(void *arg)
     uint32_t win_attempts = 0, win_fails = 0, win_index = 0; /* self-heal window */
     bool rephased = false; /* last bad window already tried a re-phase */
     row_stream_t rs = {0};
+    int64_t sent_us = 0;   /* start stamp of the frame already sent early */
     const int64_t period_us = (int64_t)(period_ps / 1000000ULL);
 
     ESP_LOGI(TAG,
@@ -410,7 +583,13 @@ static void loop_task(void *arg)
             if (low_latency)
                 row_stream_run(&rs, (int64_t)trig_start_us, next_trigger_us, width, height);
             /* Finish streaming the previous trigger's frame: its last rows
-             * land just after this slot. Same bound as the grab below. */
+             * land around this slot (readout ~26 ms of a 28.6 ms slot at
+             * 35 fps). The next trigger is armed, so send it at its last row
+             * instead of after the driver's grab (~2.4 ms later). Same bound
+             * as the grab below. */
+            if (rs.active && !low_latency && s_row_stream)
+                stream_and_send(&rs, &stats, &sent_us, (int64_t)trig_start_us,
+                                (int64_t)trig_start_us + period_us / 2, width, height);
             if (rs.active) {
                 const int64_t until = (int64_t)trig_start_us + period_us / 2;
                 while (!rs.complete && esp_timer_get_time() < until) {
@@ -496,6 +675,24 @@ static void loop_task(void *arg)
             camera_release(gray);
             break;
         }
+        if (sent_us && capture_us == sent_us) {
+            if (s_row_stream == 2) {
+                /* Verify: the early-sent centroids must equal a full-frame
+                 * detect of the same pixels. ponytail: A/B only. */
+                centroid_t ref[IRP1_MAX_MARKERS];
+                int ref_n = centroid_detect(gray, width, height, &s_cfg, ref, IRP1_MAX_MARKERS);
+                stats.stream_verified++;
+                if (ref_n != s_sent_n || memcmp(ref, s_sent, (size_t)ref_n * sizeof(centroid_t)) != 0) {
+                    stats.stream_mismatches++;
+                    ESP_LOGW(TAG, "early-send mismatch: sent=%d full=%d", s_sent_n, ref_n);
+                }
+            }
+            camera_release(gray);
+            sent_us = 0;
+            stream_and_send(&rs, &stats, &sent_us, (int64_t)trig_start_us,
+                            (int64_t)slot_local_us + period_us - 2000, width, height);
+            continue;
+        }
 
         /* Measure detector work only. In paced mode the selected completed
          * frame can wait in the ring until its cadence slot; that queue age is
@@ -561,132 +758,19 @@ static void loop_task(void *arg)
         uint64_t scan_end_us = (uint64_t)esp_timer_get_time();
         /* Release the leased driver fb as soon as the pixel scan completes. */
         camera_release(gray);
-        if (centroid_detector_last_overflow()) {
-            /* Incomplete component analysis is not a valid zero-marker
-             * observation. Drop it so sequence gaps expose overload to the
-             * host instead of silently poisoning tracking accuracy. */
-            stats.detector_overflows++;
-            stats_publish(&stats);
-            if (stats.detector_overflows == 1 ||
-                (stats.detector_overflows % 60U) == 0U) {
-                ESP_LOGW(TAG, "centroid run workspace overflow; adjust exposure/threshold");
-            }
-            taskYIELD();
-            continue;
-        }
-        if (s_intrinsic.valid) {
-            int calibrated_count = 0;
-            for (int i = 0; i < count; i++) {
-                if (intrinsic_undistort_q4(&s_intrinsic,
-                                           &centroids[i].x_q4,
-                                           &centroids[i].y_q4)) {
-                    centroids[i].flags |= 0x02; /* calibrated coordinate */
-                    if (calibrated_count != i) centroids[calibrated_count] = centroids[i];
-                    calibrated_count++;
-                }
-            }
-            count = calibrated_count;
-        }
-        uint64_t correction_end_us = (uint64_t)esp_timer_get_time();
-
-        bool reference_clock = false; /* no node master; model is the authority */
-        clock_model_t model = tracking_clock_model();
-        bool clock_valid = model.valid;
-        /* Ship the capture instant in the shared hub domain, not raw local
-         * time. `capture_us` comes from the camera driver's own esp_timer
-         * stamp, which is boot-relative: recorded side by side the nodes'
-         * epochs differed by minutes (measured 180 s across four nodes), so
-         * capture_us could not be compared between cameras at all.
-         *
-         * Triangulation is unaffected either way - the server groups on packet
-         * arrival time (main.rs ingests host_s) - but a recording whose
-         * timestamps only make sense per-node cannot be reprocessed offline,
-         * which is exactly what an MCAP is for. The model already maps
-         * local -> hub, and on the FTM reference node it is the identity, so
-         * one conversion puts every node on one timeline.
-         *
-         * Falls back to the raw value when no model is valid, so a node that
-         * has not yet ranged still reports something monotonic rather than 0;
-         * IRP1_FLAG_CLOCK_VALID already tells the consumer which it is. */
-        tracking_clock_pair_t capture_pair;
-        bool clock_bridge_valid = clock_valid && sample_tracking_clock(
-            &model, wifi_is_master(), &capture_pair);
-        uint64_t capture_hub_us = (uint64_t)capture_us;
-        if (clock_bridge_valid) {
-            capture_hub_us = strobe_capture_timer_to_hub_us(
-                capture_us, capture_pair.mac_us, capture_pair.timer_us,
-                model.slope, model.offset_ps);
-        }
-        uint64_t send_start_us = (uint64_t)esp_timer_get_time();
-        bool sent = centroid_packet_send(
-            centroids, count, clock_bridge_valid ? IRP1_FLAG_CLOCK_VALID : 0,
-            capture_hub_us,
-            /* These stay in local time on purpose: they are durations measured
-             * on this node, and mapping both endpoints would only add the
-             * model's noise to an interval that is already correct. */
-            clamp_u16(frame_ready_us > (uint64_t)capture_us
-                          ? frame_ready_us - (uint64_t)capture_us : 0),
-            clamp_u16(correction_end_us - scan_end_us),
-            clamp_u16(scan_end_us - detect_start_us),
-            reference_clock ? 0 : model.model_rev,
-            reference_clock ? 0 : clamp_u16((model.resid_ns_std + 999U) / 1000U),
-            /* Rolling shutter: capture_us stamps row 0, so the host needs the
-             * row period to place each marker's own instant. Read live rather
-             * than cached - a preview can reprogram HTS underneath tracking. */
-            camera_row_period_ns());
-        if (!sent) stats.transport_drops++;
-        uint64_t send_end_us = (uint64_t)esp_timer_get_time();
-
-        uint32_t detect_time = (uint32_t)(scan_end_us - detect_start_us);
-        uint32_t correction_time = (uint32_t)(correction_end_us - scan_end_us);
-        uint32_t send_time = (uint32_t)(send_end_us - send_start_us);
-        stats.frames++;
-        stats.markers_total += (uint32_t)count;
-        /* A truncated frame carries the same marker count as a genuinely full
-         * one, so count it explicitly rather than letting the cap hide load. */
-        if (centroid_detector_last_discarded()) stats.marker_truncations++;
-        stats.capture_wait_us = capture_wait;
-        stats.detection_us = detect_time;
-        stats.correction_us = correction_time;
-        stats.send_us = send_time;
-        if (capture_wait > stats.capture_wait_max_us)
-            stats.capture_wait_max_us = capture_wait;
-        if (detect_time > stats.detection_max_us)
-            stats.detection_max_us = detect_time;
-        if (correction_time > stats.correction_max_us)
-            stats.correction_max_us = correction_time;
-        if (send_time > stats.send_max_us)
-            stats.send_max_us = send_time;
-        bool age_valid = capture_us > 0 && frame_ready_us >= (uint64_t)capture_us &&
-                         send_start_us >= frame_ready_us;
-        uint64_t ready_age = age_valid ? frame_ready_us - (uint64_t)capture_us : 0;
-        uint64_t send_age = age_valid ? send_start_us - (uint64_t)capture_us : 0;
-        if (age_valid && ready_age <= UINT32_MAX && send_age <= UINT32_MAX) {
-            ++stats.age_samples;
-            stats.capture_ready_us = (uint32_t)ready_age;
-            stats.capture_send_start_us = (uint32_t)send_age;
-            stats.capture_ready_total_us += ready_age;
-            stats.capture_send_start_total_us += send_age;
-            if (ready_age > stats.capture_ready_max_us)
-                stats.capture_ready_max_us = (uint32_t)ready_age;
-            if (send_age > stats.capture_send_start_max_us)
-                stats.capture_send_start_max_us = (uint32_t)send_age;
-        } else {
-            ++stats.age_invalid;
-        }
-        /* Keep exact counters local to the detector task. Cross-core command
-         * readers need a coherent snapshot, but copying it under a spinlock on
-         * every frame steals hot-path cycles. Eight-frame publication bounds
-         * observability staleness while reducing that cost by 87.5%. */
-        if ((stats.frames & 7U) == 0U) stats_publish(&stats);
+        emit_frame(&stats, centroids, count, capture_us, frame_ready_us,
+                   detect_start_us, scan_end_us, capture_wait);
 
         /* Maximum mode follows the camera driver's continuous latest queue. */
         if (!period_ps) taskYIELD();
         /* Detect this slot's frame while it is read out; stop 2 ms before the
          * next slot so its trigger is on time. */
         else if (s_row_stream && !s_low_latency)
-            row_stream_run(&rs, (int64_t)trig_start_us,
-                           (int64_t)slot_local_us + period_us - 2000, width, height);
+            /* Never re-stream the frame just grabbed (a lost early frame
+             * makes the grab return this slot's frame already). */
+            stream_and_send(&rs, &stats, &sent_us,
+                            capture_us > (int64_t)trig_start_us ? capture_us : (int64_t)trig_start_us,
+                            (int64_t)slot_local_us + period_us - 2000, width, height);
     }
     row_stream_abort(&rs);
 
@@ -945,11 +1029,12 @@ void live_track_print_stats(void)
            stats.trigger_write_min_us, stats.trigger_write_max_us,
            stats.trigger_write_slow_250us);
     printf("track rowstream: %s streamed=%" PRIu32 " fallback=%" PRIu32
-           " verified=%" PRIu32 " mismatch=%" PRIu32 " lowlat=%s stale_dropped=%" PRIu32 "\n",
+           " verified=%" PRIu32 " mismatch=%" PRIu32 " lowlat=%s stale_dropped=%" PRIu32 " early_sent=%" PRIu32 " row_arrival_us=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "\n",
            s_row_stream == 2 ? "verify" : s_row_stream ? "on" : "off",
            stats.stream_frames, stats.stream_fallbacks,
            stats.stream_verified, stats.stream_mismatches,
-           s_low_latency ? "on" : "off", stats.stale_dropped);
+           s_low_latency ? "on" : "off", stats.stale_dropped, stats.early_sent,
+           s_row_arr[0], s_row_arr[1], s_row_arr[2]);
     printf("track timing us: grab=%" PRIu32 "/%" PRIu32
            " detect=%" PRIu32 "/%" PRIu32
            " correct=%" PRIu32 "/%" PRIu32
