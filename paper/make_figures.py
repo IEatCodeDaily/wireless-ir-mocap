@@ -160,26 +160,8 @@ ax.legend(ncol=3, fontsize=7, loc="lower center", bbox_to_anchor=(.5, 1.0), fram
 fig.tight_layout(); fig.savefig(OUT / "ftm_timeseries.pdf"); plt.close(fig)
 
 
-# Fig 1: system + measurement schematic (vector, no data). Bus layout: no crossing lines; all text 8 pt.
-fig, ax = plt.subplots(figsize=(3.5, 2.3)); ax.set_axis_off(); ax.set_xlim(0, 10); ax.set_ylim(0, 6.6)
-def box(x, y, w, h, t, fc="white"):
-    ax.add_patch(plt.Rectangle((x, y), w, h, fc=fc, ec="k", lw=.7))
-    ax.text(x + w / 2, y + h / 2, t, ha="center", va="center", fontsize=8, linespacing=1.1)
-def arrow(a, b, **k):
-    ax.annotate("", b, a, arrowprops=dict(arrowstyle="->", lw=.7, shrinkA=0, shrinkB=0, **k))
-box(2.6, 5.6, 4.8, .9, "host: hotspot AP, triangulation", "0.93")
-xs = [.15, 2.65, 5.15, 7.65]; w = 2.2
-ax.plot([.5, 9.5], [4.6, 4.6], ls="--", lw=.9, color="#1f77b4")               # shared Wi-Fi channel
-ax.text(.5, 4.75, "Wi-Fi: centroids (UDP), FTM to node 2", ha="left", va="bottom", fontsize=8, color="#1f77b4")
-arrow((7.0, 4.6), (7.0, 5.6), color="0.4")
-for i, x in enumerate(xs):
-    ref = i == 2
-    box(x, 2.5, w, 1.5, f"node {i}\n" + ("FTM\nresponder" if ref else "FTM\ninitiator"), "#dbe9f6" if ref else "white")
-    ax.plot([x + w / 2] * 2, [4.0, 4.6], color="#1f77b4", lw=.9)               # radio stub
-    arrow((x + w / 2, 2.5), (x + w / 2, 1.2), color="k")                      # GPIO41 to analyzer
-ax.text(1.4, 1.85, "GPIO41", fontsize=8, ha="left", va="center")
-box(.15, .2, 9.7, 1.0, "logic analyzer, 16 MS/s", "0.93")
-fig.tight_layout(pad=.1); fig.savefig(OUT / "system.pdf"); plt.close(fig)
+# Fig 1 (system + capture timing) is drawn at the end, after the capture numbers N exist.
+
 
 
 # ---- Clock layer: timer-backend pair on build 8dc05893 (TRACKING_RESULTS.md section F) ----
@@ -455,3 +437,59 @@ json.dump({"offset_stats": stats, "capture_numbers": N, "follower_means": {f"{k[
 for k, s in stats.items():
     print(f"{k:45s} n={s['n']:4d} mean={s['mean']:+11.3f} sd={s['sd']:10.3f} p95={s['p95']:10.3f} p99={s['p99']:10.3f} max={s['max']:10.3f}")
 print("figures ->", OUT)
+
+
+# ---- Fig 1: (a) system and clock-layer test setup, (b) one capture slot on one node (schematic, durations from N) ----
+D = "\u2013"                                                                     # en dash in figure text
+fig, (a, b) = plt.subplots(2, 1, figsize=(3.5, 2.85), gridspec_kw=dict(height_ratios=[1.1, 1.6]))
+for ax in (a, b):
+    ax.set_axis_off()
+a.set_xlim(0, 10); a.set_ylim(0, 6.1)
+def box(x, y, w, h, t, fc="white"):
+    a.add_patch(plt.Rectangle((x, y), w, h, fc=fc, ec="k", lw=.7))
+    a.text(x + w / 2, y + h / 2, t, ha="center", va="center", fontsize=7.5, linespacing=1.05)
+def arrow(ax, p, q, **k):
+    ax.annotate("", q, p, arrowprops=dict(arrowstyle="->", lw=.7, shrinkA=0, shrinkB=0, **k))
+box(2.6, 5.1, 6.2, .8, "host: hotspot AP, triangulation", "0.93")
+a.plot([.5, 9.5], [4.2, 4.2], ls="--", lw=.9, color="#1f77b4")                      # shared Wi-Fi channel
+a.text(.5, 4.32, "Wi-Fi: centroids (UDP), FTM to node 2", ha="left", va="bottom", fontsize=7.5, color="#1f77b4")
+arrow(a, (8.3, 4.2), (8.3, 5.05), color="0.4")
+for i, x in enumerate([.15, 2.65, 5.15, 7.65]):
+    ref = i == 2
+    box(x, 2.0, 2.2, 1.65, f"node {i}\n" + ("responder" if ref else "initiator"), "#dbe9f6" if ref else "white")
+    a.plot([x + 1.1] * 2, [3.65, 4.2], color="#1f77b4", lw=.9)
+    arrow(a, (x + 1.1, 2.05), (x + 1.1, 1.0), color="k")
+    a.text(x + 1.2, 1.52, "GPIO41", fontsize=6.5, ha="left", va="center")
+box(.15, .1, 9.7, .9, "logic analyzer, 16 MS/s", "0.93")
+a.text(-.15, 6.1, "(a)", fontsize=8, ha="left", va="top")
+
+b.set_xlim(0, 10); b.set_ylim(-.45, 5.6)
+X0, XV, XE = 2.55, 6.6, 9.55                       # slot kP, frame start t0, last row read
+LY = dict(clk=4.85, trg=3.6, vs=2.8, st=1.8, row=.75)
+for k, t in (("clk", "shared clock"), ("trg", "trigger"), ("vs", "VSYNC"), ("st", "stamp"), ("row", "rows")):
+    b.text(0, LY[k], t, fontsize=7.5, ha="left", va="center")
+for x in (X0, XV):                                                              # event guides
+    b.plot([x, x], [LY["row"] - .45, LY["clk"]], ls=":", color="0.55", lw=.7, zorder=0)
+b.plot([X0 - .5, 9.9], [LY["clk"]] * 2, color="k", lw=.8)
+for x, t in ((X0, "slot $kP$"), (XV, "$t_0$")):
+    b.plot([x, x], [LY["clk"] - .13, LY["clk"] + .13], color="k", lw=.9)
+    b.text(x, LY["clk"] + .22, t, fontsize=7.5, ha="center", va="bottom")
+b.annotate("", (XV, LY["clk"] - .55), (X0, LY["clk"] - .55), arrowprops=dict(arrowstyle="<|-|>", lw=.6, mutation_scale=6, shrinkA=0, shrinkB=0))
+b.text((X0 + XV) / 2, LY["clk"] - .45, f"HW delay {N['HwDelayLo']}{D}{N['HwDelayHi']} \u00b5s", fontsize=7, ha="center", va="bottom", bbox=dict(fc="white", ec="none", pad=.3))
+b.plot([X0 - .5, X0, X0, X0 + .12, X0 + .12, 9.9], [LY["trg"] - .15] * 2 + [LY["trg"] + .15] * 2 + [LY["trg"] - .15] * 2, color="k", lw=.8)
+b.text(X0 + .2, LY["trg"] + .22, f"FREX write after {N['FireLo']}{D}{N['FireHi']} \u00b5s", fontsize=6.5, ha="left", va="bottom", bbox=dict(fc="white", ec="none", pad=.2), zorder=3)
+b.plot([X0 - .5, XV, XV, 9.9], [LY["vs"] + .15] * 2 + [LY["vs"] - .15] * 2, color="k", lw=.8)
+b.text(XV + .12, LY["vs"], "frame start", fontsize=7, ha="left", va="center")
+b.plot([XV], [LY["st"] + .1], marker="v", ms=4.5, color="#0f766e", ls="none")
+b.text(XV - .28, LY["st"], "HW latch", fontsize=7, ha="right", va="center", color="#0f766e")
+sw0, sw1 = XV + .3, XV + 1.2                                                  # SW read band (schematic width)
+b.add_patch(plt.Rectangle((sw0, LY["st"] - .15), sw1 - sw0, .3, fc="#f5c6c0", ec="#c0392b", lw=.6))
+b.plot([XV, sw0], [LY["st"]] * 2, color="#c0392b", lw=.6)
+b.text(sw1 + .12, LY["st"], f"SW +{N['LagLo']}{D}{N['LagHi']} \u00b5s", fontsize=7, ha="left", va="center", color="#c0392b")
+b.add_patch(plt.Polygon([(XV, LY["row"] + .3), (XV + .12, LY["row"] + .3), (XE, LY["row"] - .3), (XE - .12, LY["row"] - .3)], fc="0.55", ec="none"))
+b.text(XV - .3, LY["row"] + .25, "row 0", fontsize=7, ha="right", va="center")
+b.text(XE, LY["row"] - .5, f"row 479, +{N['RowSpanMs']} ms", fontsize=7, ha="right", va="top")
+b.text(XV + 1.7, LY["row"] + .22, "marker time $t_0 + y\\,t_\\mathrm{row}$", fontsize=7, ha="left", va="bottom")
+b.text(0, -.38, "not to scale", fontsize=6.5, ha="left", va="center", style="italic", color="0.35")
+b.text(-.15, 5.6, "(b)", fontsize=8, ha="left", va="top")
+fig.tight_layout(pad=.1, h_pad=.3); fig.savefig(OUT / "system.pdf"); plt.close(fig)

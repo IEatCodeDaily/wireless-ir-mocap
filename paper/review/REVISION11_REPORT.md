@@ -1,0 +1,37 @@
+# Revision 11: response to F. Mukhlish's review (2026-10-15)
+
+Source: WhatsApp notes and the annotated PDF `REVIEW_faqihza_2026-10-15.pdf`. Pre-revision copies: `main.pre-revision11.tex`, `make_figures.pre-revision11.py`.
+
+| # | Comment (translated) | Action |
+|---|---|---|
+| 1 | The idea of each paragraph is unclear | Every paragraph now opens with its point: Intro P1 (simultaneous views), P2 (why wireless alignment is hard), P3 (FTM gives better stamps), P4 (what is missing + contributions). The results paragraphs open with their finding. |
+| 2 | Use fewer `;` and `:` | Semicolons in the body 45 → 0. Colons in prose 18 → 1 (the build list in the data statement). Table and figure notes use `=` instead of `:`. |
+| 3 | Comma clauses kept simple, about 3 phrases max | Long multi-clause sentences split into short ones. Comma lists kept only for real enumerations. |
+| 4 | A timing figure is needed to show how it works | Fig. 1(b) is new: one capture slot on one node (slot kP → timer/ISR → FREX write → VSYNC frame start t0 → HW latch vs SW stamp → row readout). Durations are taken from the macros FireLo/Hi, HwDelayLo/Hi, LagLo/Hi and RowSpanMs. Positions are schematic and labelled "not to scale". |
+| p1 | "I don't like semicolons" | See #2. |
+| p1 | Citations go at the end of the sentence | "Testbeds [1] and triggered cameras [2]" became "... use trigger wiring [1], [2]". The other in-sentence citations also moved to the end of their clause or sentence. |
+| p1 | Is this sentence unfinished? | The run-on list sentence is split into complete sentences. |
+| p1 | This paragraph is unclear, needs splitting | The old Intro P2 is split into P2 (difficulty and prior wireless schemes) and P3 (FTM and prior FTM time transfer). |
+| p1 | Contributions should be a separate paragraph that starts with the problem statement | New Intro P4 opens with "What is missing is an external measurement ...", then the contributions. |
+| p1 | "disciplines" is an unusual word | Replaced by "drives an ESP32-S3 pulse timer". |
+| p1 | Fig. 1 is too far away (page 2) | Fig. 1 is now placed at the start of Section II. It lands at the top of page 2, the closest slot the class allows after Table 1. |
+| p1 | The FTM model context is unclear here | The FTM-model subsection now opens with roles and timestamps, then the model, then the fit. |
+| p2 | Fig. 1 better at the start of Ch. II | Done (see above). |
+| p2 | Is "deadline" a standard term? | Replaced by "local time ℓ*" / "local trigger time". |
+| p2 | Split the scheduling/capture paragraph per process | Split into II-C "Scheduling a shared instant", II-D "Triggered capture" and II-E "Row-readout correction". |
+| p3 | "Up to here, a timeline/timing depiction is needed" | Fig. 1(b) (see #4). |
+| p3 | Mark the coined names (different font or quotes) | The defined terms *hardware path*, *software path*, *delay-removed spread*, *trigger-to-frame-start delay* and *spread* are italicised where they are defined. |
+| p4 | Brace on ref [16] (Gundall), handwriting unclear ("cite judul"?) | The title was checked against Crossref ("Benchmarking OpenWiFiSync on ESP32: Towards Cost-Effective Wireless Time Synchronization"): the bib entry matches. The intent of the note is unclear, so ask him. |
+
+**Checks**
+- 4 pages; last-page columns at 749.2/746.2 pt.
+- 0 unresolved references.
+- No new numeric literals and no macros dropped (scripted diff against the pre-revision text).
+- The LaTeX zip rebuilds to identical text.
+- Caveats kept: cross-camera skew not measured, self-consistency not accuracy, single paired run, frozen model.
+
+**Trims needed to stay within 4 pages**
+- Removed "Nearest-edge matching cannot detect integer-second epoch errors."
+- Removed "Pulses are serially dependent."
+- Removed the per-node I²C-error wording.
+- Shortened future work to "trigger and exposure skew".
