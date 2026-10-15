@@ -65,10 +65,10 @@ This & ESP32-S3 & FTM fit (MAC HW) & GPIO, LA & \begin{tabular}[t]{@{}l@{}}SD \L
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figures/system.pdf}
-\caption{(a) System and clock-layer test setup. The responder (reference) is node~2 in the GPIO tests (shown) and node~0 in the capture tests. (b) End-to-end flow of one slot. (c) Frames F1--F3 on one node, to scale (hardware path, \AbFps{} frames/s, medians, F1 whisker to p95). The sensor idles after readout, and each frame is detected one slot later.}
+\caption{(a) System and clock-layer test setup. The responder (reference) is node~2 in the GPIO tests (shown) and node~0 in the capture tests. (b) End-to-end flow of one slot.}
 \label{fig:system}
 \end{figure}
-Fig.~\ref{fig:system}(b) shows the flow of one slot and Fig.~\ref{fig:system}(c) its timing. The node grabs each frame after the next trigger, \EeReadyMs\,ms after its start, and all four cameras reach the host by \EeHostMed\,ms (median, p95 \EeHostPn\,ms, minimum Wi-Fi delay excluded).
+Fig.~\ref{fig:system}(a) shows the nodes and the clock-layer test setup. Fig.~\ref{fig:system}(b) follows one slot from the shared clock to the 3-D track.
 
 \subsection{Camera node}
 Each node is an ESP32-S3 (240\,MHz, 8\,MB PSRAM) with an OV5640 sensor behind an 850-nm IR-pass filter. It thresholds each frame and sends marker centroids over UDP to the host's hotspot, where the 3-D track is triangulated.
@@ -155,6 +155,15 @@ Quantity (tracking, VGA) & SW & HW \\
 \textbf{Clock and capture terms.} The two terms come from different builds and are not summed, and cross-camera skew on the capture build was not measured. With cameras running (record~L), the clock SD was \LoadSD\us{} (max \LoadMax\us{}).
 
 \textbf{Row-readout offset.} The row offset is larger than both terms. In an earlier \TrkDur-s software-path tracking recording, the per-marker row offset at the full slope had a median of \RowMedMs\,ms. In slots where two cameras saw the same number of markers, the cross-camera difference in mean row time was \XrowMed\us{} median. The host corrects this deterministic offset, but the slope ambiguity leaves up to half of it (\RowHalfMs\,ms per marker, \XrowHalf\us{} across cameras, median), over ten times the hardware-path spread p95. A strobe at the global reset or a global-shutter sensor would remove it.
+
+\textbf{End-to-end latency.} LATENCY_TEXT
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/timeline.pdf}
+\caption{Three frames F1--F3 on one node, to scale (hardware path, \AbFps{} frames/s, medians, F1 whisker to p95). TIMELINE_CAPTION}
+\label{fig:timeline}
+\end{figure}
 
 \begin{figure}[t]
 \centering

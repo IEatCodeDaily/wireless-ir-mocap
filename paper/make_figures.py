@@ -457,8 +457,8 @@ print("figures ->", OUT)
 # ---- Fig 1: (a) system and clock-layer test setup, (b) end-to-end flow, (c) end-to-end latency timeline, to scale ----
 # (c) uses the hardware-path A/B run medians (N["Ee*"], N["HwDelay*"], N["RowSpanMs"]).
 D = "\u2013"
-fig, (a, b, c) = plt.subplots(3, 1, figsize=(3.5, 3.3), gridspec_kw=dict(height_ratios=[.9, .9, 1.05]))
-for ax in (a, b, c):
+fig, (a, b) = plt.subplots(2, 1, figsize=(3.5, 2.2), gridspec_kw=dict(height_ratios=[1, 1]))
+for ax in (a, b):
     ax.set_axis_off()
 a.set_xlim(0, 10); a.set_ylim(0, 6.1)
 def box(ax, x, y, w, h, t, fc="white", fs=7.5):
@@ -503,47 +503,8 @@ xe = .1 + 4 * (W1 + G1) + W1 / 2
 arrow(b, (xe, Y1), (xe, Y2 + H1))
 b.text((xs2[-1] + xs2[1] + W2) / 2, Y2 + H1 + .1, "host", fontsize=FS, ha="center", va="bottom", color="0.15")
 
-# (c) three consecutive frames on one node, to scale (ms from slot 1). Lanes: sensor, node CPU, Wi-Fi to host.
-# Frame n: trigger at slot n, frame start HwDelay later, readout RowSpan, then the sensor idles until the next
-# trigger. The loop grabs frame n after triggering slot n+1, so it reaches the detector EeReady after its start.
-P = float(N["EeSlotMs"]); d0 = float(N["HwDelayLo"]) / 1e3
-ro, rdy, snd = float(N["RowSpanMs"]), float(N["EeReadyMs"]), float(N["EeSendMs"])
-hst, p95 = float(N["EeHostMed"]), float(N["EeHostPn"])
-TMAX = 2 * P + d0 + hst + 3
-X0, X1 = 1.75, 9.75
-X = lambda t: X0 + (X1 - X0) * t / TMAX
-c.set_xlim(0, 10); c.set_ylim(-.6, 4.2)
-c.text(-.15, 4.2, "(c)", fontsize=8, ha="left", va="top")
-LS, LN, LW = 2.75, 1.75, .75                                                      # lane heights
-for y, t in ((LS, "sensor"), (LN, "node CPU"), (LW, "Wi-Fi, host")):
-    c.text(0, y, t, fontsize=6.5, ha="left", va="center")
-cols = ["#1f77b4", "#2ca02c", "#9467bd"]
-for n in range(3):
-    t0 = n * P + d0
-    col = cols[n]
-    c.add_patch(plt.Rectangle((X(t0), LS - .22), X(t0 + ro) - X(t0), .44, fc=col, ec="none", alpha=.85))
-    c.text((X(t0) + X(t0 + ro)) / 2, LS, f"F{n + 1}", fontsize=6, ha="center", va="center", color="white")
-    c.add_patch(plt.Rectangle((X(t0 + ro), LS - .07), X(min((n + 1) * P + d0, TMAX)) - X(t0 + ro), .14, fc="0.8", ec="none"))
-    c.add_patch(plt.Rectangle((X(t0 + rdy), LN - .22), max(X(t0 + snd) - X(t0 + rdy), .09), .44, fc=col, ec="none"))
-    c.add_patch(plt.Rectangle((X(t0 + snd), LW - .22), X(t0 + hst) - X(t0 + snd), .44, fc=col, ec="none", alpha=.55))
-    c.annotate("", (X(t0 + rdy), LN + .25), (X(t0 + ro), LS - .25),
-               arrowprops=dict(arrowstyle="->", lw=.5, color=col, shrinkA=0, shrinkB=0, connectionstyle="arc3,rad=-.15"))
-t0 = d0                                                                          # p95 whisker and labels on frame 1
-c.plot([X(t0 + hst), X(t0 + p95)], [LW, LW], color=cols[0], lw=.8)
-c.plot([X(t0 + p95)] * 2, [LW - .15, LW + .15], color=cols[0], lw=.8)
-for n in range(4):                                                               # slot ticks = triggers
-    c.plot([X(n * P)] * 2, [-.05, 3.45], color="#d62728", lw=.6, ls="--", zorder=0)
-    c.text(X(n * P), 3.55, f"slot {n + 1}", fontsize=6, ha="center", va="bottom", color="#d62728")
-c.plot([X(0), X(TMAX)], [-.05, -.05], color="k", lw=.6)
-for t in range(0, int(TMAX) + 1, 20):
-    c.plot([X(t)] * 2, [-.05, -.15], color="k", lw=.6)
-    c.text(X(t), -.2, f"{t}", fontsize=6, ha="center", va="top")
-c.text(X(TMAX) + .05, -.05, "ms", fontsize=6, ha="left", va="center")
-c.text(X(d0 + p95), LW + .2, "p95", fontsize=5.5, ha="center", va="bottom", color=cols[0])
-c.text((X(d0 + ro) + X(P + d0)) / 2, LS + .12, "idle", fontsize=6, ha="center", va="bottom", color="0.2")
-c.text(X(d0 + ro / 2), LS + .25, "readout", fontsize=6, ha="center", va="bottom", color="0.2")
-
 fig.tight_layout(pad=.1, h_pad=.3)
+
 
 
 def layout_clashes(fig):
@@ -580,3 +541,49 @@ def _seg_hits(p, q, B, n=40):
 clash = layout_clashes(fig)
 assert not clash, f"Fig. 1 layout clashes: {clash}"
 fig.savefig(OUT / "system.pdf"); plt.close(fig)
+
+# ---- Fig 2: frame timeline of one node, to scale ----
+fig, c = plt.subplots(figsize=(3.5, 1.25)); c.set_axis_off()
+# (c) three consecutive frames on one node, to scale (ms from slot 1). Lanes: sensor, node CPU, Wi-Fi to host.
+# Frame n: trigger at slot n, frame start HwDelay later, readout RowSpan, then the sensor idles until the next
+# trigger. The loop grabs frame n after triggering slot n+1, so it reaches the detector EeReady after its start.
+P = float(N["EeSlotMs"]); d0 = float(N["HwDelayLo"]) / 1e3
+ro, rdy, snd = float(N["RowSpanMs"]), float(N["EeReadyMs"]), float(N["EeSendMs"])
+hst, p95 = float(N["EeHostMed"]), float(N["EeHostPn"])
+TMAX = 2 * P + d0 + hst + 3
+X0, X1 = 1.75, 9.75
+X = lambda t: X0 + (X1 - X0) * t / TMAX
+c.set_xlim(0, 10); c.set_ylim(-.6, 4.2)
+LS, LN, LW = 2.75, 1.75, .75                                                      # lane heights
+for y, t in ((LS, "sensor"), (LN, "node CPU"), (LW, "Wi-Fi, host")):
+    c.text(0, y, t, fontsize=6.5, ha="left", va="center")
+cols = ["#1f77b4", "#2ca02c", "#9467bd"]
+for n in range(3):
+    t0 = n * P + d0
+    col = cols[n]
+    c.add_patch(plt.Rectangle((X(t0), LS - .22), X(t0 + ro) - X(t0), .44, fc=col, ec="none", alpha=.85))
+    c.text((X(t0) + X(t0 + ro)) / 2, LS, f"F{n + 1}", fontsize=6, ha="center", va="center", color="white")
+    c.add_patch(plt.Rectangle((X(t0 + ro), LS - .07), X(min((n + 1) * P + d0, TMAX)) - X(t0 + ro), .14, fc="0.8", ec="none"))
+    c.add_patch(plt.Rectangle((X(t0 + rdy), LN - .22), max(X(t0 + snd) - X(t0 + rdy), .09), .44, fc=col, ec="none"))
+    c.add_patch(plt.Rectangle((X(t0 + snd), LW - .22), X(t0 + hst) - X(t0 + snd), .44, fc=col, ec="none", alpha=.55))
+    c.annotate("", (X(t0 + rdy), LN + .25), (X(t0 + ro), LS - .25),
+               arrowprops=dict(arrowstyle="->", lw=.5, color=col, shrinkA=0, shrinkB=0, connectionstyle="arc3,rad=-.15"))
+t0 = d0                                                                          # p95 whisker and labels on frame 1
+c.plot([X(t0 + hst), X(t0 + p95)], [LW, LW], color=cols[0], lw=.8)
+c.plot([X(t0 + p95)] * 2, [LW - .15, LW + .15], color=cols[0], lw=.8)
+for n in range(4):                                                               # slot ticks = triggers
+    c.plot([X(n * P)] * 2, [-.05, 3.45], color="#d62728", lw=.6, ls="--", zorder=0)
+    c.text(X(n * P), 3.55, f"slot {n + 1}", fontsize=6, ha="center", va="bottom", color="#d62728")
+c.plot([X(0), X(TMAX)], [-.05, -.05], color="k", lw=.6)
+for t in range(0, int(TMAX) + 1, 20):
+    c.plot([X(t)] * 2, [-.05, -.15], color="k", lw=.6)
+    c.text(X(t), -.2, f"{t}", fontsize=6, ha="center", va="top")
+c.text(X(TMAX) + .05, -.05, "ms", fontsize=6, ha="left", va="center")
+c.text(X(d0 + p95), LW + .2, "p95", fontsize=5.5, ha="center", va="bottom", color=cols[0])
+c.text((X(d0 + ro) + X(P + d0)) / 2, LS + .12, "idle", fontsize=6, ha="center", va="bottom", color="0.2")
+c.text(X(d0 + ro / 2), LS + .25, "readout", fontsize=6, ha="center", va="bottom", color="0.2")
+
+fig.tight_layout(pad=.1)
+clash = layout_clashes(fig)
+assert not clash, f"Fig. 2 layout clashes: {clash}"
+fig.savefig(OUT / "timeline.pdf"); plt.close(fig)
