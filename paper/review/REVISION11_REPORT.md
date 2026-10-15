@@ -40,3 +40,19 @@ Source: WhatsApp notes and the annotated PDF `REVIEW_faqihza_2026-10-15.pdf`. Pr
 - **Citations mid-sentence**: 6 remaining cases fixed. The citation is now at the end of the sentence, or the sentence is split. A scripted check found 0 mid-sentence `\cite` in the prose (tables excluded).
 - **Timing diagram**: Fig. 1(b) is redrawn as a four-node diagram on one time axis. Each node triggers at its own estimate of slot kP (clock SD), waits the trigger-to-frame-start delay, and the VSYNC edges line up within the measured spread (9 µs, 2.1 µs delay-removed). The rolling readout (rows 0–479, 12.36 ms, t = t0 + y t_row) follows. Node 0 is marked as the reference. Offsets are exaggerated and labelled.
 - **Layout guard**: make_figures.py now asserts that Fig. 1 has no text/text overlap, no line or arrow crossing text, and no text straddling a shape edge.
+
+## Follow-up 2: Fig. 1 reworked to match his intent
+- **Placement**: Fig. 1 is the first float of Sec. II, top of page 2.
+- **Timing diagram**: the reviewer meant the whole system end to end, not one capture slot. Fig. 1 is now:
+  - (a) system and test setup;
+  - (b) end-to-end flow of one slot: FTM clock model → timer at slot kP → FREX trigger → readout/stamp t0 → threshold/centroids → UDP over Wi-Fi → host group by t0 + y t_row → triangulate/filter;
+  - (c) latency of one frame, to scale.
+- **Numbers in (c)**: hardware-path A/B run at 35 frames/s (dataset `tracking/ab/latency_ab.stats.json`), all as macros `Ee*`:
+  - trigger 1.2 ms before t0;
+  - readout 12.36 ms;
+  - frame ready 27.9 ms;
+  - detect 351 µs;
+  - all four cameras at host 32.5 ms median, p95 48.7 ms (excluding the unknown minimum Wi-Fi delay);
+  - the next slot (28.6 ms period) fires before the frame is ready, so frames overlap.
+- One new sentence in Sec. II cites (b) and (c).
+- **Trims to stay within 4 pages**: residual-bug sentence shortened; edge-matching and statistic wording shortened; node hardware sentence shortened; quantisation range sentence and the record-L n removed.

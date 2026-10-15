@@ -457,7 +457,7 @@ print("figures ->", OUT)
 # ---- Fig 1: (a) system and clock-layer test setup, (b) end-to-end flow, (c) end-to-end latency timeline, to scale ----
 # (c) uses the hardware-path A/B run medians (N["Ee*"], N["HwDelay*"], N["RowSpanMs"]).
 D = "\u2013"
-fig, (a, b, c) = plt.subplots(3, 1, figsize=(3.5, 3.55), gridspec_kw=dict(height_ratios=[1.0, 1.0, .9]))
+fig, (a, b, c) = plt.subplots(3, 1, figsize=(3.5, 3.2), gridspec_kw=dict(height_ratios=[.95, .95, .85]))
 for ax in (a, b, c):
     ax.set_axis_off()
 a.set_xlim(0, 10); a.set_ylim(0, 6.1)
@@ -501,7 +501,7 @@ for x0, x1 in zip(xs2, xs2[1:]):
     arrow(b, (x0, Y2 + H1 / 2), (x1 + W2, Y2 + H1 / 2))
 xe = .1 + 4 * (W1 + G1) + W1 / 2
 arrow(b, (xe, Y1), (xe, Y2 + H1))
-b.text(xs2[-1] + W2 / 2, Y2 + H1 + .1, "host", fontsize=FS, ha="center", va="bottom", color="0.3")
+b.text((xs2[-1] + xs2[1] + W2) / 2, Y2 + H1 + .1, "host", fontsize=FS, ha="center", va="bottom", color="0.15")
 
 # (c) latency of one slot, to scale, in ms after the frame start t0 (VSYNC); the trigger precedes it.
 t_trg = float(N["HwDelayLo"]) / 1e3                                            # slot kP -> frame start
@@ -510,31 +510,34 @@ t_snd, t_hst, t_p95 = float(N["EeSendMs"]), float(N["EeHostMed"]), float(N["EeHo
 t_nxt = float(N["EeSlotMs"]) - t_trg                                           # next slot (k+1)P
 X0, X1, TMIN, TMAX = 1.25, 9.85, -2.0, 50.0
 X = lambda t: X0 + (X1 - X0) * (t - TMIN) / (TMAX - TMIN)
-c.set_xlim(0, 10); c.set_ylim(-1.0, 3.3)
+c.set_xlim(0, 10); c.set_ylim(-.85, 3.3)
 c.text(-.15, 3.3, "(c)", fontsize=8, ha="left", va="top")
 segs = [(-t_trg, 0, "#1f77b4"), (0, t_ro, "0.35"), (t_ro, t_rdy, "0.8"), (t_rdy, t_snd, "#2ca02c"), (t_snd, t_hst, "#ff7f0e")]
 for t0_, t1_, col in segs:
     c.add_patch(plt.Rectangle((X(t0_), .7), X(t1_) - X(t0_), .7, fc=col, ec="white", lw=.4))
 c.plot([X(t_hst), X(t_p95)], [1.05, 1.05], color="#ff7f0e", lw=.9)
 c.plot([X(t_p95)] * 2, [.85, 1.25], color="#ff7f0e", lw=.9)
-c.plot([X(t_nxt)] * 2, [.55, 1.55], color="k", lw=.7, ls="--")
+c.plot([X(t_nxt)] * 2, [-.25, 1.55], color="#d62728", lw=.8, ls="--")
 for t in range(0, 51, 10):
     c.plot([X(t)] * 2, [.45, .6], color="k", lw=.6)
-    c.text(X(t), .32, f"{t}", fontsize=6, ha="center", va="top")
+    c.text(X(t), .32, f"{t}", fontsize=6, ha="center", va="top") if t else None
 c.plot([X(TMIN), X(TMAX)], [.6, .6], color="k", lw=.6)
-c.text(X(TMAX), -.3, "ms after frame start $t_0$", fontsize=6, ha="right", va="top")
-c.text(0, 1.05, "one slot", fontsize=7, ha="left", va="center")
-lab = [(X(-t_trg) - .02, 2.45, f"trigger {float(N['HwDelayLo']) / 1e3:.1f} ms before", "left", X(-t_trg / 2)),
-       (X(t_ro / 2), 1.55, f"readout {N['RowSpanMs']}", "center", None),
+c.text(X(TMAX) + .1, .6, "ms", fontsize=6, ha="left", va="center")
+c.text(0, 1.05, "one frame", fontsize=7, ha="left", va="center")
+c.text(X(0), -.3, "$t_0$", fontsize=6, ha="center", va="top")
+# Labels above the bar name each segment (durations); event times sit below the axis at their instants.
+lab = [(X(-t_trg) - .02, 2.45, f"trigger {float(N['HwDelayLo']) / 1e3:.1f} ms before $t_0$", "left", X(-t_trg / 2)),
+       (X(t_ro / 2), 1.55, f"readout {N['RowSpanMs']} ms", "center", None),
        ((X(t_ro) + X(t_rdy)) / 2, 1.55, "wait for grab", "center", None),
-       (X(t_rdy) - .1, 2.45, f"frame ready {N['EeReadyMs']}", "right", X(t_rdy) - .03),
-       (X(t_rdy) + .1, 2.45, f"detect {N['EeProcUs']} \u00b5s", "left", X(t_rdy) + .05),
-       (X(t_hst) + .1, 1.55, f"host {N['EeHostMed']}, p95 {N['EeHostPn']}", "left", None),
-       (X(t_nxt), -.3, "next slot", "center", None)]
+       (X(t_rdy) + .1, 2.45, f"ready {N['EeReadyMs']} ms, detect {N['EeProcUs']} \u00b5s", "left", X((t_rdy + t_snd) / 2)),
+       ((X(t_snd) + X(t_hst)) / 2 + .05, 1.55, "Wi-Fi", "left", None)]
 for x, y, t, ha, lx in lab:
-    c.text(x, y, t, fontsize=6, ha=ha, va="bottom" if y > 0 else "top")
+    c.text(x, y, t, fontsize=6, ha=ha, va="bottom")
     if lx is not None:
         c.plot([lx, lx], [1.42, y - .05], color="0.4", lw=.5)
+c.text(X(t_nxt), -.3, "next slot", fontsize=6, ha="center", va="top", color="#d62728")
+c.text(X(t_hst), -.3, f"at host {N['EeHostMed']} (p95 {N['EeHostPn']})", fontsize=6, ha="left", va="top", color="#b35900")
+c.plot([X(t_hst)] * 2, [-.25, .7], color="#b35900", lw=.5, ls=":")
 fig.tight_layout(pad=.1, h_pad=.3)
 
 
