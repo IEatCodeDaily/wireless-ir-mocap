@@ -65,10 +65,10 @@ This & ESP32-S3 & FTM fit (MAC HW) & GPIO, LA & \begin{tabular}[t]{@{}l@{}}SD \L
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figures/system.pdf}
-\caption{(a) System and clock-layer test setup. The responder (reference) is node~2 in the GPIO tests (shown) and node~0 in the capture tests. (b) End-to-end flow of one slot. (c) Latency of one frame to scale, hardware path at \AbFps{} frames/s (medians, whisker to host-arrival p95). The next slot fires before the frame is ready, so frames overlap.}
+\caption{(a) System and clock-layer test setup. The responder (reference) is node~2 in the GPIO tests (shown) and node~0 in the capture tests. (b) End-to-end flow of one slot. (c) Frames F1--F3 on one node, to scale (hardware path, \AbFps{} frames/s, medians, F1 whisker to p95). The sensor idles after readout, and each frame is detected one slot later.}
 \label{fig:system}
 \end{figure}
-Fig.~\ref{fig:system}(b) shows the flow of one slot and Fig.~\ref{fig:system}(c) its latency. All four nodes' centroids reach the host \EeHostMed\,ms after the frame start (median, p95 \EeHostPn\,ms, excluding the minimum Wi-Fi delay).
+Fig.~\ref{fig:system}(b) shows the flow of one slot and Fig.~\ref{fig:system}(c) its timing. The node grabs each frame after the next trigger, \EeReadyMs\,ms after its start, and all four cameras reach the host by \EeHostMed\,ms (median, p95 \EeHostPn\,ms, minimum Wi-Fi delay excluded).
 
 \subsection{Camera node}
 Each node is an ESP32-S3 (240\,MHz, 8\,MB PSRAM) with an OV5640 sensor behind an 850-nm IR-pass filter. It thresholds each frame and sends marker centroids over UDP to the host's hotspot, where the 3-D track is triangulated.
@@ -98,7 +98,7 @@ Row $y$ integrates from the reset to its own readout, so its effective instant m
 
 \textbf{Five clock sources.} Live FTM gave the smallest offsets of five sources (Table~\ref{tab:sources}, Fig.~\ref{fig:sources}). All run from one firmware image through the same MCPWM output (1-MHz timer). No-sync maps the local MAC clock with unit slope. NTP-style is a naive baseline that uses the RFC~5905 offset estimate over UDP with software timestamps and no filtering \cite{rfc5905}. FTM holdover freezes the first valid model. The read paths differ. No-sync, holdover and FTM take the MAC clock as the narrowest of eight timer-bracketed reads and reject a sample whose bracket exceeds 10\us{}. AP TSF instead takes one \texttt{esp\_wifi\_get\_tsf\_time()} call between two timer reads. The AP-TSF row is thus the beacon clock as the ESP-IDF API exposes it, read latency included, a known limit of software-side stamps \cite{mahmood2014}.
 
-Live FTM (one record, $n{=}\LiveN$ offsets) had \TsfSdRatio$\times$ lower SD and \TsfPnRatio$\times$ lower p95 than AP TSF through this API (two records, $n{=}\TsfN$), and \TsfMaxRatio$\times$ by maximum over unequal counts. With different read paths, these ratios cannot be attributed to the time source alone. The no-sync offset is an arbitrary boot phase, with follower drift of 0.4--6.1\us{}/s. Over 60\,s, holdover (SD \HoldSD, max \HoldMax\us{}) and live FTM (SD \LiveSD, max \LiveMax\us{}) were indistinguishable. The result characterizes the affine model and output path, not live updating.
+Live FTM (one record, $n{=}\LiveN$ offsets) had \TsfSdRatio$\times$ lower SD and \TsfPnRatio$\times$ lower p95 than AP TSF through this API (two records, $n{=}\TsfN$), and \TsfMaxRatio$\times$ by maximum over unequal counts. With different read paths, these ratios cannot be attributed to the time source alone. The no-sync offset is an arbitrary boot phase. Over 60\,s, holdover (SD \HoldSD, max \HoldMax\us{}) and live FTM (SD \LiveSD, max \LiveMax\us{}) were indistinguishable. The result characterizes the affine model and output path, not live updating.
 
 \begin{table}[t]
 \centering
@@ -122,9 +122,9 @@ Source & Rec. & $n$ & mean & SD & p95 & max \\
 \label{fig:sources}
 \end{figure}
 
-\textbf{Repeatability.} The result held over four live-FTM records (C1 and H1--H3, two sessions, H builds not archived). Per-record SD stayed within \LiveFourSdLo--\LiveFourSdHi\us{}, and the largest offset within \LiveFourMaxLo--\LiveFourMaxHi\us{}. Per-follower means ($-0.52$ to $+0.30$\us{}) changed sign between sessions, and follower-to-follower SD was 0.53--0.78\us{}.
+\textbf{Repeatability.} The result held over four live-FTM records (C1 and H1--H3, two sessions, H builds not archived). Per-record SD stayed within \LiveFourSdLo--\LiveFourSdHi\us{}, and the largest offset within \LiveFourMaxLo--\LiveFourMaxHi\us{}. Per-follower means ($-0.52$ to $+0.30$\us{}) changed sign between sessions.
 
-Two terms explain most of this SD. Both outputs snap to the 1-\textmu s MCPWM tick, and two independent 1-\textmu s quantizers differ with an SD of $\sqrt{2/12}{=}\QuantDiffSd$\us{} (uniform phase). A three-cornered-hat estimate also puts the reference node's own SD at \RefSdLo--\RefSdHi\us{}. These terms and a different observable explain why our SD exceeds the ${<}100$-ns claim of \cite{fts}.
+Two terms explain most of this SD. Two independent 1-\textmu s MCPWM ticks differ with an SD of $\sqrt{2/12}{=}\QuantDiffSd$\us{}, and a three-cornered-hat estimate puts the reference node's own SD at \RefSdLo--\RefSdHi\us{}. These terms and a different observable explain why our SD exceeds the ${<}100$-ns claim of \cite{fts}.
 
 \textbf{Timer backends.} The edge generator matters as much as the clock. On one build (\texttt{34e1a3df}, 25-s records, $n{=}\BkN$, before the epoch repair) with live FTM, only the edge generator was changed. The SD was 25.7\us{} with an \texttt{esp\_timer} callback (max 110\us{}), 1.08\us{} with a FreeRTOS task (max 5.4\us{}) and 0.52\us{} with the hardware GPTimer (max 1.5\us{}). The callback path was \BkSdRatio$\times$ the GPTimer by SD but \BkIqrRatio$\times$ by interquartile range (\BkMadRatio$\times$ by scaled median absolute deviation), so a source comparison must fix the output path.
 

@@ -457,7 +457,7 @@ print("figures ->", OUT)
 # ---- Fig 1: (a) system and clock-layer test setup, (b) end-to-end flow, (c) end-to-end latency timeline, to scale ----
 # (c) uses the hardware-path A/B run medians (N["Ee*"], N["HwDelay*"], N["RowSpanMs"]).
 D = "\u2013"
-fig, (a, b, c) = plt.subplots(3, 1, figsize=(3.5, 3.2), gridspec_kw=dict(height_ratios=[.95, .95, .85]))
+fig, (a, b, c) = plt.subplots(3, 1, figsize=(3.5, 3.3), gridspec_kw=dict(height_ratios=[.9, .9, 1.05]))
 for ax in (a, b, c):
     ax.set_axis_off()
 a.set_xlim(0, 10); a.set_ylim(0, 6.1)
@@ -503,41 +503,46 @@ xe = .1 + 4 * (W1 + G1) + W1 / 2
 arrow(b, (xe, Y1), (xe, Y2 + H1))
 b.text((xs2[-1] + xs2[1] + W2) / 2, Y2 + H1 + .1, "host", fontsize=FS, ha="center", va="bottom", color="0.15")
 
-# (c) latency of one slot, to scale, in ms after the frame start t0 (VSYNC); the trigger precedes it.
-t_trg = float(N["HwDelayLo"]) / 1e3                                            # slot kP -> frame start
-t_ro, t_rdy = float(N["RowSpanMs"]), float(N["EeReadyMs"])                      # last row read; frame handed to detector
-t_snd, t_hst, t_p95 = float(N["EeSendMs"]), float(N["EeHostMed"]), float(N["EeHostPn"])
-t_nxt = float(N["EeSlotMs"]) - t_trg                                           # next slot (k+1)P
-X0, X1, TMIN, TMAX = 1.25, 9.85, -2.0, 50.0
-X = lambda t: X0 + (X1 - X0) * (t - TMIN) / (TMAX - TMIN)
-c.set_xlim(0, 10); c.set_ylim(-.85, 3.3)
-c.text(-.15, 3.3, "(c)", fontsize=8, ha="left", va="top")
-segs = [(-t_trg, 0, "#1f77b4"), (0, t_ro, "0.35"), (t_ro, t_rdy, "0.8"), (t_rdy, t_snd, "#2ca02c"), (t_snd, t_hst, "#ff7f0e")]
-for t0_, t1_, col in segs:
-    c.add_patch(plt.Rectangle((X(t0_), .7), X(t1_) - X(t0_), .7, fc=col, ec="white", lw=.4))
-c.plot([X(t_hst), X(t_p95)], [1.05, 1.05], color="#ff7f0e", lw=.9)
-c.plot([X(t_p95)] * 2, [.85, 1.25], color="#ff7f0e", lw=.9)
-c.plot([X(t_nxt)] * 2, [-.25, 1.55], color="#d62728", lw=.8, ls="--")
-for t in range(0, 51, 10):
-    c.plot([X(t)] * 2, [.45, .6], color="k", lw=.6)
-    c.text(X(t), .32, f"{t}", fontsize=6, ha="center", va="top") if t else None
-c.plot([X(TMIN), X(TMAX)], [.6, .6], color="k", lw=.6)
-c.text(X(TMAX) + .1, .6, "ms", fontsize=6, ha="left", va="center")
-c.text(0, 1.05, "one frame", fontsize=7, ha="left", va="center")
-c.text(X(0), -.3, "$t_0$", fontsize=6, ha="center", va="top")
-# Labels above the bar name each segment (durations); event times sit below the axis at their instants.
-lab = [(X(-t_trg) - .02, 2.45, f"trigger {float(N['HwDelayLo']) / 1e3:.1f} ms before $t_0$", "left", X(-t_trg / 2)),
-       (X(t_ro / 2), 1.55, f"readout {N['RowSpanMs']} ms", "center", None),
-       ((X(t_ro) + X(t_rdy)) / 2, 1.55, "wait for grab", "center", None),
-       (X(t_rdy) + .1, 2.45, f"ready {N['EeReadyMs']} ms, detect {N['EeProcUs']} \u00b5s", "left", X((t_rdy + t_snd) / 2)),
-       ((X(t_snd) + X(t_hst)) / 2 + .05, 1.55, "Wi-Fi", "left", None)]
-for x, y, t, ha, lx in lab:
-    c.text(x, y, t, fontsize=6, ha=ha, va="bottom")
-    if lx is not None:
-        c.plot([lx, lx], [1.42, y - .05], color="0.4", lw=.5)
-c.text(X(t_nxt), -.3, "next slot", fontsize=6, ha="center", va="top", color="#d62728")
-c.text(X(t_hst), -.3, f"at host {N['EeHostMed']} (p95 {N['EeHostPn']})", fontsize=6, ha="left", va="top", color="#b35900")
-c.plot([X(t_hst)] * 2, [-.25, .7], color="#b35900", lw=.5, ls=":")
+# (c) three consecutive frames on one node, to scale (ms from slot 1). Lanes: sensor, node CPU, Wi-Fi to host.
+# Frame n: trigger at slot n, frame start HwDelay later, readout RowSpan, then the sensor idles until the next
+# trigger. The loop grabs frame n after triggering slot n+1, so it reaches the detector EeReady after its start.
+P = float(N["EeSlotMs"]); d0 = float(N["HwDelayLo"]) / 1e3
+ro, rdy, snd = float(N["RowSpanMs"]), float(N["EeReadyMs"]), float(N["EeSendMs"])
+hst, p95 = float(N["EeHostMed"]), float(N["EeHostPn"])
+TMAX = 2 * P + d0 + hst + 3
+X0, X1 = 1.75, 9.75
+X = lambda t: X0 + (X1 - X0) * t / TMAX
+c.set_xlim(0, 10); c.set_ylim(-.6, 4.2)
+c.text(-.15, 4.2, "(c)", fontsize=8, ha="left", va="top")
+LS, LN, LW = 2.75, 1.75, .75                                                      # lane heights
+for y, t in ((LS, "sensor"), (LN, "node CPU"), (LW, "Wi-Fi, host")):
+    c.text(0, y, t, fontsize=6.5, ha="left", va="center")
+cols = ["#1f77b4", "#2ca02c", "#9467bd"]
+for n in range(3):
+    t0 = n * P + d0
+    col = cols[n]
+    c.add_patch(plt.Rectangle((X(t0), LS - .22), X(t0 + ro) - X(t0), .44, fc=col, ec="none", alpha=.85))
+    c.text((X(t0) + X(t0 + ro)) / 2, LS, f"F{n + 1}", fontsize=6, ha="center", va="center", color="white")
+    c.add_patch(plt.Rectangle((X(t0 + ro), LS - .07), X(min((n + 1) * P + d0, TMAX)) - X(t0 + ro), .14, fc="0.8", ec="none"))
+    c.add_patch(plt.Rectangle((X(t0 + rdy), LN - .22), max(X(t0 + snd) - X(t0 + rdy), .09), .44, fc=col, ec="none"))
+    c.add_patch(plt.Rectangle((X(t0 + snd), LW - .22), X(t0 + hst) - X(t0 + snd), .44, fc=col, ec="none", alpha=.55))
+    c.annotate("", (X(t0 + rdy), LN + .25), (X(t0 + ro), LS - .25),
+               arrowprops=dict(arrowstyle="->", lw=.5, color=col, shrinkA=0, shrinkB=0, connectionstyle="arc3,rad=-.15"))
+t0 = d0                                                                          # p95 whisker and labels on frame 1
+c.plot([X(t0 + hst), X(t0 + p95)], [LW, LW], color=cols[0], lw=.8)
+c.plot([X(t0 + p95)] * 2, [LW - .15, LW + .15], color=cols[0], lw=.8)
+for n in range(4):                                                               # slot ticks = triggers
+    c.plot([X(n * P)] * 2, [-.05, 3.45], color="#d62728", lw=.6, ls="--", zorder=0)
+    c.text(X(n * P), 3.55, f"slot {n + 1}", fontsize=6, ha="center", va="bottom", color="#d62728")
+c.plot([X(0), X(TMAX)], [-.05, -.05], color="k", lw=.6)
+for t in range(0, int(TMAX) + 1, 20):
+    c.plot([X(t)] * 2, [-.05, -.15], color="k", lw=.6)
+    c.text(X(t), -.2, f"{t}", fontsize=6, ha="center", va="top")
+c.text(X(TMAX) + .05, -.05, "ms", fontsize=6, ha="left", va="center")
+c.text(X(d0 + p95), LW + .2, "p95", fontsize=5.5, ha="center", va="bottom", color=cols[0])
+c.text((X(d0 + ro) + X(P + d0)) / 2, LS + .12, "idle", fontsize=6, ha="center", va="bottom", color="0.2")
+c.text(X(d0 + ro / 2), LS + .25, "readout", fontsize=6, ha="center", va="bottom", color="0.2")
+
 fig.tight_layout(pad=.1, h_pad=.3)
 
 
