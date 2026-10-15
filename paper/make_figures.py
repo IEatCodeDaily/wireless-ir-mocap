@@ -482,8 +482,8 @@ a.text(-.15, 6.1, "(a)", fontsize=8, ha="left", va="top")
 # (b) end-to-end flow: node chain on top, host chain below
 b.set_xlim(0, 10); b.set_ylim(0, 4.6)
 b.text(-.15, 4.6, "(b)", fontsize=8, ha="left", va="top")
-NODE, HOST, FS = "#dbe9f6", "0.93", 6.5
-top = [("FTM fit\n$r=a\\ell+b$", NODE), ("timer at\nslot $kP$", NODE), ("FREX\ntrigger", NODE),
+NODE, HOST, FS = "#e6f2e6", "0.93", 6.5
+top = [("FTM clock\nmodel (1 Hz)", "white"), ("timer at\nslot $kP$", NODE), ("FREX\ntrigger", NODE),
        ("readout,\nstamp $t_0$", NODE), ("threshold,\ncentroids", NODE)]
 bot = [("UDP over\nWi-Fi", "white"), ("group by\n$t_0+y\\,t_\\mathrm{row}$", HOST), ("triangulate,\nfilter 3-D", HOST)]
 W1, G1, Y1, H1 = 1.72, .3, 2.55, 1.35
@@ -492,7 +492,7 @@ for k, (t, fc) in enumerate(top):
     box(b, x, Y1, W1, H1, t, fc, FS)
     if k:
         arrow(b, (x - G1, Y1 + H1 / 2), (x, Y1 + H1 / 2))
-b.text(.9, Y1 + H1 + .1, "camera node (\u00d74)", fontsize=FS, ha="left", va="bottom", color="#1f4e79")
+b.text(.9, Y1 + H1 + .1, "each camera node (\u00d74), every slot", fontsize=FS, ha="left", va="bottom", color="#2d6a2d")
 W2, Y2 = 2.4, .25
 xs2 = [9.9 - W2 - k * (W2 + .45) for k in range(3)]                             # right to left under the node chain
 for (t, fc), x in zip(bot, xs2):
@@ -503,36 +503,38 @@ xe = .1 + 4 * (W1 + G1) + W1 / 2
 arrow(b, (xe, Y1), (xe, Y2 + H1))
 b.text(xs2[-1] + W2 / 2, Y2 + H1 + .1, "host", fontsize=FS, ha="center", va="bottom", color="0.3")
 
-# (c) latency of one slot, to scale, time from the slot instant kP (ms)
-c.text(-.15, 1.0, "(c)", fontsize=8, ha="left", va="top", transform=c.transAxes)
-t_trg = float(N["HwDelayLo"]) / 1e3                                           # slot -> frame start (VSYNC)
-t_ro = t_trg + float(N["RowSpanMs"])                                           # last row read out
-t_rdy = t_trg + float(N["EeReadyMs"])                                          # frame handed to the detector
-t_snd = t_trg + float(N["EeSendMs"])                                           # centroids sent
-t_hst, t_p95 = t_trg + float(N["EeHostMed"]), t_trg + float(N["EeHostPn"])     # last camera at host
-X0, X1, TMAX = 1.0, 9.85, 52.0
-X = lambda t: X0 + (X1 - X0) * t / TMAX
-c.set_xlim(0, 10); c.set_ylim(-1.5, 3.1)
-segs = [(0, t_trg, "#1f77b4"), (t_trg, t_ro, "0.45"), (t_ro, t_rdy, "0.8"), (t_rdy, t_snd, "#2ca02c"), (t_snd, t_hst, "#ff7f0e")]
+# (c) latency of one slot, to scale, in ms after the frame start t0 (VSYNC); the trigger precedes it.
+t_trg = float(N["HwDelayLo"]) / 1e3                                            # slot kP -> frame start
+t_ro, t_rdy = float(N["RowSpanMs"]), float(N["EeReadyMs"])                      # last row read; frame handed to detector
+t_snd, t_hst, t_p95 = float(N["EeSendMs"]), float(N["EeHostMed"]), float(N["EeHostPn"])
+t_nxt = float(N["EeSlotMs"]) - t_trg                                           # next slot (k+1)P
+X0, X1, TMIN, TMAX = 1.25, 9.85, -2.0, 50.0
+X = lambda t: X0 + (X1 - X0) * (t - TMIN) / (TMAX - TMIN)
+c.set_xlim(0, 10); c.set_ylim(-1.0, 3.3)
+c.text(-.15, 3.3, "(c)", fontsize=8, ha="left", va="top")
+segs = [(-t_trg, 0, "#1f77b4"), (0, t_ro, "0.35"), (t_ro, t_rdy, "0.8"), (t_rdy, t_snd, "#2ca02c"), (t_snd, t_hst, "#ff7f0e")]
 for t0_, t1_, col in segs:
     c.add_patch(plt.Rectangle((X(t0_), .7), X(t1_) - X(t0_), .7, fc=col, ec="white", lw=.4))
 c.plot([X(t_hst), X(t_p95)], [1.05, 1.05], color="#ff7f0e", lw=.9)
 c.plot([X(t_p95)] * 2, [.85, 1.25], color="#ff7f0e", lw=.9)
+c.plot([X(t_nxt)] * 2, [.55, 1.55], color="k", lw=.7, ls="--")
 for t in range(0, 51, 10):
     c.plot([X(t)] * 2, [.45, .6], color="k", lw=.6)
-    c.text(X(t), .3, f"{t}", fontsize=6, ha="center", va="top")
-c.plot([X(0), X(TMAX)], [.6, .6], color="k", lw=.6)
-c.text(X(TMAX), -.35, "ms after slot $kP$", fontsize=6, ha="right", va="top")
+    c.text(X(t), .32, f"{t}", fontsize=6, ha="center", va="top")
+c.plot([X(TMIN), X(TMAX)], [.6, .6], color="k", lw=.6)
+c.text(X(TMAX), -.3, "ms after frame start $t_0$", fontsize=6, ha="right", va="top")
 c.text(0, 1.05, "one slot", fontsize=7, ha="left", va="center")
-labels = [(X(0), 2.5, f"trigger {D} frame start {float(N['HwDelayLo']) / 1e3:.1f}", "left"),
-          (X(t_trg) + .1, 1.6, f"row readout {N['RowSpanMs']}", "left"),
-          (X(t_rdy) - .1, 2.5, f"frame ready {N['EeReadyMs']}", "right"),
-          (X(t_rdy) + .1, 2.5, f"detect {N['EeProcUs']} \u00b5s, send", "left"),
-          (X(t_hst) + .1, 1.6, f"at host {N['EeHostMed']} (p95 {N['EeHostPn']})", "left")]
-for x, y, t, ha in labels:
-    c.text(x, y, t, fontsize=6, ha=ha, va="bottom")
-for x_ in (X(t_trg / 2), X(t_rdy)):                                               # leaders to the short segments
-    c.plot([x_, x_], [1.42, 2.45], color="0.4", lw=.5)
+lab = [(X(-t_trg) - .02, 2.45, f"trigger {float(N['HwDelayLo']) / 1e3:.1f} ms before", "left", X(-t_trg / 2)),
+       (X(t_ro / 2), 1.55, f"readout {N['RowSpanMs']}", "center", None),
+       ((X(t_ro) + X(t_rdy)) / 2, 1.55, "wait for grab", "center", None),
+       (X(t_rdy) - .1, 2.45, f"frame ready {N['EeReadyMs']}", "right", X(t_rdy) - .03),
+       (X(t_rdy) + .1, 2.45, f"detect {N['EeProcUs']} \u00b5s", "left", X(t_rdy) + .05),
+       (X(t_hst) + .1, 1.55, f"host {N['EeHostMed']}, p95 {N['EeHostPn']}", "left", None),
+       (X(t_nxt), -.3, "next slot", "center", None)]
+for x, y, t, ha, lx in lab:
+    c.text(x, y, t, fontsize=6, ha=ha, va="bottom" if y > 0 else "top")
+    if lx is not None:
+        c.plot([lx, lx], [1.42, y - .05], color="0.4", lw=.5)
 fig.tight_layout(pad=.1, h_pad=.3)
 
 
