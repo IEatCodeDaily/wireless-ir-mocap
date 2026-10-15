@@ -6931,6 +6931,11 @@ fn handle_centroid_packet(state: &AppState, rx: &mut CentroidRx, pkt: mocap_io::
         state.arm.observe_age(host_s - g);
         state.arm.observe(&pose3d, &bodies);
     }
+    // Every closed group, also an empty one: what is no longer live gets
+    // cleared in the recording (else it stays drawn where it was last seen).
+    if state.recorder.is_active() && group_s.is_some() {
+        state.recorder.record_live(pkt.capture_us, pose3d.iter().map(|t| t.id).collect(), bodies.iter().map(|b| b.name.clone()).collect());
+    }
     if let Some(tm) = pose3d.first().copied() {
         let now = Instant::now();
         let mut rate = state.pose_rate.lock();
@@ -9216,15 +9221,20 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         let mut rx = super::CentroidRx::default();
         let src: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
         let (t0, frames) = (5_000_000u64, 30u32);
-        for frame in 1..=frames {
+        // The marker is seen for `frames`, then the cameras see nothing for 60
+        // more (2 s): its track dies and must be cleared, not left drawn.
+        for frame in 1..=frames + 60 {
             let capture_us = t0 + u64::from(frame) * 33_333;
             let mut truth = rig.cameras[0].2.center();
             (truth.x, truth.y, truth.z) = (40.0 + frame as f64, -30.0, -60.0);
             for (cam, intr, pose) in &rig.cameras {
                 let px = project(intr, pose, &truth).expect("in front");
-                let pkt = mocap_io::irp1::parse(&irp1_bytes(*cam, frame, capture_us, &[px])).unwrap();
+                let seen: &[_] = if frame <= frames { &[px] } else { &[] };
+                let pkt = mocap_io::irp1::parse(&irp1_bytes(*cam, frame, capture_us, seen)).unwrap();
                 super::handle_centroid_packet(&state, &mut rx, pkt, src, capture_us as f64 / 1e6 + 0.004);
             }
+            // Live rate, roughly: the writer's queue is sized for real time, not a burst of 90 frames.
+            if frame > frames { std::thread::sleep(std::time::Duration::from_millis(2)); }
         }
         assert_eq!(state.recorder.dropped(), 0);
         assert_eq!(state.recorder.stop().expect("stop"), path);
@@ -9250,6 +9260,8 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         }
         let tracks: Vec<_> = seen.keys().filter(|k| k.starts_with("/world/tracks/") && k.matches('/').count() == 3).collect();
         assert!(!tracks.is_empty() && tracks.iter().all(|k| has(k, "Points3D:positions")), "tracks {tracks:?}");
+        // A track that died is cleared (Rerun keeps its last point drawn otherwise).
+        assert!(tracks.iter().all(|k| has(k, "Clear")), "dead tracks never cleared: {tracks:?}");
         // Rays are stamped on the node capture timeline, not host wall time.
         let capture = t0 as i64..=(t0 + u64::from(frames + 1) * 33_333) as i64;
         let rays = &seen["/world/rays/camera0"].1["trigger"];

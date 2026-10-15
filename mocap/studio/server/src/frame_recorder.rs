@@ -296,6 +296,11 @@ pub struct RecordedTrack {
 /// What the writer thread consumes. One queue keeps ordering and back-pressure
 /// in one place rather than several competing budgets.
 pub enum Sample {
+    /// A closed tracking group: the track ids and body names it published.
+    /// Anything logged before but absent now is cleared at `capture_us`
+    /// (Rerun shows the latest value forever otherwise: dead tracks and
+    /// lost bodies stayed frozen in mid-air).
+    Live { capture_us: u64, tracks: Vec<u64>, bodies: Vec<String> },
     Frame(RecordedFrame),
     GrayFrame(RecordedFrame),
     Centroids(RecordedCentroids),
@@ -456,6 +461,8 @@ impl FrameRecorder {
                  * the instant of the packet that triggered the flush, whose
                  * centroids were enqueued just before them. */
                 let mut last_capture_us = 0u64;
+                let (mut live_tracks, mut live_bodies) = (std::collections::BTreeSet::<u64>::new(), std::collections::BTreeSet::<String>::new());
+                let mut arm_target = false;
                 let mut first_error = None;
                 while let Ok(sample) = receiver.recv() {
                     let is_gray = matches!(sample, Sample::GrayFrame(_));
@@ -622,6 +629,22 @@ impl FrameRecorder {
                                 ),
                             ), &mut first_error);
                         }
+                        Sample::Live { capture_us, tracks, bodies } => {
+                            stream.set_time_sequence("trigger", capture_us as i64);
+                            let base = *first_tick.get_or_insert(capture_us);
+                            stream.set_duration_secs("tick", capture_us.saturating_sub(base) as f64 / 1e6);
+                            if let Some(anchor) = unix_anchor_us {
+                                stream.set_timestamp_nanos_since_epoch("timestamp", (capture_us as i64 + anchor) * 1_000);
+                            }
+                            let (tracks, bodies): (std::collections::BTreeSet<u64>, std::collections::BTreeSet<String>) = (tracks.into_iter().collect(), bodies.into_iter().collect());
+                            for id in live_tracks.difference(&tracks) {
+                                record_log_error(stream.log(format!("world/tracks/{id}"), &rerun::Clear::recursive()), &mut first_error);
+                            }
+                            for name in live_bodies.difference(&bodies) {
+                                record_log_error(stream.log(format!("world/bodies/{name}"), &rerun::Clear::recursive()), &mut first_error);
+                            }
+                            (live_tracks, live_bodies) = (tracks, bodies);
+                        }
                         Sample::Pose(p) => {
                             /* The pipeline's output on the same timeline as its
                              * inputs, so a bad pose can be scrubbed back to the
@@ -759,7 +782,11 @@ impl FrameRecorder {
                                 let names: Vec<String> = a.alarms.iter().map(|c| format!("0x{c:02x} {}", mocap_io::arm::alarm_name(*c).1)).collect();
                                 record_log_error(stream.log("arm/alarms", &rerun::TextLog::new(names.join(", "))), &mut first_error);
                             }
+                            if a.target.is_none() && std::mem::take(&mut arm_target) {
+                                record_log_error(stream.log("world/arm/target", &rerun::Clear::flat()), &mut first_error);
+                            }
                             if let Some(p) = a.target {
+                                arm_target = true;
                                 record_log_error(stream.log("world/arm/target", &rerun::Points3D::new([f(p)])
                                     .with_radii([rerun::components::Radius::new_ui_points(6.0)]).with_colors([[244, 114, 182]])), &mut first_error);
                                 if let Some(t) = a.ir_tool.or(a.reported_world) {
@@ -1054,6 +1081,11 @@ impl FrameRecorder {
     /// IRP1 loop as centroids, so it carries the same non-blocking contract.
     pub fn record_pose(&self, pose: RecordedPose) {
         self.submit(Sample::Pose(pose));
+    }
+
+    /// A closed group's live track ids and body names (see `Sample::Live`).
+    pub fn record_live(&self, capture_us: u64, tracks: Vec<u64>, bodies: Vec<String>) {
+        self.submit(Sample::Live { capture_us, tracks, bodies });
     }
 
     /// True once per recording: the caller should log the rig now.
