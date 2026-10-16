@@ -52,6 +52,28 @@
 #include "camera_capture.h"
 #include "camera_frex_sync.h"
 #include "vsync_stamp.h"
+#include "driver/gpio.h"
+
+/* Raw edge log for `cam href`: VSYNC edges (level after edge) and HREF
+ * rising edges, esp_timer us, for one ~70 ms window. */
+#define HT_HREF 1600
+#define HT_VS 16
+static struct {
+    volatile uint32_t nh, nv; int64_t t0;
+    int32_t h[HT_HREF]; int32_t v[HT_VS]; uint8_t vl[HT_VS];
+} s_ht;
+static void IRAM_ATTR vsync_isr(void *arg)
+{
+    const uint32_t n = s_ht.nv;
+    if (n < HT_VS) { s_ht.v[n] = (int32_t)(esp_timer_get_time() - s_ht.t0);
+                     s_ht.vl[n] = (uint8_t)gpio_get_level((int)(intptr_t)arg); s_ht.nv = n + 1; }
+}
+static void IRAM_ATTR href_isr(void *arg)
+{
+    (void)arg;
+    const uint32_t n = s_ht.nh;
+    if (n < HT_HREF) { s_ht.h[n] = (int32_t)(esp_timer_get_time() - s_ht.t0); s_ht.nh = n + 1; }
+}
 #include "camera_server.h"
 #include "camera_udp.h"
 #include "centroid_packet.h"
@@ -374,6 +396,42 @@ static int cmd_cam(int argc, char **argv)
         }
         live_track_set_low_latency(strcmp(value, "on") == 0);
         printf("cam lowlat %s: OK\n", value);
+        return 0;
+    }
+    if (strcmp(sub, "href") == 0) {
+        /* Output row timing on the wire: HREF pulses once per output row, so
+         * its spacing is the true output row period and its count the rows
+         * per frame. Timed against VSYNC edges for 1 s while capture runs.
+         * ponytail: ~20k GPIO interrupts/s for one second, diagnostic only. */
+        const int hp = camera_href_pin(), vp = camera_vsync_pin();
+        if (hp < 0 || vp < 0) { printf("cam href: pinout not detected\n"); return 1; }
+        memset((void *)&s_ht, 0, sizeof(s_ht));
+        s_ht.t0 = esp_timer_get_time();
+        esp_err_t e = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+        if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) { printf("cam href: isr service %d\n", e); return 1; }
+        gpio_set_intr_type(hp, GPIO_INTR_POSEDGE);
+        gpio_set_intr_type(vp, GPIO_INTR_ANYEDGE);
+        gpio_isr_handler_add(hp, href_isr, NULL);
+        gpio_isr_handler_add(vp, vsync_isr, (void *)(intptr_t)vp);
+        gpio_intr_enable(hp); gpio_intr_enable(vp);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        gpio_intr_disable(hp); gpio_intr_disable(vp);
+        gpio_isr_handler_remove(hp); gpio_isr_handler_remove(vp);
+        gpio_set_intr_type(hp, GPIO_INTR_DISABLE); gpio_set_intr_type(vp, GPIO_INTR_DISABLE);
+        printf("href pin=%d vsync pin=%d href=%lu vsync=%lu\n", hp, vp, (unsigned long)s_ht.nh, (unsigned long)s_ht.nv);
+        printf("V");
+        for (unsigned i = 0; i < s_ht.nv; i++) printf(" %ld%c", (long)s_ht.v[i], s_ht.vl[i] ? '+' : '-');
+        printf("\nH");
+        /* runs: start time, count, mean gap - one run per stretch with gaps < 200 us */
+        unsigned a = 0;
+        for (unsigned i = 1; i <= s_ht.nh; i++) {
+            if (i == s_ht.nh || s_ht.h[i] - s_ht.h[i - 1] > 200) {
+                const unsigned n = i - a;
+                printf(" [%ld+%u@%.2f]", (long)s_ht.h[a], n, n > 1 ? (double)(s_ht.h[i - 1] - s_ht.h[a]) / (n - 1) : 0.0);
+                a = i;
+            }
+        }
+        printf("\n");
         return 0;
     }
     if (strcmp(sub, "hwstamp") == 0 || strcmp(sub, "hwtrig") == 0) {

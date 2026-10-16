@@ -364,6 +364,10 @@ int camera_vsync_pin(void)
 {
     return s_preset >= 1 && s_preset <= PRESET_COUNT ? PRESETS[s_preset]->cfg.pin_vsync : -1;
 }
+int camera_href_pin(void)
+{
+    return s_preset >= 1 && s_preset <= PRESET_COUNT ? PRESETS[s_preset]->cfg.pin_href : -1;
+}
 static cam_res_t      s_res = CAM_RES_VGA;
 static uint16_t       s_w = 0, s_h = 0;
 static bool           s_is_gray = false;   /* native Y8 (true) vs JPEG (false) */
