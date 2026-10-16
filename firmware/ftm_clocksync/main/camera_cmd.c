@@ -388,6 +388,16 @@ static int cmd_cam(int argc, char **argv)
         printf("psramtiming: idx=%d din_mode=%u din_num=%u extra_dummy=%u\n", cur, mode, num, dummy);
         return 0;
     }
+    if (strcmp(sub, "copycore") == 0) {
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        const int core = strcmp(value, "auto") == 0 ? -1 : strcmp(value, "0") == 0 ? 0 : strcmp(value, "1") == 0 ? 1 : -2;
+        if (strobe_gpio_get_mode() != STROBE_OFF || !camera_set_copy_core(core)) {
+            printf("usage: cam copycore <0|1|auto>  (mode off first; next camera init)\n");
+            return 1;
+        }
+        printf("cam copycore %s: OK\n", value);
+        return 0;
+    }
     if (strcmp(sub, "vskip") == 0) {
         const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
         const unsigned n = (unsigned)atoi(value);

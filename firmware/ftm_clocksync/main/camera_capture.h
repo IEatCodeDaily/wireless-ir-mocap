@@ -140,7 +140,8 @@ bool camera_read_live_exposure(uint32_t *out_rows, uint16_t *out_gain_q4,
                                uint16_t *out_hts, uint16_t *out_vts);
 
 bool camera_set_tracking_hts(unsigned hts);
-bool camera_set_vga_vskip(unsigned n);   /* 2 stock, 4 half readout */
+bool camera_set_vga_vskip(unsigned n);
+bool camera_set_copy_core(int core);     /* cam_task core: 0, 1 or -1 auto (next init) */   /* 2 stock, 4 half readout */
 unsigned camera_vga_vskip(void);
 unsigned camera_tracking_hts(void);
 

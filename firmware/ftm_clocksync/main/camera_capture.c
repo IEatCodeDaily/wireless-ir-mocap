@@ -107,9 +107,15 @@ size_t ftmcs_camera_raw_dma_ring_bytes(unsigned width, unsigned height)
      * ring failed camera init there with ESP_FAIL and Y8 VGA could not start
      * at all. Halve until it fits (measured: 32 KiB starts and tracks on that
      * board) rather than refusing to capture. */
+    /* Step 64 -> 48 -> 32 -> 16 KiB, not halving: at 4x vertical sampling
+     * (`cam vskip 4`) rows arrive twice as fast and a 32 KiB ring overflows
+     * the driver's event queue (25-50 % capture_fail measured), while 48 KiB
+     * holds 35 fps clean. Halving skipped 48 on every board whose largest DMA
+     * block is 45-61 KB. 4 KiB margin for the descriptors allocated alongside.
+     * ponytail: fixed margin; measured largest blocks 45-61 KB on this fleet. */
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    while (want > 8 * 1024 && want + want / 4 > largest) {
-        want /= 2;
+    while (want > 16 * 1024 && want + 4096 > largest) {
+        want -= 16 * 1024;
     }
     return want;
 }
@@ -123,8 +129,11 @@ void ftmcs_camera_dma_configured(size_t buffer, size_t chunk, bool direct)
     s_dma_chunk_bytes = chunk;
     s_direct_dma = direct;
 }
+static int s_copy_core_req = -1;   /* `cam copycore 0|1|auto`; -1 = auto */
+
 int ftmcs_camera_task_core(const camera_config_t *config)
 {
+    if (s_copy_core_req >= 0) return s_driver_task_core = s_copy_core_req;
     /* JPEG has no detector to overlap: keep its copy off the Wi-Fi core.
      * QVGA raw also regressed with core0 copy. Larger raw frames benefit from
      * overlapping copy on core0 with detection on core1. ISR/init is core1. */
@@ -1486,6 +1495,13 @@ static void camera_set_raw_direct_dma_ordinary_owned(bool enabled)
     s_raw_direct_dma = enabled;
 }
 
+bool camera_set_copy_core(int core)
+{
+    if (core < -1 || core > 1) return false;
+    s_copy_core_req = core;
+    s_profile_dirty = true;   /* re-init on the next start, where the task core is chosen */
+    return true;
+}
 bool camera_set_copy_prio(unsigned prio)
 {
     if ((prio && (prio < 20 || prio >= configMAX_PRIORITIES)) || !camera_sensor_mutation_begin()) return false;
@@ -1595,7 +1611,7 @@ bool camera_set_raw_sync_buffers(unsigned count)
     return true;
 }
 static unsigned s_tracking_vco_mhz = 0; /* Automatic per-resolution selection. */
-static unsigned s_vga_vskip = 2;        /* VGA vertical sampling: 2 stock, 4 fast readout (experimental: FREX capture fails, see cam vskip) */
+static unsigned s_vga_vskip = 4;        /* VGA vertical sampling: 4 = 12.4 ms readout (default), 2 = stock 24.7 ms */
 bool camera_set_vga_vskip(unsigned n)
 {
     if (n != 2 && n != 4) return false;

@@ -253,7 +253,7 @@ static volatile uint8_t s_row_stream = 1; /* 0 off, 1 on, 2 on + verify */
  * of grabbing it after the NEXT trigger (that pipelining holds every frame a
  * whole slot: 27.9 ms at 35 fps, 99 ms at 10 fps, though readout ends ~16 ms
  * after the trigger). */
-static volatile bool s_low_latency;
+static volatile bool s_low_latency = true;   /* needs readout < slot: `cam vskip 4` (default) */
 void live_track_set_low_latency(bool on) { s_low_latency = on; }
 bool live_track_low_latency(void) { return s_low_latency; }
 void live_track_set_row_stream(unsigned mode) { if (mode <= 2) s_row_stream = (uint8_t)mode; }
@@ -580,8 +580,10 @@ static void loop_task(void *arg)
              * short of the next trigger so it still goes out on time. */
             const bool low_latency = period_ps && s_low_latency && s_row_stream;
             const int64_t next_trigger_us = (int64_t)slot_local_us + period_us - frex_sync_lead_us() - 1000;
+            /* Low latency: send THIS trigger's frame at its last row; the
+             * grab below then only releases it. */
             if (low_latency)
-                row_stream_run(&rs, (int64_t)trig_start_us, next_trigger_us, width, height);
+                stream_and_send(&rs, &stats, &sent_us, (int64_t)trig_start_us, next_trigger_us, width, height);
             /* Finish streaming the previous trigger's frame: its last rows
              * land around this slot (readout ~26 ms of a 28.6 ms slot at
              * 35 fps). The next trigger is armed, so send it at its last row
@@ -689,6 +691,7 @@ static void loop_task(void *arg)
             }
             camera_release(gray);
             sent_us = 0;
+            if (s_low_latency) continue;   /* next frame is streamed after its own trigger */
             /* Lower bound = the frame just released: it is still the
              * published one, and must not be streamed and sent twice. */
             stream_and_send(&rs, &stats, &sent_us, capture_us,
