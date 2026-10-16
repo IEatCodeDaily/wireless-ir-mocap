@@ -689,7 +689,9 @@ static void loop_task(void *arg)
             }
             camera_release(gray);
             sent_us = 0;
-            stream_and_send(&rs, &stats, &sent_us, (int64_t)trig_start_us,
+            /* Lower bound = the frame just released: it is still the
+             * published one, and must not be streamed and sent twice. */
+            stream_and_send(&rs, &stats, &sent_us, capture_us,
                             (int64_t)slot_local_us + period_us - 2000, width, height);
             continue;
         }

@@ -388,6 +388,16 @@ static int cmd_cam(int argc, char **argv)
         printf("psramtiming: idx=%d din_mode=%u din_num=%u extra_dummy=%u\n", cur, mode, num, dummy);
         return 0;
     }
+    if (strcmp(sub, "vskip") == 0) {
+        const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
+        const unsigned n = (unsigned)atoi(value);
+        if (!camera_set_vga_vskip(n)) {
+            printf("usage: cam vskip <2|4>  (now: %u; applies at next tracking start)\n", camera_vga_vskip());
+            return 1;
+        }
+        printf("cam vskip %u: OK\n", n);
+        return 0;
+    }
     if (strcmp(sub, "lowlat") == 0) {
         const char *value = cam_args.opts->count ? cam_args.opts->sval[0] : "";
         if (strcmp(value, "on") && strcmp(value, "off")) {

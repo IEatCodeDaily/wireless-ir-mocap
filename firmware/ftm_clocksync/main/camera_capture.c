@@ -1595,6 +1595,15 @@ bool camera_set_raw_sync_buffers(unsigned count)
     return true;
 }
 static unsigned s_tracking_vco_mhz = 0; /* Automatic per-resolution selection. */
+static unsigned s_vga_vskip = 2;        /* VGA vertical sampling: 2 stock, 4 fast readout (experimental: FREX capture fails, see cam vskip) */
+bool camera_set_vga_vskip(unsigned n)
+{
+    if (n != 2 && n != 4) return false;
+    s_vga_vskip = n;
+    s_profile_dirty = true;
+    return true;
+}
+unsigned camera_vga_vskip(void) { return s_vga_vskip; }
 static bool camera_set_tracking_vco_ordinary_owned(unsigned mhz)
 {
     if (mhz != 0 && (mhz < 360 || mhz > 640 || mhz % CONFIG_FTMCS_CAM_XCLK_MHZ)) return false;
@@ -1679,6 +1688,18 @@ static bool camera_enable_fast_tracking_profile_owned(void)
         /* Row period = HTS/SCLK, so the rolling-shutter timestamp depends on
          * the clock this branch just programmed. */
         s_tracking_sclk_khz = CONFIG_FTMCS_CAM_XCLK_MHZ * multiplier * 1000U / (8U * sys_div);
+        /* Readout length. Stock VGA reads every 2nd line of the 1952-line
+         * window (0x3815 = 0x31) and the ISP scales 976 lines to 480 rows, so
+         * output rows leave every 2 sensor lines: 51.5 us/row, 24.7 ms per
+         * frame on the DVP pins (`cam href`). Every 4th line (0x71) gives 488
+         * lines for the same field of view: 25.75 us/row, 12.4 ms readout,
+         * the frame is ready ~12 ms sooner. Offset 4 keeps all 480 rows.
+         * `cam vskip 2` restores stock. */
+        if (s_res == CAM_RES_VGA && s_vga_vskip == 4 &&
+            (s->set_reg(s, 0x3815, 0xff, 0x71) || s->set_reg(s, 0x3813, 0xff, 0x04))) {
+            ESP_LOGE(TAG, "VGA 4x vertical sampling failed");
+            return false;
+        }
         /* VTS trim rejected 2026-09-17: writing 0x380e/0x380f (700/550/450
          * rows) after set_pll stopped DVP output entirely - camera init never
          * completed and `cam tune` reported no live registers. Shortening the
