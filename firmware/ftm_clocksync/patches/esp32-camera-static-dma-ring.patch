@@ -1,0 +1,37 @@
+--- a/managed_components/espressif__esp32-camera/driver/cam_hal.c
++++ b/managed_components/espressif__esp32-camera/driver/cam_hal.c
+@@ -451,6 +451,7 @@
+         cam->fb_bytes_per_pixel==1 && cam->dma_bytes_per_item==1;
+ }
+ 
++static bool s_dma_ring_static;   /* ftmcs: dma_buffer is the static ring, never free it */
+ static void check_frame_guard_at(const cam_frame_t *frame, uint8_t site, uint32_t cnt);
+ static void check_all_guards(uint8_t site, uint32_t cnt);
+ /* ftmcs row streaming: the raw frame being filled, published by cam_task so a
+@@ -1036,7 +1037,13 @@
+     }
+ 
+     if (!cam_obj->psram_mode) {
+-        cam_obj->dma_buffer = (uint8_t *)heap_caps_malloc(cam_obj->dma_buffer_size * sizeof(uint8_t), MALLOC_CAP_DMA);
++        /* ftmcs: a ring reserved at link time, so its size never depends on
++         * how Wi-Fi fragmented internal RAM before this init. */
++        extern uint8_t *ftmcs_camera_static_dma_ring(size_t size) __attribute__((weak));
++        cam_obj->dma_buffer = ftmcs_camera_static_dma_ring ? ftmcs_camera_static_dma_ring(cam_obj->dma_buffer_size) : NULL;
++        s_dma_ring_static = cam_obj->dma_buffer != NULL;
++        if (!cam_obj->dma_buffer)
++            cam_obj->dma_buffer = (uint8_t *)heap_caps_malloc(cam_obj->dma_buffer_size * sizeof(uint8_t), MALLOC_CAP_DMA);
+         if(NULL == cam_obj->dma_buffer) {
+             ESP_LOGE(TAG,"%s(%d): DMA buffer %d Byte malloc failed, the current largest free block:%d Byte", __FUNCTION__, __LINE__,
+                      (int) cam_obj->dma_buffer_size, (int) heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+@@ -1207,9 +1214,10 @@
+     if (cam_obj->dma) {
+         free(cam_obj->dma);
+     }
+-    if (cam_obj->dma_buffer) {
++    if (cam_obj->dma_buffer && !s_dma_ring_static) {
+         free(cam_obj->dma_buffer);
+     }
++    s_dma_ring_static = false;
+     if (cam_obj->frames) {
+         for (int x = 0; x < cam_obj->frame_cnt; x++) {
+             check_frame_guard(&cam_obj->frames[x]);

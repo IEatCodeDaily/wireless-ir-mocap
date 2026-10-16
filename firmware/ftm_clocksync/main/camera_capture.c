@@ -92,11 +92,23 @@ size_t ftmcs_camera_raw_dma_chunk_bytes(unsigned width, unsigned height)
 {
     return width == 320 && height == 240 ? s_raw_dma_chunk_requested : 0;
 }
+static size_t s_ring_largest;   /* largest DMA block seen at the last ring sizing */
+/* VGA raw ring reserved once in internal DMA RAM (.bss is internal on the S3).
+ * Wi-Fi start fragments the heap differently per board (largest DMA block
+ * 36-61 KB measured), and any ring under 48 KiB overflows the driver's event
+ * queue at 4x vertical sampling; 48 KiB (3 x 15360 B chunks) holds 35 fps
+ * clean (bench 2026-10-16), 64 KiB left 11.5 KB min free internal RAM. */
+#define FTMCS_STATIC_RING_BYTES (48 * 1024)
+static DMA_ATTR uint8_t s_static_ring[FTMCS_STATIC_RING_BYTES] __attribute__((aligned(16)));
+uint8_t *ftmcs_camera_static_dma_ring(size_t size)
+{
+    return size <= sizeof(s_static_ring) ? s_static_ring : NULL;
+}
 size_t ftmcs_camera_raw_dma_ring_bytes(unsigned width, unsigned height)
 {
     /* Use incoming dimensions; s_res can still describe the previous mode. */
     unsigned kib = s_raw_dma_ring_kib ? s_raw_dma_ring_kib :
-                   (width == 640 && height == 480 ? 64U : 32U);
+                   (width == 640 && height == 480 ? 48U : 32U);
     size_t want = (size_t)kib * 1024;
     if (s_raw_dma_ring_kib) {
         return want;  /* explicit override wins, including for A/B testing */
@@ -113,8 +125,15 @@ size_t ftmcs_camera_raw_dma_ring_bytes(unsigned width, unsigned height)
      * holds 35 fps clean. Halving skipped 48 on every board whose largest DMA
      * block is 45-61 KB. 4 KiB margin for the descriptors allocated alongside.
      * ponytail: fixed margin; measured largest blocks 45-61 KB on this fleet. */
+    /* ll_cam keeps whole EOF chunks only: VGA Y8 chunks are 24 rows =
+     * 15360 B, so a 48 KiB request allocates 46080 B. Compare THAT with the
+     * largest block, or 45-49 KB boards fall back to 32 KiB and overflow.
+     * ponytail: VGA chunk size hardcoded; other sizes use the raw request. */
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    while (want > 16 * 1024 && want + 4096 > largest) {
+    s_ring_largest = largest;
+    if (want <= FTMCS_STATIC_RING_BYTES) return want;   /* static ring: no heap needed */
+    const size_t chunk = width == 640 ? 15360 : 1;
+    while (want > 16 * 1024 && (want / chunk) * chunk + 1024 > largest) {
         want -= 16 * 1024;
     }
     return want;
@@ -2382,6 +2401,7 @@ bool camera_set_pipeline_diagnostics(bool enabled)
 }
 void camera_print_profile(void)
 {
+    printf("camera ring: largest_dma_at_init=%u\n", (unsigned)s_ring_largest);
     printf("camera profile: initialized=%u pending=%u buffers=%u raw_buffers_requested=%u perf=%u raw_vco=%u jpeg_vco=%u qvga_div=%u jpeg_buffers_requested=%u task_core=%d dma_buffer=%u dma_chunk=%u direct_dma=%u jpeg_hts_requested=%u preview_hts=%u psram_mhz=%u raw_ring_kib=%u raw_chunk_requested=%u\n",
            (unsigned)s_inited, (unsigned)s_profile_dirty, s_driver_buffer_count,
            s_raw_buffer_count, (unsigned)s_perf_profile, s_tracking_vco_mhz,
