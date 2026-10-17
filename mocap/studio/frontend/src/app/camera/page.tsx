@@ -800,13 +800,16 @@ export default function CameraPage() {
   /* Only a slider change tunes: opening the page must not push this browser's
    * stored draft over what the cameras already run (autotune, tracking page). */
   const sentKey = useRef<string | null>(null);
+  const touched = useRef(false); // operator moved a tuning slider this visit
   const tuningState = useQuery({ queryKey: ["camera-tuning-state"], queryFn: api.cameraTuningState, staleTime: Infinity });
   // The firmware clamps exposure to VTS-4; slider travel past it does nothing.
   const maxExposure = Math.min(1200, ...(tuningState.data ?? []).map((n) => n.max_exposure_rows ?? 1200));
   useEffect(() => {
     if (!settingsLoaded) return;
     if (sentKey.current === null) { sentKey.current = tuningKey; return; }
-    if (sentKey.current === tuningKey || !appliedRef.current) return;
+    if (sentKey.current === tuningKey) return;
+    touched.current = true;
+    if (!appliedRef.current) return;
     sentKey.current = tuningKey;
     const timer = setTimeout(() => {
       // Re-check at dispatch: the preview may have stopped during the debounce.
@@ -854,8 +857,11 @@ export default function CameraPage() {
         shutter_mode: next.shutterMode,
         capture_fps: next.fpsCap,
         jpeg_quality: next.jpegQuality,
-        exposure_lines: next.exposureLines,
-        gain: next.gain,
+        // -1 = keep what each camera holds: Start must not flatten per-camera tuning
+        // with this browser's saved sliders. Only values the operator moved are sent.
+        exposure_lines: touched.current ? next.exposureLines : -1,
+        gain: touched.current ? next.gain : -1,
+        node_tuning: touched.current ? nodeTuning : undefined,
         white_balance: WHITE_BALANCE_CODE[next.whiteBalance],
         brightness: next.brightness,
         contrast: next.contrast,

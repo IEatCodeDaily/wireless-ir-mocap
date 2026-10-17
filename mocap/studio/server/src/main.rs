@@ -3369,16 +3369,27 @@ fn pick_exposure(trials: &[ExposureTrial], expect: Option<u32>) -> Option<(i32, 
     })?;
     let at_n: Vec<&ExposureTrial> = trials.iter().filter(|t| t.markers == n).collect();
     let best = at_n.iter().map(|t| t.stable).fold(0.0, f64::max);
-    at_n.into_iter().filter(|t| t.stable >= 0.9 * best)
-        .min_by_key(|t| (t.exposure_lines as i64 * t.gain.max(1) as i64, t.exposure_lines))
+    let ok: Vec<&&ExposureTrial> = at_n.iter().filter(|t| t.stable >= 0.9 * best).collect();
+    /* Middle of the working window, not its dim edge: the dimmest passing
+     * setting is one LED-angle away from losing a marker, the brightest one
+     * from blooming/reflections. Geometric middle of exposure x gain; lower
+     * gain, then longer exposure, on a tie. */
+    let light = |t: &ExposureTrial| ((t.exposure_lines.max(1) * t.gain.max(1)) as f64).ln();
+    let (lo, hi) = ok.iter().fold((f64::MAX, f64::MIN), |(lo, hi), t| (lo.min(light(t)), hi.max(light(t))));
+    let mid = 0.5 * (lo + hi);
+    // Distance rounded to 1e-6 so float noise can't decide a tie; ties -> lower gain, then longer exposure.
+    let key = |t: &ExposureTrial| (((light(t) - mid).abs() * 1e6).round() as i64, t.gain, -t.exposure_lines);
+    ok.into_iter()
+        .min_by_key(|t| key(t))
         .map(|t| (t.exposure_lines, t.gain))
 }
 
 async fn autotune_exposure(State(state): State<AppState>, body: Option<Json<ExposureTuneSpec>>) -> ApiResult<Json<ExposureTuneReport>> {
     let spec = body.map(|Json(spec)| spec).unwrap_or_default();
     if !state.tracking_status.lock().running { return Err(ApiError("start tracking first; the tuner scores live detections".into())); }
-    let exposures = if spec.exposures.is_empty() { vec![8, 16, 24, 40, 64, 124] } else { spec.exposures };
-    let gains = if spec.gains.is_empty() { vec![4, 8, 16] } else { spec.gains };
+    let exposures = if spec.exposures.is_empty() { vec![16, 32, 64, 128, 256, 512, 900] } else { spec.exposures };
+    // Spans the rig's working range (hand-tuned 166-298 rows, gain 18-20) on both sides.
+    let gains = if spec.gains.is_empty() { vec![4, 8, 16, 32] } else { spec.gains };
     let dwell = Duration::from_millis(spec.dwell_ms.unwrap_or(2000).clamp(500, 10_000));
     let tune = |nodes: serde_json::Value, exposure: i32, gain: i32| serde_json::from_value::<PreviewConfigSpec>(serde_json::json!({
         "exposure_lines": exposure, "gain": gain, "keep_other": true, "node_tuning": nodes })).expect("valid tune spec");
@@ -8111,14 +8122,18 @@ mod response_tests {
     }
 
     #[test]
-    fn exposure_tuner_keeps_the_dimmest_setting_that_still_sees_every_marker() {
+    fn exposure_tuner_picks_the_middle_of_the_window_that_sees_every_marker() {
         let t = |exposure_lines, gain, markers, stable| super::ExposureTrial { exposure_lines, gain, markers, stable, frames: 70 };
         // 8 rows misses a marker; 24/8 and 64/8 see all 4; 124/16 sees 4 + flicker.
         let trials = [t(8, 8, 3, 1.0), t(24, 8, 4, 1.0), t(64, 8, 4, 0.97), t(124, 16, 6, 0.5)];
-        assert_eq!(super::pick_exposure(&trials, None), Some((24, 8)));
+        // Window 24/8..64/8: both ends equidistant from the log-middle; the tie goes to the longer exposure.
+        assert_eq!(super::pick_exposure(&trials, None), Some((64, 8)));
         // Camera 0 on the rig: 31 perfectly steady noise blobs at 124/16 must not win.
         let noisy = [t(8, 4, 5, 1.0), t(16, 4, 5, 1.0), t(40, 8, 5, 1.0), t(124, 8, 4, 1.0), t(124, 16, 31, 1.0)];
-        assert_eq!(super::pick_exposure(&noisy, None), Some((8, 4)));
+        assert_eq!(super::pick_exposure(&noisy, None), Some((16, 4)), "middle of the 8/4..40/8 window, not its dim edge");
+        // Window 16/4..512/16 -> middle ~ 256/4 (light 1024), never the 16/4 cliff edge.
+        let wide = [t(8, 4, 3, 1.0), t(16, 4, 4, 1.0), t(64, 4, 4, 1.0), t(256, 4, 4, 1.0), t(64, 16, 4, 1.0), t(512, 16, 4, 1.0), t(900, 32, 9, 1.0)];
+        assert_eq!(super::pick_exposure(&wide, None), Some((256, 4)));
         // The operator's count overrides the vote.
         assert_eq!(super::pick_exposure(&noisy, Some(4)), Some((124, 8)));
         assert_eq!(super::pick_exposure(&[t(16, 4, 0, 1.0)], None), None);
