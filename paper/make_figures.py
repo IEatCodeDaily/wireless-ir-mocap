@@ -240,11 +240,12 @@ assert all(c["paced_at_P"] for c in R4["per_camera"].values())
 assert abs(TS["C_vs_F_clock_err_ratio_median"] - xrow["median"] / mc[1]) < 1e-6      # same ratio as analyze_tracking.py
 # ---- Revision 6: software vs hardware capture path (MCPWM-latched VSYNC stamp + GPTimer-started FREX write) ----
 import re
-AB = json.load((DATA / "tracking/ab/tracking_ab.stats.json").open())
-ABHW = json.load((DATA / "tracking/ab/tracking-hw.json").open())
-ABSW = json.load((DATA / "tracking/ab/tracking-sw.json").open())
+CAMP = DATA / "campaign-2026-10-17"           # rev12: capture layer, latency and arm on the current build (fw 842af0eb)
+AB = json.load((CAMP / "ab/tracking_ab.stats.json").open())
+ABHW = json.load((CAMP / "ab/tracking-hw.json").open())
+ABSW = json.load((CAMP / "ab/tracking-sw.json").open())
 WH = json.load((DATA / "wrap-run/wrap-40min-hw.jsonl.stats.json").open())
-assert (ABSW["hw"], ABHW["hw"], ABSW["dur"], ABHW["dur"], ABSW["status"]["resolution"]) == ("off", "on", 600.0, 600.0, "vga")
+assert (ABSW["hw"], ABHW["hw"], ABSW["dur"], ABHW["dur"], ABSW["status"]["resolution"]) == ("off", "on", 90.0, 90.0, "vga")
 assert all(AB[p]["cameras"] == [0, 1, 2, 3] and all(round(f) == 35 for f in AB[p]["per_camera_fps"].values()) for p in ("sw", "hw"))
 def kv(s, key):   # "key=a..b mean=m" / "key=n" fields of the node counter lines
     m = re.search(rf"\b{key}=(-?\d+)(?:\.\.(-?\d+))?", s); return tuple(int(g) for g in m.groups() if g is not None)
@@ -285,12 +286,23 @@ N.update({
     "WhAgeS": f"{WH['max_sync_age_ms'] / 1000:.1f}", "WhNtwoLo": g(min(n2)), "WhNtwoHi": g(max(n2)),
     "WhYield": f"{100 * WH['full_slot_yield']:.0f}", "WhYieldLogged": f"{100 * WH['full_yield_of_logged']:.0f}", "WhErr": f"{WH['logger_errors']}",
 })
+# rev12: row-readout offsets from the current-build hardware-path recording (vskip 4, t_row checked against HREF)
+CS = json.load((CAMP / "capture.stats.json").open())["hw"]
+row, xrow = CS["C_marker_row_time_us"], CS["C_cross_camera_row_time_diff_us"]
+assert CS["row_period_ns"] == 25750 and abs(CS["C_full_frame_row_span_us"] - 12360) < 1 and CS["inferred_fps"] == 35
+N.update({"RowUs": f"{CS['row_period_ns'] / 1000:.2f}", "RowSpanMs": f"{CS['C_full_frame_row_span_us'] / 1000:.2f}",
+          "RowMedMs": f"{row['median'] / 1000:.1f}", "XrowMed": f"{xrow['median']:.0f}", "RowDur": f"{CS['duration_s']:.0f}"})
 # Regression guard: values quoted in the revision-6 brief must be what the files say.
 assert [N[k] for k in ("AbDur", "AbFps", "SwDelayLo", "SwDelayHi", "HwDelayLo", "HwDelayHi", "SwSpMed", "SwSpPn", "SwSpMax", "HwSpMed", "HwSpPn", "HwSpMax",
                        "SwJitMed", "SwJitPn", "HwJitMed", "HwJitPn", "HwJitPnn", "SwYield", "HwYield")] == [
-    "600", "35", "1815", "1837", "1178", "1187", "48", "243", "556", "9", "12", "75", "41", "236", "2.1", "4.1", "5.4", "99.9", "99.6"], N
-assert [N[k] for k in ("LagLo", "LagHi", "LagMeanLo", "LagMeanHi", "TrigLateLo", "TrigLateHi")] == ["101", "489", "178", "211", "11", "26"], N
-assert all(20_900 < x < 21_100 for x in ok)                                     # "~21,000 per node"
+    "90", "35", "1228", "1767", "641", "1179", "540", "573", "925", "538", "540", "543", "14", "198", "1.4", "2.9", "3.7", "99.6", "100.0"], N
+assert [N[k] for k in ("LagLo", "LagHi", "LagMeanLo", "LagMeanHi", "TrigLateLo", "TrigLateHi")] == ["134", "350", "138", "140", "0", "0"], N
+assert all(3_150 < x < 3_250 for x in ok)                                       # ~3,180 per node over the 90-s arm
+# the fixed per-camera delays are ordered by each camera's own exposure setting (operator-tuned, tune-before.txt, nodes 0..3)
+EXPO = [int(re.search(r"exposure=(\d+)", l).group(1)) for l in (CAMP / "tune-before.txt").read_text().splitlines() if l.startswith("tune:")]
+_hd = h["per_camera_offset_from_slot_us"]
+assert len(EXPO) == 4 and [EXPO[i] for i in sorted(range(4), key=lambda i: _hd[str(i)])] == sorted(EXPO)
+N.update({"ExpoLo": str(min(EXPO)), "ExpoHi": str(max(EXPO))})
 assert [N[k] for k in ("WhDelayLo", "WhDelayHi", "WhSpMed", "WhSpPn", "WhSpPnn", "WhSpMax", "WhJitMed", "WhJitPn", "WhStepLo", "WhStepHi",
                        "WhWraps", "WhLate", "WhFrames", "WhLost", "WhLostTwo", "WhChecks", "WhAgeS", "WhNtwoLo", "WhNtwoHi")] == [
     "1600", "1629", "35", "69", "148", "342", "30", "68", "6.5", "15", "8", "0", "84{,}315", "12", "11", "1{,}335", "6.8", "1599", "1602"], N
@@ -330,20 +342,25 @@ N.update({
 })
 assert [N[k] for k in ("LiveFourSdLo", "LiveFourSdHi", "LiveFourMaxLo", "LiveFourMaxHi", "QuantDiffSd", "HoldSD", "HoldMax",
                        "LiveMax", "FireLo", "FireHi")] == ["0.60", "0.67", "1.56", "1.94", "0.41", "0.70", "1.94", "1.69",
-                                                                 "2", "68"], N
+                                                                 "2", "4"], N
 assert abs(HO["sd"] - LF_["sd"]) < 0.1 and HO["n"] == 357        # M3: holdover ~ live over 60 s
 assert [N[k] for k in ("LoadSD", "LoadMax", "LoadN", "HwDelayRange", "RowHalfMs", "XrowHalf", "TsfSdRatio", "TsfPnRatio", "TsfMaxRatio",
                        "TsfN", "LiveN", "BkSdRatio", "BkIqrRatio", "BkMadRatio", "BkN", "RefSdLo", "RefSdHi")] == [
-    "0.89", "2.75", "180", "9.4", "2.5", "234", "32", "30", "108", "358", "180", "50", "24", "25", "75", "0.36", "0.46"], N
+    "0.89", "2.75", "180", "538.0", "1.6", "1205", "32", "30", "108", "358", "180", "50", "24", "25", "75", "0.36", "0.46"], N
 assert len({r["run"] for r in rows if CAMPAIGN in r["run"] and r["method"] == "mcpwm:tsf"}) == 2                  # AP TSF: two records
 assert len({r["run"] for r in rows if CAMPAIGN in r["run"] and r["method"] == "mcpwm:ftm"}) == 1                  # live FTM: one record
-assert xrow["median"] / 2 > 10 * h["spread_us"]["p95"] and row["median"] / 2 > 100 * h["spread_us"]["p95"]   # row term dominates at either slope
+# rev12: on the current build the spread is dominated by fixed per-camera delays (~HwDelayRange); the row term is
+# compared with the delay-removed spread (the delay-consistency measure) and stated against the raw spread as a ratio
+N.update({"XrowOverSp": f"{xrow['median'] / 2 / h['spread_us']['p95']:.1f}", "XrowOverJitHw": f"{xrow['median'] / 2 / h['jitter_fixed_removed_us']['p95']:.0f}"})
+assert xrow["median"] / 2 > 2 * h["spread_us"]["p95"] and xrow["median"] / 2 > 100 * h["jitter_fixed_removed_us"]["p95"]
 assert h["spread_us"]["median"] - (max(hdl) - min(hdl)) < 1                       # HW spread median ~ the fixed per-camera delay difference
-assert xrow["median"] > 10 * h["spread_us"]["p95"] and s["jitter_fixed_removed_us"]["median"] > 20 * LIVE   # "far above"
+assert s["jitter_fixed_removed_us"]["median"] > 8 * LIVE and h["jitter_fixed_removed_us"]["median"] < LIVE   # SW stamp lag >> clock, HW below it
 assert WH["sync_lost_by_node"] == {"1": 0, "2": 11, "3": 1} and WH["period_us"] == 100000 and WH["nodes"] == [0, 1, 2, 3] and len(n2) == 8
-assert h["spread_us"]["p95"] < s["spread_us"]["median"] and WH["jitter_spread_us"]["median"] < WR["jitter_spread_us"]["median"]   # direction of every claim
+assert h["jitter_fixed_removed_us"]["p95"] < s["jitter_fixed_removed_us"]["median"] and WH["jitter_spread_us"]["median"] < WR["jitter_spread_us"]["median"]   # direction of every claim
 # ---- Robot-arm reference (dataset arm-reference/arm-reference.json) ----
-AR = json.load((DATA / "arm-reference/arm-reference.json").open())
+AR = json.load((CAMP / "arm-reference.json").open())
+AR2 = json.load((CAMP / "arm-reference-2.json").open())["summary"]          # repeat after re-homing, same calibration
+APR = json.load((CAMP / "acc_arm_pairs.json").open())                      # pair-length check (thesis accuracy_arm.py convention)
 ARs = AR["summary"]; ARok = [r for r in AR["rows"] if "err" in r]
 assert ARs["n_ok"] == len(ARok) == 36 and ARs["n_fail"] == 0 and ARs["n_poses"] == 18 and ARs["repeats"] == 2
 _e = sorted(r["err_norm"] for r in ARok)
@@ -354,44 +371,57 @@ N.update({
     "ArmErrMed": f"{ARs['err_median_mm']:.1f}", "ArmErrRms": f"{ARs['err_rms_mm']:.1f}", "ArmErrMax": f"{ARs['err_max_mm']:.1f}",
     "ArmStaticSd": f"{ARs['static_ir_sd_median_mm']:.2f}", "ArmRepeat": f"{ARs['repeat_ir_dist_median_mm']:.1f}",
 })
-# claims in the text: held-out error is mm-level, the IR point itself is ~20x steadier than that;
-# ArmRepeat = tracker-measured distance between opposite-direction approaches to one commanded pose (not arm spec)
-assert 1.0 < ARs["err_median_mm"] < 2.0 and ARs["err_max_mm"] < 3.0
+N.update({"ArmErrMedB": f"{AR2['err_median_mm']:.1f}", "ArmRepeatB": f"{AR2['repeat_ir_dist_median_mm']:.1f}",
+          "PairN": str(APR["pairs"]), "PairPoses": str(APR["poses"]), "PairRms": f"{APR['err_rms_mm']:.1f}", "PairMed": f"{APR['abs_median_mm']:.1f}",
+          "PairLo": f"{APR['len_min_mm']:.0f}", "PairHi": f"{APR['len_max_mm']:.0f}"})
+# claims: absolute (self-registered) error is a few mm and of the same size as the arm's own return-to-pose spread,
+# the IR point is >10x steadier than that, and the calibration-free pair lengths agree to ~2 mm RMS
+assert 2.0 < ARs["err_median_mm"] < 6.0 and 2.0 < AR2["err_median_mm"] < 6.0
 assert ARs["static_ir_sd_median_mm"] * 10 < ARs["err_median_mm"]
 assert 0.5 * ARs["err_median_mm"] < ARs["repeat_ir_dist_median_mm"] < 1.5 * ARs["err_median_mm"]
-# ---- Dobot dynamic sweeps (dataset arm-reference/dynamic/) ----
-DY = json.load((DATA / "arm-reference/dynamic/dynamic.json").open())
-PA = json.load((DATA / "arm-reference/dynamic/paired.json").open())
-_segs = [g for f in sorted((DATA / "arm-reference/dynamic").glob("seg-speed*.json")) for g in json.load(f.open())["segments"]]
-_ref = np.array(DY["summary"]["static_d_mm"])
-_mv = [r for r in DY["rows"]["1.0"] if 20 < r["speed_mm_s"] < 600 and any(g["t0_ns"] + 3e8 <= r["host_ns"] <= g["t1_ns"] - 3e8 for g in _segs)]
-_e = np.abs(np.array([r["d_mm"] for r in _mv]) - _ref).ravel()
-_vmax = max(v["speed_max_mm_s"] for v in PA["1.0"].values())
+assert APR["poses"] == 17 and APR["pairs"] == 136 and APR["err_rms_mm"] < ARs["err_rms_mm"] / 2
+# ---- Dobot dynamic sweeps (campaign 2026-10-17: 15/50/100 % sweeps + wide 100 % yaw sweep, 4-LED marker) ----
+# Each sweep set is analysed against its own static distances (dynamic_n.py); rows pooled for the figure/macros.
+TRIM_NS = 300_000_000                        # sweep ends dropped (acceleration), printed as \DynTrim
+N["DynTrim"] = f"{TRIM_NS / 1e9:.1f}"
+_mv, _inseg, _rows_e, _noise_l, _vmaxs = [], [], [], [], []
+for _dyn, _pai, _sg in (("dynamic.json", "paired.json", ("seg-speed15.json", "seg-speed50.json", "seg-speed100.json")),
+                        ("dynamic-wide.json", "paired-wide.json", ("seg-speed100-wide.json",))):
+    DY = json.load((CAMP / _dyn).open()); PA = json.load((CAMP / _pai).open())
+    _segs = [g for f in _sg for g in json.load((CAMP / f).open())["segments"]]
+    _ref = np.array(DY["summary"]["static_d_mm"])
+    _in = [r for r in DY["rows"]["1.0"] if any(g["t0_ns"] + TRIM_NS <= r["host_ns"] <= g["t1_ns"] - TRIM_NS for g in _segs)]
+    _m = [r for r in _in if 20 < r["speed_mm_s"] < 800]
+    _inseg += _in; _mv += _m; _rows_e += [np.abs(np.array(r["d_mm"]) - _ref) for r in _m]
+    _noise_l += DY["summary"]["static_d_sd_mm"]; _vmaxs.append(max(v["speed_max_mm_s"] for v in PA["1.0"].values()))
+    assert DY["summary"]["body"] == "dobot-marker-B" and len(DY["summary"]["pairs"]) == 6
+_E = np.array(_rows_e); _e = _E.ravel(); _slot = _E.max(axis=1)
+_vmax = max(r["speed_mm_s"] for r in _mv)          # fastest included slot (central-difference tracked speed)
+assert _vmax > max(_vmaxs)                     # paired.json bins report per-bin speeds, lower than the slot maximum
+_speed = np.array([r["speed_mm_s"] for r in _mv])
+_noise = float(np.median(_noise_l))
+_hi = _speed >= 500
 N.update({
-    "DynN": f"{len(_mv):,}", "DynVmax": f"{round(_vmax, -1):.0f}", "DynErrMed": f"{np.median(_e):.1f}", "DynErrPn": f"{np.percentile(_e, 95):.1f}",
-    "DynStaticSd": f"{max(DY['summary']['static_d_sd_mm']):.1f}",
+    "DynN": f"{len(_mv):,}".replace(",", "{,}"), "DynVmax": f"{round(_vmax, -1):.0f}", "DynErrMed": f"{np.median(_e):.1f}", "DynErrPn": f"{np.percentile(_e, 95):.1f}",
+    "DynInSeg": f"{len(_inseg):,}".replace(",", "{,}"), "DynExcl": str(len(_inseg) - len(_mv)),
+    "DynBig": str(int((_slot > 5).sum())), "DynErrMax": f"{_slot.max():.1f}",
+    "DynNoise": f"{_noise:.2f}", "DynSkewDetMs": f"{_noise / _vmax * 1e3:.1f}",
+    "DynHiN": str(int(_hi.sum())), "DynHiMed": f"{np.median(_E[_hi]):.1f}", "DynHiPn": f"{np.percentile(_E[_hi], 95):.1f}",
+    "DynLeds": "4",
 })
-# claims: moving distance error stays within static noise scale (row-slope shear conclusion dropped in rev10, M4c)
-assert np.median(_e) < 1.0 and np.percentile(_e, 95) < 2.0 and _vmax > 500
-# rev10 M4d: disclose exclusions (same segment + speed filters as _mv) and the large mislabel errors kept
-_inseg = [r for r in DY["rows"]["1.0"] if any(g["t0_ns"] + 3e8 <= r["host_ns"] <= g["t1_ns"] - 3e8 for g in _segs)]
-_slot = np.abs(np.array([r["d_mm"] for r in _mv]) - _ref).max(axis=1)
-# rev10 M4a: a skew dt moves a marker by v*dt -> detectable skew ~ static inter-LED noise / max speed
-_noise = float(np.median(DY["summary"]["static_d_sd_mm"]))
-N.update({"DynInSeg": f"{len(_inseg):,}".replace(",", "{,}"), "DynExcl": str(len(_inseg) - len(_mv)),
-          "DynBig": str(int((_slot > 5).sum())), "DynErrMax": f"{_slot.max():.0f}",
-          "DynNoise": f"{_noise:.2f}", "DynSkewDetMs": f"{_noise / _vmax * 1e3:.1f}"})
-assert (len(_inseg), len(_mv), N["DynExcl"], N["DynBig"], N["DynErrMax"]) == (1858, 1756, "102", "3", "187"), N
-assert 0.5 < _noise / _vmax * 1e3 < 5 and N["DynSkewDetMs"] == "1.0" and N["DynNoise"] == "0.55"
+# claims: moving inter-LED distance error stays within the static noise scale up to the top speed
+assert np.median(_e) < 1.0 and np.percentile(_e, 95) < 2.0 and _vmax > 500 and _hi.sum() >= 100
+assert np.median(_E[_hi]) < 1.0 and np.percentile(_E[_hi], 95) < 2.0
+assert 0.5 < _noise / _vmax * 1e3 < 5
 # ---- Fig. 3: rig top view (calibrated geometry) + moving distance error vs speed ----
-_rig = DATA / "arm-reference/rig"
+_rig = CAMP / "rig"
 _ex = json.load((_rig / "extrinsics.json").open())["extrinsics"]
-_cal = json.load((DATA / "arm-reference/arm-reference.json").open())["summary"]["calibration"]
+_cal = AR["summary"]["calibration"]
 _Rr, _tr = np.array(_cal["r"]), np.array(_cal["t"])
 _w = lambda p: (_Rr @ np.array(p, float) + _tr) / 1000          # robot mm -> world m
-_held = [r for r in json.load((DATA / "arm-reference/arm-reference.json").open())["rows"] if "ir_world" in r]
+_held = [r for r in AR["rows"] if "ir_world" in r]
 fig, (a0, a1) = plt.subplots(1, 2, figsize=(3.5, 1.42), gridspec_kw=dict(width_ratios=[1.1, 1.2]))
-_lab = {0: (10, 3), 1: (2, 6), 2: (-11, 2), 3: (2, 6)}
+_lab = {0: (-10, -4), 1: (2, 6), 2: (-11, 2), 3: (2, 6)}
 for e in _ex:
     R, t = np.array(e["R"]), np.array(e["t"]); C = -R.T @ t / 1000; z = R.T @ np.array([0, 0, 1.0]); u = z[:2] / np.hypot(*z[:2])
     a0.annotate("", C[:2] + .6 * u, C[:2], arrowprops=dict(arrowstyle="-|>", lw=.6, mutation_scale=6, color="k"))
@@ -403,19 +433,20 @@ ring = np.vstack([[_w([r * np.cos(a), r * np.sin(a), 50]) for a in th] for r in 
 a0.fill(ring[:, 0], ring[:, 1], fc="#9ec5e8", ec="#1f77b4", lw=.6, zorder=1)
 a0.plot(*_w([0, 0, 0])[:2], "o", ms=3, mfc="0.6", mec="k", mew=.4, zorder=2)
 a0.annotate("Dobot", _w([0, 0, 0])[:2], xytext=(0, -9), textcoords="offset points", fontsize=6.5, ha="center")
-a0.set_xlim(-2.3, 2.6); a0.set_ylim(-3.0, 2.1); a0.set_aspect("equal")
+_cc = np.array([-np.array(e["R"]).T @ np.array(e["t"]) / 1000 for e in _ex])[:, :2]       # limits from the actual rig
+a0.set_xlim(_cc[:, 0].min() - .7, _cc[:, 0].max() + .7); a0.set_ylim(_cc[:, 1].min() - .9, _cc[:, 1].max() + .6); a0.set_aspect("equal")
 a0.set_xlabel("x (m)", fontsize=7); a0.set_ylabel("y (m)", fontsize=7); a0.tick_params(labelsize=6)
-a0.text(.04, .06, "(a)", transform=a0.transAxes, fontsize=7, va="top")
-_v = np.array([r["speed_mm_s"] for r in _mv]); _de = np.abs(np.array([r["d_mm"] for r in _mv]) - _ref).ravel()
-_v3 = np.repeat(_v, 3)
-_bins = np.arange(0, 600, 100); _ok = [((_v3 >= lo) & (_v3 < lo + 100)).sum() >= 30 for lo in _bins]
+a0.text(.04, .97, "(a)", transform=a0.transAxes, fontsize=7, va="top")
+_v = _speed; _de = _e
+_v3 = np.repeat(_v, _E.shape[1])
+_bins = np.arange(0, 800, 100); _ok = [((_v >= lo) & (_v < lo + 100)).sum() >= 30 for lo in _bins]   # >= 30 slots per bin
 _q = np.array([np.percentile(_de[(_v3 >= lo) & (_v3 < lo + 100)], [25, 50, 75]) for lo, k in zip(_bins, _ok) if k])
 _c = np.array([lo + 50 for lo, k in zip(_bins, _ok) if k])
 a1.plot(_v3, _de, ".", ms=.6, alpha=.25, color="0.55", rasterized=True, zorder=2)
 a1.fill_between(_c, _q[:, 0], _q[:, 2], color="#1f77b4", alpha=.35, lw=0, zorder=3)
 a1.plot(_c, _q[:, 1], "-o", ms=2, lw=.8, color="#1f77b4", zorder=4)
 a1.set_xlabel("marker speed (mm/s)", fontsize=7); a1.set_ylabel(r"$|\Delta d|$ (mm)", fontsize=7); a1.tick_params(labelsize=6)
-a1.set_ylim(-.05, 2.5); a1.set_xlim(0, 600)
+a1.set_ylim(-.05, 2.5); a1.set_xlim(0, 800)
 a1.text(.03, .97, "(b)", transform=a1.transAxes, fontsize=7, va="top")
 fig.tight_layout(pad=.2); fig.savefig(OUT / "rig_dynamic.pdf", dpi=300); plt.close(fig)
 # Delay-removed spread uses capture stamps at 1-us resolution (capture_us integer): the range of 4
@@ -427,7 +458,8 @@ assert N["QuantRange"] == "0.6" and float(N["QuantRange"]) < float(N["HwJitMed"]
 # End-to-end latency of the hardware-path A/B run (dataset tracking/ab/latency_ab.stats.json, latency_probe.py):
 # times after the frame start (VSYNC), medians unless named. "Host" = last camera of the slot at the host,
 # excluding the unknown fastest one-way Wi-Fi delay (the probe measures delivery as excess over its minimum).
-LAT = json.load((DATA / "tracking/ab/latency_ab.stats.json").open())["hw"]
+LATF = json.load((CAMP / "latency/fast/latency-lowlat-vskip4.stats.json").open())       # rev12: shipped low-latency mode, vskip 4
+LAT = next(r for r in LATF["rates"] if r["fps"] == 35)
 N.update({
     "EeSlotMs": f"{LAT['slot_period_us'] / 1e3:.1f}",
     "EeReadyMs": f"{LAT['frame_ready_us']['median'] / 1e3:.1f}",
@@ -436,8 +468,12 @@ N.update({
     "EeHostMed": f"{LAT['capture_to_last_camera_at_host_us']['median'] / 1e3:.1f}",
     "EeHostPn": f"{LAT['capture_to_last_camera_at_host_us']['p95'] / 1e3:.1f}",
 })
+N.update({"EeDelivMed": f"{LAT['delivery_excess_us']['median'] / 1e3:.1f}", "EeSpreadMed": f"{LAT['slot_arrival_spread_us']['median'] / 1e3:.1f}",
+          "EeRateLo": str(min(r["fps"] for r in LATF["rates"])), "EeHostLo": f"{min(r['capture_to_last_camera_at_host_us']['median'] for r in LATF['rates']) / 1e3:.1f}",
+          "EeHostHi": f"{max(r['capture_to_last_camera_at_host_us']['median'] for r in LATF['rates']) / 1e3:.1f}",
+          "EeRttMed": f"{np.median([v['median'] for v in LATF['icmp_rtt_ms'].values()]):.1f}"})
 assert [N[k] for k in ("EeSlotMs", "EeReadyMs", "EeProcUs", "EeSendMs", "EeHostMed", "EeHostPn")] == \
-    ["28.6", "27.9", "351", "28.3", "32.5", "48.7"], {k: N[k] for k in N if k.startswith("Ee")}
+    ["28.6", "18.2", "360", "18.6", "29.1", "60.6"], {k: N[k] for k in N if k.startswith("Ee")}
 assert LAT["fps"] == int(N["AbFps"]) and float(N["EeReadyMs"]) < float(N["EeSendMs"]) < float(N["EeHostMed"]) < float(N["EeHostPn"])
 (OUT / "numbers.tex").write_text("".join(f"\\newcommand{{\\{k}}}{{{v}}}\n" for k, v in N.items()))
 cap = [  # Table 3 rows: quantity | tracking SW | tracking HW (FTM-timed tracking pair only; the AP-TSF-timed 40-min runs are not in it)
@@ -546,7 +582,7 @@ fig.savefig(OUT / "system.pdf"); plt.close(fig)
 fig, c = plt.subplots(figsize=(3.5, 1.25)); c.set_axis_off()
 # (c) three consecutive frames on one node, to scale (ms from slot 1). Lanes: sensor, node CPU, Wi-Fi to host.
 # Frame n: trigger at slot n, frame start HwDelay later, readout RowSpan, then the sensor idles until the next
-# trigger. The loop grabs frame n after triggering slot n+1, so it reaches the detector EeReady after its start.
+# trigger. Low-latency mode (shipped): the loop grabs the frame of the current trigger; it reaches the detector EeReady after its start.
 P = float(N["EeSlotMs"]); d0 = float(N["HwDelayLo"]) / 1e3
 ro, rdy, snd = float(N["RowSpanMs"]), float(N["EeReadyMs"]), float(N["EeSendMs"])
 hst, p95 = float(N["EeHostMed"]), float(N["EeHostPn"])
