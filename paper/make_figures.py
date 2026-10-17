@@ -371,7 +371,7 @@ N.update({
     "ArmErrMed": f"{ARs['err_median_mm']:.1f}", "ArmErrRms": f"{ARs['err_rms_mm']:.1f}", "ArmErrMax": f"{ARs['err_max_mm']:.1f}",
     "ArmStaticSd": f"{ARs['static_ir_sd_median_mm']:.2f}", "ArmRepeat": f"{ARs['repeat_ir_dist_median_mm']:.1f}",
 })
-N.update({"ArmErrMedB": f"{AR2['err_median_mm']:.1f}", "ArmRepeatB": f"{AR2['repeat_ir_dist_median_mm']:.1f}",
+N.update({"ArmErrMedB": f"{AR2['err_median_mm']:.1f}", "ArmErrMaxB": f"{AR2['err_max_mm']:.1f}", "ArmRepeatB": f"{AR2['repeat_ir_dist_median_mm']:.1f}",
           "PairN": str(APR["pairs"]), "PairPoses": str(APR["poses"]), "PairRms": f"{APR['err_rms_mm']:.1f}", "PairMed": f"{APR['abs_median_mm']:.1f}",
           "PairLo": f"{APR['len_min_mm']:.0f}", "PairHi": f"{APR['len_max_mm']:.0f}"})
 # claims: absolute (self-registered) error is a few mm and of the same size as the arm's own return-to-pose spread,
@@ -402,7 +402,7 @@ _speed = np.array([r["speed_mm_s"] for r in _mv])
 _noise = float(np.median(_noise_l))
 _hi = _speed >= 500
 N.update({
-    "DynN": f"{len(_mv):,}".replace(",", "{,}"), "DynVmax": f"{round(_vmax, -1):.0f}", "DynErrMed": f"{np.median(_e):.1f}", "DynErrPn": f"{np.percentile(_e, 95):.1f}",
+    "DynN": f"{len(_mv):,}".replace(",", "{,}"), "DynVmax": f"{math.floor(_vmax):.0f}", "DynErrMed": f"{np.median(_e):.1f}", "DynErrPn": f"{np.percentile(_e, 95):.1f}",
     "DynInSeg": f"{len(_inseg):,}".replace(",", "{,}"), "DynExcl": str(len(_inseg) - len(_mv)),
     "DynBig": str(int((_slot > 5).sum())), "DynErrMax": f"{_slot.max():.1f}",
     "DynNoise": f"{_noise:.2f}", "DynSkewDetMs": f"{_noise / _vmax * 1e3:.1f}",
@@ -446,7 +446,8 @@ a1.plot(_v3, _de, ".", ms=.6, alpha=.25, color="0.55", rasterized=True, zorder=2
 a1.fill_between(_c, _q[:, 0], _q[:, 2], color="#1f77b4", alpha=.35, lw=0, zorder=3)
 a1.plot(_c, _q[:, 1], "-o", ms=2, lw=.8, color="#1f77b4", zorder=4)
 a1.set_xlabel("marker speed (mm/s)", fontsize=7); a1.set_ylabel(r"$|\Delta d|$ (mm)", fontsize=7); a1.tick_params(labelsize=6)
-a1.set_ylim(-.05, 2.5); a1.set_xlim(0, 800)
+a1.set_ylim(-.05, float(np.max(_de)) * 1.04); a1.set_xlim(0, 800)   # rev12 R2-M3: limits from the data, nothing clipped
+assert np.max(_v3) < 800
 a1.text(.03, .97, "(b)", transform=a1.transAxes, fontsize=7, va="top")
 fig.tight_layout(pad=.2); fig.savefig(OUT / "rig_dynamic.pdf", dpi=300); plt.close(fig)
 # Delay-removed spread uses capture stamps at 1-us resolution (capture_us integer): the range of 4
@@ -470,6 +471,7 @@ N.update({
 })
 N.update({"EeDelivMed": f"{LAT['delivery_excess_us']['median'] / 1e3:.1f}", "EeSpreadMed": f"{LAT['slot_arrival_spread_us']['median'] / 1e3:.1f}",
           "EeRateLo": str(min(r["fps"] for r in LATF["rates"])), "EeHostLo": f"{min(r['capture_to_last_camera_at_host_us']['median'] for r in LATF['rates']) / 1e3:.1f}",
+          "EeHostHiFps": str(max(LATF["rates"], key=lambda r: r["capture_to_last_camera_at_host_us"]["median"])["fps"]),
           "EeHostHi": f"{max(r['capture_to_last_camera_at_host_us']['median'] for r in LATF['rates']) / 1e3:.1f}",
           "EeRttMed": f"{np.median([v['median'] for v in LATF['icmp_rtt_ms'].values()]):.1f}"})
 assert [N[k] for k in ("EeSlotMs", "EeReadyMs", "EeProcUs", "EeSendMs", "EeHostMed", "EeHostPn")] == \
