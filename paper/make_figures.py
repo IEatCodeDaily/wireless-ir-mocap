@@ -344,6 +344,11 @@ assert [N[k] for k in ("LiveFourSdLo", "LiveFourSdHi", "LiveFourMaxLo", "LiveFou
                        "LiveMax", "FireLo", "FireHi")] == ["0.60", "0.67", "1.56", "1.94", "0.41", "0.70", "1.94", "1.69",
                                                                  "2", "4"], N
 assert abs(HO["sd"] - LF_["sd"]) < 0.1 and HO["n"] == 357        # M3: holdover ~ live over 60 s
+# rev12 R5: per-record holdover range, so the text compares record ranges with record ranges (Table 2 rows)
+_HOr = [summ([float(r["offset_us"]) for r in rows if r["run"] == run and r["method"] == "mcpwm:frozen"])
+        for run in sorted({r["run"] for r in rows if CAMPAIGN in r["run"] and r["method"] == "mcpwm:frozen"})]
+assert len(_HOr) == 2 and sum(x["n"] for x in _HOr) == HO["n"]
+N.update({"HoldSdLo": f"{min(x['sd'] for x in _HOr):.2f}", "HoldSdHi": f"{max(x['sd'] for x in _HOr):.2f}"})
 assert [N[k] for k in ("LoadSD", "LoadMax", "LoadN", "HwDelayRange", "RowHalfMs", "XrowHalf", "TsfSdRatio", "TsfPnRatio", "TsfMaxRatio",
                        "TsfN", "LiveN", "BkSdRatio", "BkIqrRatio", "BkMadRatio", "BkN", "RefSdLo", "RefSdHi")] == [
     "0.89", "2.75", "180", "538.0", "1.6", "1205", "32", "30", "108", "358", "180", "50", "24", "25", "75", "0.36", "0.46"], N
