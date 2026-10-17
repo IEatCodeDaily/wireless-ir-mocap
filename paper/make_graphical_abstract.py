@@ -108,7 +108,7 @@ text((X0 + X1) / 2, 562, "median, per-camera delay removed · not to scale", 18,
 
 # ---------------- (3) real tracked LED path --------------------------------------------------------------------
 head(1140, "Tracked robot-arm LED", "one recorded sweep")
-dyn = json.load((DATA / "arm-reference/dynamic/dynamic.json").open())["rows"]["0.0"]
+dyn = json.load((DATA / "campaign-2026-10-17/dynamic-wide.json").open())["rows"]["0.0"]   # rev12: 4-LED marker, wide 100 % sweep
 P = [(r["pos"], r["speed_mm_s"]) for r in dyn]
 az, el = math.radians(-35), math.radians(40)
 

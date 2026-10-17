@@ -1,0 +1,304 @@
+Sensor Applications
+
+Wi-Fi FTM Clock Alignment for Low-Cost Wireless Infrared Camera Nodes:
+Clock and Capture-Timing Characterization
+     Raisal P. Wardana1 , Eko M. Budi2 , and Faqihza Mukhlish2
+     1 Master’s Program in Instrumentation and Control Engineering, Institut Teknologi Bandung, Bandung 40132, Indonesia
+     2 Engineering Physics Research Group, Faculty of Industrial Technology, Institut Teknologi Bandung, Bandung 40132, Indonesia
+
+
+     Abstract—Optical motion-capture cameras usually share a wired trigger. This letter characterizes a wireless alternative for
+     low-cost infrared tracking. Four ESP32-S3 nodes with OV5640 image sensors detect markers on-board. Each aligns its
+     clock to a reference node with IEEE 802.11 Fine Timing Measurement (FTM) hardware timestamps and triggers its sensor
+     at common slots. With a hardware-timer trigger and a hardware-latched frame-start stamp, the trigger-to-frame-start delay
+     of each node was consistent to 1.4 µs (median cross-camera spread after removing each camera’s median delay, one
+     90-s recording per path). Software triggering and stamping gave 14 µs. Clock alignment was measured separately on
+     earlier ﬁrmware with the cameras idle, from one logic-analyzer pulse per second per node. Over four 60-s records, the
+     follower-to-reference offset had a standard deviation of 0.60–0.67 µs and a maximum of 1.56–1.94 µs. Cross-camera
+     skew on the capture build was not measured. Row-by-row readout after the sensor’s global reset shifts each marker’s
+     time. The host corrects this shift, and a model of the exposure leaves up to 1.6 ms (median) uncertain. On a robot arm,
+     the pooled distances between four infrared emitters of a marker deviated by 1.6 mm (95th percentile) above 500 mm/s, a
+     self-consistency check.
+
+     Index Terms—Clock synchronization, ﬁne timing measurement (FTM), IEEE 802.11, ESP32, motion capture, infrared tracking, capture
+     timing, multi-camera systems.
+
+                        I. INTRODUCTION                                       TABLE 1.     Comparison With Prior Wireless Time Alignment
+
+   Triangulating a marker from several cameras requires simultaneous          Work Platform         Method (stamp)         Observable Statistic, value
+views, since at 1 m/s a marker moves 1 mm per millisecond. Testbeds
+                                                                              [16]   ESP32    RBIS (SW)       GPIO𝑎        max, ±25 µs
+and triggered cameras use trigger wiring [1], [2]. Low-cost systems           [21]   ns-3     FTM-to-PTP      simulated    n.s.
+align streams after capture instead. They use inertial data, motion or        [23]   FPGA MAC handshake (HW) n.s.          p99𝑏 , ≤1 µs
+epipolar geometry, or Global Positioning System (GPS) time stamps             [24]   ESP32-S3 FTM ﬁt (MAC HW) oscilloscope jitter𝑐 , <100 ns
+                                                                              This   ESP32-S3 FTM ﬁt (MAC HW) GPIO, LA     SD 0.60–0.67 µs,
+with inter-sensor skew up to 40 ms [3]–[6]. Phone cameras reach
+                                                                                                                           max 1.56–1.94 µs
+sub-millisecond alignment with Wi-Fi software sync or a triggered             Observables differ, so rows are not a ranking. GPIO = general-purpose
+companion [7]–[9].                                                            input/output pulse, LA = logic analyzer, RBIS = reference broadcast
+   Wireless nodes are hard to align because each runs on its own              infrastructure sync., SW/HW = software/hardware, n.s. = not stated in abstract.
+                                                                              𝑎
+                                                                                Third ESP32 as observer. 𝑏 99th percentile at 100 % load. 𝑐 Project claim, not
+crystal and all share one contended 2.4-GHz channel. Network Time
+                                                                              an independently measured offset.
+Protocol (NTP)-style exchanges over the User Datagram Protocol
+(UDP) stamp packets above the Wi-Fi stack and absorb its queueing
+delay [10]. The access point (AP) timing synchronization function             This letter measures the two terms separately and contributes (1) an
+(TSF) is a 1- µs beacon counter used by several WLAN schemes                  external characterization of FTM clock alignment on a ﬁxed output
+[11]–[13]. The Precision Time Protocol (PTP) needs timestamps that            path, with a timer-backend study and a ﬁve-source comparison, and
+WLAN hardware rarely provides [14]. Reference-broadcast schemes               (2) a same-session comparison of software and hardware capture
+stamp in software [15], [16].                                                 timing in a working infrared tracker built on OV5640 sensors.
+   IEEE 802.11 FTM, designed for ranging, gives better stamps
+because the radio’s medium access control (MAC) ﬁrmware stamps
+                                                                                                             II. SYSTEM
+its frames below the host stack [11], [17], [18]. ESP32-class chips
+expose these stamps [19]. IEEE 802.1AS-2020 speciﬁes PTP over                 A. Camera node
+802.11 with FTM timestamps [20]. It has been mapped to PTP in
+simulation [21]. It has also been used for frequency transfer on the             Each node is an ESP32-S3 (240 MHz, 8 MB PSRAM) with an
+ESP32-S3 [22]. A custom ﬁeld-programmable gate array (FPGA)                   OV5640 sensor behind an 850-nm IR-pass ﬁlter. It thresholds each
+MAC keeps 99 % of errors within 1 µs at full load [23]. The open-             frame and sends marker centroids over UDP to the host’s hotspot,
+source Fine Time Sync project drives an ESP32-S3 pulse timer from             where the 3-D track is triangulated (Fig. 1).
+an FTM regression model [24]. FTM synchronization on the ESP32
+is therefore not new here (Table 1).                                          B. FTM clock model
+   What is missing is an external measurement of how closely FTM-
+aligned camera nodes act together. A node clock can be aligned to                One node is the FTM responder and opens a radio-only auxiliary
+a microsecond while the capture path still adds a variable delay.             AP on the hotspot’s channel. The other nodes are initiators. Each FTM
+                                                                              frame gives four picosecond hardware timestamps 𝑡1 –𝑡4 , with 𝑡1 , 𝑡 4
+Corresponding author: R. P. Wardana (e-mail: 23823004@mahasiswa.itb.ac.id).   at the responder and 𝑡2 , 𝑡 3 at the initiator [19]. The initiator forms the
+(a)                                    host: hotspot AP, triangulation                          At 640×480 (VGA) with vertical subsampling by four, the sensor’s
+        Wi-Fi: centroids (UDP), FTM to node 2                                                   line-valid output showed 480 rows 𝑡row =25.75 µs apart, a 12.36-ms
+                                                                                                readout. Row 𝑦 integrates from the reset to its own readout, so
+           node 0                node 1                      node 2               node 3        its effective instant moves by 𝑡row /2 to 𝑡row per row, depending on
+          initiator             initiator                  responder             initiator
+               GPIO41                  GPIO41                        GPIO41           GPIO41
+                                                                                                the exposure (not recorded per run). Each packet carries 𝑡0 on the
+                                     logic analyzer, 16 MS/s
+                                                                                                shared clock and 𝑡row . The host stamps each marker at the full slope,
+                                                                                                𝑡 = 𝑡0 + 𝑦 𝑡 row , and groups by that time [25]. Up to half of the row
+(b)        each camera node (×4), every slot
+                                                                                                offset thus remains uncertain.
+       FTM clock          timer at               FREX                 readout,     threshold,
+      model (1 Hz)         slot kP               trigger              stamp t0      centroids
+
+                                          host                                                         III. CLOCK LAYER: GPIO OUTPUT PHASE
+                        triangulate,                   group by                  UDP over
+                         filter 3-D                    t0 + y trow                Wi-Fi             Method. Every node drives a 50-ms pulse on GPIO pin 41 once
+                                                                                                per predicted shared second, and the responder (node 2) is the
+Fig. 1. (a) System and clock-layer test setup. The responder (refer-                            reference. A Saleae Logic analyzer sampled all four outputs at 16 MS/s
+ence) is node 2 in the GPIO tests (shown) and node 0 in the capture                             (62.5-ns resolution) over 60-s records with a common ground (inter-
+tests. (b) End-to-end ﬂow of one slot.                                                          channel skew ≤1 sample). Follower edges (HIGH width 40–65 ms)
+                                                                                                are matched one-to-one to reference edges within ±0.5 s, without
+local time ℓ = 𝑡2 and the reference time 𝑟 = 𝑡1 + [(𝑡4 −𝑡1 ) − (𝑡3 −𝑡2 )]/2,                    outlier removal or detrending. Analyzer time-outs left nine of ﬁfteen
+then ﬁts                                                                                        planned records, and source order was only partly counterbalanced.
+                               𝑟 = 𝑎ℓ+𝑏                                  (1)                    We report the signed mean and standard deviation (SD) and the 95th
+                                                                                                percentile (p95) and maximum of | offset | .
+with offset 𝑏 and rate ratio 𝑎 , as in the Fine Time Sync project [24].
+The local clock is never stepped. A session of 32 FTM frames runs                                   Five clock sources. Live FTM gave the smallest offsets of ﬁve
+every second, and the least-squares ﬁt uses the latest 64 frames after                          sources (Table 2, Fig. 2). All run from one ﬁrmware image through
+rejecting round trips more than 4 scaled median absolute deviations                             the same MCPWM output (1-MHz timer). No-sync maps the local
+from the median.                                                                                MAC clock with unit slope. NTP-style is a naive baseline that uses
+    Three details proved essential. First, the ﬁt lives in the Wi-Fi                            the RFC 5905 offset estimate over UDP with software timestamps
+MAC clock domain, not the operating-system (OS) timer domain, so                                and no ﬁltering [10]. FTM holdover freezes the ﬁrst valid model.
+every conversion brackets a MAC-clock read with two timer reads.                                The read paths differ. No-sync, holdover and FTM take the MAC
+Second, both counters are epoch-extended before ﬁtting. The local                               clock as the narrowest of eight timer-bracketed reads and reject
+𝑡2 , 𝑡 3 come from the 32-bit MAC microsecond counter (wrap every                               a sample whose bracket exceeds 10 µs. AP TSF instead takes one
+71.6 min), and the remote 𝑡1 , 𝑡 4 from the 48-bit picosecond air ﬁeld                          esp_wifi_get_tsf_time() call between two timer reads. The
+(wrap every 281.47 s). Third, Wi-Fi power saving is disabled.                                   AP-TSF row is thus the beacon clock as the ESP-IDF API exposes
+                                                                                                it, read latency included, a known limit of software-side stamps [26].
+                                                                                                    Live FTM (one record, 𝑛=180 offsets) had 32× lower SD and 30×
+C. Scheduling a shared instant
+                                                                                                lower p95 than AP TSF through this API (two records, 𝑛=358), and
+    To act at a shared time 𝑇 , a node inverts (1) to the local time                            108× by maximum over unequal counts. With different read paths,
+ℓ ∗ = (𝑇 − 𝑏)/𝑎 and arms a hardware timer. A GPIO pulse is the                                  these ratios cannot be attributed to the time source alone. The no-sync
+timer’s compare output. A capture trigger is started by the timer’s                             offset is an arbitrary boot phase. Over 60 s, holdover (SD 0.70, max
+alarm interrupt, so only the interrupt latency (2–4 µs) separates them.                         1.94 µs) and live FTM (SD 0.67, max 1.69 µs) were indistinguishable.
+                                                                                                The result characterizes the afﬁne model and output path, not live
+D. Triggered capture                                                                            updating.
+                                                                                                    Repeatability. The result held over four live-FTM records (C1 and
+   Every node ﬁres the OV5640 frame-exposure (FREX) trigger at
+                                                                                                H1–H3, two sessions, H builds not archived). Per-record SD stayed
+slot 𝑘 𝑃 of its shared-clock estimate (Fig. 1b), so all cameras are
+                                                                                                within 0.60–0.67 µs, and the largest offset within 1.56–1.94 µs. Per-
+scheduled to start a frame together. The trigger and the stamp each
+                                                                                                follower means (−0.52 to +0.30 µs) changed sign between sessions.
+have two versions, switched at runtime in one build. In the hardware
+                                                                                                    The quantization
+                                                                                                               √      of two independent 1-µs MCPWM ticks alone
+path, the FREX register write is preloaded into the inter-integrated
+                                                                                                has an SD of 2/12=0.41 µs, so this output path cannot resolve the
+circuit (I2 C) controller and started by a hardware-timer (GPTimer)
+                                                                                                sub-100-ns jitter reported for Fine Time Sync [24].
+alarm interrupt. The frame timestamp is the sensor’s vertical-sync
+                                                                                                    Timer backends. The edge generator matters as much as the clock.
+(VSYNC) edge, latched by an 80-MHz motor-control pulse-width
+                                                                                                On one build with live FTM (25-s records, 𝑛=75), only the edge
+modulator (MCPWM) capture timer. In the software path, a spin-wait
+                                                                                                generator was changed. The SD was 25.7 µs with an esp_timer
+starts the write through the I2 C driver, and a driver task reads the
+                                                                                                callback, 1.08 µs with a FreeRTOS task and 0.52 µs with the hardware
+timestamp. Both go through the node’s FTM model.
+                                                                                                GPTimer, 50× apart by SD and 24× by interquartile range. A source
+                                                                                                comparison must therefore ﬁx the output path.
+E. Row-readout correction
+                                                                                                    Residuals are not alignment. A clock-domain mix-up and a
+   In the FREX mode used (register 0x3B07 = 0x01), the trigger                                  since-ﬁxed counter-wrap bug both left the ﬁt residuals small while
+resets all rows at once, and the rows are then read out in turn.                                the outputs were off by milliseconds.
+TABLE 2. Follower-Minus-Reference GPIO Offset per 60-s Record                                      TABLE 3. Capture-Layer Timing in Each Node’s Own FTM Clock
+(MCPWM Output, Three Followers Pooled, No Outliers Removed), in                                    Estimate, Software (SW) vs Hardware (HW) Capture Path, in µs
+µs
+                                                                                                           Quantity (tracking, VGA)                                        SW           HW
+                          Source                Rec.         𝑛   mean   SD          p95      max
+                                                                                                           Delay (per-camera medians)     1228–1767 641–1179
+                          No sync (local MAC)   C1      179 − 75 278 78 662 185 178 185 234                Spread, med./p95                  540/573  538/540
+                          No sync (local MAC)   C2      179 − 75 548 78 754 186 842 186 896                Delay-removed spread, med./p95     14/198   1.4/2.9
+                          NTP-style (naive)     C1      179 − 1 093 5 062 10 203 39 774                    Full slots (%)                       99.6    100.0
+                          NTP-style (naive)     C2      180 − 40.94 5 925     8 968 55 503         Single paired run, 90 s per path. Delay = slot to capture timestamp. Spread =
+                          AP TSF (API)          C1      179    − 8.33 22.73   52.25     176        max − min capture timestamp across the four cameras in a slot. Delay-removed
+                          AP TSF (API)          C2      179 − 12.07 19.59     36.00     182        spread = spread after subtracting each camera’s median delay from the same
+                          FTM holdover          C1      178    − 0.06  0.63    1.25    1.62        run (in-sample). A clock-model error cancels in every row.
+                          FTM holdover          C2      179    +0.02   0.77    1.50    1.94
+                          Live FTM              C1      180    +0.20   0.67    1.31    1.69                                                          2.5
+                                                                                                                    (a)    C2                                  (b)
+                          Live FTM              H1      180    − 0.28  0.64    1.25    1.56
+                          Live FTM              H2      180    − 0.30  0.60    1.19    1.62                                                          2.0
+                                                                                                                2    C3
+                          Live FTM              H3      180    − 0.18  0.60    1.25    1.94
+
+                                                                                                                                         |Δd| (mm)
+                                                                                                                                                     1.5
+                          Camera load           L       180    +0.48   0.89    1.81    2.75            y (m)
+                                                                                                                0                                    1.0
+C1/C2 = common-ﬁrmware campaign blocks. AP TSF is read through                                                                      C1
+                                                                                                                           Dobot
+the ESP-IDF API (one unﬁltered read), and NTP-style is unﬁltered.                                                                                    0.5
+H1–H3 = earlier live-FTM records after the epoch repair (two further                                                      C0
+                                                                                                               −2
+                                                                                                                                                     0.0
+builds, one reference restart). L = cameras tracking at ≈50 frames/s.
+                                                                                                                    −2          0                          0         200      400      600   800
+Single-sample glitches change no qualiﬁed edge.
+                                                                                                                           x (m)                                      marker speed (mm/s)
+
+
+                                                                                                   Fig. 3. Robot-arm test. (a) Calibrated top view, cameras C0–C3
+                                105
+
+
+
+
+ |follower − reference| (μs)
+                                                                                                   (arrows: optical axes), Dobot and swept area. (b) Deviation of the
+                                104                                                                six inter-LED distances of the four-LED marker from static vs. speed,
+                                                                                     1 ms          median and interquartile range per 100-mm/s bin.
+                                103
+                                102
+                                101                                                                With them removed, the spread fell to 1.4/2.9 µs (p99 3.7 µs).
+                                100                                                                   Clock and capture terms. The two terms come from different
+                               10−1                                                                builds and are not summed, and cross-camera skew on the capture
+                                  0                                                                build was not measured. With cameras running (record L), the clock
+                                      No             NTP          AP      FTM               Live   SD was 0.89 µs (max 2.75 µs).
+                                      sync           style        TSF        hold           FTM       Row-readout offset. The row offset is larger than both terms. Over
+                                                                                                   the full 112-s hardware-path recording, the per-marker row offset at
+                                                                                                   the full slope had a median of 3.2 ms. The host corrects this offset,
+Fig. 2. Absolute follower-minus-reference offset per clock source
+(C1+C2). Symmetric-log axis (linear below 0.1 µs, shows the 6 live-                                but the unknown exposure slope leaves up to half of it uncertain in
+FTM and 14 holdover zeros). Boxes show quartiles, whiskers the full                                this model (1.6 ms median per marker), far above the delay-removed
+range.                                                                                             spread. A strobe at the global reset or a global-shutter sensor would
+                                                                                                   remove it.
+        IV. CAPTURE LAYER IN THE TRACKING SYSTEM                                                      End-to-end latency. Latency was probed separately in the shipped
+                                                                                                   low-latency mode, in which each node reads the frame of the current
+    Table 3 compares the two capture paths in two consecutive 90-s                                 trigger. In 90-s runs at 35 frames/s a frame reached the detector
+tracking recordings of one session (four cameras, VGA, 35 frames/s,                                18.2 ms after its start, and the centroids left 18.6 ms after it. The last
+FTM-timed, node 0 as reference, current ﬁrmware). This is a single                                 camera’s packet of a slot reached the host after 29.1 ms median (p95
+paired run, 𝑛=1 per arm, and the arms switched trigger and stamp                                   60.6 ms), and 29.1–32.1 ms median from 20 to 35 frames/s. Arrival
+together. The timestamp is the VSYNC edge, not the exposure instant.                               is taken above the fastest delivery after removing a common host-to-
+Trigger and stamp share one clock estimate, so these numbers measure                               node clock drift ﬁtted to 10-s minima, so the shortest one-way delay
+delay consistency, not cross-camera alignment.                                                     is excluded. The tail is delivery variability, with a median arrival
+    Software path. The software path left a median delay-removed                                   spread of 9.2 ms across the four cameras.
+spread of 14 µs (p95 198 µs), the cross-camera spread after subtracting                               3-D self-consistency. The 3-D output was checked for self-
+each camera’s median delay. Trigger and stamp were switched                                        consistency, not accuracy. The robot-arm test ran on the current
+together, so the data do not split this between them. During the                                   build with its own calibration and a four-LED marker on a Dobot
+hardware run, the software stamp read by the same driver lagged                                    Magician (Fig. 3a). Registered on 12 poses, 36 visits to 18 held-out
+the latched edge by 134–350 µs.                                                                    poses gave a tracked-minus-reported tool residual of 3.6 mm median
+    Hardware path. The hardware path made each node’s trigger-to-                                  (max 7.5 mm), and 5.0 mm in a repeat run after re-homing. Repeat
+frame-start delay consistent to a few microseconds in its own clock                                visits to one pose were 3.4 and 4.8 mm apart (medians). Without an
+estimate. The spread had a median/p95 of 538/540 µs, almost all of                                 independent reference, the arm and the tracker cannot be separated in
+it the ﬁxed difference between per-camera median delays (538.0 µs).                                these numbers. Distances between 17 visit-averaged reached poses,
+Their order matched the per-camera exposure settings of this run.                                  which bypass the registration, agreed with the arm to 1.8 mm RMS
+(136 pairs, 35–185 mm).                                                                       [7] S. Ansari, N. Wadhwa, R. Garg, and J. Chen, “Wireless Software Synchronization
+   The sweeps were reconstructed ofﬂine from the recorded centroids.                              of Multiple Distributed Cameras,” in Proc. IEEE Int. Conf. Comput. Photography
+                                                                                                  (ICCP), 2019, pp. 1–9, doi: 10.1109/ICCPHOT.2019.8747340.
+LEDs were matched by the body geometry with a reprojection gate,                              [8] A. Akhmetyanov, A. Kornilova, M. Faizullin, D. Pozo, and G. Ferrer, “Sub-
+and the 0.3 s at each end of a sweep were dropped. In sweeps                                      Millisecond Video Synchronization of Multiple Android Smartphones,” in Proc.
+up to 710 mm/s, the pooled six inter-LED distances deviated from                                  IEEE Sensors, 2021, pp. 1–4, doi: 10.1109/SENSORS47087.2021.9639782.
+                                                                                              [9] M. Faizullin, A. Kornilova, A. Akhmetyanov, K. Pakulev, A. Sadkov, and
+static by 0.5 mm median (p95 1.6 mm, Fig. 3b), and by 0.4 mm
+                                                                                                  G. Ferrer, “SmartDepthSync: Open Source Synchronized Video Recording System
+(p95 1.6 mm) in the 209 slots above 500 mm/s. This covers 3,760 of                                of Smartphone RGB and Depth Camera Range Image Frames With Sub-
+4,013 reconstructed in-sweep slots, excluding 253 below 20 mm/s.                                  Millisecond Precision,” IEEE Sensors J., vol. 22, no. 7, pp. 7043–7052, 2022, doi:
+No distance deviated by more than 5 mm (max 4.5 mm). A distance                                   10.1109/JSEN.2022.3150973.
+                                                                                             [10] D. Mills, J. Martin, J. Burbank, and W. Kasch, “Network Time Protocol
+is unchanged by a common time shift, so this check does not bound                                 Version 4: Protocol and Algorithms Speciﬁcation,” IETF RFC 5905, 2010, doi:
+synchronization error.                                                                            10.17487/RFC5905.
+                                                                                             [11] IEEE, “Part 11: Wireless LAN Medium Access Control (MAC) and
+                                                                                                  Physical Layer (PHY) Speciﬁcations,” IEEE Std 802.11-2020, 2021, doi:
+                              V. LIMITATIONS                                                      10.1109/IEEESTD.2021.9363693.
+                                                                                             [12] A. Mahmood, R. Exel, and T. Sauter, “Performance of IEEE 802.11’s Timing
+   Exposure timing and length and cross-camera skew on the capture                                Advertisement Against SyncTSF for Wireless Clock Synchronization,” IEEE Trans.
+build were not measured. The capture A/B is one paired run with                                   Ind. Informat., vol. 13, no. 1, pp. 370–379, 2017, doi: 10.1109/TII.2016.2521619.
+                                                                                             [13] A. Mahmood, R. Exel, H. Trsek, and T. Sauter, “Clock Synchronization Over IEEE
+trigger and stamp switched together. There is no external 3-D                                     802.11—A Survey of Methodologies and Protocols,” IEEE Trans. Ind. Informat.,
+reference, the arm’s return error limits the absolute check, and power                            vol. 13, no. 2, pp. 907–922, 2017, doi: 10.1109/TII.2016.2629669.
+cost and responder capacity are untested.                                                    [14] A. Mahmood and G. Gaderer, “Timestamping for IEEE 1588 Based Clock Synchro-
+                                                                                                  nization in Wireless LAN,” in Proc. Int. Symp. Precis. Clock Synchronization Meas.,
+                                                                                                  Control, Commun. (ISPCS), 2009, pp. 1–6, doi: 10.1109/ISPCS.2009.5340203.
+                            VI. CONCLUSION                                                   [15] J. Elson, L. Girod, and D. Estrin, “Fine-Grained Network Time Synchronization
+                                                                                                  Using Reference Broadcasts,” ACM SIGOPS Oper. Syst. Rev., vol. 36, no. SI, pp.
+   With FTM hardware timestamps and a hardware edge generator,                                    147–163, 2002, doi: 10.1145/844128.844143.
+                                                                                             [16] M. Gundall, J. Herbst, R. Müller, and H. D. Schotten, “Benchmarking Open-
+the follower-to-reference GPIO offset had an SD of 0.60–0.67 µs                                   WiFiSync on ESP32: Towards Cost-Effective Wireless Time Synchronization,” in
+(maximum 1.56–1.94 µs) in 60-s records with cameras idle. In a                                    Proc. IEEE 30th Int. Conf. Emerg. Technol. Factory Automat. (ETFA), 2025, pp.
+four-camera infrared tracker, a latched frame-start stamp with a                                  1–4, doi: 10.1109/ETFA65518.2025.11205729.
+                                                                                             [17] M. Ibrahim, H. Liu, M. Jawahar, V. Nguyen, M. Gruteser, R. Howard, B. Yu, and
+timer-started trigger made each node’s trigger-to-frame-start delay
+                                                                                                  F. Bai, “Veriﬁcation: Accuracy Evaluation of WiFi Fine Time Measurements on an
+consistent to a few microseconds in its own clock estimate. The                                   Open Platform,” in Proc. 24th Annu. Int. Conf. Mobile Comput. Netw. (MobiCom),
+modeled row-readout uncertainty after host correction is larger than                              2018, pp. 417–427, doi: 10.1145/3241539.3241555.
+both terms. Exposure skew and 3-D accuracy against an external                               [18] Y. Wu, M. He, W. Li, I. Y. Jian, Y. Yu, L. Chen, and R. Chen, “Wi-Fi Fine
+                                                                                                  Time Measurement—Principles, Applications, and Future Trends: A Survey,” Inf.
+reference remain to be measured [27].                                                             Fusion, vol. 118, p. 102992, 2025, doi: 10.1016/j.inffus.2025.102992.
+                                                                                             [19] V. Barral Vales, O. Campos Fernández, T. Domínguez-Bolaño, C. J. Escudero,
+                                                                                                  and J. A. García-Naya, “Fine Time Measurement for the Internet of Things: A
+                 DATA AND CODE AVAILABILITY                                                       Practical Approach Using ESP32,” IEEE Internet Things J., vol. 9, no. 19, pp.
+                                                                                                  18 305–18 318, 2022, doi: 10.1109/JIOT.2022.3158701.
+  https://github.com/IEatCodeDaily/ftm-camera-timesync-dataset                               [20] IEEE, “IEEE Standard for Local and Metropolitan Area Networks–Timing and
+holds the raw logic-analyzer captures, the tracking, robot-arm                                    Synchronization for Time-Sensitive Applications,” IEEE Std 802.1AS-2020, 2020,
+and latency recordings, the ﬁrmware build identiﬁers (campaign                                    doi: 10.1109/IEEESTD.2020.9121845.
+                                                                                             [21] S. H. Mohan and R. C. Soﬁa, “Fine Time Measurement Based Synchro-
+C1/C2 image archived, some earlier builds not) and the scripts that                               nization for Industrial Wireless/Wired Networks,” in Proc. 25th Int. Symp.
+regenerate every ﬁgure and table. Capture, latency and robot-arm                                  Wireless Pers. Multimedia Commun. (WPMC), 2022, pp. 357–362, doi:
+data come from build 842af0eb.                                                                    10.1109/WPMC55625.2022.10014703.
+                                                                                             [22] R. Rádai and T. Kovácsházy, “Frequency Synchronization Utilising Wi-Fi Fine
+                                                                                                  Timing Measurement,” in Proc. 27th Int. Carpathian Control Conf. (ICCC), 2026,
+                               REFERENCES                                                         pp. 390–395, doi: 10.1109/ICCC71363.2026.11593339.
+                                                                                             [23] J. Song, L. Sun, Z. Ma, J. Wang, Y. Ying, J. Li, and R. Huang, “Design and
+[1] H. Deng, Q. Fu, Q. Quan, K. Yang, and K.-Y. Cai, “Indoor Multi-Camera-Based                   Implementation of a New Wireless Time Synchronization Method Over IEEE
+    Testbed for 3-D Tracking and Control of UAVs,” IEEE Trans. Instrum. Meas.,                    802.11,” IEEE Trans. Ind. Informat., vol. 21, no. 6, pp. 5011–5021, 2025, doi:
+    vol. 69, no. 6, pp. 3139–3156, 2020, doi: 10.1109/TIM.2019.2928615.                           10.1109/TII.2025.3563543.
+[2] J. d. J. Castillo-Zamora, A. Nègre, J.-M. Ingargiola, A. Ndoye, F. Pouthier, J. Dumon,   [24] A. Bezroutchko, “Fine Time Sync: ESP32 Wi-Fi FTM Time Sync &
+    S. Durand, N. Marchand, and F. Rufﬁer, “Synchronization of a New Light-Flashing               Low-Jitter Disciplined Timers,” GitHub repository (GPL-3.0), 2025, main branch
+    Shield With an External-Triggered Camera,” IEEE Sens. Lett., vol. 7, no. 8, pp.               at commit 5d6ea2b (2026-01-04), accessed 2026-10-06. [Online]. Available:
+    1–4, 2023, doi: 10.1109/LSENS.2023.3300823.                                                   https://github.com/abbbe/fts
+[3] T. U. Siaw, Y. C. Han, and K. I. Wong, “A Low-Cost Marker-Based Optical Motion           [25] M. Šmíd and J. Matas, “Rolling Shutter Camera Synchronization with
+    Capture System to Validate Inertial Measurement Units,” IEEE Sens. Lett., vol. 7,             Sub-millisecond Accuracy,” in Proc. 12th Int. Joint Conf. Comput. Vis.,
+    no. 2, pp. 1–4, 2023, doi: 10.1109/LSENS.2023.3239360.                                        Imag. Comput. Graph. Theory Appl. (VISAPP), 2017, pp. 238–245, doi:
+[4] J. Li, K. Shimasaki, F. Wang, and I. Ishii, “Point Cloud-Based 3-D Tracking for               10.5220/0006175402380245.
+    Asynchronous and Uncalibrated Multicamera Systems,” IEEE Sens. Lett., vol. 9,            [26] A. Mahmood, R. Exel, and T. Sauter, “Impact of Hard- and Software Times-
+    no. 9, pp. 1–4, 2025, doi: 10.1109/LSENS.2025.3590157.                                        tamping on Clock Synchronization Performance Over IEEE 802.11,” in Proc.
+[5] Aakanksha, A. Kumar, and A. N. Rajagopalan, “Ball Trajectory and Spin Analysis                10th IEEE Workshop Factory Commun. Syst. (WFCS), 2014, pp. 1–8, doi:
+    From Asynchronous Videos,” IEEE Sens. Lett., vol. 9, no. 3, pp. 1–4, 2025, doi:               10.1109/WFCS.2014.6837584.
+    10.1109/LSENS.2025.3537116.                                                              [27] P. Eichelberger, M. Ferraro, U. Minder, T. Denton, A. Blasimann, F. Krause, and
+[6] G. N. Maswoswere, P. Amayo, and A. Patel, “WildPose v2: A Compact Trimodal                    H. Baur, “Analysis of Accuracy in Optical Motion Capture – A Protocol for
+    Platform for Long-Range Animal Motion Capture,” IEEE Sens. Lett., vol. 10,                    Laboratory Setup Evaluation,” J. Biomech., vol. 49, no. 10, pp. 2085–2088, 2016,
+    no. 5, pp. 1–4, 2026, doi: 10.1109/LSENS.2026.3680398.                                        doi: 10.1016/j.jbiomech.2016.05.007.
+
