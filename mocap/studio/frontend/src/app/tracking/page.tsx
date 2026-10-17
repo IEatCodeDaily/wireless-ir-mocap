@@ -164,6 +164,21 @@ export default function TrackingPage() {
     /* The server pushes the readback (camera_tuning_state) after every tune. */
     onSuccess: () => { setExposure(null); setGain(null); },
   });
+  /* Set origin: the chosen body's markers become the world frame (same route as the
+   * calibration page). The estimator only reloads the rig on Start, so restart. */
+  const bodyList = useQuery({ queryKey: ["rigid-bodies"], queryFn: api.rigidBodies, staleTime: Infinity });
+  const [originBody, setOriginBody] = useState("Calibrator");
+  const origin = useMutation({
+    mutationFn: async () => {
+      const body = bodyList.data?.find((b) => b.name === originBody);
+      if (!body) throw new Error(`no body named ${originBody}`);
+      const r = await api.zeroWorld({ markers_mm: body.points_mm as [number, number, number][], seconds: 1 });
+      await api.stopTracking();
+      await api.startTracking({ resolution, fps, min_area: minArea, threshold, min_cameras: Number(minCameras), two_ray_gate_mm: twoRayGate });
+      return r;
+    },
+    onSettled: () => Promise.all([queryClient.invalidateQueries({ queryKey: ["tracking-status"] }), queryClient.invalidateQueries({ queryKey: ["saved-calibration"] })]),
+  });
   const autotune = useMutation({ mutationFn: api.autotuneExposure, onSuccess: () => { setExposure(null); setGain(null); } });
   const readback = tuning.data?.filter((node) => node.online && node.exposure_rows !== null && node.gain !== null) ?? [];
   // The sensor's own ceiling (rows below VTS), not a fixed 400: at VGA that is 983.
@@ -292,7 +307,7 @@ export default function TrackingPage() {
     <SliderField className="w-40" label="2-camera gate" unit="mm" min={1} max={20} value={twoRayGate} onChange={setTwoRayGate} disabled={minCameras !== "2"} />
     <span className="text-xs text-muted-foreground">Detector and triangulation settings apply on the next Start.</span>
   </form>;
-    const errors = [status.error ?? system.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`, autotune.error && `Auto-tune failed: ${String(autotune.error)}`].filter(Boolean);
+    const errors = [status.error ?? system.error ?? calibration.error ?? mutation.error, status.data?.last_error, tuning.error && `Tuning readback unavailable: ${String(tuning.error)}`, tune.error && `Tuning failed: ${String(tune.error)}`, autotune.error && `Auto-tune failed: ${String(autotune.error)}`, origin.error && `Set origin failed: ${String(origin.error)}`].filter(Boolean);
 
   const focus = highlight ?? pinned;
   // Sim with no fleet online: tile the rig's cameras so the centroid view can be checked against the 3D rays.
@@ -307,6 +322,13 @@ export default function TrackingPage() {
         <div className="flex gap-2"><Button disabled={running || mutation.isPending || status.isPending || status.data?.phase === "starting" || status.data?.phase === "stopping"} onClick={() => mutation.mutate("start")}><Play /> Start</Button>
           <Button variant="destructive" disabled={!running || mutation.isPending} onClick={() => mutation.mutate("stop")}><Square /> Stop</Button></div>
         <RecordToggle source="tracking" />
+        <div className="flex items-center gap-2" title="Lay the body still where 0,0,0 should be; its marker frame becomes the world frame">
+          <NativeSelect className="h-8 text-xs" aria-label="Origin body" value={originBody} onChange={(event) => setOriginBody(event.target.value)}>
+            {(bodyList.data ?? []).map((b) => <option key={b.name} value={b.name}>{b.name}</option>)}
+          </NativeSelect>
+          <Button variant="secondary" disabled={!running || origin.isPending} onClick={() => origin.mutate()}>{origin.isPending ? "Setting origin…" : "Set origin"}</Button>
+          {origin.data && <span className="text-xs text-emerald-500">origin set ({origin.data.ticks} ticks)</span>}
+        </div>
         <div className="ml-auto flex gap-5" aria-label="Tracking statistics">
           <Stat label="Cameras live" value={`${running ? live.length : 0}/${running ? active.length : online.length}`} />
           <Stat label="Slowest camera" value={withUnit(slowest || null, " FPS")} className={fpsHealth} />
