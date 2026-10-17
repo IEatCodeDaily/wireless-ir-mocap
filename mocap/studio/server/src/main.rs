@@ -1310,7 +1310,8 @@ fn parse_live_tuning(reply: &str) -> NodeTuningState {
             state.gain = field("gain").filter(|v| *v >= 0.0);
         }
     }
-    state.max_exposure_rows = state.vts.map(|vts| vts.saturating_sub(1));
+    /* Firmware clamps to VTS-4 (blanking margin); report the same ceiling. */
+    state.max_exposure_rows = state.vts.map(|vts| vts.saturating_sub(4));
     /* Only meaningful when the node reported both halves; a zero row period
      * means the sensor could not be read, not a zero-length exposure. */
     state.exposure_us = match (state.exposure_rows, state.row_period_ns) {
@@ -8106,7 +8107,7 @@ mod response_tests {
         assert_eq!(state.vts, Some(500));
         /* Exposure must stay below VTS and VTS changes with resolution, so
          * the UI takes its slider maximum from here rather than guessing. */
-        assert_eq!(state.max_exposure_rows, Some(499));
+        assert_eq!(state.max_exposure_rows, Some(496));
     }
 
     #[test]

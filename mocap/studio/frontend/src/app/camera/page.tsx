@@ -711,13 +711,15 @@ export default function CameraPage() {
   const queryClient = useQueryClient();
   // Explicit mode for Start/Stop: Video = JPEG previews, Detect = on-node detector (dots only).
   const [view, setView] = useState<"video" | "detect">("video");
+  const [minArea, setMinArea] = useState(2);
+  const [threshold, setThreshold] = useState(180);
   useEffect(() => { if (trackingRunning) setView("detect"); }, [trackingRunning]);
   const detectToggle = useMutation({
     mutationFn: async (on: boolean) => {
       if (!on) return api.stopTracking();
       // Detection and video share the sensor: stop previews first, like the busy guard requires.
       await stopPreview();
-      return api.startTracking({ resolution: draft.resolution, min_area: 4 });
+      return api.startTracking({ resolution: draft.resolution, min_area: minArea, threshold });
     },
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["system-status"] }),
   });
@@ -789,14 +791,23 @@ export default function CameraPage() {
     draft.saturation,
     draft.sharpness,
   ].join(":");
-  const appliedRef = useRef(applied);
-  appliedRef.current = applied;
+  const appliedRef = useRef<unknown>(applied);
+  appliedRef.current = applied ?? (trackingRunning || null);
   /* One scope serializes the tunes in send order, so an older slider value
    * can never land after a newer one; failures stay visible until the next
    * success. The server pushes the sensor readback (camera_tuning_state). */
   const liveTune = useMutation({ mutationFn: api.tuneCameras, scope: { id: "camera-live-tune" } });
+  /* Only a slider change tunes: opening the page must not push this browser's
+   * stored draft over what the cameras already run (autotune, tracking page). */
+  const sentKey = useRef<string | null>(null);
+  const tuningState = useQuery({ queryKey: ["camera-tuning-state"], queryFn: api.cameraTuningState, staleTime: Infinity });
+  // The firmware clamps exposure to VTS-4; slider travel past it does nothing.
+  const maxExposure = Math.min(1200, ...(tuningState.data ?? []).map((n) => n.max_exposure_rows ?? 1200));
   useEffect(() => {
-    if (!appliedRef.current) return;
+    if (!settingsLoaded) return;
+    if (sentKey.current === null) { sentKey.current = tuningKey; return; }
+    if (sentKey.current === tuningKey || !appliedRef.current) return;
+    sentKey.current = tuningKey;
     const timer = setTimeout(() => {
       // Re-check at dispatch: the preview may have stopped during the debounce.
       if (!appliedRef.current) return;
@@ -809,12 +820,13 @@ export default function CameraPage() {
           contrast: draft.contrast,
           saturation: draft.saturation,
           sharpness: draft.sharpness,
+          node_tuning: nodeTuning, // per-camera overrides win over the shared sliders
         });
       /* Debounce so dragging a slider sends one command, not one per pixel. */
     }, 180);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tuningKey]);
+  }, [tuningKey, settingsLoaded]);
 
   function setTransport(transport: CameraTransport) {
     setDraft((current) => normalizePreviewConfig({ ...current, transport }));
@@ -919,7 +931,7 @@ export default function CameraPage() {
     <div className="space-y-4">
       <PageHeader title="Camera" description="Configure the capture path, then start all previews together. Each camera badge shows the delivered FPS." />
       <Card className="p-4">
-        <div className="flex flex-wrap items-end gap-3">
+        <div className="mb-3 flex items-end gap-3">
           {/* View first: Video streams JPEG previews, Detect runs the on-node detector (dots only). */}
           <div className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">View</span>
@@ -930,6 +942,23 @@ export default function CameraPage() {
                 { value: "detect", label: "Detect", disabled: view !== "detect" && (applying || running), title: running ? "Stop previews first" : undefined }]}
               onChange={(v) => setView(v as "video" | "detect")} />
           </div>
+          {/* Pinned top-right: options appearing in the settings row (Shutter) must not move or wrap it. */}
+          <div className="ml-auto flex shrink-0 gap-2">
+            {view === "detect" ? <Button disabled={detectToggle.isPending || trackingRunning} onClick={() => detectToggle.mutate(true)}>
+              {detectToggle.isPending ? <LoaderCircle className="animate-spin" /> : <Play />}
+              {detectToggle.isPending ? "Starting…" : trackingRunning ? "Detecting" : "Start detection"}
+            </Button> : <Button disabled={applying || (running && !dirty)} onClick={() => void applyPreview()}>
+              {applying ? <LoaderCircle className="animate-spin" /> : <Play />}
+              {applying ? "Applying…" : running ? "Apply settings" : "Start previews"}
+            </Button>}
+            <Button variant="destructive" disabled={view === "detect" ? !trackingRunning || detectToggle.isPending : !running}
+              onClick={() => view === "detect" ? detectToggle.mutate(false) : void stopPreview()}>
+              <Square />
+              Stop
+            </Button>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-end gap-3">
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">Capture timing</span>
             <Segmented label="Capture timing" value={draft.timing} onChange={(value) => setTiming(value as CaptureTiming)}
@@ -990,28 +1019,18 @@ export default function CameraPage() {
               onChange={(fps) => setDraft((current) => normalizePreviewConfig({ ...current, fpsCap: fps }))}
             />
           </div>
-          {/* mt-5 = label height, so buttons line up with the selects even when the sweep hint adds a line. */}
-          <div className="mt-5 flex gap-2 self-start">
-            {view === "detect" ? <Button disabled={detectToggle.isPending || trackingRunning} onClick={() => detectToggle.mutate(true)}>
-              {detectToggle.isPending ? <LoaderCircle className="animate-spin" /> : <Play />}
-              {detectToggle.isPending ? "Starting…" : trackingRunning ? "Detecting" : "Start detection"}
-            </Button> : <Button disabled={applying || (running && !dirty)} onClick={() => void applyPreview()}>
-              {applying ? <LoaderCircle className="animate-spin" /> : <Play />}
-              {applying ? "Applying…" : running ? "Apply settings" : "Start previews"}
-            </Button>}
-            <Button variant="destructive" disabled={view === "detect" ? !trackingRunning || detectToggle.isPending : !running}
-              onClick={() => view === "detect" ? detectToggle.mutate(false) : void stopPreview()}>
-              <Square />
-              Stop
-            </Button>
-          </div>
         </div>
         {/* Start failures come back as tracking.last_error with running=false; show them outside the running-only block. */}
         {view === "detect" && !trackingRunning && !detectToggle.isPending && (detectToggle.error || system.data?.tracking?.last_error) && (
           <p role="alert" className="mt-3 line-clamp-3 text-xs text-destructive">Detection did not start: {detectToggle.error instanceof Error ? detectToggle.error.message : system.data?.tracking?.last_error}</p>
         )}
+        {view === "detect" && <div className="mt-3 flex flex-wrap items-end gap-4">
+          <SliderField className="w-44" label="Min blob" unit="px" min={1} max={64} value={minArea} onChange={setMinArea} />
+          <SliderField className="w-40" label="Threshold" min={60} max={250} value={threshold} onChange={setThreshold} />
+          <span className="text-xs text-muted-foreground">Lower Min blob catches far markers. {trackingRunning ? "Restart detection to apply." : "Applied when detection starts."} Exposure/gain below apply live.</span>
+        </div>}
         {trackingRunning && <div className="mt-3 space-y-2">
-          <p className="text-xs text-muted-foreground">Each camera's on-board detector output, labelled with blob area. Counted: 4–4096 px at brightness ≥180, ≥4 px from the frame edge. Tune Min blob / Threshold on the Tracking page.</p>
+          <p className="text-xs text-muted-foreground">Each camera's on-board detector output, labelled with blob area. Counted: blobs of at least the Min blob size at brightness at or above Threshold, at least 4 px from the frame edge.</p>
           <DetectionView nodeIds={cams.map((c) => c.node_id!).filter((id) => id != null)} />
         </div>}
         <div className="mt-3">
@@ -1028,7 +1047,7 @@ export default function CameraPage() {
           {/* Exposure/Gain carry a pill + value box: a half-width row of their own,
               then the six plain controls as one even row. */}
           <div className="mt-3 grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-6 xl:[&>*:nth-child(-n+2)]:col-span-3">
-            <SliderField label="Exposure" unit="rows" value={draft.exposureLines} min={1} max={1200}
+            <SliderField label="Exposure" unit="rows" value={draft.exposureLines} min={1} max={maxExposure}
               auto={draft.exposureLines < 0}
               onAutoChange={(auto) => setDraft((current) => ({ ...current, exposureLines: auto ? -1 : (current.exposureLines > 0 ? current.exposureLines : 120) }))}
               onChange={(exposureLines) => setDraft((current) => ({ ...current, exposureLines }))} />
