@@ -38,9 +38,9 @@ Triangulating a marker from several cameras requires simultaneous views, since a
 
 Wireless nodes are hard to align because each runs on its own crystal and all share one contended 2.4-GHz channel. Network Time Protocol (NTP)-style exchanges over the User Datagram Protocol (UDP) stamp packets above the Wi-Fi stack and absorb its queueing delay \cite{rfc5905}. The access point (AP) timing synchronization function (TSF) is a \mbox{1-\us{}} beacon counter used by several WLAN schemes \cite{ieee80211,mahmood2017,mahmood2017survey}. The Precision Time Protocol (PTP) needs timestamps that WLAN hardware rarely provides \cite{ptpwlan2009}. Reference-broadcast schemes stamp in software \cite{elson2002,gundall2025}.
 
-IEEE~802.11 FTM, designed for ranging, gives better stamps because the radio's medium access control (MAC) firmware stamps its frames below the host stack \cite{ieee80211,ibrahim2018,ftmsurvey2025}. ESP32-class chips expose these stamps \cite{barral2022}. IEEE~802.1AS-2020 specifies PTP over 802.11 with FTM timestamps \cite{ieee8021as}. It has been mapped to PTP in simulation \cite{mohan2022}. It has also been used for frequency transfer on the ESP32-S3 \cite{ftmfreq2026}. A custom field-programmable gate array (FPGA) MAC keeps 99\,\% of errors within 1\us{} at full load \cite{song2025}. The open-source Fine Time Sync project drives an ESP32-S3 pulse timer from an FTM regression model \cite{fts}. FTM synchronization on the ESP32 is therefore not new here (Table~\ref{tab:prior}).
+IEEE~802.11 FTM, designed for ranging, gives better stamps because the radio's medium access control (MAC) firmware stamps its frames below the host stack \cite{ieee80211,ibrahim2018,ftmsurvey2025}. ESP32-class chips expose these stamps \cite{barral2022}. IEEE~802.1AS-2020 specifies PTP over 802.11 with FTM timestamps \cite{ieee8021as}. It has been mapped to PTP in simulation \cite{mohan2022}. It has also been used for frequency transfer on the ESP32-S3 \cite{ftmfreq2026}. A custom field-programmable gate array (FPGA) MAC keeps 99\,\% of errors within 1\us{} at full load \cite{song2025}. The open-source Fine Time Sync project drives an ESP32-S3 pulse timer from an FTM regression model \cite{fts}. FTM synchronization on the ESP32 is therefore not new here.
 
-What is missing is a separate account of the two timing terms that a wireless camera node adds. A node clock can be aligned to a microsecond while the capture path still adds a variable delay. This letter measures each term on its own build and contributes (1) an external characterization of FTM clock alignment on a fixed output path, with a timer-backend study and a five-source comparison, and (2) a same-session comparison of software and hardware capture timing in a working infrared tracker built on OV5640 sensors.
+What is missing is a separate account of the two timing terms that a wireless camera node adds. A node clock can be aligned to a microsecond while the capture path still adds a variable delay. This letter measures each term on its own build and contributes (1) an external characterization of FTM clock alignment on a fixed output path, with a timer-backend study and a five-source comparison, and (2) a same-session comparison of software and hardware capture timing in a working infrared tracker built on OV5640 sensors (prior work in Table~\ref{tab:prior}).
 
 \begin{table}[t]
 \centering
@@ -69,7 +69,7 @@ This & ESP32-S3 & FTM fit (MAC HW) & GPIO, LA$^d$ & \begin{tabular}[t]{@{}l@{}}S
 \label{fig:system}
 \end{figure}
 \subsection{Camera node}
-Each node is an ESP32-S3 (240\,MHz, 8\,MB PSRAM) with an OV5640 sensor behind an 850-nm IR-pass filter. It thresholds each frame and sends marker centroids over UDP to the host's hotspot, where the 3-D track is triangulated (Fig.~\ref{fig:system}).
+Each node is an ESP32-S3 (240\,MHz, 8\,MB PSRAM) with an OV5640 sensor behind an 850-nm IR-pass filter. It thresholds each frame and sends marker centroids over UDP to the host's hotspot, where the 3-D track is triangulated.
 
 \subsection{FTM clock model}
 One node is the FTM responder and opens a radio-only auxiliary AP on the hotspot's channel. The other nodes are initiators. Each FTM frame gives four picosecond-unit hardware timestamps $t_1$--$t_4$, with $t_1,t_4$ at the responder and $t_2,t_3$ at the initiator \cite{barral2022}. The initiator forms the local time $\ell=t_2$ and the reference time $r=t_1+[(t_4-t_1)-(t_3-t_2)]/2$, then fits
@@ -79,24 +79,6 @@ r = a\,\ell + b
 with offset $b$ and rate ratio $a$, as in the Fine Time Sync project \cite{fts}. The local clock is never stepped. A session of 32 FTM frames runs every second, and the least-squares fit uses the latest 64 frames after rejecting round trips more than 4 scaled median absolute deviations from the median. % sdkconfig CONFIG_FTMCS_FTM_FRM_COUNT=32, SESSION_INTERVAL_MS=1000, SLIDING_WINDOW=64; clock_model.c LOS_MAD_K 4.0
 
 Three details proved essential. First, the fit lives in the Wi-Fi MAC clock domain, not the operating-system (OS) timer domain, so every conversion brackets a MAC-clock read with two timer reads. Second, both counters are epoch-extended before fitting. The local $t_2,t_3$ come from the 32-bit MAC microsecond counter (wrap every \MacWrapMin\,min), and the remote $t_1,t_4$ from the 48-bit picosecond air field (wrap every 281.47\,s). Third, Wi-Fi power saving is disabled.
-
-\subsection{Scheduling a shared instant}
-To act at a shared time $T$, a node inverts (1) to the local time $\ell^* = (T-b)/a$ and arms a hardware timer. A GPIO pulse is the timer's compare output. A capture trigger is started by the timer's alarm interrupt, so only the interrupt latency (\FireLo--\FireHi\us{}) separates them.
-
-\subsection{Triggered capture}
-Every node fires the OV5640 frame-exposure (FREX) trigger at slot $kP$ ($P{=}1/\AbFps$\,s here) of its shared-clock estimate (Fig.~\ref{fig:system}b), so all cameras are scheduled to start a frame together. The trigger and the stamp each have two versions, switched at runtime in one build. % firmware aa63951, cam hwtrig / cam hwstamp; capture timer 80 MHz
-In the \emph{hardware path}, the FREX register write is preloaded into the inter-integrated circuit (I\textsuperscript{2}C) controller and started by a hardware-timer (GPTimer) alarm interrupt. The frame timestamp is the sensor's vertical-sync (VSYNC) edge, latched by an 80-MHz motor-control pulse-width modulator (MCPWM) capture timer. In the \emph{software path}, a spin-wait starts the write through the I\textsuperscript{2}C driver, and a driver task reads the timestamp. Both go through the node's FTM model.
-
-\subsection{Row-readout correction}
-In the FREX mode used (register 0x3B07${}={}$0x01), the trigger resets all rows at once, and the rows are then read out in turn. At 640$\times$480 (VGA) with vertical subsampling by four, the sensor's line-valid output showed 480 rows $t_\text{row}{=}\RowUs$\us{} apart, a \RowSpanMs-ms readout. % camera_frex_sync.c REG_FREX_MODE 0x01
-Row $y$ integrates from the reset to its own readout, so its effective instant moves by $t_\text{row}/2$ to $t_\text{row}$ per row, depending on the exposure (not recorded per run). Each packet carries $t_0$ on the shared clock and $t_\text{row}$. The host stamps each marker at the full slope, $t = t_0 + y\,t_\text{row}$ with $y$ the output-row index, and groups by that time \cite{rollingsync2017}. Up to half of the row offset thus remains uncertain.
-
-\section{Clock Layer: GPIO Output Phase}
-\textbf{Method.} Every node drives a 50-ms pulse on GPIO pin 41 once per predicted shared second, and the responder (node~2) is the reference. A Saleae Logic analyzer sampled all four outputs at 16\,MS/s (62.5-ns resolution) over 60-s records with a common ground. Follower edges (HIGH width 40--65\,ms) are matched one-to-one to reference edges within $\pm0.5$\,s, without outlier removal or detrending. Analyzer time-outs left nine of fifteen planned records. We report the signed mean and standard deviation (SD) and the 95th percentile (p95) and maximum of $|$offset$|$.
-
-\textbf{Five clock sources.} Live FTM and its frozen model gave offsets far below the software-stamped sources (Table~\ref{tab:sources}, Fig.~\ref{fig:sources}). All run from one firmware image through the same MCPWM output (1-MHz timer). No-sync maps the local MAC clock with unit slope. NTP-style is a naive baseline that uses the RFC~5905 offset estimate over UDP with software timestamps and no filtering \cite{rfc5905}. FTM holdover freezes the first valid model. The read paths differ. No-sync, holdover and FTM take the MAC clock as the narrowest of eight timer-bracketed reads and reject a sample whose bracket exceeds 10\us{}. AP TSF instead takes one \texttt{esp\_wifi\_get\_tsf\_time()} call between two timer reads. The AP-TSF row is thus the beacon clock as the ESP-IDF API exposes it, read latency included, a known limit of software-side stamps \cite{mahmood2014}.
-
-Live FTM (one record, $n{=}\LiveN$ offsets) had \TsfSdRatio$\times$ lower SD and \TsfPnRatio$\times$ lower p95 than AP TSF through this API (two records, $n{=}\TsfN$), and \TsfMaxRatio$\times$ by maximum over unequal counts. With different read paths, these ratios cannot be attributed to the time source alone. The no-sync offset is an arbitrary boot phase. Over 60\,s, holdover (SD \HoldSdLo--\HoldSdHi, max \HoldMax\us{}) and live FTM (SD \LiveFourSdLo--\LiveFourSdHi, max \LiveFourMaxHi\us{}) records were indistinguishable. The result characterizes the affine model and output path, not live updating.
 
 \begin{table}[t]
 \centering
@@ -120,16 +102,31 @@ Source & Rec. & $n$ & mean & SD & p95 & max \\
 \label{fig:sources}
 \end{figure}
 
-\textbf{Repeatability.} The result held over four live-FTM records (C1 and H1--H3, two sessions, H builds not archived). Per-record SD stayed within \LiveFourSdLo--\LiveFourSdHi\us{}, and the largest offset within \LiveFourMaxLo--\LiveFourMaxHi\us{}. Per-follower means ($-0.52$ to $+0.30$\us{}) changed sign between sessions.
+\subsection{Scheduling a shared instant}
+To act at a shared time $T$, a node inverts (1) to the local time $\ell^* = (T-b)/a$ and arms a hardware timer. A GPIO pulse is the timer's compare output. A capture trigger is started by the timer's alarm interrupt, so only the interrupt latency (\FireLo--\FireHi\us{}) separates them.
+
+\subsection{Triggered capture}
+Every node fires the OV5640 frame-exposure (FREX) trigger at slot $kP$ ($P{=}1/\AbFps$\,s here) of its shared-clock estimate (Fig.~\ref{fig:system}b), so all cameras are scheduled to start a frame together. The trigger and the stamp each have two versions, switched at runtime in one build. % firmware aa63951, cam hwtrig / cam hwstamp; capture timer 80 MHz
+In the \emph{hardware path}, the FREX register write is preloaded into the inter-integrated circuit (I\textsuperscript{2}C) controller and started by a hardware-timer (GPTimer) alarm interrupt. The frame timestamp is the sensor's vertical-sync (VSYNC) edge, latched by an 80-MHz motor-control pulse-width modulator (MCPWM) capture timer. In the \emph{software path}, a spin-wait starts the write through the I\textsuperscript{2}C driver, and a driver task reads the timestamp. Both go through the node's FTM model.
+
+\subsection{Row-readout correction}
+In the FREX mode used (register 0x3B07${}={}$0x01), the trigger resets all rows at once, and the rows are then read out in turn. At 640$\times$480 (VGA) with vertical subsampling by four, the sensor's line-valid output showed 480 rows $t_\text{row}{=}\RowUs$\us{} apart, a \RowSpanMs-ms readout. % camera_frex_sync.c REG_FREX_MODE 0x01
+Row $y$ integrates from the reset to its own readout, so its effective instant moves by $t_\text{row}/2$ to $t_\text{row}$ per row, depending on the exposure (not recorded per run). Each packet carries $t_0$ on the shared clock and $t_\text{row}$. The host stamps each marker at the full slope, $t = t_0 + y\,t_\text{row}$ with $y$ the output-row index, and groups by that time \cite{rollingsync2017}. Up to half of the row offset thus remains uncertain.
+
+\section{Clock Layer: GPIO Output Phase}
+\textbf{Method.} Every node drives a 50-ms pulse on GPIO pin 41 once per predicted shared second, and the responder (node~2) is the reference (Fig.~\ref{fig:system}a). A Saleae Logic analyzer sampled all four outputs at 16\,MS/s (62.5-ns resolution) over 60-s records with a common ground. Follower edges (HIGH width 40--65\,ms) are matched one-to-one to reference edges within $\pm0.5$\,s, without outlier removal or detrending. Analyzer time-outs left nine of fifteen planned records. We report the signed mean and standard deviation (SD) and the 95th percentile (p95) and maximum of $|$offset$|$.
+
+\textbf{Five clock sources.} Live FTM and its frozen model gave offsets far below the software-stamped sources (Table~\ref{tab:sources}, Fig.~\ref{fig:sources}). All run from one firmware image through the same MCPWM output (1-MHz timer). No-sync maps the local MAC clock with unit slope. NTP-style is a naive baseline that uses the RFC~5905 offset estimate over UDP with software timestamps and no filtering \cite{rfc5905}. FTM holdover freezes the first valid model. The read paths differ. No-sync, holdover and FTM take the MAC clock as the narrowest of eight timer-bracketed reads and reject a sample whose bracket exceeds 10\us{}. AP TSF instead takes one \texttt{esp\_wifi\_get\_tsf\_time()} call between two timer reads. The AP-TSF row is thus the beacon clock as the ESP-IDF API exposes it, read latency included, a known limit of software-side stamps \cite{mahmood2014}.
+
+Live FTM (one record, $n{=}\LiveN$ offsets) had \TsfSdRatio$\times$ lower SD and \TsfPnRatio$\times$ lower p95 than AP TSF through this API (two records, $n{=}\TsfN$), and \TsfMaxRatio$\times$ by maximum over unequal counts. With different read paths, these ratios cannot be attributed to the time source alone. Over 60\,s, holdover (SD \HoldSdLo--\HoldSdHi, max \HoldMax\us{}) and live FTM (SD \LiveFourSdLo--\LiveFourSdHi, max \LiveFourMaxHi\us{}) records were indistinguishable. The result characterizes the affine model and output path, not live updating.
+
+
+
+\textbf{Repeatability.} The result held over four live-FTM records (C1 and H1--H3, two sessions, H builds not archived). Per-record SD stayed within \LiveFourSdLo--\LiveFourSdHi\us{}, and the largest offset within \LiveFourMaxLo--\LiveFourMaxHi\us{}.
 
 The quantization of two independent 1-\textmu s MCPWM ticks alone has an SD of $\sqrt{2/12}{=}\QuantDiffSd$\us{}, so this output path cannot resolve the sub-100-ns jitter reported for Fine Time Sync \cite{fts}.
 
-\textbf{Timer backends.} The edge generator matters as much as the clock. On one build with live FTM (25-s records, $n{=}\BkN$), only the edge generator was changed. The SD was 25.7\us{} with an \texttt{esp\_timer} callback, 1.08\us{} with a FreeRTOS task and 0.52\us{} with the hardware GPTimer, \BkSdRatio$\times$ apart by SD and \BkIqrRatio$\times$ by interquartile range. A source comparison must therefore fix the output path.
-
-\textbf{Residuals are not alignment.} A clock-domain mix-up and a since-fixed counter-wrap bug both left the fit residuals small while the outputs were off by milliseconds.
-
-\section{Capture Layer in the Tracking System}
-The hardware path reduced the variable term of the capture delay to a few microseconds (Table~\ref{tab:capture}). The data are one paired run of two consecutive \AbDur-s tracking recordings ($n{=}1$ per arm, four cameras, VGA, \AbFps{} frames/s, node~0 as reference, capture build), and the arms switched trigger and stamp together. Both share one clock estimate, so the numbers measure delay consistency, not cross-camera alignment. The delay spans the I\textsuperscript{2}C write, the FREX response and exposure, not only the interrupt.
+\textbf{Timer backends.} The edge generator matters as much as the clock. Only the edge generator was changed on one live-FTM build (25-s records, $n{=}\BkN$). The SD was 25.7\us{} with an \texttt{esp\_timer} callback, 1.08\us{} with a FreeRTOS task and 0.52\us{} with the hardware GPTimer, \BkSdRatio$\times$ apart by SD and \BkIqrRatio$\times$ by interquartile range. A source comparison must therefore fix the output path.
 
 \begin{table}[t]
 \centering
@@ -146,7 +143,13 @@ Quantity (tracking, VGA) & SW & HW \\
 \parbox{\columnwidth}{\raggedright\scriptsize Single paired run, \AbDur\,s per path. Delay = slot to capture timestamp. Spread = max$-$min capture timestamp across the four cameras in a slot. \emph{Delay-removed spread} = spread after subtracting each camera's median delay from the same run (in-sample). A clock-model error cancels in every row.}
 \end{table}
 
-\textbf{Software path.} The software path left a median \emph{delay-removed spread} of \SwJitMed\us{} (p95 \SwJitPn\us{}). Trigger and stamp were switched together, so the data do not split this between them. During the hardware run, the software stamp read by the same driver lagged the latched edge by \LagLo--\LagHi\us{}.
+\textbf{Residuals are not alignment.} A clock-domain mix-up and a since-fixed counter-wrap bug both left the fit residuals small while the outputs were off by milliseconds.
+
+\section{Capture Layer in the Tracking System}
+The hardware path reduced the variable term of the capture delay to a few microseconds. The data are one paired run of two consecutive \AbDur-s tracking recordings ($n{=}1$ per arm, four cameras, VGA, \AbFps{} frames/s, node~0 as reference, capture build), and the arms switched trigger and stamp together. Both share one clock estimate, so the numbers measure delay consistency, not cross-camera alignment. The delay spans the I\textsuperscript{2}C write, the FREX response and exposure, not only the interrupt.
+
+
+\textbf{Software path.} The software path (Table~\ref{tab:capture}) left a median \emph{delay-removed spread} of \SwJitMed\us{} (p95 \SwJitPn\us{}). Trigger and stamp were switched together, so the data do not split this between them. During the hardware run, the software stamp read by the same driver lagged the latched edge by \LagLo--\LagHi\us{}.
 
 \textbf{Hardware path.} The hardware path brought the delay-removed spread of the \emph{trigger-to-frame-start delays} to a few microseconds, each in its own clock estimate. The \emph{spread} had a median/p95 of \HwSpMed/\HwSpPn\us{}, almost all of it the fixed difference between per-camera median delays (\HwDelayRange\us{}). Their order matched the per-camera exposure settings of this run. With them removed, the spread fell to \HwJitMed/\HwJitPn\us{} (p99 \HwJitPnn\us{}). Stamps are integer microseconds, so quantization alone gives an expected range of \QuantRange\us{} over four cameras.
 
@@ -154,7 +157,14 @@ Quantity (tracking, VGA) & SW & HW \\
 
 \textbf{Row-readout offset.} The row offset is larger than both terms. Over the full \RowDur-s hardware-path recording, the per-marker row offset at the full slope had a median of \RowMedMs\,ms. The host corrects this offset, but the unknown exposure slope leaves up to half of it uncertain in this model (\RowHalfMs\,ms median per marker).
 
-\textbf{Centroid delivery latency.} A slot's last packet reached the host about one frame period after capture, probed separately in the shipped mode that reads the frame of the current trigger. In 90-s runs at \AbFps{} frames/s a frame reached the detector \EeReadyMs\,ms after its start, and the centroids left \EeSendMs\,ms after it. The last camera's packet of a slot reached the host after \EeHostMed\,ms median (p95 \EeHostPn\,ms), and \EeHostHi\,ms at \EeHostHiFps{} frames/s. Arrival is taken above the fastest delivery after removing a common host-to-node clock drift fitted to 10-s minima, so the shortest one-way delay is excluded. The tail is delivery variability, with a median arrival spread of \EeSpreadMed\,ms across the four cameras.
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/timeline.pdf}
+\caption{Three slots on one node, to scale (shipped mode, \AbFps{} frames/s, medians, F1 whisker to the delivery p95).}
+\label{fig:timeline}
+\end{figure}
+
+\textbf{Centroid delivery latency.} A slot's last packet reached the host about one frame period after capture (Fig.~\ref{fig:timeline}). In 90-s runs of the shipped mode at \AbFps{} frames/s, a frame reached the detector \EeReadyMs\,ms after its start, the centroids left \EeSendMs\,ms after it, and the last packet arrived after \EeHostMed\,ms median (p95 \EeHostPn\,ms, \EeHostHi\,ms median at \EeHostHiFps{} frames/s). Arrival is taken above the fastest delivery after removing a common host-to-node clock drift fitted to 10-s minima, so the shortest one-way delay is excluded. The tail is delivery variability (median arrival spread \EeSpreadMed\,ms across cameras).
 
 \begin{figure}[t]
 \centering
@@ -163,7 +173,7 @@ Quantity (tracking, VGA) & SW & HW \\
 \label{fig:arm}
 \end{figure}
 
-\textbf{3-D self-consistency.} The 3-D output was checked for self-consistency, not accuracy. The robot-arm test ran on the capture build with a four-LED marker on a Dobot Magician (Fig.~\ref{fig:arm}a). Registered on \ArmCalN{} poses, \ArmVisits{} visits to \ArmPoses{} held-out poses gave a tracked-minus-reported tool residual of \ArmErrMed\,mm median (max \ArmErrMax\,mm), and \ArmErrMedB\,mm (max \ArmErrMaxB\,mm) in a repeat run after re-homing. Between-visit tracked displacements had medians of \ArmRepeat{} and \ArmRepeatB\,mm. Without an independent reference, the arm and the tracker cannot be separated in these numbers. Distances between \PairPoses{} visit-averaged reached poses, which bypass the registration, agreed with the arm to \PairRms\,mm RMS (\PairN{} pairs, \PairLo--\PairHi\,mm).
+\textbf{3-D self-consistency.} The 3-D output was checked for self-consistency, not accuracy. The robot-arm test ran on the capture build with a four-LED marker on a Dobot Magician (Fig.~\ref{fig:arm}a). Registered on \ArmCalN{} poses, \ArmVisits{} visits to \ArmPoses{} held-out poses gave a tracked-minus-reported residual of \ArmErrMed\,mm median (max \ArmErrMax\,mm), and \ArmErrMedB\,mm (max \ArmErrMaxB\,mm) in a repeat run after re-homing. Between-visit tracked displacements had medians of \ArmRepeat{} and \ArmRepeatB\,mm. Without an independent reference, the arm and the tracker cannot be separated in these numbers. Distances between \PairPoses{} visit-averaged reached poses, which bypass the registration, agreed with the arm to \PairRms\,mm RMS (\PairN{} pairs, \PairLo--\PairHi\,mm).
 
 The sweeps were reconstructed offline from the recorded centroids. LEDs were matched by the body geometry with a reprojection gate. In sweeps up to \DynVmax\,mm/s, the pooled six inter-LED distances deviated from static by \DynErrMed\,mm median (p95 \DynErrPn\,mm, Fig.~\ref{fig:arm}b), and by \DynHiMed\,mm (p95 \DynHiPn\,mm) in the \DynHiN{} reconstructions above 500\,mm/s. This covers \DynN{} of \DynInSeg{} in-sweep reconstructions. The largest deviation was \DynErrMax\,mm. A distance is unchanged by a common time shift, so this check does not bound synchronization error.
 

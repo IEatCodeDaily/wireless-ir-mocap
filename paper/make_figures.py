@@ -137,9 +137,9 @@ assert sum(1 for l, *_ in rec_rows if l == "Live FTM") == 4 and len(rec_rows) ==
 plt.rcParams.update({"font.size": 8, "font.family": "serif", "font.serif": ["STIXGeneral", "DejaVu Serif"], "mathtext.fontset": "stix", "pdf.fonttype": 42, "axes.grid": True, "grid.alpha": .3})
 
 # Fig 2: source comparison, |offset| log scale
-fig, ax = plt.subplots(figsize=(3.5, 2.0))
+fig, ax = plt.subplots(figsize=(3.5, 1.6))
 ax.boxplot(data, whis=(0, 100), widths=.55, medianprops=dict(color="k"))
-ax.set_yscale("symlog", linthresh=0.1, linscale=0.6); ax.set_ylim(-0.03, 3e5); ax.set_yticks([0, 1e-1, 1, 1e1, 1e2, 1e3, 1e4, 1e5], ["0", "$10^{-1}$", "$10^{0}$", "$10^{1}$", "$10^{2}$", "$10^{3}$", "$10^{4}$", "$10^{5}$"]); ax.set_ylabel(r"|follower $-$ reference| ($\mu$s)")
+ax.set_yscale("symlog", linthresh=0.1, linscale=0.6); ax.set_ylim(-0.03, 3e5); ax.set_yticks([0, 1, 1e2, 1e4], ["0", "$10^{0}$", "$10^{2}$", "$10^{4}$"]); ax.set_ylabel(r"|follower $-$ reference| ($\mu$s)")
 ax.set_xticks(range(1, 6), ["No\nsync", "NTP\nstyle", "AP\nTSF", "FTM\nhold", "Live\nFTM"])
 ax.axhline(1000, ls="--", lw=.8, color="0.4"); ax.text(4.6, 1250, "1 ms", ha="center", fontsize=8, color="0.3")
 fig.tight_layout(); fig.savefig(OUT / "source_comparison.pdf"); plt.close(fig)
@@ -500,7 +500,7 @@ print("figures ->", OUT)
 # ---- Fig 1: (a) system and clock-layer test setup, (b) end-to-end flow, (c) end-to-end latency timeline, to scale ----
 # (c) uses the hardware-path A/B run medians (N["Ee*"], N["HwDelay*"], N["RowSpanMs"]).
 D = "\u2013"
-fig, (a, b) = plt.subplots(2, 1, figsize=(3.5, 2.2), gridspec_kw=dict(height_ratios=[1, 1]))
+fig, (a, b) = plt.subplots(2, 1, figsize=(3.5, 1.95), gridspec_kw=dict(height_ratios=[1, 1]))
 for ax in (a, b):
     ax.set_axis_off()
 a.set_xlim(0, 10); a.set_ylim(0, 6.1)
@@ -586,7 +586,7 @@ assert not clash, f"Fig. 1 layout clashes: {clash}"
 fig.savefig(OUT / "system.pdf"); plt.close(fig)
 
 # ---- Fig 2: frame timeline of one node, to scale ----
-fig, c = plt.subplots(figsize=(3.5, 1.25)); c.set_axis_off()
+fig, c = plt.subplots(figsize=(3.5, 1.05)); c.set_axis_off()
 # (c) three consecutive frames on one node, to scale (ms from slot 1). Lanes: sensor, node CPU, Wi-Fi to host.
 # Frame n: trigger at slot n, frame start HwDelay later, readout RowSpan, then the sensor idles until the next
 # trigger. Low-latency mode (shipped): the loop grabs the frame of the current trigger; it reaches the detector EeReady after its start.
