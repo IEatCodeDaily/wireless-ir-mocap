@@ -8,7 +8,7 @@ import { Html, OrbitControls } from "@react-three/drei";
 import { Line } from "@/lib/fat-line";
 import * as THREE from "three";
 import type { SavedCalibration } from "@/lib/api";
-import type { Detection } from "@/lib/store";
+import { STUDIO_EVENT, type Detection, type StudioEvent } from "@/lib/store";
 import { backproject, cameraCenter, scaleK, throughCamera, type Mat3, type Vec3 } from "@/lib/pinhole";
 import { goodBox, RAMP, sigmaRgb, sigmaT, type VolumeSlice, type VolumeVoxel } from "@/lib/volume";
 import { effectiveIntrinsic } from "@/components/calibration/records";
@@ -180,15 +180,18 @@ export function VolumeLegend({ children }: { children?: ReactNode }) {
  * beyond SNAP_M are taken at once so a re-acquired marker never sweeps. */
 const EASE_S = 0.025, SNAP_M = 0.15;
 /* The canvas draws on demand (frameloop="demand"): a new pose asks for a
- * frame, and each eased step asks for the next until it has landed. */
-export function useEased(ref: RefObject<THREE.Object3D | null>, position: THREE.Vector3, quaternion?: THREE.Quaternion) {
+ * frame, and each eased step asks for the next until it has landed.
+ * `live` (optional) is read every frame and wins over the React prop: React
+ * only re-renders at UI_FLUSH_MS (20 Hz), while poses arrive at the camera
+ * rate, so easing toward the prop alone made motion look 20 Hz. */
+export function useEased(ref: RefObject<THREE.Object3D | null>, position: THREE.Vector3, quaternion?: THREE.Quaternion, live?: () => { position: THREE.Vector3; quaternion?: THREE.Quaternion } | undefined) {
   const target = useRef({ position, quaternion });
   target.current = { position, quaternion };
   const invalidate = useThree((s) => s.invalidate);
   useLayoutEffect(() => { ref.current?.position.copy(position); if (quaternion) ref.current?.quaternion.copy(quaternion); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useLayoutEffect(() => { invalidate(); });
   useFrame((_, dt) => {
-    const o = ref.current, t = target.current;
+    const o = ref.current, t = live?.() ?? target.current;
     if (!o) return;
     const k = o.position.distanceTo(t.position) > SNAP_M ? 1 : 1 - Math.exp(-Math.min(dt, 0.1) / EASE_S);
     o.position.lerp(t.position, k);
@@ -197,11 +200,44 @@ export function useEased(ref: RefObject<THREE.Object3D | null>, position: THREE.
   });
 }
 
+/* Newest pose per track id / body name, written on EVERY pose3d event (no React),
+ * read per drawn frame by the glyphs. Cleared when a full set drops an entry. */
+const livePose = { tracks: new Map<number, THREE.Vector3>(), bodies: new Map<string, { position: THREE.Vector3; quaternion: THREE.Quaternion }>() };
+
+function LivePoses() {
+  const invalidate = useThree((s) => s.invalidate);
+  useEffect(() => {
+    const listener = (raw: Event) => {
+      const event = (raw as CustomEvent<StudioEvent<unknown>>).detail;
+      if (event.event !== "pose3d") return;
+      const payload = event.payload as { tracks?: unknown[]; bodies?: unknown[] };
+      const items = (payload?.tracks ?? [payload]) as { id?: unknown; track_id?: unknown; position?: unknown }[];
+      if (Array.isArray(payload?.tracks)) livePose.tracks.clear();
+      for (const t of items) {
+        const id = Number(t?.id ?? t?.track_id), p = t?.position;
+        if (Number.isInteger(id) && Array.isArray(p) && p.length >= 3 && p.slice(0, 3).every(Number.isFinite)) livePose.tracks.set(id, m(p as Vec3));
+      }
+      if (Array.isArray(payload?.bodies)) {
+        livePose.bodies.clear();
+        for (const b of payload.bodies as { name?: unknown; position?: unknown; rotation?: unknown }[]) {
+          const p = b?.position, q = b?.rotation;
+          if (typeof b?.name === "string" && Array.isArray(p) && p.length >= 3 && Array.isArray(q) && q.length === 4)
+            livePose.bodies.set(b.name, { position: m(p as Vec3), quaternion: new THREE.Quaternion(q[0], q[1], q[2], q[3]) });
+        }
+      }
+      invalidate();
+    };
+    window.addEventListener(STUDIO_EVENT, listener);
+    return () => window.removeEventListener(STUDIO_EVENT, listener);
+  }, [invalidate]);
+  return null;
+}
+
 function TrackGlyph({ track, highlighted, showVelocity, minimal }: { track: Track; highlighted: boolean; showVelocity: boolean; minimal: boolean }) {
   const color = new THREE.Color(trackColor(track.id));
   const p = m(track.position);
   const dot = useRef<THREE.Group>(null);
-  useEased(dot, p);
+  useEased(dot, p, undefined, () => { const live = livePose.tracks.get(track.id); return live && { position: live }; });
   const dim = track.state === "tentative";
   const tail = color.clone().multiplyScalar(0.2); // oldest trail point: fades toward the dark background
   const trail = track.trail.map(({ p }) => m(p));
@@ -233,7 +269,7 @@ function TrackGlyph({ track, highlighted, showVelocity, minimal }: { track: Trac
 function BodyGlyph({ body, focus }: { body: BodyPose; focus: boolean }) {
   const [x, y, z, w] = body.rotation;
   const ref = useRef<THREE.Group>(null);
-  useEased(ref, m(body.position), new THREE.Quaternion(x, y, z, w));
+  useEased(ref, m(body.position), new THREE.Quaternion(x, y, z, w), () => livePose.bodies.get(body.name));
   return <group ref={ref}><BodyShape points={body.points_mm} name={body.name} focus={focus} /></group>;
 }
 
@@ -335,6 +371,7 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
       {showRays && <Rays cams={cams} detections={detections} now={now} />}
       {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} minimal={objectFocus} />)}
       {bodies.map((body) => <BodyGlyph key={body.name} body={body} focus={objectFocus} />)}
+      <LivePoses />
       <OrbitControls makeDefault /* target set by CameraRig: a prop would be re-applied every render and undo the fit */ />
       <CameraRig view={view} orbit={layout.orbit} points={layout.points} />
     </Canvas>
