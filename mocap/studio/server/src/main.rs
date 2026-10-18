@@ -1205,17 +1205,6 @@ struct NodeTuning {
 }
 
 /* The tuning command a specific node should receive. */
-/* `cam tune set q,exp,gain,wb,bri,con,sat,sha` with q/wb/bri/con/sat/sha
- * taken from the node's `tune: quality=.. exposure=.. ..` store line. */
-fn keep_stored_tuning(command: &str, reply: &str) -> Option<String> {
-    let line = reply.lines().find(|line| line.trim_start().starts_with("tune:"))?;
-    let field = |name: &str| line.split_whitespace().find_map(|token| token.strip_prefix(&format!("{name}="))).map(str::to_string);
-    let wanted: Vec<&str> = command.strip_prefix("cam tune set ")?.split(',').collect();
-    if wanted.len() != 8 { return None; }
-    Some(format!("cam tune set {},{},{},{},{},{},{},{}",
-        field("quality")?, wanted[1], wanted[2], field("wb")?, field("brightness")?,
-        field("contrast")?, field("saturation")?, field("sharpness")?))
-}
 
 /* The `cam tune set` fields a session start sends, per node: [quality,
  * exposure, gain, wb, brightness, contrast, saturation, sharpness]. Exposure
@@ -1235,6 +1224,25 @@ fn explicit_tuning(config: &PreviewConfigSpec, node_id: u8) -> [Option<i32>; 8] 
         Some(i32::from(over.contrast.unwrap_or(config.contrast))),
         Some(i32::from(over.saturation.unwrap_or(config.saturation))),
         Some(i32::from(over.sharpness.unwrap_or(config.sharpness))),
+    ]
+}
+
+/* A keep_other tune (Camera page Apply, Tracking page sliders, autotune): only
+ * what this request sets. Exposure/gain = the per-node override, else a real
+ * (>= 0) shared value. The other six fields only from a per-node override,
+ * because a keep_other request's shared quality/WB/brightness are filler. */
+fn partial_tuning(config: &PreviewConfigSpec, node_id: u8) -> [Option<i32>; 8] {
+    let over = config.node_tuning.get(&node_id.to_string()).copied().unwrap_or_default();
+    let set = |v: i32| (v >= 0).then_some(v);
+    [
+        None,
+        over.exposure_lines.and_then(set).or(set(config.exposure_lines)),
+        over.gain.and_then(set).or(set(config.gain)),
+        over.white_balance.map(i32::from),
+        over.brightness.map(i32::from),
+        over.contrast.map(i32::from),
+        over.saturation.map(i32::from),
+        over.sharpness.map(i32::from),
     ]
 }
 
@@ -3502,7 +3510,11 @@ async fn tune_cameras(
     /* Resolve each node's tuning while `config` is still owned here: the
      * command differs per node once per-node exposure is calibrated, and the
      * closure below only needs the finished strings. */
-    let channels: Vec<(Option<String>, Option<String>, u8, String)> = state
+    /* keep_other: every field the request does not set (per-node override or a
+     * real shared value) keeps the node's stored value. Building it from
+     * tuning_command_for_node sent the shared -1 for an untouched field, so
+     * changing only gain put exposure on auto and it jumped. */
+    let channels: Vec<(Option<String>, Option<String>, u8, String, [Option<i32>; 8])> = state
         .registry
         .lock()
         .snapshot()
@@ -3519,6 +3531,7 @@ async fn tune_cameras(
                 node.ip.clone(),
                 id,
                 tuning_command_for_node(&config, id),
+                partial_tuning(&config, id),
             )
         })
         .collect();
@@ -3532,13 +3545,13 @@ async fn tune_cameras(
         std::thread::scope(|scope| {
             let handles: Vec<_> = channels
                 .iter()
-                .map(|(usb, ip, id, tuning)| {
+                .map(|(usb, ip, id, tuning, partial)| {
                     let mut tuning = tuning.clone();
                     scope.spawn(move || {
                         if keep_other {
                             let stored = send_idempotent_cmd_with_retry(usb, ip, "cam tune")
                                 .map_err(|error| format!("node {id} tuning readback failed: {error}"))?;
-                            tuning = keep_stored_tuning(&tuning, &stored)
+                            tuning = merge_stored_tuning(partial, &stored)
                                 .ok_or_else(|| format!("node {id} returned no tune store: {stored}"))?;
                         }
                         send_idempotent_cmd_with_retry(usb, ip, &tuning)
@@ -8874,11 +8887,21 @@ heap: psram_free=4000000 psram_largest=100 internal_free=151375 internal_largest
         server.abort();
     }
 
+    /// Camera page Apply sends only the field the operator moved. Changing gain
+    /// alone must keep the camera's stored exposure: before the fix the shared
+    /// default (-1, auto) was sent, so exposure jumped on every gain change.
     #[test]
-    fn live_tune_keeps_stored_non_exposure_fields() {
+    fn live_tune_changes_only_the_fields_it_sets() {
         let reply = "tune: quality=12 exposure=300 gain=8 wb=1 brightness=-1 contrast=2 saturation=0 sharpness=3\nlive: exposure_rows=300";
-        assert_eq!(super::keep_stored_tuning("cam tune set 20,150,4,0,0,0,0,0", reply).as_deref(), Some("cam tune set 12,150,4,1,-1,2,0,3"));
-        assert!(super::keep_stored_tuning("cam tune set 20,150,4,0,0,0,0,0", "live: only").is_none());
+        let mut config: super::PreviewConfigSpec = serde_json::from_str(r#"{"keep_other":true}"#).unwrap();
+        config.node_tuning.insert("0".into(), super::NodeTuning { gain: Some(19), ..Default::default() });
+        assert_eq!(super::merge_stored_tuning(&super::partial_tuning(&config, 0), reply).unwrap(), "cam tune set 12,300,19,1,-1,2,0,3");
+        config.node_tuning.insert("0".into(), super::NodeTuning { exposure_lines: Some(150), ..Default::default() });
+        assert_eq!(super::merge_stored_tuning(&super::partial_tuning(&config, 0), reply).unwrap(), "cam tune set 12,150,8,1,-1,2,0,3");
+        // Shared real values (Tracking page sliders, autotune) still apply; shared filler fields do not.
+        let shared: super::PreviewConfigSpec = serde_json::from_str(r#"{"keep_other":true,"exposure_lines":200,"gain":4,"jpeg_quality":20,"white_balance":0}"#).unwrap();
+        assert_eq!(super::merge_stored_tuning(&super::partial_tuning(&shared, 0), reply).unwrap(), "cam tune set 12,200,4,1,-1,2,0,3");
+        assert!(super::merge_stored_tuning(&super::partial_tuning(&shared, 0), "live: only").is_none());
     }
 
     /// A preview/calibration start with the default exposure/gain (-1,
