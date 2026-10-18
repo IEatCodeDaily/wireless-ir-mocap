@@ -135,13 +135,17 @@ for l in tex:                                   # thin gap between sources
 assert sum(1 for l, *_ in rec_rows if l == "Live FTM") == 4 and len(rec_rows) == 13, len(rec_rows)
 
 plt.rcParams.update({"font.size": 8, "font.family": "serif", "font.serif": ["STIXGeneral", "DejaVu Serif"], "mathtext.fontset": "stix", "pdf.fonttype": 42, "axes.grid": True, "grid.alpha": .3})
+# Printed size: every figure is drawn 3.5 in = 252 pt wide and set at \columnwidth = 249 pt,
+# so printed pt = fig pt x 0.9881. FSMIN is the smallest size that still prints >= 7 pt.
+FSMIN = 7.1
+assert FSMIN * (249 / 252) >= 7.0
 
 # Fig 2: source comparison, |offset| log scale
 fig, ax = plt.subplots(figsize=(3.5, 1.6))
 ax.boxplot(data, whis=(0, 100), widths=.55, medianprops=dict(color="k"))
-ax.set_yscale("symlog", linthresh=0.1, linscale=0.6); ax.set_ylim(-0.03, 3e5); ax.set_yticks([0, 1, 1e2, 1e4], ["0", "$10^{0}$", "$10^{2}$", "$10^{4}$"]); ax.set_ylabel(r"|follower $-$ reference| ($\mu$s)")
+ax.set_yscale("symlog", linthresh=0.1, linscale=0.6); ax.set_ylim(-0.03, 1.2e6); ax.set_yticks([0, 1, 1e2, 1e4], ["0", "$10^{0}$", "$10^{2}$", "$10^{4}$"]); ax.set_ylabel(r"|follower $-$ reference| ($\mu$s)")
 ax.set_xticks(range(1, 6), ["No\nsync", "NTP\nstyle", "AP\nTSF", "FTM\nhold", "Live\nFTM"])
-ax.axhline(1000, ls="--", lw=.8, color="0.4"); ax.text(4.6, 1250, "1 ms", ha="center", fontsize=8, color="0.3")
+ax.axhline(1000, ls="--", lw=.8, color="0.4"); ax.text(5.42, 1000, "1 ms", ha="right", va="bottom", fontsize=8, color="0.3")
 fig.tight_layout(); fig.savefig(OUT / "source_comparison.pdf"); plt.close(fig)
 
 # Fig 3: live-FTM offset time series, 3 repaired records + campaign record
@@ -425,36 +429,36 @@ _cal = AR["summary"]["calibration"]
 _Rr, _tr = np.array(_cal["r"]), np.array(_cal["t"])
 _w = lambda p: (_Rr @ np.array(p, float) + _tr) / 1000          # robot mm -> world m
 _held = [r for r in AR["rows"] if "ir_world" in r]
-fig, (a0, a1) = plt.subplots(1, 2, figsize=(3.5, 1.42), gridspec_kw=dict(width_ratios=[1.1, 1.2]))
+fig, (a0, a1) = plt.subplots(1, 2, figsize=(3.5, 1.46), gridspec_kw=dict(width_ratios=[1.1, 1.2], wspace=.42))
 _lab = {0: (-10, -4), 1: (2, 6), 2: (-11, 2), 3: (2, 6)}
 for e in _ex:
     R, t = np.array(e["R"]), np.array(e["t"]); C = -R.T @ t / 1000; z = R.T @ np.array([0, 0, 1.0]); u = z[:2] / np.hypot(*z[:2])
     a0.annotate("", C[:2] + .6 * u, C[:2], arrowprops=dict(arrowstyle="-|>", lw=.6, mutation_scale=6, color="k"))
     a0.plot(*C[:2], "s", ms=3.5, color="k", zorder=3)
-    a0.annotate(f"C{e['camera_id']}", C[:2], xytext=_lab[e["camera_id"]], textcoords="offset points", fontsize=6.5, ha="center")
+    a0.annotate(f"C{e['camera_id']}", C[:2], xytext=_lab[e["camera_id"]], textcoords="offset points", fontsize=FSMIN, ha="center")
 # arm working area used (calibration grid r 175-275 mm, yaw +-35 deg) as a wedge, sweeps as lines
 th = np.radians(np.linspace(-35, 35, 30))
 ring = np.vstack([[_w([r * np.cos(a), r * np.sin(a), 50]) for a in th] for r in (175,)] + [[_w([275 * np.cos(a), 275 * np.sin(a), 50]) for a in th[::-1]]])
 a0.fill(ring[:, 0], ring[:, 1], fc="#9ec5e8", ec="#1f77b4", lw=.6, zorder=1)
 a0.plot(*_w([0, 0, 0])[:2], "o", ms=3, mfc="0.6", mec="k", mew=.4, zorder=2)
-a0.annotate("Dobot", _w([0, 0, 0])[:2], xytext=(0, -9), textcoords="offset points", fontsize=6.5, ha="center")
+a0.annotate("Dobot", _w([0, 0, 0])[:2], xytext=(0, -9), textcoords="offset points", fontsize=FSMIN, ha="center")
 _cc = np.array([-np.array(e["R"]).T @ np.array(e["t"]) / 1000 for e in _ex])[:, :2]       # limits from the actual rig
 a0.set_xlim(_cc[:, 0].min() - .7, _cc[:, 0].max() + .7); a0.set_ylim(_cc[:, 1].min() - .9, _cc[:, 1].max() + .6); a0.set_aspect("equal")
-a0.set_xlabel("x (m)", fontsize=7); a0.set_ylabel("y (m)", fontsize=7); a0.tick_params(labelsize=6)
-a0.text(.04, .97, "(a)", transform=a0.transAxes, fontsize=7, va="top")
+a0.set_xlabel("x (m)", fontsize=FSMIN); a0.set_ylabel("y (m)", fontsize=FSMIN); a0.tick_params(labelsize=FSMIN)
+a0.text(.04, .97, "(a)", transform=a0.transAxes, fontsize=FSMIN, va="top")
 _v = _speed; _de = _e
 _v3 = np.repeat(_v, _E.shape[1])
 _bins = np.arange(0, 800, 100); _ok = [((_v >= lo) & (_v < lo + 100)).sum() >= 30 for lo in _bins]   # >= 30 slots per bin
 _q = np.array([np.percentile(_de[(_v3 >= lo) & (_v3 < lo + 100)], [25, 50, 75]) for lo, k in zip(_bins, _ok) if k])
 _c = np.array([lo + 50 for lo, k in zip(_bins, _ok) if k])
-a1.plot(_v3, _de, ".", ms=.6, alpha=.25, color="0.55", rasterized=True, zorder=2)
-a1.fill_between(_c, _q[:, 0], _q[:, 2], color="#1f77b4", alpha=.35, lw=0, zorder=3)
-a1.plot(_c, _q[:, 1], "-o", ms=2, lw=.8, color="#1f77b4", zorder=4)
-a1.set_xlabel("marker speed (mm/s)", fontsize=7); a1.set_ylabel(r"$|\Delta d|$ (mm)", fontsize=7); a1.tick_params(labelsize=6)
-a1.set_ylim(-.05, float(np.max(_de)) * 1.04); a1.set_xlim(0, 800)   # rev12 R2-M3: limits from the data, nothing clipped
-assert np.max(_v3) < 800
-a1.text(.03, .97, "(b)", transform=a1.transAxes, fontsize=7, va="top")
-fig.tight_layout(pad=.2); fig.savefig(OUT / "rig_dynamic.pdf", dpi=300); plt.close(fig)
+a1.plot(_v3, _de, ".", ms=.6, alpha=.12, color="0.65", rasterized=True, zorder=2)
+a1.fill_between(_c, _q[:, 0], _q[:, 2], color="#1f77b4", alpha=.45, lw=0, zorder=3)
+a1.plot(_c, _q[:, 1], "-o", ms=2.4, lw=1.1, color="#14537f", mec="white", mew=.3, zorder=4)
+a1.set_xlabel("marker speed (mm/s)", fontsize=FSMIN); a1.set_ylabel(r"$|\Delta d|$ (mm)", fontsize=FSMIN); a1.tick_params(labelsize=FSMIN)
+a1.set_ylim(-.05, float(np.max(_de)) * 1.04); a1.set_xlim(0, 750)   # rev12 R2-M3: limits from the data, nothing clipped
+assert np.max(_v3) < 750   # fastest included slot is \DynVmax mm/s; the axis still shows every point
+a1.text(.03, .97, "(b)", transform=a1.transAxes, fontsize=FSMIN, va="top")
+fig.tight_layout(pad=.2, w_pad=1.6); fig.savefig(OUT / "rig_dynamic.pdf", dpi=300); plt.close(fig)
 # Delay-removed spread uses capture stamps at 1-us resolution (capture_us integer): the range of 4
 # independent uniform quantisation errors has E = (n-1)/(n+1) = 0.6 us (n=4).
 assert all(isinstance(json.loads(m.data)["capture_us"], int) for _, _, m in __import__("itertools").islice(
@@ -546,13 +550,13 @@ def arrow(ax, p, q, **k):
     ax.annotate("", q, p, arrowprops=dict(arrowstyle="->", lw=.7, shrinkA=0, shrinkB=0, **k))
 HOSTW = 6.0
 box(a, (10 - HOSTW) / 2, 5.35, HOSTW, .95, "host: hotspot AP, triangulation", "0.93")   # centred on the column
-a.plot([.15, 9.85], [4.3, 4.3], ls="--", lw=.9, color="#1f77b4")                        # Wi-Fi link, full width
-a.text(.15, 4.45, "Wi-Fi: centroids (UDP), FTM", ha="left", va="bottom", fontsize=7, color="#1f77b4")
-arrow(a, (5, 4.3), (5, 5.35), color="0.4")                                              # link to host, on its centre
+a.plot([.15, 9.85], [4.2, 4.2], ls="--", lw=.9, color="#1f77b4")                        # Wi-Fi link, full width
+a.text(.15, 4.38, "Wi-Fi: centroids (UDP), FTM", ha="left", va="bottom", fontsize=FSMIN, color="#1f77b4")
+arrow(a, (5, 4.2), (5, 5.35), color="0.4")                                              # link to host, on its centre
 for i, x in enumerate([.15, 2.65, 5.15, 7.65]):
     ref = i == 2
-    box(a, x, 2.1, 2.2, 1.65, f"node {i}\n" + ("responder" if ref else "initiator"), "#dbe9f6" if ref else "white")
-    a.plot([x + 1.1] * 2, [3.75, 4.3], color="#1f77b4", lw=.9)
+    box(a, x, 2.1, 2.2, 1.6, f"node {i}\n" + ("responder" if ref else "initiator"), "#dbe9f6" if ref else "white")
+    a.plot([x + 1.1] * 2, [3.7, 4.2], color="#1f77b4", lw=.9)
     arrow(a, (x + 1.1, 2.1), (x + 1.1, 1.05), color="k")
 box(a, .15, .1, 9.7, .95, "logic analyzer, 16 MS/s (GPIO41 of each node)", "0.93")      # GPIO pin named once
 fig.tight_layout(pad=.1)
@@ -563,15 +567,18 @@ fig.savefig(OUT / "system.pdf"); plt.close(fig)
 # ---- Fig 2: end-to-end flow of one slot: node chain on top, host chain below ----
 fig, b = plt.subplots(figsize=(3.5, 0.98)); b.set_axis_off()
 b.set_xlim(0, 10); b.set_ylim(0, 5.55)
-NODE, HOST, FS = "#e6f2e6", "0.93", 6.5
-W, G, H = 1.74, .2, 1.45                                                        # one box size for both rows
+NODE, HOST, FS = "#e6f2e6", "0.93", FSMIN
+W, G, H = 1.66, .30, 1.30                                                       # one box size for both rows
 XS = [.25 + k * (W + G) for k in range(5)]
-def enclose(x0, y0, x1, y1, label, color):                                      # dashed group box, label top-right
+def enclose(x0, y0, x1, y1, label, color, inside=True):                         # dashed group box
     b.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fc="none", ec=color, lw=.6, ls=(0, (3, 2))))
-    b.text(x1 - .25, y1 - .16, label, fontsize=FS, ha="right", va="top", color=color)
-YN, YH = 3.30, .30                                                              # node row, host row baselines
-enclose(.05, 3.05, 9.95, 5.50, "camera node (\u00d74), every slot", "#2d6a2d")
-enclose(.05, .02, 4.30, 2.48, "host", "0.35")
+    if inside:                                                                  # label in the box's own top-right
+        b.text(x1 - .30, y1 - .22, label, fontsize=FS, ha="right", va="top", color=color)
+    else:                                                                       # label outside, right of the corner
+        b.text(x1 + .18, y1, label, fontsize=FS, ha="left", va="top", color=color)
+YN, YH = 3.38, .25                                                              # node row, host row baselines
+enclose(.05, 3.18, 9.95, 5.50, "camera node (\u00d74), every slot", "#2d6a2d")
+enclose(.05, .05, 4.07, 1.75, "host", "0.35", inside=False)                     # label outside: the row has free width
 for k, (t, fc) in enumerate([("FTM clock\nmodel (1 Hz)", "white"), ("timer at\nslot $kP$", NODE), ("FREX\ntrigger", NODE),
                              ("readout,\nstamp $t_0$", NODE), ("threshold,\ncentroids", NODE)]):
     box(b, XS[k], YN, W, H, t, fc, FS)
@@ -581,9 +588,9 @@ for k, t in enumerate(["group by\n$t_0+y\\,t_\\mathrm{row}$", "triangulate,\nfil
     box(b, XS[k], YH, W, H, t, HOST, FS)
     if k:
         arrow(b, (XS[k] - G, YH + H / 2), (XS[k], YH + H / 2))
-b.plot([XS[4] + W / 2, XS[4] + W / 2, XS[0] + W / 2], [YN, 2.90, 2.90], color="k", lw=.7)   # node row -> host row
-arrow(b, (XS[0] + W / 2, 2.90), (XS[0] + W / 2, YH + H))
-b.text(7.3, 2.76, "UDP over Wi-Fi", fontsize=FS, ha="center", va="top")
+b.plot([XS[4] + W / 2, XS[4] + W / 2, XS[0] + W / 2], [YN, 2.55, 2.55], color="k", lw=.7)   # node row -> host row
+arrow(b, (XS[0] + W / 2, 2.55), (XS[0] + W / 2, YH + H))
+b.text(XS[4] + W / 2 - .22, 2.44, "UDP over Wi-Fi", fontsize=FS, ha="right", va="top")      # clear of both enclosures
 arrow(b, (XS[1] + W, YH + H / 2), (XS[1] + W + .75, YH + H / 2))                # output of the chain
 b.text(XS[1] + W + .9, YH + H / 2, "3-D track", fontsize=FS, ha="left", va="center")
 fig.tight_layout(pad=.1)
@@ -592,7 +599,7 @@ assert not clash, f"Fig. 2 (flow) layout clashes: {clash}"
 fig.savefig(OUT / "flow.pdf"); plt.close(fig)
 
 # ---- Fig 2: frame timeline of one node, to scale ----
-fig, c = plt.subplots(figsize=(3.5, 1.05)); c.set_axis_off()
+fig, c = plt.subplots(figsize=(3.5, 1.10)); c.set_axis_off()
 # (c) three consecutive frames on one node, to scale (ms from slot 1). Lanes: sensor, node CPU, Wi-Fi to host.
 # Frame n: trigger at slot n, frame start HwDelay later, readout RowSpan, then the sensor idles until the next
 # trigger. Low-latency mode (shipped): the loop grabs the frame of the current trigger; it reaches the detector EeReady after its start.
@@ -602,16 +609,16 @@ hst, p95 = float(N["EeHostMed"]), float(N["EeHostPn"])
 TMAX = 2 * P + d0 + hst + 3
 X0, X1 = 1.75, 9.75
 X = lambda t: X0 + (X1 - X0) * t / TMAX
-c.set_xlim(0, 10); c.set_ylim(-.6, 4.2)
+c.set_xlim(0, 10); c.set_ylim(-1.05, 4.75)
 LS, LN, LW = 2.75, 1.75, .75                                                      # lane heights
 for y, t in ((LS, "sensor"), (LN, "node CPU"), (LW, "Wi-Fi, host")):
-    c.text(0, y, t, fontsize=6.5, ha="left", va="center")
+    c.text(0, y, t, fontsize=FSMIN, ha="left", va="center")
 cols = ["#1f77b4", "#2ca02c", "#9467bd"]
 for n in range(3):
     t0 = n * P + d0
     col = cols[n]
-    c.add_patch(plt.Rectangle((X(t0), LS - .22), X(t0 + ro) - X(t0), .44, fc=col, ec="none", alpha=.85))
-    c.text((X(t0) + X(t0 + ro)) / 2, LS, f"F{n + 1}", fontsize=6, ha="center", va="center", color="white")
+    c.add_patch(plt.Rectangle((X(t0), LS - .32), X(t0 + ro) - X(t0), .64, fc=col, ec="none", alpha=.85))
+    c.text((X(t0) + X(t0 + ro)) / 2, LS, f"F{n + 1}", fontsize=FSMIN, ha="center", va="center", color="white")
     c.add_patch(plt.Rectangle((X(t0 + ro), LS - .07), X(min((n + 1) * P + d0, TMAX)) - X(t0 + ro), .14, fc="0.8", ec="none"))
     c.add_patch(plt.Rectangle((X(t0 + rdy), LN - .22), max(X(t0 + snd) - X(t0 + rdy), .09), .44, fc=col, ec="none"))
     c.add_patch(plt.Rectangle((X(t0 + snd), LW - .22), X(t0 + hst) - X(t0 + snd), .44, fc=col, ec="none", alpha=.55))
@@ -621,16 +628,18 @@ t0 = d0                                                                         
 c.plot([X(t0 + hst), X(t0 + p95)], [LW, LW], color=cols[0], lw=.8)
 c.plot([X(t0 + p95)] * 2, [LW - .15, LW + .15], color=cols[0], lw=.8)
 for n in range(4):                                                               # slot ticks = triggers
-    c.plot([X(n * P)] * 2, [-.05, 3.45], color="#d62728", lw=.6, ls="--", zorder=0)
-    c.text(X(n * P), 3.55, f"slot {n + 1}", fontsize=6, ha="center", va="bottom", color="#d62728")
+    c.plot([X(n * P)] * 2, [-.05, 3.90], color="#d62728", lw=.6, ls="--", zorder=0)
+    c.text(X(n * P), 4.00, f"slot {n + 1}", fontsize=FSMIN, ha="center", va="bottom", color="#d62728")
 c.plot([X(0), X(TMAX)], [-.05, -.05], color="k", lw=.6)
 for t in range(0, int(TMAX) + 1, 20):
     c.plot([X(t)] * 2, [-.05, -.15], color="k", lw=.6)
-    c.text(X(t), -.2, f"{t}", fontsize=6, ha="center", va="top")
-c.text(X(TMAX) + .05, -.05, "ms", fontsize=6, ha="left", va="center")
-c.text(X(d0 + p95), LW + .2, "p95", fontsize=5.5, ha="center", va="bottom", color=cols[0])
-c.text((X(d0 + ro) + X(P + d0)) / 2, LS + .12, "idle", fontsize=6, ha="center", va="bottom", color="0.2")
-c.text(X(d0 + ro / 2), LS + .25, "readout", fontsize=6, ha="center", va="bottom", color="0.2")
+    c.text(X(t), -.22, f"{t}", fontsize=FSMIN, ha="center", va="top")
+c.text((X(0) + X(TMAX)) / 2, -.72, "time after slot 1 (ms)", fontsize=FSMIN, ha="center", va="top")
+c.text(X(d0 + p95) + .10, LW, "p95", fontsize=FSMIN, ha="left", va="center", color=cols[0])
+# readout vs idle: both name a sensor-lane segment, so each gets a leader down to its own segment
+for xm, lab in (((X(d0) + X(d0 + ro)) / 2, "readout"), ((X(d0 + ro) + X(P + d0)) / 2, "idle")):
+    c.plot([xm, xm], [LS + .36, LS + .52], color="0.45", lw=.5)
+    c.text(xm, LS + .56, lab, fontsize=FSMIN, ha="center", va="bottom", color="0.2")
 
 fig.tight_layout(pad=.1)
 clash = layout_clashes(fig)

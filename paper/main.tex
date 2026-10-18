@@ -61,7 +61,7 @@ Work & Platform & Method (stamp) & Observable & Statistic, value \\
 \cite{fts} & ESP32-S3 & FTM fit (MAC HW) & oscilloscope & jitter$^c$, ${<}100$\,ns \\
 This & ESP32-S3 & FTM fit (MAC HW) & GPIO, LA$^d$ & \begin{tabular}[t]{@{}l@{}}SD \LiveFourSdLo--\LiveFourSdHi\us{},\\ max \LiveFourMaxLo--\LiveFourMaxHi\us{}\end{tabular} \\
 \bottomrule
-\end{tabular}\\[1pt]
+\end{tabular}\\[3.5pt]
 \parbox{\columnwidth}{\raggedright\scriptsize Observables differ, so rows are not a ranking. GPIO = general-purpose input/output pulse, LA = logic analyzer, RBIS = reference broadcast infrastructure sync., SW/HW = software/hardware, n.s. = not stated in abstract. $^a$Third ESP32 as observer. $^b$99th percentile at 100\,\% load. $^c$Project claim, not independently measured. $^d$Cameras idle, earlier firmware, 1-\textmu s output ticks.}
 \end{table}
 
@@ -95,7 +95,7 @@ Source & Rec. & $n$ & mean & SD & p95 & max \\
 \midrule
 \csname @@input\endcsname figures/table_records.tex
 \bottomrule
-\end{tabular}\\[2pt]
+\end{tabular}\\[3.5pt]
 \parbox{\columnwidth}{\raggedright\footnotesize C1/C2 = common-firmware campaign blocks. AP TSF is read through the ESP-IDF API (one unfiltered read), and NTP-style is unfiltered. H1--H3 = earlier live-FTM records after the epoch repair. L = cameras loaded at a $\approx$50-frames/s request rate.}
 \end{table}
 
@@ -147,7 +147,7 @@ Quantity (tracking, VGA) & SW & HW \\
 \midrule
 \csname @@input\endcsname figures/table_capture.tex
 \bottomrule
-\end{tabular}\\[1pt]
+\end{tabular}\\[3.5pt]
 \parbox{\columnwidth}{\raggedright\scriptsize Single paired run, \AbDur\,s per path. Delay = slot to capture timestamp. Spread = max$-$min capture timestamp across the four cameras in a slot. \emph{Delay-removed spread} = spread after subtracting each camera's median delay from the same run (in-sample). A clock-model error cancels in every row.}
 \end{table}
 
