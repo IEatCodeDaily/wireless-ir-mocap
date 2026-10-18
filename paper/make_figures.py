@@ -383,6 +383,22 @@ N.update({
 N.update({"ArmErrMedB": f"{AR2['err_median_mm']:.1f}", "ArmErrMaxB": f"{AR2['err_max_mm']:.1f}", "ArmRepeatB": f"{AR2['repeat_ir_dist_median_mm']:.1f}",
           "PairN": str(APR["pairs"]), "PairPoses": str(APR["poses"]), "PairRms": f"{APR['err_rms_mm']:.1f}", "PairMed": f"{APR['abs_median_mm']:.1f}",
           "PairLo": f"{APR['len_min_mm']:.0f}", "PairHi": f"{APR['len_max_mm']:.0f}"})
+# Follow-up split (2026-10-19, arm_split.py): static Calibrator logged at every visit; restarts with
+# the tracker's online per-camera pixel correction on vs off.
+AS = json.load((CAMP / "arm-split.stats.json").open())
+_on, _off = AS["arm-backlash.json"], AS["arm-backlash-biasoff.json"]
+# Arm return from the correction-on run: the condition whose residual is being explained (referee B1).
+N.update({"SplitArmA": f"{_on['A']['arm_median_mm']:.1f}", "SplitArmB": f"{_on['B']['arm_median_mm']:.1f}",
+          "SplitArmMax": f"{max(_on['A']['arm_max_mm'], _on['B']['arm_max_mm']):.1f}",
+          "SplitShift": f"{st.median([AS['settle']['bias_on']['shift_first8s_mm'], AS['settle']['bias_on_2']['shift_first8s_mm']]):.0f}",
+          "SplitShiftOff": f"{AS['settle']['bias_off']['shift_first8s_mm']:.1f}",
+          "SplitErrOff": f"{_off['B']['abs_err_median_mm']:.1f}",
+          "SplitPairRms": f"{_off['pairs']['rms_mm']:.1f}"})
+# claims: the arm returns sub-mm; bias learning moves the world by >10 mm after a start and not when off
+assert all(r[p]["arm_median_mm"] < 0.5 for r in (_on, _off) for p in "AB")
+assert AS["settle"]["bias_off"]["shift_first8s_mm"] < 1.0 < 10.0 < min(AS["settle"][k]["shift_first8s_mm"] for k in ("bias_on", "bias_on_2"))
+assert all(AS["settle"][k]["settle_s"] < 180 for k in ("bias_on", "bias_on_2"))   # "over ~2-3 minutes"
+assert _off["B"]["abs_err_median_mm"] < 1.5
 # claims: absolute (self-registered) error is a few mm and of the same size as the arm's own return-to-pose spread,
 # the IR point is >10x steadier than that, and the calibration-free pair lengths agree to ~2 mm RMS
 assert 2.0 < ARs["err_median_mm"] < 6.0 and 2.0 < AR2["err_median_mm"] < 6.0
