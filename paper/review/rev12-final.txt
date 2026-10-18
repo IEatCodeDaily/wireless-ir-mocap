@@ -149,13 +149,13 @@ Second, both counters are epoch-extended before ﬁtting. The local
                                                                                                       We report the signed mean and standard deviation (SD) and the 95th
 (wrap every 281.47 s). Third, Wi-Fi power saving is disabled.
                                                                                                       percentile (p95) and maximum of | offset | .
-                                                                                                         Five clock sources. Live FTM and its frozen model gave offsets far
+                                                                                                         Five clock sources. Live FTM and FTM holdover gave offsets
 C. Scheduling a shared instant
-                                                                                                      below the software-stamped sources (Table 2, Fig. 2). All run from one
-    To act at a shared time 𝑇 , a node inverts (1) to the local time                                  ﬁrmware image through the same MCPWM output (1-MHz timer).
-ℓ ∗ = (𝑇 − 𝑏)/𝑎 and arms a hardware timer. A GPIO pulse is the                                        No-sync maps the local MAC clock with unit slope. NTP-style is a
-timer’s compare output. A capture trigger is started by the timer’s                                   naive baseline that uses the RFC 5905 offset estimate over UDP with
-alarm interrupt, so only the interrupt latency (2–4 µs) separates them.                               software timestamps and no ﬁltering [10]. FTM holdover freezes the
+                                                                                                      far below the software-stamped sources (Table 2, Fig. 2). All run
+    To act at a shared time 𝑇 , a node inverts (1) to the local time                                  from one ﬁrmware image through the same MCPWM output (1-MHz
+ℓ ∗ = (𝑇 − 𝑏)/𝑎 and arms a hardware timer. A GPIO pulse is the                                        timer). No-sync maps the local MAC clock with unit slope. NTP-style
+timer’s compare output. A capture trigger is started by the timer’s                                   is the unﬁltered RFC 5905 offset estimate over UDP with software
+alarm interrupt, so only the interrupt latency (2–4 µs) separates them.                               timestamps [10]. Live FTM uses model (1) as reﬁtted every second,
 TABLE 3. Capture-Layer Timing in Each Node’s Own FTM Clock                                        slot 1                        slot 2                            slot 3                slot 4
 Estimate, Software (SW) vs Hardware (HW) Capture Path, in µs                                            readout          idle
                                                                                 sensor                    F1                                 F2                            F3
@@ -174,29 +174,29 @@ run (in-sample). A clock-model error cancels in every row.
                                                                                                     (a)        C2                                     (b)
                                                                                                                                              4
 
-ﬁrst valid model. The read paths differ. No-sync, holdover and FTM                            2         C3
+and FTM holdover keeps the ﬁrst valid ﬁt of a record unchanged.                               2         C3
                                                                                                                                              3
                                                                                     y (m)                                        |Δd| (mm)
-take the MAC clock as the narrowest of eight timer-bracketed reads
+The read paths differ. No-sync, holdover and live FTM read the
                                                                                                                                              2
-and reject a sample whose bracket exceeds 10 µs. AP TSF instead                               0                         C1
+MAC clock as the narrowest of eight timer-bracketed reads (bracket                            0                         C1
                                                                                                              Dobot
-takes one esp_wifi_get_tsf_time() call between two timer                                                                                     1
+≤10 µs). AP TSF instead takes one esp_wifi_get_tsf_time()                                                                                    1
                                                                                                           C0
-reads. The AP-TSF row is thus the beacon clock as the ESP-IDF                               −2
+call between two timer reads. AP TSF thus includes the API read                             −2
                                                                                                                                              0
-API exposes it, read latency included, a known limit of software-side                              −2               0                             0         200            400   600             800
+latency, a known limit of software-side stamps [26].                                               −2               0                             0         200            400   600             800
 
-stamps [26].                                                                                                 x (m)                                           marker speed (mm/s)
-   Live FTM (one record, 𝑛=180 offsets) had 32× lower SD and 30×
-lower p95 than AP TSF through this API (two records, 𝑛=358), and                Fig. 4. Robot-arm test. (a) Calibrated top view, cameras C0–C3
+   Live FTM (one record, 𝑛=180 offsets) had 32× lower SD and 30×                                             x (m)                                           marker speed (mm/s)
+lower p95 than AP TSF through this API (two records, 𝑛=358), and
+108× by maximum over unequal counts. With different read paths,                 Fig. 4. Robot-arm test. (a) Calibrated top view, cameras C0–C3
                                                                                 (arrows: optical axes), Dobot and swept area. (b) Deviation of the six
-108× by maximum over unequal counts. With different read paths,                 inter-LED distances of the four-LED marker from static vs. tracked
-these ratios cannot be attributed to the time source alone. Over 60 s,          speed, median and interquartile range per 100-mm/s bin. Dots are
-holdover (SD 0.63–0.77, max 1.94 µs) and live FTM (SD 0.60–0.67,                single distances, all shown. Reconstructions at or below 20 mm/s (253
+these ratios cannot be attributed to the time source alone. Over 60 s,          inter-LED distances of the four-LED marker from static vs. tracked
+holdover (SD 0.63–0.77, max 1.94 µs) and live FTM (SD 0.60–0.67,                speed, median and interquartile range per 100-mm/s bin. Dots are
+max 1.94 µs) records were indistinguishable. Over 60 s the ﬁtted rate           single distances, all shown. Reconstructions at or below 20 mm/s (253
                                                                                 of 4,013) and 0.3 s at each sweep end are excluded.
-max 1.94 µs) records were indistinguishable. The result characterizes
-the afﬁne model and output path, not live updating.
+alone holds the clock, so this comparison does not show the beneﬁt
+of live updating.
    Repeatability. The result held over four live-FTM records (C1 and            in its own clock estimate. The spread had a median/p95 of 538/540 µs,
 H1–H3, two sessions, H builds not archived). Per-record SD stayed               almost all of it the ﬁxed difference between per-camera median delays
 within 0.60–0.67 µs, and the largest offset within 1.56–1.94 µs.                (538.0 µs). Their order matched the per-camera exposure settings
