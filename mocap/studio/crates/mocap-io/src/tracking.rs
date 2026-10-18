@@ -470,7 +470,12 @@ impl Default for TrackingConfig {
             pixel_updates: false,
             body_tolerance_mm: 8.0,
             body_max_rms_mm: 5.0,
-            bias_learn_rate: 0.01,
+            /* Off: on the live rig (2026-10-19, restart-settle.json) learning
+             * ran every camera into the 4 px clamp and moved the whole tracked
+             * world ~13 mm over 100-170 s after each tracking start, which broke
+             * the arm registration (12 mm vs 0.8 mm off). Shape and jitter were
+             * unchanged with it off. Re-enable per rig via tracking.json. */
+            bias_learn_rate: 0.0,
             bias_max_px: 4.0,
             bias_max_speed: 100.0,
         }
