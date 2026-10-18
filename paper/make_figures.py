@@ -482,6 +482,12 @@ N.update({"EeDelivMed": f"{LAT['delivery_excess_us']['median'] / 1e3:.1f}", "EeS
 assert [N[k] for k in ("EeSlotMs", "EeReadyMs", "EeProcUs", "EeSendMs", "EeHostMed", "EeHostPn")] == \
     ["28.6", "18.2", "360", "18.6", "29.1", "60.6"], {k: N[k] for k in N if k.startswith("Ee")}
 assert LAT["fps"] == int(N["AbFps"]) and float(N["EeReadyMs"]) < float(N["EeSendMs"]) < float(N["EeHostMed"]) < float(N["EeHostPn"])
+# Rate ceiling of the shipped mode with no Studio cap (dataset fps-ceiling/nocap, fps_ceiling.py, 60 s per rate, 4 cameras)
+CEIL = {r["fps"]: r for r in json.load((CAMP / "fps-ceiling/nocap/fps_ceiling.stats.json").open())["rates"]}
+N.update({"CeilFps": "40", "CeilFull": f"{100 * CEIL[40]['full_slot_yield']:.1f}",
+          "CeilCamLo": f"{min(CEIL[40]['per_camera_fps'].values()):.1f}",
+          "CeilOverFps": "44", "CeilOverFull": f"{100 * CEIL[44]['full_slot_yield']:.0f}"})
+assert float(N["CeilFull"]) > 95 > float(N["CeilOverFull"]) and float(N["CeilCamLo"]) > 39, {k: N[k] for k in N if k.startswith("Ceil")}
 (OUT / "numbers.tex").write_text("".join(f"\\newcommand{{\\{k}}}{{{v}}}\n" for k, v in N.items()))
 cap = [  # Table 3 rows: quantity | tracking SW | tracking HW (FTM-timed tracking pair only; the AP-TSF-timed 40-min runs are not in it)
     (r"Delay (per-camera medians)", f"{N['SwDelayLo']}--{N['SwDelayHi']}", f"{N['HwDelayLo']}--{N['HwDelayHi']}"),

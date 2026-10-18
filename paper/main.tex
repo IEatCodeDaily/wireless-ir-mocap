@@ -164,7 +164,7 @@ The hardware path reduced the variable term of the capture delay to a few micros
 \label{fig:timeline}
 \end{figure}
 
-\textbf{Centroid delivery latency.} A slot's last packet reached the host about one frame period after capture (Fig.~\ref{fig:timeline}). In 90-s runs of the shipped mode at \AbFps{} frames/s, a frame reached the detector \EeReadyMs\,ms after its start, the centroids left \EeSendMs\,ms after it, and the last packet arrived after \EeHostMed\,ms median (p95 \EeHostPn\,ms, \EeHostHi\,ms median at \EeHostHiFps{} frames/s). Arrival is taken above the fastest delivery after removing a common host-to-node clock drift fitted to 10-s minima, so the shortest one-way delay is excluded. The tail is delivery variability (median arrival spread \EeSpreadMed\,ms across cameras).
+\textbf{Centroid delivery latency.} A slot's last packet reached the host about one frame period after capture (Fig.~\ref{fig:timeline}). In 90-s runs of the shipped mode at \AbFps{} frames/s, a frame reached the detector \EeReadyMs\,ms after its start, the centroids left \EeSendMs\,ms after it, and the last packet arrived after \EeHostMed\,ms median (p95 \EeHostPn\,ms, \EeHostHi\,ms median at \EeHostHiFps{} frames/s). Arrival is taken above the fastest delivery after removing a host-to-node drift fitted to 10-s minima, so the shortest one-way delay is excluded. The tail is delivery variability (median arrival spread \EeSpreadMed\,ms across cameras). The mode held \CeilFps{} frames/s on all four cameras (\CeilFull\,\% complete slots, 60\,s) and \CeilOverFull\,\% at \CeilOverFps.
 
 \begin{figure}[t]
 \centering
