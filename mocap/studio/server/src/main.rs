@@ -649,12 +649,11 @@ fn send_idempotent_cmd_with_retry(
  *   QVGA target 30 -> 29.7 fps                     (35 -> 17.5, 40 -> 20.0)
  *   HD   target 12 -> 11.1 fps, 13 skipped
  *
- * Re-measured again after the paced Y8 path moved to two framebuffers, which
+ * Before `vskip 4` + `lowlat` (pre-842af0eb), re-measured after the paced Y8
+ * path moved to two framebuffers, which
  * overlaps sensor readout with detection and drops grab from 27.7 ms to ~70 us:
  *   VGA  target 35 -> 34.7 fps, 3 skipped   (40 falls back to 19.9, 297 skipped)
  *   QVGA target 40 -> 39.6 fps, 5 skipped   (50 falls back to 18.8, 276 skipped)
- * Each sits just under its cliff: one step higher and the loop misses slots
- * and halves.
  *
  * Requests above these defaults are not refused. Measured 2026-10-18 on
  * 842af0eb (VGA vskip 4, hwtrig, lowlat, 4 nodes): 40 fps -> 39.4-40.0 per
@@ -668,6 +667,13 @@ fn paced_tracking_fps(resolution: &str) -> u32 {
         "vga" => 35,
         _ => 12,
     }
+}
+
+/* The rate both the node and the estimator use. The firmware clamps `mode live`
+ * to 1..=1000 (live_track.c); clamp here too, or an over-range request runs the
+ * nodes and the estimator's trigger-identity grid on different periods. */
+fn tracking_fps(resolution: &str, fps_override: Option<u32>) -> u32 {
+    fps_override.unwrap_or_else(|| paced_tracking_fps(resolution)).clamp(1, 1000)
 }
 
 fn verify_mode_readback(reply: &str, expected: &str) -> Result<(), String> {
@@ -5790,7 +5796,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                      * window joins only frames of the SAME trigger and
                      * cross-trigger triangulation cannot happen.
                      * ponytail: one fps fleet-wide; per-node rates need a common grid. */
-                    let fps = fps_override.unwrap_or_else(|| paced_tracking_fps(&resolution)).max(1);
+                    let fps = tracking_fps(&resolution, fps_override);
                     estimator.slot_period_ps = 1_000_000_000_000 / u64::from(fps);
                     estimator.sync_window_s = 0.0;
                     let (min_cameras, two_ray_gate_mm) = *state.tracker_knobs.lock();
@@ -5860,7 +5866,7 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
                             ip,
                             &format!(
                                 "mode live {} {resolution} --nomesh",
-                                fps_override.unwrap_or_else(|| paced_tracking_fps(&resolution))
+                                tracking_fps(&resolution, fps_override)
                             ),
                             "LIVE_TRACK",
                         )

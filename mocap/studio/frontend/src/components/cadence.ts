@@ -3,7 +3,7 @@
  * Kept free of JSX so it can be exercised directly by a Node self-check. */
 import type { SyncSweepHistoryEntry, SyncSweepStream } from "@/lib/api";
 
-export const CADENCE_PRESETS = [5, 10, 15, 20, 25, 30, 50, 60, 90, 100, 120] as const;
+export const CADENCE_PRESETS = [5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 90, 100, 120] as const;
 export const CADENCE_MIN = 1;
 export const CADENCE_MAX = 120;
 

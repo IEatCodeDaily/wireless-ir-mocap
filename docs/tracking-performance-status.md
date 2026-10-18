@@ -135,6 +135,11 @@ readily.
 
 ## 4. The 34 fps ceiling, explained
 
+> Superseded 2026-10-18 by `ftm-camera-timesync-dataset/campaign-2026-10-17/fps-ceiling`:
+> with `vskip 4` + `lowlat` (build 842af0eb) all four cameras hold 40 fps with 98.4 % complete
+> slots, and shortening VTS does not move the cliff (the frame-ready time binds, not the
+> sensor period). The numbers below are the pre-optimization build.
+
 ```
 frame period = HTS * VTS / SCLK = 2060 * 984 / 80 MHz = 25.34 ms = 39.5 fps
 ```
