@@ -655,7 +655,7 @@ fn send_idempotent_cmd_with_retry(
  *   QVGA target 40 -> 39.6 fps, 5 skipped   (50 falls back to 18.8, 276 skipped)
  * Each sits just under its cliff: one step higher and the loop misses slots
  * and halves. */
-const MAX_VGA_TRACKING_FPS: u32 = 38;
+const MAX_VGA_TRACKING_FPS: u32 = 40;
 
 fn paced_tracking_fps(resolution: &str) -> u32 {
     match resolution {
@@ -5687,7 +5687,10 @@ async fn set_tracking_selected(state: AppState, enabled: bool, targets: Vec<u8>,
     }
     /* One FREX exposure per slot can't beat the sensor frame (VGA: VTS 984 x
      * 25.75 us rows = 25.3 ms). Measured 2026-09-28: 36-38 fps held on all 4
-     * nodes; 39+ collapsed every node to <1 fps (98% capture_fail).
+     * nodes; 39+ collapsed every node to <1 fps (98% capture_fail). Re-measured
+     * 2026-10-18 on 842af0eb (vskip 4 + lowlat): one node held 40, 45 skipped
+     * ~20 slots/10 s, 50 halved; the sensor frame (25.3 ms < 25.0 ms slot at
+     * 40) is the hard edge, so 40 is the ceiling.
      * ponytail: VGA only; measure qvga/hd before adding their ceilings. */
     if resolution == "vga" && fps_override.is_some_and(|fps| fps > MAX_VGA_TRACKING_FPS) {
         return Err(ApiError(format!("VGA tracking tops out at {MAX_VGA_TRACKING_FPS} fps (sensor frame is 25.3 ms)")));
