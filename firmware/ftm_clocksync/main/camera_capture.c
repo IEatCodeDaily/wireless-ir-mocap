@@ -1989,10 +1989,28 @@ static uint16_t s_tracking_hts = 2060;
  * to tell from the UI what exposure or gain the sensor settled on. These read
  * the OV5640's live registers: exposure is a 20-bit value in 1/16 row units
  * across 0x3500-0x3502, gain is 10 bits across 0x350a-0x350b in 1/16 steps. */
+/* Every sensor register access must hold the sensor lock: `cam hwtrig on`
+ * drives the I2C controller directly between driver transactions and only the
+ * lock keeps the two apart. These readers once ran unlocked from the console
+ * task (Studio's `cam tune` polling); a collision corrupted bus traffic, read
+ * back garbage HTS/VTS and zeroed the AWB gains (0x3400-0x3405), which turns
+ * the Y8 frame black until tracking restarts. */
+static bool camera_read_live_exposure_locked(uint32_t *out_rows, uint16_t *out_gain_q4,
+                                             uint16_t *out_hts, uint16_t *out_vts);
+
 bool camera_read_live_exposure(uint32_t *out_rows, uint16_t *out_gain_q4,
                                uint16_t *out_hts, uint16_t *out_vts)
 {
-    if (!s_inited) return false;
+    if (!sensor_lifetime_take()) return false;
+    bool ok = camera_read_live_exposure_locked(out_rows, out_gain_q4, out_hts, out_vts);
+    sensor_lifetime_give();
+    return ok;
+}
+
+static bool camera_read_live_exposure_locked(uint32_t *out_rows, uint16_t *out_gain_q4,
+                                             uint16_t *out_hts, uint16_t *out_vts)
+{
+    if (!s_inited || !s_sensor_lifetime_ready) return false;
     sensor_t *s = esp_camera_sensor_get();
     if (!s || !s->get_reg) return false;
     int hi = s->get_reg(s, 0x3500, 0xff);
@@ -2077,10 +2095,13 @@ uint32_t camera_row_period_ns(void)
      * reprograms the clock without updating it. Trusting the cache reported
      * 112.5 MHz on a sensor actually running at 135 MHz (row 18311 ns vs a
      * true 15259 ns). The live registers cannot go stale. */
-    uint32_t sclk_khz = camera_sclk_khz_from_pll();
+    if (!sensor_lifetime_take()) return 0;
+    uint32_t sclk_khz = s_sensor_lifetime_ready ? camera_sclk_khz_from_pll() : 0;
+    bool live = camera_read_live_exposure_locked(&rows, &gain, &hts, &vts);
+    sensor_lifetime_give();
     if (!sclk_khz) sclk_khz = s_tracking_sclk_khz;
     if (!sclk_khz) return 0;
-    if (!camera_read_live_exposure(&rows, &gain, &hts, &vts) || !hts) return 0;
+    if (!live || !hts) return 0;
     cached_ns = (uint32_t)(((uint64_t)hts * 1000000ULL) / sclk_khz);
     return cached_ns;
 }
