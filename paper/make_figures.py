@@ -483,6 +483,18 @@ N.update({"EeDelivMed": f"{LAT['delivery_excess_us']['median'] / 1e3:.1f}", "EeS
           "EeHostHiFps": str(max(LATF["rates"], key=lambda r: r["capture_to_last_camera_at_host_us"]["median"])["fps"]),
           "EeHostHi": f"{max(r['capture_to_last_camera_at_host_us']['median'] for r in LATF['rates']) / 1e3:.1f}",
           "EeRttMed": f"{np.median([v['median'] for v in LATF['icmp_rtt_ms'].values()]):.1f}"})
+# Host side of the chain: per-packet server cost (parse + handle, which includes the estimator solve) from the
+# replay benchmark through the real packet path (campaign host_bench.log, 4 markers, worst of pixel/point mode),
+# times 4 packets per slot. A complete slot is solved on its last packet, so pose = last packet + this.
+HB = [l.split("|") for l in (CAMP / "host_bench.log").read_text().splitlines() if l.startswith(("pixel |", "point |"))]
+HB = [r for r in HB if int(r[1]) == 4]
+assert len(HB) == 2
+SOLVE_MS = max(float(r[3]) + float(r[4]) for r in HB) * 4 / 1e3
+N.update({"EeSolveMs": f"{SOLVE_MS:.1f}",
+          "EePoseMed": f"{(LAT['capture_to_last_camera_at_host_us']['median'] / 1e3 + SOLVE_MS):.1f}",
+          "EePosePn": f"{(LAT['capture_to_last_camera_at_host_us']['p95'] / 1e3 + SOLVE_MS):.1f}",
+          "EeRttLo": f"{max(v['p5'] for v in LATF['icmp_rtt_ms'].values()):.0f}"})
+assert SOLVE_MS < .5 and float(N["EePoseMed"]) >= float(N["EeHostMed"])
 assert [N[k] for k in ("EeSlotMs", "EeReadyMs", "EeProcUs", "EeSendMs", "EeHostMed", "EeHostPn")] == \
     ["28.6", "18.2", "360", "18.6", "29.1", "60.6"], {k: N[k] for k in N if k.startswith("Ee")}
 assert LAT["fps"] == int(N["AbFps"]) and float(N["EeReadyMs"]) < float(N["EeSendMs"]) < float(N["EeHostMed"]) < float(N["EeHostPn"])
@@ -598,50 +610,27 @@ clash = layout_clashes(fig)
 assert not clash, f"Fig. 2 (flow) layout clashes: {clash}"
 fig.savefig(OUT / "flow.pdf"); plt.close(fig)
 
-# ---- Fig 2: frame timeline of one node, to scale ----
-fig, c = plt.subplots(figsize=(3.5, 1.10)); c.set_axis_off()
-# (c) three consecutive frames on one node, to scale (ms from slot 1). Lanes: sensor, node CPU, Wi-Fi to host.
-# Frame n: trigger at slot n, frame start HwDelay later, readout RowSpan, then the sensor idles until the next
-# trigger. Low-latency mode (shipped): the loop grabs the frame of the current trigger; it reaches the detector EeReady after its start.
-P = float(N["EeSlotMs"]); d0 = float(N["HwDelayLo"]) / 1e3
-ro, rdy, snd = float(N["RowSpanMs"]), float(N["EeReadyMs"]), float(N["EeSendMs"])
-hst, p95 = float(N["EeHostMed"]), float(N["EeHostPn"])
-TMAX = 2 * P + d0 + hst + 3
-X0, X1 = 1.75, 9.75
-X = lambda t: X0 + (X1 - X0) * t / TMAX
-c.set_xlim(0, 10); c.set_ylim(-1.05, 4.75)
-LS, LN, LW = 2.75, 1.75, .75                                                      # lane heights
-for y, t in ((LS, "sensor"), (LN, "node CPU"), (LW, "Wi-Fi, host")):
-    c.text(0, y, t, fontsize=FSMIN, ha="left", va="center")
-cols = ["#1f77b4", "#2ca02c", "#9467bd"]
-for n in range(3):
-    t0 = n * P + d0
-    col = cols[n]
-    c.add_patch(plt.Rectangle((X(t0), LS - .32), X(t0 + ro) - X(t0), .64, fc=col, ec="none", alpha=.85))
-    c.text((X(t0) + X(t0 + ro)) / 2, LS, f"F{n + 1}", fontsize=FSMIN, ha="center", va="center", color="white")
-    c.add_patch(plt.Rectangle((X(t0 + ro), LS - .07), X(min((n + 1) * P + d0, TMAX)) - X(t0 + ro), .14, fc="0.8", ec="none"))
-    c.add_patch(plt.Rectangle((X(t0 + rdy), LN - .22), max(X(t0 + snd) - X(t0 + rdy), .09), .44, fc=col, ec="none"))
-    c.add_patch(plt.Rectangle((X(t0 + snd), LW - .22), X(t0 + hst) - X(t0 + snd), .44, fc=col, ec="none", alpha=.55))
-    c.annotate("", (X(t0 + rdy), LN + .25), (X(t0 + ro), LS - .25),
-               arrowprops=dict(arrowstyle="->", lw=.5, color=col, shrinkA=0, shrinkB=0, connectionstyle="arc3,rad=-.15"))
-t0 = d0                                                                          # p95 whisker and labels on frame 1
-c.plot([X(t0 + hst), X(t0 + p95)], [LW, LW], color=cols[0], lw=.8)
-c.plot([X(t0 + p95)] * 2, [LW - .15, LW + .15], color=cols[0], lw=.8)
-for n in range(4):                                                               # slot ticks = triggers
-    c.plot([X(n * P)] * 2, [-.05, 3.90], color="#d62728", lw=.6, ls="--", zorder=0)
-    c.text(X(n * P), 4.00, f"slot {n + 1}", fontsize=FSMIN, ha="center", va="bottom", color="#d62728")
-c.plot([X(0), X(TMAX)], [-.05, -.05], color="k", lw=.6)
-for t in range(0, int(TMAX) + 1, 20):
-    c.plot([X(t)] * 2, [-.05, -.15], color="k", lw=.6)
-    c.text(X(t), -.22, f"{t}", fontsize=FSMIN, ha="center", va="top")
-c.text((X(0) + X(TMAX)) / 2, -.72, "time after slot 1 (ms)", fontsize=FSMIN, ha="center", va="top")
-c.text(X(d0 + p95) + .10, LW, "p95", fontsize=FSMIN, ha="left", va="center", color=cols[0])
-# readout vs idle: both name a sensor-lane segment, so each gets a leader down to its own segment
-for xm, lab in (((X(d0) + X(d0 + ro)) / 2, "readout"), ((X(d0 + ro) + X(P + d0)) / 2, "idle")):
-    c.plot([xm, xm], [LS + .36, LS + .52], color="0.45", lw=.5)
-    c.text(xm, LS + .56, lab, fontsize=FSMIN, ha="center", va="bottom", color="0.2")
-
-fig.tight_layout(pad=.1)
+# ---- Fig 4: end-to-end latency of one slot, frame start -> pose (shipped mode, medians, p95 whisker) ----
+rdy, snd, hst, hp95 = (float(N[k]) for k in ("EeReadyMs", "EeSendMs", "EeHostMed", "EeHostPn"))
+pose, pp95, P = float(N["EePoseMed"]), float(N["EePosePn"]), float(N["EeSlotMs"])
+STAGES = [("readout (node)", 0, rdy, "#1f77b4"), ("detect, send (node)", rdy, snd, "#1f77b4"),
+          ("Wi-Fi, last camera", snd, hst, "#9467bd"), ("solve (host)", hst, pose, "#2ca02c")]
+fig, c = plt.subplots(figsize=(3.5, 1.25))
+for i, (lab, t0, t1, col) in enumerate(STAGES):
+    c.barh(i, max(t1 - t0, .35), left=t0, height=.55, color=col, ec="none")
+    wide = t1 - t0 > 6                                                           # wide bars carry their value inside
+    c.text((t0 + t1) / 2 if wide else max(t1, t0 + .35) + .8, i, f"{t1 - t0:.1f}", fontsize=FSMIN, va="center",
+           ha="center" if wide else "left", color="white" if wide else "k")
+c.plot([hst, hp95], [2, 2], color="#9467bd", lw=.8); c.plot([hp95] * 2, [1.8, 2.2], color="#9467bd", lw=.8)
+c.text(hp95 + .8, 2, f"p95 {hp95:.1f}", fontsize=FSMIN, va="center", color="#9467bd")
+c.axvline(P, ls="--", lw=.6, color="#d62728", zorder=0)
+c.text(P + .8, -.45, f"next frame, {P:.1f}", fontsize=FSMIN, ha="left", va="center", color="#d62728")
+c.set_yticks(range(len(STAGES)), [s_[0] for s_ in STAGES], fontsize=FSMIN); c.invert_yaxis()
+c.set_ylim(3.5, -.8); c.set_xlim(0, 75); c.grid(axis="y", visible=False)
+c.set_xlabel("time after frame start (ms)", fontsize=FSMIN)
+c.tick_params(labelsize=FSMIN, length=2)
+fig.tight_layout(pad=.4)
 clash = layout_clashes(fig)
-assert not clash, f"Fig. 2 layout clashes: {clash}"
+assert not clash, f"Fig. 4 (latency) layout clashes: {clash}"
+assert abs(pose - (STAGES[-1][2])) < 1e-9 and STAGES[0][1] == 0 and all(a_[2] == b_[1] for a_, b_ in zip(STAGES, STAGES[1:]))
 fig.savefig(OUT / "timeline.pdf"); plt.close(fig)
