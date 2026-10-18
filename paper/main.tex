@@ -34,37 +34,19 @@ Clock synchronization, fine timing measurement (FTM), IEEE 802.11, ESP32, motion
 \maketitle
 
 \section{Introduction}
+Triangulating a marker from several cameras requires simultaneous views, since at 1\,m/s a marker moves 1\,mm per millisecond. Testbeds and triggered cameras use trigger wiring \cite{deng2020,castillo2023}. Low-cost systems align streams after capture. They use inertial data, motion or epipolar geometry, or Global Positioning System (GPS) time stamps with inter-sensor skew up to 40\,ms \cite{siaw2023,li2025,aakanksha2025,maswoswere2026}. Phone cameras reach sub-millisecond alignment with Wi-Fi software sync or a triggered companion \cite{ansari2019,akhmetyanov2021,faizullin2022}.
+
+Wireless nodes are hard to align because each runs on its own crystal and all share one contended 2.4-GHz channel. Network Time Protocol (NTP)-style exchanges over the User Datagram Protocol (UDP) stamp packets above the Wi-Fi stack and absorb its queueing delay \cite{rfc5905}. The access point (AP) timing synchronization function (TSF) is a \mbox{1-\us{}} beacon counter used by WLAN schemes \cite{ieee80211,mahmood2017,mahmood2017survey}. The Precision Time Protocol (PTP) needs timestamps that WLAN hardware rarely provides \cite{ptpwlan2009}. Reference-broadcast schemes stamp in software \cite{elson2002,gundall2025}.
+
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\columnwidth]{figures/system.pdf}
 \caption{(a) System and clock-layer test setup. The responder (reference) is node~2 in the GPIO tests (shown) and node~0 in the capture tests. (b) End-to-end flow of one slot.}
 \label{fig:system}
 \end{figure}
-\begin{table}[!b]
-\centering
-\caption{Comparison With Prior Wireless Time Alignment}
-\label{tab:prior}
-\footnotesize\setlength{\tabcolsep}{1.6pt}
-\begin{tabular}{@{}lllll@{}}
-\toprule
-Work & Platform & Method (stamp) & Observable & Statistic, value \\
-\midrule
-\cite{gundall2025} & ESP32 & RBIS (SW) & GPIO$^a$ & max, $\pm25$\us{} \\
-\cite{mohan2022} & ns-3 & FTM-to-PTP & simulated & n.s. \\
-\cite{song2025} & FPGA MAC & handshake (HW) & n.s. & p99$^b$, ${\le}1$\us{} \\
-\cite{fts} & ESP32-S3 & FTM fit (MAC HW) & oscilloscope & jitter$^c$, ${<}100$\,ns \\
-This & ESP32-S3 & FTM fit (MAC HW) & GPIO, LA$^d$ & \begin{tabular}[t]{@{}l@{}}SD \LiveFourSdLo--\LiveFourSdHi\us{},\\ max \LiveFourMaxLo--\LiveFourMaxHi\us{}\end{tabular} \\
-\bottomrule
-\end{tabular}\\[1pt]
-\parbox{\columnwidth}{\raggedright\scriptsize Observables differ, so rows are not a ranking. GPIO = general-purpose input/output pulse, LA = logic analyzer, RBIS = reference broadcast infrastructure sync., SW/HW = software/hardware, n.s. = not stated in abstract. $^a$Third ESP32 as observer. $^b$99th percentile at 100\,\% load. $^c$Project claim, not independently measured. $^d$Cameras idle, earlier firmware, 1-\textmu s output ticks.}
-\end{table}
-Triangulating a marker from several cameras requires simultaneous views, since at 1\,m/s a marker moves 1\,mm per millisecond. Testbeds and triggered cameras use trigger wiring \cite{deng2020,castillo2023}. Low-cost systems align streams after capture instead. They use inertial data, motion or epipolar geometry, or Global Positioning System (GPS) time stamps with inter-sensor skew up to 40\,ms \cite{siaw2023,li2025,aakanksha2025,maswoswere2026}. Phone cameras reach sub-millisecond alignment with Wi-Fi software sync or a triggered companion \cite{ansari2019,akhmetyanov2021,faizullin2022}.
+IEEE~802.11 FTM, designed for ranging, gives better stamps because the radio's medium access control (MAC) firmware stamps its frames below the host stack \cite{ieee80211,ibrahim2018,ftmsurvey2025}. ESP32-class chips expose these stamps \cite{barral2022}. IEEE~802.1AS-2020 specifies PTP over 802.11 with FTM timestamps \cite{ieee8021as}. It has been mapped to PTP in simulation \cite{mohan2022}. It has also been used for frequency transfer on the ESP32-S3 \cite{ftmfreq2026}. A custom field-programmable gate array (FPGA) MAC keeps 99\,\% of errors within 1\us{} at full load \cite{song2025}. The open-source Fine Time Sync project drives an ESP32-S3 pulse timer from an FTM regression model \cite{fts}. FTM synchronization on the ESP32 is thus not new.
 
-Wireless nodes are hard to align because each runs on its own crystal and all share one contended 2.4-GHz channel. Network Time Protocol (NTP)-style exchanges over the User Datagram Protocol (UDP) stamp packets above the Wi-Fi stack and absorb its queueing delay \cite{rfc5905}. The access point (AP) timing synchronization function (TSF) is a \mbox{1-\us{}} beacon counter used by several WLAN schemes \cite{ieee80211,mahmood2017,mahmood2017survey}. The Precision Time Protocol (PTP) needs timestamps that WLAN hardware rarely provides \cite{ptpwlan2009}. Reference-broadcast schemes stamp in software \cite{elson2002,gundall2025}.
-
-IEEE~802.11 FTM, designed for ranging, gives better stamps because the radio's medium access control (MAC) firmware stamps its frames below the host stack \cite{ieee80211,ibrahim2018,ftmsurvey2025}. ESP32-class chips expose these stamps \cite{barral2022}. IEEE~802.1AS-2020 specifies PTP over 802.11 with FTM timestamps \cite{ieee8021as}. It has been mapped to PTP in simulation \cite{mohan2022}. It has also been used for frequency transfer on the ESP32-S3 \cite{ftmfreq2026}. A custom field-programmable gate array (FPGA) MAC keeps 99\,\% of errors within 1\us{} at full load \cite{song2025}. The open-source Fine Time Sync project drives an ESP32-S3 pulse timer from an FTM regression model \cite{fts}. FTM synchronization on the ESP32 is therefore not new here.
-
-What is missing is a separate account of the two timing terms that a wireless camera node adds. A node clock can be aligned to a microsecond while the capture path still adds a variable delay. This letter measures each term on its own build and contributes (1) an external characterization of FTM clock alignment on a fixed output path, with a timer-backend study and a five-source comparison, and (2) a same-session comparison of software and hardware capture timing in a working infrared tracker built on OV5640 sensors (prior work in Table~\ref{tab:prior}).
+What is missing is a separate account of the two timing terms that a wireless camera node adds. A node clock can be aligned to a microsecond while the capture path still adds a variable delay. This letter measures each term on its own build and contributes (1) an external characterization of FTM clock alignment on a fixed output path, with a timer-backend study and a five-source comparison, and (2) a same-session comparison of software and hardware capture timing in a working infrared tracker built on OV5640 sensors.
 
 
 \section{System}
@@ -114,6 +96,25 @@ In the FREX mode used (register 0x3B07${}={}$0x01), the trigger resets all rows 
 Row $y$ integrates from the reset to its own readout, so its effective instant moves by $t_\text{row}/2$ to $t_\text{row}$ per row, depending on the exposure (not recorded per run). Each packet carries $t_0$ on the shared clock and $t_\text{row}$. The host stamps each marker at the full slope, $t = t_0 + y\,t_\text{row}$ with $y$ the output-row index, and groups by that time \cite{rollingsync2017}. Up to half of the row offset thus remains uncertain.
 
 \section{Clock Layer: GPIO Output Phase}
+\begin{table}[t]
+\centering
+\caption{Comparison With Prior Wireless Time Alignment}
+\label{tab:prior}
+\footnotesize\setlength{\tabcolsep}{1.6pt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Work & Platform & Method (stamp) & Observable & Statistic, value \\
+\midrule
+\cite{gundall2025} & ESP32 & RBIS (SW) & GPIO$^a$ & max, $\pm25$\us{} \\
+\cite{mohan2022} & ns-3 & FTM-to-PTP & simulated & n.s. \\
+\cite{song2025} & FPGA MAC & handshake (HW) & n.s. & p99$^b$, ${\le}1$\us{} \\
+\cite{fts} & ESP32-S3 & FTM fit (MAC HW) & oscilloscope & jitter$^c$, ${<}100$\,ns \\
+This & ESP32-S3 & FTM fit (MAC HW) & GPIO, LA$^d$ & \begin{tabular}[t]{@{}l@{}}SD \LiveFourSdLo--\LiveFourSdHi\us{},\\ max \LiveFourMaxLo--\LiveFourMaxHi\us{}\end{tabular} \\
+\bottomrule
+\end{tabular}\\[1pt]
+\parbox{\columnwidth}{\raggedright\scriptsize Observables differ, so rows are not a ranking. GPIO = general-purpose input/output pulse, LA = logic analyzer, RBIS = reference broadcast infrastructure sync., SW/HW = software/hardware, n.s. = not stated in abstract. $^a$Third ESP32 as observer. $^b$99th percentile at 100\,\% load. $^c$Project claim, not independently measured. $^d$Cameras idle, earlier firmware, 1-\textmu s output ticks.}
+\end{table}
+
 \textbf{Method.} Every node drives a 50-ms pulse on GPIO pin 41 once per predicted shared second, and the responder (node~2) is the reference (Fig.~\ref{fig:system}a). A Saleae Logic analyzer sampled all four outputs at 16\,MS/s (62.5-ns resolution) over 60-s records with a common ground. Follower edges (HIGH width 40--65\,ms) are matched one-to-one to reference edges within $\pm0.5$\,s, without outlier removal or detrending. Analyzer time-outs left nine of fifteen planned records. We report the signed mean and standard deviation (SD) and the 95th percentile (p95) and maximum of $|$offset$|$.
 
 \textbf{Five clock sources.} Live FTM and FTM holdover gave offsets far below the software-stamped sources (Table~\ref{tab:sources}, Fig.~\ref{fig:sources}). All run from one firmware image through the same MCPWM output (1-MHz timer). No-sync maps the local MAC clock with unit slope. NTP-style is the unfiltered RFC~5905 offset estimate over UDP with software timestamps \cite{rfc5905}. \emph{Live FTM} uses model (1) as refitted every second, and \emph{FTM holdover} keeps the first valid fit of a record unchanged. The read paths differ. No-sync, holdover and live FTM read the MAC clock as the narrowest of eight timer-bracketed reads (bracket ${\le}10$\us{}). AP TSF instead takes one \texttt{esp\_wifi\_get\_tsf\_time()} call between two timer reads. AP TSF thus includes the API read latency, a known limit of software-side stamps \cite{mahmood2014}.
@@ -122,7 +123,7 @@ Live FTM (one record, $n{=}\LiveN$ offsets) had \TsfSdRatio$\times$ lower SD and
 
 
 
-\textbf{Repeatability.} The result held over four live-FTM records (C1 and H1--H3, two sessions, H builds not archived). Per-record SD stayed within \LiveFourSdLo--\LiveFourSdHi\us{}, and the largest offset within \LiveFourMaxLo--\LiveFourMaxHi\us{}.
+\textbf{Repeatability.} The result held over four live-FTM records (C1 and H1--H3, two sessions, H builds not archived). Per-record SD stayed within \LiveFourSdLo--\LiveFourSdHi\us{}, and the largest offset within \LiveFourMaxLo--\LiveFourMaxHi\us{} (prior work in Table~\ref{tab:prior}).
 
 Quantization of two 1-\textmu s MCPWM ticks alone has an SD of $\sqrt{2/12}{=}\QuantDiffSd$\us{}, so this path cannot resolve the sub-100-ns jitter reported for Fine Time Sync \cite{fts}.
 
