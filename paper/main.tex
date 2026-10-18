@@ -34,15 +34,13 @@ Clock synchronization, fine timing measurement (FTM), IEEE 802.11, ESP32, motion
 \maketitle
 
 \section{Introduction}
-Triangulating a marker from several cameras requires simultaneous views, since at 1\,m/s a marker moves 1\,mm per millisecond. Testbeds and triggered cameras use trigger wiring \cite{deng2020,castillo2023}. Low-cost systems align streams after capture instead. They use inertial data, motion or epipolar geometry, or Global Positioning System (GPS) time stamps with inter-sensor skew up to 40\,ms \cite{siaw2023,li2025,aakanksha2025,maswoswere2026}. Phone cameras reach sub-millisecond alignment with Wi-Fi software sync or a triggered companion \cite{ansari2019,akhmetyanov2021,faizullin2022}.
-
-Wireless nodes are hard to align because each runs on its own crystal and all share one contended 2.4-GHz channel. Network Time Protocol (NTP)-style exchanges over the User Datagram Protocol (UDP) stamp packets above the Wi-Fi stack and absorb its queueing delay \cite{rfc5905}. The access point (AP) timing synchronization function (TSF) is a \mbox{1-\us{}} beacon counter used by several WLAN schemes \cite{ieee80211,mahmood2017,mahmood2017survey}. The Precision Time Protocol (PTP) needs timestamps that WLAN hardware rarely provides \cite{ptpwlan2009}. Reference-broadcast schemes stamp in software \cite{elson2002,gundall2025}.
-
-IEEE~802.11 FTM, designed for ranging, gives better stamps because the radio's medium access control (MAC) firmware stamps its frames below the host stack \cite{ieee80211,ibrahim2018,ftmsurvey2025}. ESP32-class chips expose these stamps \cite{barral2022}. IEEE~802.1AS-2020 specifies PTP over 802.11 with FTM timestamps \cite{ieee8021as}. It has been mapped to PTP in simulation \cite{mohan2022}. It has also been used for frequency transfer on the ESP32-S3 \cite{ftmfreq2026}. A custom field-programmable gate array (FPGA) MAC keeps 99\,\% of errors within 1\us{} at full load \cite{song2025}. The open-source Fine Time Sync project drives an ESP32-S3 pulse timer from an FTM regression model \cite{fts}. FTM synchronization on the ESP32 is therefore not new here.
-
-What is missing is a separate account of the two timing terms that a wireless camera node adds. A node clock can be aligned to a microsecond while the capture path still adds a variable delay. This letter measures each term on its own build and contributes (1) an external characterization of FTM clock alignment on a fixed output path, with a timer-backend study and a five-source comparison, and (2) a same-session comparison of software and hardware capture timing in a working infrared tracker built on OV5640 sensors (prior work in Table~\ref{tab:prior}).
-
-\begin{table}[t]
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/system.pdf}
+\caption{(a) System and clock-layer test setup. The responder (reference) is node~2 in the GPIO tests (shown) and node~0 in the capture tests. (b) End-to-end flow of one slot.}
+\label{fig:system}
+\end{figure}
+\begin{table}[!b]
 \centering
 \caption{Comparison With Prior Wireless Time Alignment}
 \label{tab:prior}
@@ -60,16 +58,18 @@ This & ESP32-S3 & FTM fit (MAC HW) & GPIO, LA$^d$ & \begin{tabular}[t]{@{}l@{}}S
 \end{tabular}\\[1pt]
 \parbox{\columnwidth}{\raggedright\scriptsize Observables differ, so rows are not a ranking. GPIO = general-purpose input/output pulse, LA = logic analyzer, RBIS = reference broadcast infrastructure sync., SW/HW = software/hardware, n.s. = not stated in abstract. $^a$Third ESP32 as observer. $^b$99th percentile at 100\,\% load. $^c$Project claim, not independently measured. $^d$Cameras idle, earlier firmware, 1-\textmu s output ticks.}
 \end{table}
+Triangulating a marker from several cameras requires simultaneous views, since at 1\,m/s a marker moves 1\,mm per millisecond. Testbeds and triggered cameras use trigger wiring \cite{deng2020,castillo2023}. Low-cost systems align streams after capture instead. They use inertial data, motion or epipolar geometry, or Global Positioning System (GPS) time stamps with inter-sensor skew up to 40\,ms \cite{siaw2023,li2025,aakanksha2025,maswoswere2026}. Phone cameras reach sub-millisecond alignment with Wi-Fi software sync or a triggered companion \cite{ansari2019,akhmetyanov2021,faizullin2022}.
+
+Wireless nodes are hard to align because each runs on its own crystal and all share one contended 2.4-GHz channel. Network Time Protocol (NTP)-style exchanges over the User Datagram Protocol (UDP) stamp packets above the Wi-Fi stack and absorb its queueing delay \cite{rfc5905}. The access point (AP) timing synchronization function (TSF) is a \mbox{1-\us{}} beacon counter used by several WLAN schemes \cite{ieee80211,mahmood2017,mahmood2017survey}. The Precision Time Protocol (PTP) needs timestamps that WLAN hardware rarely provides \cite{ptpwlan2009}. Reference-broadcast schemes stamp in software \cite{elson2002,gundall2025}.
+
+IEEE~802.11 FTM, designed for ranging, gives better stamps because the radio's medium access control (MAC) firmware stamps its frames below the host stack \cite{ieee80211,ibrahim2018,ftmsurvey2025}. ESP32-class chips expose these stamps \cite{barral2022}. IEEE~802.1AS-2020 specifies PTP over 802.11 with FTM timestamps \cite{ieee8021as}. It has been mapped to PTP in simulation \cite{mohan2022}. It has also been used for frequency transfer on the ESP32-S3 \cite{ftmfreq2026}. A custom field-programmable gate array (FPGA) MAC keeps 99\,\% of errors within 1\us{} at full load \cite{song2025}. The open-source Fine Time Sync project drives an ESP32-S3 pulse timer from an FTM regression model \cite{fts}. FTM synchronization on the ESP32 is therefore not new here.
+
+What is missing is a separate account of the two timing terms that a wireless camera node adds. A node clock can be aligned to a microsecond while the capture path still adds a variable delay. This letter measures each term on its own build and contributes (1) an external characterization of FTM clock alignment on a fixed output path, with a timer-backend study and a five-source comparison, and (2) a same-session comparison of software and hardware capture timing in a working infrared tracker built on OV5640 sensors (prior work in Table~\ref{tab:prior}).
+
 
 \section{System}
-\begin{figure}[t]
-\centering
-\includegraphics[width=\columnwidth]{figures/system.pdf}
-\caption{(a) System and clock-layer test setup. The responder (reference) is node~2 in the GPIO tests (shown) and node~0 in the capture tests. (b) End-to-end flow of one slot.}
-\label{fig:system}
-\end{figure}
 \subsection{Camera node}
-Each node is an ESP32-S3 (240\,MHz, 8\,MB PSRAM) with an OV5640 sensor behind an 850-nm IR-pass filter. It thresholds each frame and sends marker centroids over UDP to the host's hotspot, where the 3-D track is triangulated.
+Each node is an ESP32-S3 (240\,MHz, 8\,MB PSRAM) with an OV5640 sensor behind an 850-nm IR-pass filter. It thresholds each frame and sends marker centroids over UDP to the host's hotspot, where the 3-D track is triangulated (Fig.~\ref{fig:system}a).
 
 \subsection{FTM clock model}
 One node is the FTM responder and opens a radio-only auxiliary AP on the hotspot's channel. The other nodes are initiators. Each FTM frame gives four picosecond-unit hardware timestamps $t_1$--$t_4$, with $t_1,t_4$ at the responder and $t_2,t_3$ at the initiator \cite{barral2022}. The initiator forms the local time $\ell=t_2$ and the reference time $r=t_1+[(t_4-t_1)-(t_3-t_2)]/2$, then fits
