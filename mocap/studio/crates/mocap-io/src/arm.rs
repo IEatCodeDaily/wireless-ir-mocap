@@ -56,6 +56,8 @@ pub trait Arm: Send {
     /// Ask the controller to compare its step count with the joint angle
     /// sensors now; a mismatch over the threshold raises a lost-step alarm.
     fn check_lost_steps(&mut self) -> Result<()> { Ok(()) }
+    /// Scale point-to-point velocity and acceleration (1..100 %) now.
+    fn set_speed(&mut self, _pct: f64) -> Result<()> { Ok(()) }
 }
 
 
@@ -352,6 +354,8 @@ impl Arm for Dobot {
         Ok((pose, taken))
     }
     fn idle(&mut self) -> Result<bool> { Ok(self.queue_index()? >= self.last_queued) }
+    // Immediate (not queued) command: takes effect on the next PTP move.
+    fn set_speed(&mut self, pct: f64) -> Result<()> { self.speed_pct = pct; self.request(PTP_COMMON, RW, &f32s(&[pct, pct])).map(drop) }
     /// After a lost-step alarm the controller's queue stays halted: a Home
     /// queued behind it never runs (bench: queued, index never advanced, 30 s;
     /// "disconnect + reconnect" only worked because connecting restarts the

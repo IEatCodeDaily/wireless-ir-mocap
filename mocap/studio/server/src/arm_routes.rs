@@ -401,6 +401,8 @@ impl Worker {
                     self.set(|s| { s.connected = None; s.homed = false; s.pose = None; s.sim_ee = false; s.ee_ir = None; s.ee_seen = false; s.skeleton = None; s.candidates.clear(); });
                 }
                 Cmd::Config(c) => {
+                    // Speed used to apply only on the next connect, so the slider looked dead.
+                    if let Some(a) = self.arm.as_mut() { a.set_speed(c.speed_pct).map_err(e)?; }
                     // A calibration belongs to the body it was solved for.
                     self.set(|s| { if s.calibration.as_ref().is_some_and(|k| k.body != c.ee_body && k.body != SIM_EE) { s.calibration = None } s.config = c; });
                     self.save();

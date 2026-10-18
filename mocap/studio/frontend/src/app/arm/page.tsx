@@ -187,7 +187,7 @@ export default function ArmPage() {
             </p>
           </div>
           {cfg && <div className="border-t border-border/50 pt-3">
-            <SliderField label="Speed" unit="%" min={5} max={100} step={5} value={cfg.speed_pct} onChange={(v) => setDraft({ ...cfg, speed_pct: v })} hint="next connect" />
+            <SliderField label="Speed" unit="%" min={5} max={100} step={5} value={cfg.speed_pct} onChange={(v) => setDraft({ ...cfg, speed_pct: v })} />
           </div>}
           {/* Fixed height: the clamp hint never moves the controls. */}
           <p className="h-4 truncate text-xs text-amber-400">{s?.clamped_from && s.mode === "moving" ? `Clamped: ${xyz(s.clamped_from)} is out of reach, going to ${xyz(s.goal)} instead.` : ""}</p>
