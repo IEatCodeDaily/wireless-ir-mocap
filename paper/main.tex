@@ -118,13 +118,13 @@ Row $y$ integrates from the reset to its own readout, so its effective instant m
 
 \textbf{Five clock sources.} Live FTM and FTM holdover gave offsets far below the software-stamped sources (Table~\ref{tab:sources}, Fig.~\ref{fig:sources}). All run from one firmware image through the same MCPWM output (1-MHz timer). No-sync maps the local MAC clock with unit slope. NTP-style is the unfiltered RFC~5905 offset estimate over UDP with software timestamps \cite{rfc5905}. \emph{Live FTM} uses model (1) as refitted every second, and \emph{FTM holdover} keeps the first valid fit of a record unchanged. The read paths differ. No-sync, holdover and live FTM read the MAC clock as the narrowest of eight timer-bracketed reads (bracket ${\le}10$\us{}). AP TSF instead takes one \texttt{esp\_wifi\_get\_tsf\_time()} call between two timer reads. AP TSF thus includes the API read latency, a known limit of software-side stamps \cite{mahmood2014}.
 
-Live FTM (one record, $n{=}\LiveN$ offsets) had \TsfSdRatio$\times$ lower SD and \TsfPnRatio$\times$ lower p95 than AP TSF through this API (two records, $n{=}\TsfN$), and \TsfMaxRatio$\times$ by maximum over unequal counts. With different read paths, these ratios cannot be attributed to the time source alone. Over 60\,s, holdover (SD \HoldSdLo--\HoldSdHi, max \HoldMax\us{}) and live FTM (SD \LiveFourSdLo--\LiveFourSdHi, max \LiveFourMaxHi\us{}) records were indistinguishable. Over 60\,s the fitted rate alone holds the clock, so this does not show the benefit of live updating.
+Live FTM (one record, $n{=}\LiveN$ offsets) had \TsfSdRatio$\times$ lower SD and \TsfPnRatio$\times$ lower p95 than AP TSF through this API (two records, $n{=}\TsfN$), and \TsfMaxRatio$\times$ by maximum over unequal counts. With different read paths, these ratios cannot be attributed to the time source alone. Over 60\,s, holdover (SD \HoldSdLo--\HoldSdHi, max \HoldMax\us{}) and live FTM (SD \LiveFourSdLo--\LiveFourSdHi, max \LiveFourMaxHi\us{}) records were indistinguishable. Over 60\,s the fitted rate alone holds the clock, so this does not show the gain of live updating.
 
 
 
 \textbf{Repeatability.} The result held over four live-FTM records (C1 and H1--H3, two sessions, H builds not archived). Per-record SD stayed within \LiveFourSdLo--\LiveFourSdHi\us{}, and the largest offset within \LiveFourMaxLo--\LiveFourMaxHi\us{}.
 
-The quantization of two independent 1-\textmu s MCPWM ticks alone has an SD of $\sqrt{2/12}{=}\QuantDiffSd$\us{}, so this output path cannot resolve the sub-100-ns jitter reported for Fine Time Sync \cite{fts}.
+Quantization of two 1-\textmu s MCPWM ticks alone has an SD of $\sqrt{2/12}{=}\QuantDiffSd$\us{}, so this path cannot resolve the sub-100-ns jitter reported for Fine Time Sync \cite{fts}.
 
 \textbf{Timer backends.} The edge generator matters as much as the clock. Only the edge generator was changed on one live-FTM build (25-s records, $n{=}\BkN$). The SD was 25.7\us{} with an \texttt{esp\_timer} callback, 1.08\us{} with a FreeRTOS task and 0.52\us{} with the hardware GPTimer, \BkSdRatio$\times$ apart by SD and \BkIqrRatio$\times$ by interquartile range. A source comparison must therefore fix the output path.
 
@@ -146,7 +146,7 @@ Quantity (tracking, VGA) & SW & HW \\
 \textbf{Residuals are not alignment.} A clock-domain mix-up and a since-fixed counter-wrap bug both left the fit residuals small while the outputs were off by milliseconds.
 
 \section{Capture Layer in the Tracking System}
-The hardware path reduced the variable term of the capture delay to a few microseconds. The data are one paired run of two consecutive \AbDur-s tracking recordings ($n{=}1$ per arm, four cameras, VGA, \AbFps{} frames/s, node~0 as reference, capture build), and the arms switched trigger and stamp together. Both share one clock estimate, so the numbers measure delay consistency, not cross-camera alignment. The delay spans the I\textsuperscript{2}C write, FREX response and exposure, not only the interrupt.
+The hardware path reduced the variable term of the capture delay to a few microseconds. The data are one paired run of two consecutive \AbDur-s tracking recordings ($n{=}1$ per arm, four cameras, VGA, \AbFps{} frames/s, node~0 as reference, capture build), and the arms switched trigger and stamp together. Both share one clock estimate, so the numbers measure delay consistency, not cross-camera alignment. The delay spans the I\textsuperscript{2}C write, FREX response and exposure.
 
 
 \textbf{Software path.} The software path (Table~\ref{tab:capture}) left a median \emph{delay-removed spread} of \SwJitMed\us{} (p95 \SwJitPn\us{}). Trigger and stamp were switched together, so the data do not split this between them. During the hardware run, the software stamp read by the same driver lagged the latched edge by \LagLo--\LagHi\us{}.
@@ -164,7 +164,9 @@ The hardware path reduced the variable term of the capture delay to a few micros
 \label{fig:timeline}
 \end{figure}
 
-\textbf{Centroid delivery latency.} A slot's last packet reached the host about one frame period after capture (Fig.~\ref{fig:timeline}). In 90-s runs of the shipped mode at \AbFps{} frames/s, a frame reached the detector \EeReadyMs\,ms after its start, the centroids left \EeSendMs\,ms after it, and the last packet arrived after \EeHostMed\,ms median (p95 \EeHostPn\,ms, \EeHostHi\,ms median at \EeHostHiFps{} frames/s). Arrival is taken above the fastest delivery after removing a host-to-node drift fitted to 10-s minima, so the shortest one-way delay is excluded. The tail is delivery variability (median arrival spread \EeSpreadMed\,ms across cameras). In one 60-s run per rate, all cameras ran at $\geq$\CeilCamLo{} frames/s at \CeilFps{} (\CeilFull\,\% of slots complete, \CeilOverFull\,\% at \CeilOverFps).
+\textbf{Centroid delivery latency.} A slot's last packet reached the host about one frame period after capture (Fig.~\ref{fig:timeline}). In 90-s runs of the shipped mode at \AbFps{} frames/s, a frame reached the detector \EeReadyMs\,ms after its start, the centroids left \EeSendMs\,ms after it, and the last packet arrived after \EeHostMed\,ms median (p95 \EeHostPn\,ms, \EeHostHi\,ms median at \EeHostHiFps{} frames/s). Arrival is taken above the fastest delivery after removing a host-to-node drift fitted to 10-s minima, so the shortest one-way delay is excluded. The tail is delivery variability (median arrival spread \EeSpreadMed\,ms across cameras).
+
+\textbf{Rate ceiling.} In one 60-s run per rate, all cameras ran at $\geq$\CeilCamLo{} frames/s at \CeilFps{} frames/s (\CeilFull\,\% of slots complete, \CeilOverFull\,\% at \CeilOverFps{} frames/s).
 
 \begin{figure}[t]
 \centering

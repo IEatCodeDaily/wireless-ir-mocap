@@ -485,7 +485,7 @@ assert LAT["fps"] == int(N["AbFps"]) and float(N["EeReadyMs"]) < float(N["EeSend
 # Rate ceiling of the shipped mode with no Studio cap (dataset fps-ceiling/nocap, fps_ceiling.py, 60 s per rate, 4 cameras)
 CEIL = {r["fps"]: r for r in json.load((CAMP / "fps-ceiling/nocap/fps_ceiling.stats.json").open())["rates"]}
 N.update({"CeilFps": "40", "CeilFull": f"{100 * CEIL[40]['full_slot_yield']:.1f}",
-          "CeilCamLo": f"{min(CEIL[40]['per_camera_fps'].values()):.1f}",
+          "CeilCamLo": f"{math.floor(10 * min(CEIL[40]['per_camera_fps'].values())) / 10:.1f}",   # floored: a ">=" bound
           "CeilOverFps": "44", "CeilOverFull": f"{100 * CEIL[44]['full_slot_yield']:.0f}"})
 assert float(N["CeilFull"]) > 95 > float(N["CeilOverFull"]) and float(N["CeilCamLo"]) > 39, {k: N[k] for k in N if k.startswith("Ceil")}
 (OUT / "numbers.tex").write_text("".join(f"\\newcommand{{\\{k}}}{{{v}}}\n" for k, v in N.items()))
