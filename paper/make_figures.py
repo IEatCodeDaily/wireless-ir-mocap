@@ -537,58 +537,56 @@ def _seg_hits(p, q, B, n=40):
 # ---- Fig 1: system and clock-layer test setup ----
 # (c) uses the hardware-path A/B run medians (N["Ee*"], N["HwDelay*"], N["RowSpanMs"]).
 D = "\u2013"
-fig, a = plt.subplots(figsize=(3.5, 1.0)); a.set_axis_off()
-a.set_xlim(0, 10); a.set_ylim(0, 6.1)
+fig, a = plt.subplots(figsize=(3.5, 0.98)); a.set_axis_off()
+a.set_xlim(0, 10); a.set_ylim(0, 6.4)
 def box(ax, x, y, w, h, t, fc="white", fs=7.5):
     ax.add_patch(plt.Rectangle((x, y), w, h, fc=fc, ec="k", lw=.7))
     ax.text(x + w / 2, y + h / 2, t, ha="center", va="center", fontsize=fs, linespacing=1.0)
 def arrow(ax, p, q, **k):
     ax.annotate("", q, p, arrowprops=dict(arrowstyle="->", lw=.7, shrinkA=0, shrinkB=0, **k))
-box(a, 2.6, 5.1, 6.2, .8, "host: hotspot AP, triangulation", "0.93")
-a.plot([.5, 9.5], [4.2, 4.2], ls="--", lw=.9, color="#1f77b4")
-a.text(.5, 4.32, "Wi-Fi: centroids (UDP), FTM to node 2", ha="left", va="bottom", fontsize=7.5, color="#1f77b4")
-arrow(a, (8.3, 4.2), (8.3, 5.05), color="0.4")
+HOSTW = 6.0
+box(a, (10 - HOSTW) / 2, 5.35, HOSTW, .95, "host: hotspot AP, triangulation", "0.93")   # centred on the column
+a.plot([.15, 9.85], [4.3, 4.3], ls="--", lw=.9, color="#1f77b4")                        # Wi-Fi link, full width
+a.text(.15, 4.45, "Wi-Fi: centroids (UDP), FTM", ha="left", va="bottom", fontsize=7, color="#1f77b4")
+arrow(a, (5, 4.3), (5, 5.35), color="0.4")                                              # link to host, on its centre
 for i, x in enumerate([.15, 2.65, 5.15, 7.65]):
     ref = i == 2
-    box(a, x, 2.0, 2.2, 1.65, f"node {i}\n" + ("responder" if ref else "initiator"), "#dbe9f6" if ref else "white")
-    a.plot([x + 1.1] * 2, [3.65, 4.2], color="#1f77b4", lw=.9)
-    arrow(a, (x + 1.1, 2.0), (x + 1.1, 1.0), color="k")
-    a.text(x + 1.2, 1.5, "GPIO41", fontsize=6.5, ha="left", va="center")
-box(a, .15, .1, 9.7, .9, "logic analyzer, 16 MS/s", "0.93")
+    box(a, x, 2.1, 2.2, 1.65, f"node {i}\n" + ("responder" if ref else "initiator"), "#dbe9f6" if ref else "white")
+    a.plot([x + 1.1] * 2, [3.75, 4.3], color="#1f77b4", lw=.9)
+    arrow(a, (x + 1.1, 2.1), (x + 1.1, 1.05), color="k")
+box(a, .15, .1, 9.7, .95, "logic analyzer, 16 MS/s (GPIO41 of each node)", "0.93")      # GPIO pin named once
 fig.tight_layout(pad=.1)
 clash = layout_clashes(fig)
 assert not clash, f"Fig. 1 layout clashes: {clash}"
 fig.savefig(OUT / "system.pdf"); plt.close(fig)
 
 # ---- Fig 2: end-to-end flow of one slot: node chain on top, host chain below ----
-fig, b = plt.subplots(figsize=(3.5, .95)); b.set_axis_off()
-b.set_xlim(0, 10); b.set_ylim(0, 4.6)
+fig, b = plt.subplots(figsize=(3.5, 0.98)); b.set_axis_off()
+b.set_xlim(0, 10); b.set_ylim(0, 5.55)
 NODE, HOST, FS = "#e6f2e6", "0.93", 6.5
-top = [("FTM clock\nmodel (1 Hz)", "white"), ("timer at\nslot $kP$", NODE), ("FREX\ntrigger", NODE),
-       ("readout,\nstamp $t_0$", NODE), ("threshold,\ncentroids", NODE)]
-bot = [("UDP over\nWi-Fi", "white"), ("group by\n$t_0+y\\,t_\\mathrm{row}$", HOST), ("triangulate,\nfilter 3-D", HOST)]
-W1, G1, Y1, H1 = 1.72, .3, 2.55, 1.35
-for k, (t, fc) in enumerate(top):
-    x = .1 + k * (W1 + G1)
-    box(b, x, Y1, W1, H1, t, fc, FS)
+W, G, H = 1.74, .2, 1.45                                                        # one box size for both rows
+XS = [.25 + k * (W + G) for k in range(5)]
+def enclose(x0, y0, x1, y1, label, color):                                      # dashed group box, label top-right
+    b.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fc="none", ec=color, lw=.6, ls=(0, (3, 2))))
+    b.text(x1 - .25, y1 - .16, label, fontsize=FS, ha="right", va="top", color=color)
+YN, YH = 3.30, .30                                                              # node row, host row baselines
+enclose(.05, 3.05, 9.95, 5.50, "camera node (\u00d74), every slot", "#2d6a2d")
+enclose(.05, .02, 4.30, 2.48, "host", "0.35")
+for k, (t, fc) in enumerate([("FTM clock\nmodel (1 Hz)", "white"), ("timer at\nslot $kP$", NODE), ("FREX\ntrigger", NODE),
+                             ("readout,\nstamp $t_0$", NODE), ("threshold,\ncentroids", NODE)]):
+    box(b, XS[k], YN, W, H, t, fc, FS)
     if k:
-        arrow(b, (x - G1, Y1 + H1 / 2), (x, Y1 + H1 / 2))
-b.text(.9, Y1 + H1 + .1, "each camera node (\u00d74), every slot", fontsize=FS, ha="left", va="bottom", color="#2d6a2d")
-W2, Y2 = 2.4, .25
-xs2 = [9.9 - W2 - k * (W2 + .45) for k in range(3)]                             # right to left under the node chain
-for (t, fc), x in zip(bot, xs2):
-    box(b, x, Y2, W2, H1, t, fc, FS)
-for x0, x1 in zip(xs2, xs2[1:]):
-    arrow(b, (x0, Y2 + H1 / 2), (x1 + W2, Y2 + H1 / 2))
-xe = .1 + 4 * (W1 + G1) + W1 / 2
-arrow(b, (xe, Y1), (xe, Y2 + H1))
-b.text((xs2[-1] + xs2[1] + W2) / 2, Y2 + H1 + .1, "host", fontsize=FS, ha="center", va="bottom", color="0.15")
-
+        arrow(b, (XS[k] - G, YN + H / 2), (XS[k], YN + H / 2))
+for k, t in enumerate(["group by\n$t_0+y\\,t_\\mathrm{row}$", "triangulate,\nfilter 3-D"]):
+    box(b, XS[k], YH, W, H, t, HOST, FS)
+    if k:
+        arrow(b, (XS[k] - G, YH + H / 2), (XS[k], YH + H / 2))
+b.plot([XS[4] + W / 2, XS[4] + W / 2, XS[0] + W / 2], [YN, 2.90, 2.90], color="k", lw=.7)   # node row -> host row
+arrow(b, (XS[0] + W / 2, 2.90), (XS[0] + W / 2, YH + H))
+b.text(7.3, 2.76, "UDP over Wi-Fi", fontsize=FS, ha="center", va="top")
+arrow(b, (XS[1] + W, YH + H / 2), (XS[1] + W + .75, YH + H / 2))                # output of the chain
+b.text(XS[1] + W + .9, YH + H / 2, "3-D track", fontsize=FS, ha="left", va="center")
 fig.tight_layout(pad=.1)
-
-
-
-
 clash = layout_clashes(fig)
 assert not clash, f"Fig. 2 (flow) layout clashes: {clash}"
 fig.savefig(OUT / "flow.pdf"); plt.close(fig)
