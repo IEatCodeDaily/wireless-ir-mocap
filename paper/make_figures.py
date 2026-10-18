@@ -610,27 +610,32 @@ clash = layout_clashes(fig)
 assert not clash, f"Fig. 2 (flow) layout clashes: {clash}"
 fig.savefig(OUT / "flow.pdf"); plt.close(fig)
 
-# ---- Fig 4: end-to-end latency of one slot, frame start -> pose (shipped mode, medians, p95 whisker) ----
+# ---- Fig 4: end-to-end latency, consecutive slots as a pipeline (shipped mode, medians, p95 whisker) ----
+# One row per slot, one bar per row split into stages, each row shifted by the slot period, so the reader sees
+# slot n+1 being read out while slot n is still on Wi-Fi.
 rdy, snd, hst, hp95 = (float(N[k]) for k in ("EeReadyMs", "EeSendMs", "EeHostMed", "EeHostPn"))
-pose, pp95, P = float(N["EePoseMed"]), float(N["EePosePn"]), float(N["EeSlotMs"])
-STAGES = [("readout (node)", 0, rdy, "#1f77b4"), ("detect, send (node)", rdy, snd, "#1f77b4"),
+pose, P = float(N["EePoseMed"]), float(N["EeSlotMs"])
+STAGES = [("readout (node)", 0, rdy, "#1f77b4"), ("detect, send", rdy, snd, "#ff7f0e"),
           ("Wi-Fi, last camera", snd, hst, "#9467bd"), ("solve (host)", hst, pose, "#2ca02c")]
-fig, c = plt.subplots(figsize=(3.5, 1.25))
-for i, (lab, t0, t1, col) in enumerate(STAGES):
-    c.barh(i, max(t1 - t0, .35), left=t0, height=.55, color=col, ec="none")
-    wide = t1 - t0 > 6                                                           # wide bars carry their value inside
-    c.text((t0 + t1) / 2 if wide else max(t1, t0 + .35) + .8, i, f"{t1 - t0:.1f}", fontsize=FSMIN, va="center",
-           ha="center" if wide else "left", color="white" if wide else "k")
-c.plot([hst, hp95], [2, 2], color="#9467bd", lw=.8); c.plot([hp95] * 2, [1.8, 2.2], color="#9467bd", lw=.8)
-c.text(hp95 + .8, 2, f"p95 {hp95:.1f}", fontsize=FSMIN, va="center", color="#9467bd")
-c.axvline(P, ls="--", lw=.6, color="#d62728", zorder=0)
-c.text(P + .8, -.45, f"next frame, {P:.1f}", fontsize=FSMIN, ha="left", va="center", color="#d62728")
-c.set_yticks(range(len(STAGES)), [s_[0] for s_ in STAGES], fontsize=FSMIN); c.invert_yaxis()
-c.set_ylim(3.5, -.8); c.set_xlim(0, 75); c.grid(axis="y", visible=False)
-c.set_xlabel("time after frame start (ms)", fontsize=FSMIN)
+assert STAGES[0][1] == 0 and all(a_[2] == b_[1] for a_, b_ in zip(STAGES, STAGES[1:])) and STAGES[-1][2] == pose
+NS = 4
+fig, c = plt.subplots(figsize=(3.5, 1.45))
+for n in range(NS):
+    t = n * P
+    for lab, t0, t1, col in STAGES:
+        c.barh(n, max(t1 - t0, .9), left=t + t0, height=.6, color=col, ec="none", label=lab if n == 0 else None)
+    c.plot([t + hst, t + hp95], [n, n], color="0.25", lw=.6)
+    c.plot([t + hp95] * 2, [n - .18, n + .18], color="0.25", lw=.6)
+
+c.set_yticks(range(NS), [f"slot {n + 1}" for n in range(NS)], fontsize=FSMIN); c.set_ylim(NS - .4, -.6)
+c.set_xlim(0, (NS - 1) * P + hp95 + 6); c.grid(visible=False)
+for k in range(NS):
+    c.axvline(k * P, ls="--", lw=.5, color="0.55", zorder=0)
+c.set_xticks(np.arange(0, (NS - 1) * P + hp95 + 2, 20))
+c.set_xlabel(f"time (ms), dashed = frame start every {P:.1f} ms", fontsize=FSMIN)
 c.tick_params(labelsize=FSMIN, length=2)
-fig.tight_layout(pad=.4)
+fig.legend(loc="upper center", ncol=4, fontsize=FSMIN, frameon=False, handlelength=1, columnspacing=.8, borderaxespad=.1)
+fig.tight_layout(pad=.3, rect=(0, 0, 1, .86))
 clash = layout_clashes(fig)
 assert not clash, f"Fig. 4 (latency) layout clashes: {clash}"
-assert abs(pose - (STAGES[-1][2])) < 1e-9 and STAGES[0][1] == 0 and all(a_[2] == b_[1] for a_, b_ in zip(STAGES, STAGES[1:]))
 fig.savefig(OUT / "timeline.pdf"); plt.close(fig)

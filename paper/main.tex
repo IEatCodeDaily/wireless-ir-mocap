@@ -163,11 +163,11 @@ The hardware path cut the variable part of the capture delay to a few microsecon
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figures/timeline.pdf}
-\caption{End-to-end latency of one slot, frame start to pose in \EePoseMed\,ms (shipped mode, \AbFps{} frames/s). Bars are medians, the whisker is the p95 arrival of the last camera. The solve bar comes from a replay benchmark, not this run.}
+\caption{End-to-end latency of four consecutive slots, frame start to pose in \EePoseMed\,ms (shipped mode, \AbFps{} frames/s). Each row is one slot, shifted by the frame period. Segments are medians, whiskers the p95 arrival of the last camera. The solve segment comes from a replay benchmark.}
 \label{fig:timeline}
 \end{figure}
 
-\textbf{End-to-end latency.} A pose was ready \EePoseMed\,ms after frame start (median, p95 \EePosePn\,ms), about one frame period (Fig.~\ref{fig:timeline}). Readout and the driver took \EeReadyMs\,ms, detection and send brought it to \EeSendMs\,ms, and the last of four cameras arrived at \EeHostMed\,ms. The host solve adds about \EeSolveMs\,ms per slot in a replay through the real packet path. Wi-Fi delivery sets the tail (median arrival spread \EeSpreadMed\,ms across cameras). Arrival is measured against the fastest delivery after removing host-to-node drift, so the shortest one-way delay (ping p5 \EeRttLo\,ms round trip) is excluded.
+\textbf{End-to-end latency.} A pose was ready \EePoseMed\,ms after frame start (median, p95 \EePosePn\,ms), about one frame period, so the next slot is already exposing when a pose leaves (Fig.~\ref{fig:timeline}). Readout and the driver took \EeReadyMs\,ms, detection and send brought it to \EeSendMs\,ms, and the last of four cameras arrived at \EeHostMed\,ms. The host solve adds about \EeSolveMs\,ms per slot in a replay through the real packet path. Wi-Fi delivery sets the tail (median arrival spread \EeSpreadMed\,ms across cameras). Arrival is measured against the fastest delivery after removing host-to-node drift, so the shortest one-way delay (ping p5 \EeRttLo\,ms round trip) is excluded.
 
 \textbf{Rate ceiling.} In one 60-s run per rate, all cameras ran at $\geq$\CeilCamLo{} frames/s at \CeilFps{} frames/s (\CeilFull\,\% of slots complete, \CeilOverFull\,\% at \CeilOverFps{} frames/s).
 
