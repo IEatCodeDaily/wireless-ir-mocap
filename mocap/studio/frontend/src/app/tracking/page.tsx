@@ -344,7 +344,7 @@ export default function TrackingPage() {
           <label className="space-y-1 text-xs font-medium text-muted-foreground">Resolution<NativeSelect className="block text-foreground" value={resolution} disabled={running || mutation.isPending} onChange={(event) => setResolution(event.target.value)}>
             <option value="qvga">QVGA 320×240</option><option value="vga">VGA 640×480</option><option value="hd">HD 1280×720</option><option value="sxga">SXGA 1280×1024</option><option value="fhd">FHD 1920×1080</option>
           </NativeSelect></label>
-          <CadenceSelect value={fps} resolution={resolution} stream="tracking" maximum={resolution === "vga" ? 38 : undefined} disabled={running || mutation.isPending} onChange={setFps} autoLabel="Auto · paced" />
+          <CadenceSelect value={fps} resolution={resolution} stream="tracking" disabled={running || mutation.isPending} onChange={setFps} autoLabel="Auto · paced" />
           {tuneForm}
       </div>}
       {errors.map((error, index) => <p key={index} role="alert" className="text-xs text-destructive">{String(error)}</p>)}
