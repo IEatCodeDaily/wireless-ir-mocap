@@ -472,7 +472,24 @@ _cal = AR["summary"]["calibration"]
 _Rr, _tr = np.array(_cal["r"]), np.array(_cal["t"])
 _w = lambda p: (_Rr @ np.array(p, float) + _tr) / 1000          # robot mm -> world m
 _held = [r for r in AR["rows"] if "ir_world" in r]
-fig, (a0, a1) = plt.subplots(1, 2, figsize=(3.5, 1.46), gridspec_kw=dict(width_ratios=[1.1, 1.2], wspace=.42))
+fig = plt.figure(figsize=(3.5, 1.95))
+_gs = fig.add_gridspec(2, 2, width_ratios=[1.1, 1.2], height_ratios=[0.75, 1.15])
+a0 = fig.add_subplot(_gs[:, 0]); a2 = fig.add_subplot(_gs[0, 1]); a1 = fig.add_subplot(_gs[1, 1])
+# (b) reference-object design, from the CAD and rigid_bodies.json: marker top view in its tool-socket frame
+# (outline = STL triangles, dots = LED dome centres) and the calibrator triangle beside it, same mm scale.
+_mk_dir = Path(__file__).parent.parent / "docs/dobot/marker_B/opus_r6_tie"
+_tri = np.fromfile(_mk_dir / "ee_marker_B.stl", dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]), offset=84)["v"]
+_leds = np.array(list(json.load((_mk_dir / "ee_marker_B_leds.json").open())["leds_dome_centre"].values()))
+from matplotlib.collections import PolyCollection
+a2.add_collection(PolyCollection(_tri[:, :, :2], fc="0.6", ec="0.45", lw=.15, zorder=1))
+a2.plot(_leds[:, 0], _leds[:, 1], "o", ms=3, mfc="#d62728", mec="k", mew=.3, zorder=3)
+_cpts = np.array(_RB["Calibrator"])[:, :2] + [195, -100]          # placed right of the marker, same scale
+a2.fill(*_cpts.T, fc="none", ec="k", lw=.6, zorder=2); a2.plot(*_cpts.T, "o", ms=3, mfc="#d62728", mec="k", mew=.3, zorder=3)
+a2.plot([-50, 50], [-75, -75], "k-", lw=.8, solid_capstyle="butt")
+a2.text(0, -85, "100 mm", fontsize=FSMIN, ha="center", va="top")
+a2.text(45, 64, "marker", fontsize=FSMIN, ha="center", va="bottom"); a2.text(_cpts[:, 0].mean() + 25, _cpts[0, 1] - 22, "calibrator", fontsize=FSMIN, ha="center", va="top")
+a2.set_xlim(-100, 360); a2.set_ylim(-142, 122); a2.set_aspect("equal"); a2.set_axis_off()
+a2.text(0.0, .985, "(b)", transform=a2.transAxes, fontsize=FSMIN, va="top")
 _lab = {0: (-10, -4), 1: (2, 6), 2: (-11, 2), 3: (2, 6)}
 for e in _ex:
     R, t = np.array(e["R"]), np.array(e["t"]); C = -R.T @ t / 1000; z = R.T @ np.array([0, 0, 1.0]); u = z[:2] / np.hypot(*z[:2])
@@ -500,8 +517,8 @@ a1.plot(_c, _q[:, 1], "-o", ms=2.4, lw=1.1, color="#14537f", mec="white", mew=.3
 a1.set_xlabel("marker speed (mm/s)", fontsize=FSMIN); a1.set_ylabel(r"$|\Delta d|$ (mm)", fontsize=FSMIN); a1.tick_params(labelsize=FSMIN)
 a1.set_ylim(-.05, float(np.max(_de)) * 1.04); a1.set_xlim(0, 750)   # rev12 R2-M3: limits from the data, nothing clipped
 assert np.max(_v3) < 750   # fastest included slot is \DynVmax mm/s; the axis still shows every point
-a1.text(.03, .97, "(b)", transform=a1.transAxes, fontsize=FSMIN, va="top")
-fig.tight_layout(pad=.2, w_pad=1.6); fig.savefig(OUT / "rig_dynamic.pdf", dpi=300); plt.close(fig)
+a1.text(.97, .97, "(c)", transform=a1.transAxes, fontsize=FSMIN, va="top", ha="right")
+fig.tight_layout(pad=.2, w_pad=1.6, h_pad=.4); fig.savefig(OUT / "rig_dynamic.pdf", dpi=300); _fig_arm = fig
 # Delay-removed spread uses capture stamps at 1-us resolution (capture_us integer): the range of 4
 # independent uniform quantisation errors has E = (n-1)/(n+1) = 0.6 us (n=4).
 assert all(isinstance(json.loads(m.data)["capture_us"], int) for _, _, m in __import__("itertools").islice(
@@ -615,6 +632,15 @@ for i, x in enumerate([.15, 2.65, 5.15, 7.65]):
     arrow(a, (x + 1.1, 2.1), (x + 1.1, 1.05), color="k")
 box(a, .15, .1, 9.7, .95, "logic analyzer, 16 MS/s (GPIO41 of each node)", "0.93")      # GPIO pin named once
 fig.tight_layout(pad=.1)
+assert not layout_clashes(_fig_arm), layout_clashes(_fig_arm)
+_r = _fig_arm.canvas.get_renderer(); _ax2 = _fig_arm.axes[1]
+_pts = _ax2.transData.transform(np.vstack([_cpts, _leds[:, :2]]))          # LED dots, display px
+_pad = 3.0 / 72 * _fig_arm.dpi                                             # dot radius + gap (3 pt)
+for _t in _ax2.texts:                                                      # labels clear of every LED dot, and inside the figure
+    _B = _t.get_window_extent(_r)
+    assert not any(_B.x0 - _pad < x < _B.x1 + _pad and _B.y0 - _pad < y < _B.y1 + _pad for x, y in _pts), (_t.get_text(), "dot", _B, [p for p in _pts if _B.x0 - _pad < p[0] < _B.x1 + _pad and _B.y0 - _pad < p[1] < _B.y1 + _pad], _pad)
+    assert _B.y1 <= _fig_arm.bbox.y1 and _B.x1 <= _fig_arm.bbox.x1, (_t.get_text(), "edge", _B, _fig_arm.bbox)
+plt.close(_fig_arm)
 clash = layout_clashes(fig)
 assert not clash, f"Fig. 1 layout clashes: {clash}"
 fig.savefig(OUT / "system.pdf"); plt.close(fig)
