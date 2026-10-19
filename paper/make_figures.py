@@ -399,6 +399,20 @@ assert all(r[p]["arm_median_mm"] < 0.5 for r in (_on, _off) for p in "AB")
 assert AS["settle"]["bias_off"]["shift_first8s_mm"] < 1.0 < 10.0 < min(AS["settle"][k]["shift_first8s_mm"] for k in ("bias_on", "bias_on_2"))
 assert all(AS["settle"][k]["settle_s"] < 180 for k in ("bias_on", "bias_on_2"))   # "over ~2-3 minutes"
 assert _off["B"]["abs_err_median_mm"] < 1.5
+# Reference objects (rig/rigid_bodies.json as used for every 2026-10-19 run): static calibrator frame and the
+# Dobot end-effector marker; inter-LED distance range of the marker for the setup description.
+_RB = {b["name"]: np.array(b["points_mm"]) for b in json.load((CAMP / "rig" / "rigid_bodies.json").open())}
+_mk = [np.linalg.norm(a - b) for a, b in itertools.combinations(_RB["dobot-marker-B"], 2)]
+_cal = sorted(np.linalg.norm(a - b) for a, b in itertools.combinations(_RB["Calibrator"], 2))
+assert abs(_cal[0] - 149.5) < 1e-9 and abs(_cal[1] - 196.5) < 1e-9
+N.update({"MkLo": f"{min(_mk):.0f}", "MkHi": f"{max(_mk):.0f}", "MkLeds": str(len(_RB["dobot-marker-B"]))})
+# Length accuracy vs the Dobot's encoders (2026-10-19, arm_length.py + arm_length_stats.py): every pair of
+# reached poses, tracked distance minus arm distance; no registration or scale fit enters.
+LA = json.load((CAMP / "arm-length.stats.json").open())
+N.update({"LenRms": f"{LA['rms_mm']:.1f}", "LenRel": f"{LA['rel_rms_pct']:.1f}", "LenPairs": str(LA["pairs"]),
+          "LenPoses": str(LA["poses"]), "LenLo": f"{LA['len_min_mm']:.0f}", "LenHi": f"{LA['len_max_mm']:.0f}",
+          "LenScale": f"{LA['scale_err_pct']:.2f}", "LenPn": f"{LA['abs_p95_mm']:.1f}"})
+assert 1.0 < LA["rms_mm"] < 4.0 and abs(LA["scale_err_pct"]) < 0.5 and LA["pairs"] > 500
 # Length test against a known object (2026-10-19, walk/walk_lengths.py): the calibrator (149.5 x 196.5 mm
 # right triangle, design lengths, caliper-checked) carried through the capture area, bias learning off.
 WK = json.load((CAMP / "walk" / "walk-lengths.json").open())
