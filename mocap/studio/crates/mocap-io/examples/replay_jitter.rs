@@ -51,6 +51,8 @@ fn main() {
     let mut last: HashMap<u64, ([f64; 3], &'static str, f64)> = HashMap::new();
     let (mut born_near, mut born_far, mut died_confirmed) = (0usize, 0usize, 0usize);
     let mut death_gap: Vec<f64> = Vec::new();
+    // DUMP_CSV=<path>: every confirmed output as t,id,x,y,z (offline length checks).
+    let mut dump = std::env::var("DUMP_CSV").ok().map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     for p in &pkts {
         let host = p["host_time_ns"].as_u64().unwrap() as f64 / 1e9;
         let valid = p["flags"].as_u64().unwrap_or(0) & 1 != 0;
@@ -85,6 +87,7 @@ fn main() {
             outputs += 1;
             births.entry(tm.id).or_insert((t, t)).1 = t;
             if tm.state == "confirmed" {
+                if let Some(w) = dump.as_mut() { use std::io::Write; writeln!(w, "{:.4},{},{:.3},{:.3},{:.3}", t - t_first, tm.id, tm.position[0], tm.position[1], tm.position[2]).unwrap(); }
                 let v = per_id.entry(tm.id).or_default();
                 if let Some(q) = v.last() { let d = ((q[0]-tm.position[0]).powi(2)+(q[1]-tm.position[1]).powi(2)+(q[2]-tm.position[2]).powi(2)).sqrt();
                     if d > 1000.0 { println!("BLOWUP id {} t {:.2} step {:.0}mm hits {} vel {:?} obs {}", tm.id, t - t_first, d, tm.hits, tm.velocity.map(|x| x as i64), obs.len()); } }

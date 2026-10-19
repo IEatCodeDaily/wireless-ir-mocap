@@ -399,6 +399,19 @@ assert all(r[p]["arm_median_mm"] < 0.5 for r in (_on, _off) for p in "AB")
 assert AS["settle"]["bias_off"]["shift_first8s_mm"] < 1.0 < 10.0 < min(AS["settle"][k]["shift_first8s_mm"] for k in ("bias_on", "bias_on_2"))
 assert all(AS["settle"][k]["settle_s"] < 180 for k in ("bias_on", "bias_on_2"))   # "over ~2-3 minutes"
 assert _off["B"]["abs_err_median_mm"] < 1.5
+# Length test against a known object (2026-10-19, walk/walk_lengths.py): the calibrator (149.5 x 196.5 mm
+# right triangle, design lengths, caliper-checked) carried through the capture area, bias learning off.
+WK = json.load((CAMP / "walk" / "walk-lengths.json").open())
+_C = np.array([c["c"] for c in WK["cells"]]); _E = np.array([c["err"] for c in WK["cells"]])
+_r = np.linalg.norm(_C - np.median(_C, 0), axis=1)
+_rin = lambda m: float(np.sqrt((_E[m] ** 2).mean()))
+N.update({"WalkRms": f"{WK['cell_side_err_rms_mm']:.1f}", "WalkRel": f"{WK['cell_rel_rms_pct']:.1f}",
+          "WalkCells": str(WK["cells_100mm"]), "WalkPn": f"{WK['cell_side_err_abs_p95_mm']:.1f}",
+          "WalkSideA": "149.5", "WalkSideB": "196.5",   # calibrator design (rigid_bodies.json "Calibrator")
+          # radii about the median of the occupied cells (the walked path), m
+          "WalkIn": f"{_rin(_r < 400):.1f}", "WalkOut": f"{_rin(_r >= 800):.1f}", "WalkInR": "0.4", "WalkOutR": "0.8",
+          "WalkSpan": "--".join(f"{v / 1000:.1f}" for v in sorted(np.ptp(_C, 0))[::2])})
+assert 1.0 < WK["cell_side_err_rms_mm"] < 4.0 and _rin(_r < 400) < _rin(_r >= 800)
 # claims: absolute (self-registered) error is a few mm and of the same size as the arm's own return-to-pose spread,
 # the IR point is >10x steadier than that, and the calibration-free pair lengths agree to ~2 mm RMS
 assert 2.0 < ARs["err_median_mm"] < 6.0 and 2.0 < AR2["err_median_mm"] < 6.0
