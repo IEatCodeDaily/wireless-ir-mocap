@@ -411,7 +411,8 @@ N.update({"MkLo": f"{min(_mk):.0f}", "MkHi": f"{max(_mk):.0f}", "MkLeds": str(le
 LA = json.load((CAMP / "arm-length.stats.json").open())
 N.update({"LenRms": f"{LA['rms_mm']:.1f}", "LenRel": f"{LA['rel_rms_pct']:.1f}", "LenPairs": str(LA["pairs"]),
           "LenPoses": str(LA["poses"]), "LenLo": f"{LA['len_min_mm']:.0f}", "LenHi": f"{LA['len_max_mm']:.0f}",
-          "LenScale": f"{LA['scale_err_pct']:.2f}", "LenPn": f"{LA['abs_p95_mm']:.1f}"})
+          "LenScale": f"{LA['scale_err_pct']:.2f}", "LenPn": f"{LA['abs_p95_mm']:.1f}",
+          "LenCmd": str(LA["attempted"]), "LenScaleSe": f"{LA['scale_se_pct']:.2f}"})
 assert 1.0 < LA["rms_mm"] < 4.0 and abs(LA["scale_err_pct"]) < 0.5 and LA["pairs"] > 500
 # Length test against a known object (2026-10-19, walk/walk_lengths.py): the calibrator (149.5 x 196.5 mm
 # right triangle, design lengths, caliper-checked) carried through the capture area, bias learning off.
