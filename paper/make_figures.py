@@ -478,7 +478,7 @@ _gs = fig.add_gridspec(2, 2, width_ratios=[1.1, 1.2], height_ratios=[0.75, 1.15]
 a0 = fig.add_subplot(_gs[:, 0]); a2 = fig.add_subplot(_gs[0, 1]); a1 = fig.add_subplot(_gs[1, 1])
 # (b) reference-object design, from the CAD and rigid_bodies.json: marker top view in its tool-socket frame
 # (outline = STL triangles, dots = LED dome centres) and the calibrator triangle beside it, same mm scale.
-_mk_dir = Path(__file__).parent.parent / "docs/dobot/marker_B/opus_r6_tie"
+_mk_dir = CAMP / "rig"  # marker CAD (STL + LED dome centres), copied into the public dataset
 _tri = np.fromfile(_mk_dir / "ee_marker_B.stl", dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]), offset=84)["v"]
 _leds = np.array(list(json.load((_mk_dir / "ee_marker_B_leds.json").open())["leds_dome_centre"].values()))
 from matplotlib.collections import PolyCollection
