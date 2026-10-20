@@ -72,6 +72,8 @@ pub struct ArmConfig {
     pub workspace: Workspace,
     /// Controller PTP velocity/acceleration ratio, percent.
     pub speed_pct: f64,
+    /// Controller planner acceleration for follow streaming, mm/s² (lower = smoother, slower top speed).
+    pub cp_accel_mm_s2: f64,
     /// Tracked rigid body on the end effector (Tracking page name).
     pub ee_body: String,
     pub trust: TrustParams,
@@ -94,13 +96,13 @@ pub struct TrustParams {
 impl Default for TrustParams { fn default() -> Self { Self { residual_mm: 25.0, frames: 10, lost_step_deg: 5.0 } } }
 
 impl Default for ArmConfig {
-    fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0, ee_body: "dobot-ee".into(), trust: TrustParams::default() } }
+    fn default() -> Self { Self { follow: FollowParams::default(), workspace: Workspace::default(), speed_pct: 50.0, cp_accel_mm_s2: 800.0, ee_body: "dobot-ee".into(), trust: TrustParams::default() } }
 }
 
 impl ArmConfig {
     fn validate(&self) -> Result<(), String> {
         let (f, w, t) = (&self.follow, &self.workspace, &self.trust);
-        let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.stiffness, f.lead_s, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, t.residual_mm, t.lost_step_deg];
+        let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.stiffness, f.lead_s, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, self.cp_accel_mm_s2, t.residual_mm, t.lost_step_deg];
         if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.drift_gain) { return Err("drift gain must be 0..1".into()) }
         if !(0.0..=300.0).contains(&f.distance_mm) || !(1.0..=1000.0).contains(&f.max_speed_mm_s) || !(100.0..=10000.0).contains(&f.max_accel_mm_s2) { return Err("hold distance 0..300 mm, speed 1..1000 mm/s, accel 100..10000 mm/s²".into()) }
@@ -114,6 +116,7 @@ impl ArmConfig {
         // The base rim zone can be moved, not removed.
         if w.no_go_r_mm < 100.0 || w.no_go_z_mm < arm::TABLE_Z_MM + 50.0 { return Err("the base-rim no-go zone must cover r >= 100 mm and z >= 50 mm above the table".into()) }
         if !(1.0..=100.0).contains(&self.speed_pct) { return Err("speed must be 1..100 %".into()) }
+        if !(200.0..=3000.0).contains(&self.cp_accel_mm_s2) { return Err("planner accel must be 200..3000 mm/s²".into()) }
         if self.ee_body.trim().is_empty() { return Err("name the end-effector rigid body".into()) }
         Ok(())
     }
@@ -379,10 +382,10 @@ impl Worker {
                     self.mode = Mode::Idle;
                     self.arm = None;
                     self.sim = None;
-                    let (speed, lost_deg) = { let s = self.state.arm.status.lock(); (s.config.speed_pct, s.config.trust.lost_step_deg) };
+                    let (speed, lost_deg, cp_acc) = { let s = self.state.arm.status.lock(); (s.config.speed_pct, s.config.trust.lost_step_deg, s.config.cp_accel_mm_s2) };
                     let (arm, name): (Box<dyn Arm>, String) = match (driver.as_str(), port) {
                         ("sim", _) => (Box::new(arm::SimArm::new()), "sim".into()),
-                        ("dobot", Some(p)) => (Box::new(arm::Dobot::open(&p, speed, lost_deg).map_err(e)?), format!("dobot {p}")),
+                        ("dobot", Some(p)) => (Box::new(arm::Dobot::open(&p, speed, lost_deg, cp_acc).map_err(e)?), format!("dobot {p}")),
                         ("dobot", None) => return Err("dobot needs a serial port".into()),
                         (d, _) => return Err(format!("unknown arm driver {d:?}")),
                     };
@@ -402,7 +405,7 @@ impl Worker {
                 }
                 Cmd::Config(c) => {
                     // Speed used to apply only on the next connect, so the slider looked dead.
-                    if let Some(a) = self.arm.as_mut() { a.set_speed(c.speed_pct).map_err(e)?; }
+                    if let Some(a) = self.arm.as_mut() { a.set_speed(c.speed_pct).map_err(e)?; a.set_cp_accel(c.cp_accel_mm_s2).map_err(e)?; }
                     // A calibration belongs to the body it was solved for.
                     self.set(|s| { if s.calibration.as_ref().is_some_and(|k| k.body != c.ee_body && k.body != SIM_EE) { s.calibration = None } s.config = c; });
                     self.save();
@@ -1098,5 +1101,11 @@ mod tests {
         let mut c = ArmConfig::default();
         c.ee_body = " ".into();
         assert!(c.validate().is_err());
+        // Planner accel: a config saved before the field gets the smooth 800, out-of-range is refused.
+        let old: ArmConfig = serde_json::from_value(serde_json::json!({ "speed_pct": 80.0 })).unwrap();
+        assert_eq!(old.cp_accel_mm_s2, 800.0);
+        let mut c = ArmConfig::default();
+        c.cp_accel_mm_s2 = 5000.0;
+        assert!(c.validate().is_err(), "planner accel above the jump-prone range");
     }
 }

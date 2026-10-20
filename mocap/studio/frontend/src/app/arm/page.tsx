@@ -269,6 +269,7 @@ export default function ArmPage() {
             <SliderField label="Max accel" unit="mm/s²" min={200} max={5000} step={100} value={cfg.follow.max_accel_mm_s2} onChange={(v) => setFollow("max_accel_mm_s2", v)} />
             <SliderField label="Stiffness" unit="/s" hint="higher keeps closer, lower is smoother" min={2} max={30} step={0.5} value={cfg.follow.stiffness} onChange={(v) => setFollow("stiffness", v)} />
             <SliderField label="Lead" unit="s" hint="aim ahead along the dot's motion" min={0} max={0.3} step={0.01} value={cfg.follow.lead_s} onChange={(v) => setFollow("lead_s", v)} />
+            <SliderField label="Arm planner accel" unit="mm/s²" hint="lower is smoother; 800 tops out near 200 mm/s" min={200} max={3000} step={100} value={cfg.cp_accel_mm_s2} onChange={(v) => setDraft({ ...cfg, cp_accel_mm_s2: v })} />
           </div>}
           {draft && <div className="flex gap-2">
             <Button size="sm" onClick={() => run.mutate(() => api.armConfig(draft).then(() => setDraft(null)))}>Apply</Button>

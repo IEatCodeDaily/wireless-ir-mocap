@@ -45,6 +45,7 @@ export interface ArmConfig {
   /* Joint envelope above floor_z_mm, off the base rim; joint_limits only tighten the manual's. */
   workspace: { floor_z_mm: number; no_go_r_mm: number; no_go_z_mm: number; joint_limits: [number, number][] };
   speed_pct: number;
+  cp_accel_mm_s2: number;
   /* Tracked rigid body on the end effector (Tracking page name). */
   ee_body: string;
   /* IR residual over residual_mm for `frames` ticks, or a controller lost-step (lost_step_deg) = untrusted. */

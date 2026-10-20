@@ -58,6 +58,8 @@ pub trait Arm: Send {
     fn check_lost_steps(&mut self) -> Result<()> { Ok(()) }
     /// Scale point-to-point velocity and acceleration (1..100 %) now.
     fn set_speed(&mut self, _pct: f64) -> Result<()> { Ok(()) }
+    /// Controller path-planner acceleration for streamed (CP) moves, mm/s².
+    fn set_cp_accel(&mut self, _mm_s2: f64) -> Result<()> { Ok(()) }
 }
 
 
@@ -111,7 +113,7 @@ impl Arm for SimArm {
 /// Dobot Magician Communication Protocol v1.1.5 over the USB serial port.
 /// Every motion is a *queued* command; the controller reports how far
 /// through the queue it is, which is how `idle`/`stream_to` pace themselves.
-pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64, stall: Stall, sent: std::collections::VecDeque<(u64, [f64; 3])> }
+pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64, cp_accel: f64, stall: Stall, sent: std::collections::VecDeque<(u64, [f64; 3])> }
 /// Setpoints the follow loop keeps queued ahead of the arm (see `servo`).
 const SERVO_DEPTH: u64 = 3;
 /// The CP planner can hang on a queued point (live: 10 s, the pose frozen
@@ -205,36 +207,22 @@ impl Dobot {
     /// `speed_pct` scales the controller's PTP velocity and acceleration.
     /// `lost_step_deg`: step count vs angle sensor disagreement that raises
     /// a lost-step alarm (checked by `check_lost_steps`).
-    pub fn open(port: &str, speed_pct: f64, lost_step_deg: f64) -> Result<Self> {
+    pub fn open(port: &str, speed_pct: f64, lost_step_deg: f64, cp_accel: f64) -> Result<Self> {
         // Replies are read through a buffer, whatever has arrived per driver
         // call, not a byte per call. (The timeout also bounds writes: 1 ms
         // failed Home with "failed to write whole buffer".)
         let port = std::io::BufReader::with_capacity(256, serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?);
-        let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg, stall: Stall::default(), sent: Default::default() };
+        let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg, cp_accel, stall: Stall::default(), sent: Default::default() };
         d.init()?;
         Ok(d)
     }
 
     fn init(&mut self) -> Result<()> {
-        let (speed_pct, lost_step_deg, d) = (self.speed_pct, self.lost_step_deg, self);
+        let (speed_pct, lost_step_deg, cp_accel, d) = (self.speed_pct, self.lost_step_deg, self.cp_accel, self);
         d.request(Q_CLEAR, RW, &[])?;
         d.request(Q_START, RW, &[])?;
         d.request(PTP_COMMON, RW, &f32s(&[speed_pct, speed_pct]))?;
-        // CP: planned acc, junction velocity, acc; non-real-time planner.
-        // Measured on the arm (30 mm step at Home, to 90%): 200 -> 630-955 ms,
-        // 400 -> 460-680 ms, 800 -> 495-511 ms, no alarms; realtime mode no better.
-        // Junction velocity 800, not 300: 300 was a little smoother on a clean
-        // sine (0.41-0.65 vs 0.51-0.95 mm) but with 0.15 mm of dot noise it
-        // froze (309 ms, 1/10 runs; 800: 0/10) and a live run hung 10 s.
-        // Planned acc / acc 1400, not 800: 800 capped a streamed line at
-        // ~180-240 mm/s whatever was commanded (the arm trailed the command
-        // 80-160 mm half the time live); 1400 reaches 210-275. Noisy sine +
-        // 20 mm step, 9 runs each: residual 0.61-1.18 vs 0.96-1.24 mm, step
-        // 90% at 205-244 vs 254-284 ms. 2000-3000 were faster still but
-        // 1 run in 4 jumped (residual 3-14 mm).
-        let mut cp = f32s(&[1400.0, 800.0, 1400.0]);
-        cp.push(0);
-        d.request(CP_PARAMS, RW, &cp)?;
+        d.set_cp_accel(cp_accel)?;
         d.request(LOST_STEP_PARAMS, RW, &f32s(&[lost_step_deg]))?;
         d.last_queued = d.queue_index()?;
         d.seen_index = d.last_queued;
@@ -356,6 +344,20 @@ impl Arm for Dobot {
     fn idle(&mut self) -> Result<bool> { Ok(self.queue_index()? >= self.last_queued) }
     // Immediate (not queued) command: takes effect on the next PTP move.
     fn set_speed(&mut self, pct: f64) -> Result<()> { self.speed_pct = pct; self.request(PTP_COMMON, RW, &f32s(&[pct, pct])).map(drop) }
+    /// CPParams: planned acc = acc = `mm_s2`, junction velocity 800, queued
+    /// (non-real-time) planner. Raw bench, noisy 0.4 Hz sine, Studio off:
+    /// 800 is the smooth setting: roughness 1.0 vs 1.3 mm at 37 mm amplitude,
+    /// slow 5 mm sine stalls 15 % vs 27-100 % of moving time, 0 jumps in 30
+    /// runs vs 8 in 100 at 1400. Its cost is top speed: a 1 Hz, 37 mm sine
+    /// (230 mm/s) trails by 24 mm at 800, 4 at 1400. Realtime mode (period
+    /// 20-50 ms) stalled 29-78 %; switching acc with speed did not help fast
+    /// motion; junction velocity 300 froze on noisy streams (earlier bench).
+    fn set_cp_accel(&mut self, mm_s2: f64) -> Result<()> {
+        self.cp_accel = mm_s2;
+        let mut cp = f32s(&[mm_s2, 800.0, mm_s2]);
+        cp.push(0);
+        self.request(CP_PARAMS, RW, &cp).map(drop)
+    }
     /// After a lost-step alarm the controller's queue stays halted: a Home
     /// queued behind it never runs (bench: queued, index never advanced, 30 s;
     /// "disconnect + reconnect" only worked because connecting restarts the
