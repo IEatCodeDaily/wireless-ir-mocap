@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 DATA = next(d for d in (HERE.parent, Path("/mnt/e/Projects/ftm-camera-timesync-dataset")) if (d / "arm-reference").is_dir())
 N = dict(re.findall(r"\\newcommand\{\\(\w+)\}\{([^}]*)\}", (HERE / "figures/numbers.tex").read_text()))
 SD = f"{N['LiveFourSdLo']}–{N['LiveFourSdHi']}"
-HW, SW, VMAX, DERR = N["HwJitMed"], N["SwJitMed"], N["DynVmax"], N["DynErrMed"]
+HW, SW, VMAX, LEN, LLO, LHI = N["HwJitMed"], N["SwJitMed"], N["DynVmax"], N["LenRms"], N["LenLo"], N["LenHi"]
 
 W, H = 1320, 590
 NAVY, BLUE, TEAL, IR, RED, GREY, INK = "#14365d", "#2563a8", "#0f766e", "#f97316", "#c0392b", "#6b7280", "#111827"
@@ -54,7 +54,7 @@ def head(x, title, sub):
 
 
 S.append(f'<rect width="{W}" height="{H}" fill="white"/>')
-text(W / 2, 46, "Low-cost wireless infrared motion capture, synchronized over Wi-Fi", 32, INK, "bold")
+text(W / 2, 46, "Low-cost wireless infrared motion capture, clock-aligned over Wi-Fi", 32, INK, "bold")
 for x in (470, 925):
     chevron(x, 330)
 
@@ -97,7 +97,7 @@ def lanes(y0, offs, col, name, num):
     if hi - lo > 10:
         S.append(f'<path d="M{lo},{yb - 8} L{lo},{yb} L{hi},{yb} L{hi},{yb - 8}" fill="none" stroke="{col}" stroke-width="3"/>')
     text(X1, y0 + 62, f"{num} µs", 36, col, "bold", "end")
-    text(X1, y0 + 90, "spread", 20, "#374151", "normal", "end")
+    text(X1, y0 + 90, "delay spread", 20, "#374151", "normal", "end")
 
 
 S.append(f'<line x1="{XS}" y1="150" x2="{XS}" y2="512" stroke="{INK}" stroke-width="2.5" stroke-dasharray="6 6"/>')
@@ -107,7 +107,7 @@ text(XS, 534, "slot", 20, INK)
 text((X0 + X1) / 2, 562, "median, per-camera delay removed · not to scale", 18, "#374151", "normal", "middle", 'font-style="italic"')
 
 # ---------------- (3) real tracked LED path --------------------------------------------------------------------
-head(1140, "Tracked robot-arm LED", "one recorded sweep")
+head(1140, "Robot-arm marker", "tracked sweep, 4 LEDs")
 dyn = json.load((DATA / "campaign-2026-10-17/dynamic-wide.json").open())["rows"]["0.0"]   # rev12: 4-LED marker, wide 100 % sweep
 P = [(r["pos"], r["speed_mm_s"]) for r in dyn]
 az, el = math.radians(-35), math.radians(40)
@@ -160,14 +160,18 @@ S.append(f'<rect x="{gx0}" y="{gy}" width="{gx1 - gx0}" height="13" rx="6.5" fil
 text(gx0, gy + 36, "0", 19, "#374151")
 text((gx0 + gx1) / 2, gy - 12, "speed", 19, "#374151")
 text(gx1, gy + 36, f"{VMAX} mm/s", 19, "#374151", "normal", "end")
-text(1140, 534, f"{DERR} mm", 26, INK, "bold")
-text(1140, 562, "median inter-LED deviation", 20, "#374151")
+text(1140, 534, f"{LEN} mm RMS", 26, INK, "bold")
+text(1140, 562, f"lengths vs. arm encoders", 19, "#374151")
 
 from PIL import ImageFont                                                  # self-check: real-font text extents
+_spans = []
 for m in re.finditer(r'<text x="([\d.]+)" y="[\d.]+"[^>]*font-size="([\d.]+)"[^>]*font-weight="(\w+)" text-anchor="(\w+)"[^>]*>([^<]*)</text>', "".join(S)):
     w = ImageFont.truetype(f"DejaVuSans{'-Bold' if m[3] == 'bold' else ''}.ttf", int(float(m[2]))).getlength(m[5])
     x0 = float(m[1]) - {"middle": w / 2, "start": 0, "end": w}[m[4]]
     assert 6 <= x0 and x0 + w <= W - 6, f"text off canvas: {m[5]!r} {x0:.0f}..{x0 + w:.0f}"
+    for y1, a1, b1, t1 in _spans:                                          # same baseline: no two labels may touch
+        assert abs(y1 - float(m.group(0).split('y="')[1].split('"')[0])) > 1 or b1 + 8 <= x0 or x0 + w + 8 <= a1, f"labels collide: {t1!r} / {m[5]!r}"
+    _spans.append((float(m.group(0).split('y="')[1].split('"')[0]), x0, x0 + w, m[5]))
 svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">' + "".join(S) + "</svg>"
 out = HERE / "figures"
 (out / "graphical_abstract.svg").write_text(svg)
