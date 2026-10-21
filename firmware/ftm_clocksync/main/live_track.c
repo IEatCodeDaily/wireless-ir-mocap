@@ -127,7 +127,11 @@ static bool sample_tracking_clock(const clock_model_t *model, bool reference,
 static clock_model_t tracking_clock_model(void)
 {
     clock_model_t model = clock_model_get();
-    if (!model.valid && wifi_is_master()) {
+    /* Always, not only when invalid: a node that ranged before taking the
+     * responder role keeps that stale fit (measured: node 0 held rev 27 from
+     * 33 h earlier and stamped captures 52,860 s off the fleet, so Studio got
+     * zero multi-camera groups). The responder's clock IS the hub clock. */
+    if (wifi_is_master()) {
         model.valid = true;
         model.slope = 1.0;
         model.offset_ps = 0.0;
