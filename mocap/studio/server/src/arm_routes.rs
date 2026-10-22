@@ -448,7 +448,10 @@ impl Worker {
                         Cmd::Follow(false, _) => { self.mode = Mode::Idle; arm.stop().map_err(e)? }
                         Cmd::Follow(true, pick) => {
                             if cal.is_none() { return Err("calibrate the arm before following".into()) }
-                            self.mode = Mode::Following { fs: arm::FollowState::default(), target_id: pick, pick, had_target: false, at: Instant::now(), next: None, closer_since: None, seen_at: Instant::now() };
+                            // The reach table (~0.1 s) is built here, not on a servo cycle.
+                            let mut fs = arm::FollowState::default();
+                            fs.prepare(&cfg.workspace.inset(FOLLOW_INSET_DEG, FOLLOW_INSET_MM), arm::tool_offset(&arm.pose().map_err(e)?));
+                            self.mode = Mode::Following { fs, target_id: pick, pick, had_target: false, at: Instant::now(), next: None, closer_since: None, seen_at: Instant::now() };
                         }
                         Cmd::Calibrate => {
                             let pose = arm.pose().map_err(e)?;
@@ -683,7 +686,7 @@ impl Worker {
                 } else {
                     // Target lost: flush the queued setpoints so the arm stops now,
                     // not after finishing the motion it was streaming.
-                    if *had_target { arm.stop().map_err(e)?; *had_target = false; *fs = arm::FollowState::keeping_bearing(fs.dir); *next = None; }
+                    if *had_target { arm.stop().map_err(e)?; *had_target = false; *fs = fs.keeping_bearing(); *next = None; }
                     lost = true;
                 }
             }

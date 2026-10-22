@@ -794,53 +794,59 @@ impl Drift {
     }
 }
 
-/// Where to hold (robot frame), the two channels solved apart:
-/// - z: the target's height, clamped into the heights the arm can reach
-///   at this horizontal spot;
-/// - xy: `d` out from the target on the bearing `dir`; if that ring is out
-///   of reach at that height, the reachable spot nearest it (searched
-///   inward along the ray tool -> target, then around the ring).
-/// Never None: an unreachable target gives the closest point the arm can be.
-pub fn hold_point(t: V3, dir: V3, d: f64, ws: &Workspace, tool: V3, from: V3) -> V3 {
-    let ok = |p: V3| ws.allows(p, tool).is_ok();
-    let ideal = t + dir * d;
-    if ok(ideal) { return ideal }
-    // Heights reachable at a horizontal spot: bisect from a reachable z.
-    let z_at = |xy: V3, want: f64| -> Option<f64> {
-        let at = |z: f64| V3::new(xy.x, xy.y, z);
-        if ok(at(want)) { return Some(want) }
-        // The reachable heights at one spot can be two bands (elbow up / J2
-        // at its limit): scan 2 mm steps for the nearest, then refine its
-        // edge toward `want`.
-        let near = (-80..=110).map(|k| 2.0 * k as f64).filter(|z| ok(at(*z))).min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))?;
-        let (mut good, mut bad) = (near, if want > near { (near + 2.0).min(want) } else { (near - 2.0).max(want) });
-        while (bad - good).abs() > 0.2 { let m = 0.5 * (good + bad); if ok(at(m)) { good = m } else { bad = m } }
-        Some(good)
-    };
-    // Same ring, nearest bearing first, at the target's height (or the nearest reachable height there).
-    let a0 = dir.y.atan2(dir.x);
-    let ring = (0..=180).flat_map(|k| if k == 0 { vec![0.0] } else { vec![k as f64, -(k as f64)] })
-        .map(|deg| { let a = a0 + f64::to_radians(deg); t + V3::new(a.cos() * d, a.sin() * d, 0.0) });
-    for p in ring.step_by(1) {
-        if let Some(z) = z_at(p, t.z) { if (z - t.z).abs() < 0.5 { return V3::new(p.x, p.y, z) } }
+/// The follow envelope as one reachable radius band per height (robot
+/// frame, about the J1 axis), plus the J1 bearing limits: built once, then
+/// clamping a point into reach is a lookup instead of an IK search. Exact
+/// for this arm: at every height the envelope is a single band of radii
+/// (probed 0.5 mm x 1 mm over the whole follow envelope), and with the tool
+/// on the radial axis reach doesn't depend on the bearing.
+/// ponytail: assumes a radial tool offset (|tool.y| small); a sideways tool
+/// would need a bearing axis in the table.
+#[derive(Debug, Clone)]
+pub struct ReachTable { z0: f64, rows: Vec<Option<(f64, f64)>>, j1: (f64, f64), ws: [u64; 7], tool: V3 }
+
+impl ReachTable {
+    const DZ: f64 = 1.0;
+    const DR: f64 = 0.5;
+
+    fn ws_key(ws: &Workspace) -> [u64; 7] {
+        let l = ws.joint_limits;
+        [ws.floor_z_mm, ws.no_go_r_mm, ws.no_go_z_mm, l[0][0], l[0][1], l[1][0] + 1000.0 * l[2][0], l[1][1] + 1000.0 * l[2][1] + ws.elbow_inset_deg].map(f64::to_bits)
     }
-    // Nothing level with it. Height first (the two channels are separate
-    // and z is matched before xy): the target's height, else the nearest
-    // height the arm reaches anywhere on this bearing; then, at that height,
-    // the horizontal spot closest to the ideal. (Stretching for xy first
-    // pinned the tool at z ~0, where full stretch is, whatever the dot's
-    // height: recorded run, dot at z -75..225, tool -11..9.)
-    let bearing = V3::new(ideal.x, ideal.y, 0.0);
-    let (r_want, u) = (bearing.norm(), if bearing.norm() > 1e-6 { bearing / bearing.norm() } else { V3::x() });
-    let radii: Vec<f64> = (0..=80).map(|k| 5.0 * k as f64).collect();
-    let z_best = radii.iter().filter_map(|r| z_at(u * *r, t.z)).min_by(|a, b| (a - t.z).abs().total_cmp(&(b - t.z).abs()));
-    let Some(z) = z_best else { return from };
-    let at_z = |r: f64| ok(V3::new(u.x * r, u.y * r, z));
-    let Some(&r0) = radii.iter().filter(|r| at_z(**r)).min_by(|a, b| (*a - r_want).abs().total_cmp(&(*b - r_want).abs())) else { return from };
-    // Refine the band edge toward r_want to 0.2 mm.
-    let (mut good, mut bad) = (r0, if r_want > r0 { (r0 + 5.0).min(r_want) } else { (r0 - 5.0).max(r_want) });
-    if at_z(bad) { good = bad } else { while (bad - good).abs() > 0.2 { let m = 0.5 * (good + bad); if at_z(m) { good = m } else { bad = m } } }
-    V3::new(u.x * good, u.y * good, z)
+    /// Still valid for this envelope and tool? The tool offset is re-derived
+    /// from noisy joint readings every cycle, so it is compared with a
+    /// tolerance: an exact compare rebuilt the table (~0.1 s) every cycle on
+    /// the real arm (loop fell to 6 Hz).
+    fn fits(&self, ws: &Workspace, tool: V3) -> bool { self.ws == Self::ws_key(ws) && (self.tool - tool).norm() < 2.0 }
+
+    pub fn build(ws: &Workspace, tool: V3) -> Self {
+        let z0 = ws.floor_z_mm.floor();
+        let rows = (0..450).map(|k| {
+            let z = z0 + Self::DZ * k as f64;
+            let ok: Vec<f64> = (0..=900).map(|i| i as f64 * Self::DR).filter(|r| ws.allows(V3::new(*r, 0.0, z), tool).is_ok()).collect();
+            Some((*ok.first()?, *ok.last()?))
+        }).collect();
+        let m = LIMIT_MARGIN_DEG;
+        Self { z0, rows, j1: (ws.joint_limits[0][0] + m, ws.joint_limits[0][1] - m), ws: Self::ws_key(ws), tool }
+    }
+
+    /// The closest reachable point to `p` in (r, z), its bearing kept
+    /// (inside the J1 range): the height first (as close to `p.z` as any
+    /// band), then the radius into that height's band. `margin` mm inside.
+    pub fn clamp(&self, p: V3, margin: f64) -> V3 {
+        let band = |z: f64| -> Option<(f64, f64)> {
+            let k = ((z - self.z0) / Self::DZ).round();
+            if k < 0.0 { return None }
+            let (lo, hi) = (*self.rows.get(k as usize)?)?;
+            (hi - lo > 2.0 * margin).then_some((lo + margin, hi - margin))
+        };
+        // Nearest height with a usable band (up to 450 rows; usually the first).
+        let z = (0..450).flat_map(|d| [p.z - d as f64 * Self::DZ, p.z + d as f64 * Self::DZ]).find(|z| band(*z).is_some()).unwrap_or(p.z);
+        let Some((lo, hi)) = band(z) else { return p };
+        let r = p.x.hypot(p.y).clamp(lo, hi);
+        let th = p.y.atan2(p.x).to_degrees().clamp(self.j1.0, self.j1.1).to_radians();
+        V3::new(r * th.cos(), r * th.sin(), z)
+    }
 }
 
 /// Follow's state across servo cycles.
@@ -855,9 +861,11 @@ pub struct FollowState {
     p: Option<V3>,
     v: V3,
     clock: f64,
-    /// Last hold-point search: (predicted target, bearing, goal). Reused
-    /// while the target moves < 0.5 mm: the search is up to ~10k IK checks.
-    cache: Option<(V3, V3, V3)>,
+    /// The follow envelope as radius bands per height, built on the first
+    /// cycle (and again if the envelope or tool changes): the reach clamp is
+    /// then a table lookup, not an IK search on the servo thread.
+    reach: Option<ReachTable>,
+
     /// The target's state, estimated on the arm's side: a constant-velocity
     /// Kalman filter updated on each IR fix (~35 Hz), extrapolated to every
     /// servo cycle (~100 Hz) in between. Without it the goal was a 35 Hz
@@ -866,10 +874,17 @@ pub struct FollowState {
 }
 impl FollowState {
     /// Fresh loop (target lost, re-acquired), same side of the target.
-    pub fn keeping_bearing(dir: V3) -> Self { Self { dir, ..Self::default() } }
+    pub fn keeping_bearing(&self) -> Self { Self { dir: self.dir, reach: self.reach.clone(), ..Self::default() } }
+
+    /// Build the reach table now (~0.1 s), off the servo cycles: call when
+    /// follow starts. `follow_step` rebuilds it itself if the envelope or
+    /// the tool changes.
+    pub fn prepare(&mut self, ws: &Workspace, tool: V3) {
+        if !self.reach.as_ref().is_some_and(|r| r.fits(ws, tool)) { self.reach = Some(ReachTable::build(ws, tool)) }
+    }
 
     /// The followed dot changed: drop its estimate (the arm's own state stays).
-    pub fn reset_target(&mut self) { self.est = None; self.cache = None }
+    pub fn reset_target(&mut self) { self.est = None }
 
     /// Target position and velocity now (world): fold in a new fix if there
     /// is one, then extrapolate to the current servo cycle. A fix more than
@@ -919,7 +934,7 @@ fn fade_noise(v: V3) -> V3 {
     V3::new(v.x * fxy, v.y * fxy, v.z * fz)
 }
 impl Default for FollowState {
-    fn default() -> Self { Self { dir: V3::x(), sp: None, p: None, v: V3::zeros(), clock: 0.0, cache: None, est: None } }
+    fn default() -> Self { Self { dir: V3::x(), sp: None, p: None, v: V3::zeros(), clock: 0.0, reach: None, est: None } }
 }
 
 /// Follow's control period at the Dobot's servo rate (~65 Hz measured); the
@@ -933,7 +948,7 @@ pub const FOLLOW_DT: f64 = 1.0 / 65.0;
 /// this setpoint executes. The hold point is then, per channel:
 /// - z: the predicted target height.
 /// - xy: `distance_mm` out from the predicted target, on the tool's bearing.
-///   Out of reach: the nearest reachable spot at that distance (`hold_point`).
+///   Out of reach: the closest reachable (r, z) on that bearing (`ReachTable`).
 ///
 /// The setpoint = hold point + a PID correction on the tool's measured
 /// error from the hold point (the arm's own pose, which the controller
@@ -957,15 +972,15 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
     let base = st.p.unwrap_or(robot_xyz);
     let side = V3::new(base.x - t_r.x, base.y - t_r.y, 0.0);
     if side.norm() > 1.0 { st.dir = side.normalize() }
+    // The two channels: z = the dot's height; xy = `distance_mm` out from
+    // the dot on the held side. Out of reach: the closest (r, z) the arm
+    // has on that bearing, by table (no IK search on the servo thread: the
+    // old search took 10-86 ms per cycle whenever the dot was out of reach).
     let h_r = t_r + st.dir * p.distance_mm;
     let desired = cal.to_world(h_r) + drift.0;
-    let goal = match st.cache {
-        Some((ct, cd, g)) if (ct - t_r).norm() < 0.5 && (cd - st.dir).norm() < 0.01 => g,
-        _ => { let g = hold_point(t_r, st.dir, p.distance_mm, ws, tool, base); st.cache = Some((t_r, st.dir, g)); g }
-    };
-    // Only as far as a straight line from the point stays reachable (the
-    // envelope has thin islands the arm can't step into).
-    let goal = ws.nearest(goal, base, tool).unwrap_or(goal);
+    st.prepare(ws, tool);
+    let rt = st.reach.as_ref().unwrap();
+    let goal = rt.clamp(h_r, 1.0);
     // Virtual spring-damper ("force vector"): a point with mass pulled toward
     // the goal, a = w^2 (goal - p) - 2 w v, critically damped, speed- and
     // acceleration-capped, XY and Z each on their own. Its path is what the
@@ -1019,8 +1034,10 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
         cands.iter().copied().find(|c| ok(c) && ws.excess(*c, tool).is_some_and(|x| x < now - 1e-6))
             .or_else(back).or_else(|| cands.iter().copied().find(ok)).unwrap_or(base)
     } else {
-        [step, part(step, false), part(step, true)].iter()
-            .map(|s| base + s).find(|c| ws.allows(*c, tool).is_ok())
+        // Inside: the step, kept in reach radially (never a straight
+        // Cartesian chord: the reach is a ring round the base, and a chord
+        // across its hole parked the arm ~70 mm short of a reachable goal).
+        Some(rt.clamp(next, 0.5)).filter(|c| ws.allows(*c, tool).is_ok())
             .or_else(|| ws.nearest(next, base, tool)).unwrap_or(base)
     };
     if (safe - next).norm() > 0.05 {
@@ -1247,7 +1264,11 @@ mod tests {
     const SIM_IR_DELAY_TICKS: usize = (0.08 / FOLLOW_DT) as usize;
 
     fn run_follow_sp(target: impl Fn(usize) -> V3, start: V3, truth: &Calibration, believed: &Calibration, use_ir: bool, p: &FollowParams, ticks: usize) -> ((Vec<V3>, Drift), Vec<V3>) {
-        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
+        run_follow_ws(&Workspace::default(), target, start, truth, believed, use_ir, p, ticks)
+    }
+    /// `run_follow_sp` inside a given envelope (production follows inside `inset(5, 15)`).
+    fn run_follow_ws(ws: &Workspace, target: impl Fn(usize) -> V3, start: V3, truth: &Calibration, believed: &Calibration, use_ir: bool, p: &FollowParams, ticks: usize) -> ((Vec<V3>, Drift), Vec<V3>) {
+        let (ws, tool) = (*ws, V3::from(SIM_TOOL));
         let (mut arm, mut sp, mut st, mut drift) = (start, start, FollowState::default(), Drift::default());
         let (mut path, mut sps) = (vec![], vec![start]);
         let mut queue = std::collections::VecDeque::from(vec![start; SIM_DEPTH]);
@@ -1409,28 +1430,6 @@ mod tests {
         let (open, _) = run_follow(|_| target, V3::new(200.0, -80.0, 60.0), &truth, &biased, false, &p, 400);
         let end = *open.last().unwrap();
         assert!((flat(end) - p.distance_mm).abs() > 4.0 || (end.z - target.z).abs() > 4.0, "bias had no effect: the test can't see the IR term");
-    }
-
-    /// The hold point is level with the target, `d` out horizontally. Out
-    /// of reach: still level and at `d` (another bearing on the circle), the
-    /// bearing nearest the ideal; brute force agrees.
-    #[test]
-    fn hold_point_is_level_with_the_target_at_the_hold_distance() {
-        let (ws, tool) = (Workspace::default(), V3::from(SIM_TOOL));
-        let d = 120.0;
-        let t2 = V3::new(230.0, 120.0, 0.0);
-        assert_eq!(hold_point(t2, -V3::y(), d, &ws, tool, V3::new(250.0, 0.0, 0.0)), t2 - V3::y() * d, "reachable ideal = itself");
-        let t = V3::new(150.0, 0.0, 40.0);
-        let dir = -V3::x(); // ideal (30, 0, 40): inside the base, unreachable
-        assert!(ws.allows(t + dir * d, tool).is_err());
-        let g = hold_point(t, dir, d, &ws, tool, V3::new(250.0, 0.0, 0.0));
-        assert!((g.z - t.z).abs() < 1e-9, "not level: {:.1} vs {:.1}", g.z, t.z);
-        assert!((V3::new(g.x - t.x, g.y - t.y, 0.0).norm() - d).abs() < 1e-6, "not at the hold distance");
-        assert!(ws.allows(g, tool).is_ok());
-        let off = |p: V3| { let v = V3::new(p.x - t.x, p.y - t.y, 0.0).normalize(); v.dot(&dir).clamp(-1.0, 1.0).acos().to_degrees() };
-        let best = (0..3600).map(|k| { let a = (k as f64 / 10.0).to_radians(); t + V3::new(a.cos(), a.sin(), 0.0) * d })
-            .filter(|p| ws.allows(*p, tool).is_ok()).map(off).fold(f64::MAX, f64::min);
-        assert!(off(g) <= best + 1.0, "bearing {:.1} deg off the ideal vs best {best:.1}", off(g));
     }
 
     /// Target beside the base: the hold point is out of reach. The arm ends
@@ -1708,6 +1707,65 @@ mod tests {
         eprintln!("smallest CP step sent: {tiny:.3} mm over {} points", sent.len());
         assert!(tiny >= MIN_CP_STEP_MM - 1e-9, "sent a {tiny:.3} mm CP step");
     }
+
+    /// Still dot, hold distance 200, hold point reachable but on the far side
+    /// of the base annulus from the start: the arm must get there, not park
+    /// where a straight Cartesian line hits the inner wall (old: 129.9 mm).
+    #[test]
+    fn follow_holds_200mm_across_the_annulus() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams { distance_mm: 200.0, ..FollowParams::default() };
+        let (ws, tool) = (Workspace::default().inset(5.0, 15.0), V3::from(SIM_TOOL));
+        let dot = V3::new(230.0, 40.0, 20.0);
+        let ((path, _), _) = run_follow_ws(&ws, |_| dot, V3::new(200.0, 0.0, 50.0), &id, &id, false, &p, 900);
+        let end = *path.last().unwrap();
+        let flat = V3::new(end.x - dot.x, end.y - dot.y, 0.0).norm();
+        eprintln!("still dot, d 200: holds {flat:.1} mm, z err {:.1}", end.z - dot.z);
+        assert!(ws.allows(end, tool).is_ok(), "ended outside the follow envelope");
+        assert!((flat - 200.0).abs() < 5.0 && (end.z - dot.z).abs() < 3.0, "holds {flat:.1} mm (want 200), z off {:.1}", end.z - dot.z);
+    }
+
+    /// A far dot (out of reach) must never stall the servo loop: worst
+    /// follow_step well under one 10 ms servo cycle (old: 10-86 ms/call).
+    #[test]
+    fn follow_step_is_fast_when_the_dot_is_far() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams { distance_mm: 200.0, ..FollowParams::default() };
+        let (ws, tool) = (Workspace::default().inset(5.0, 15.0), V3::from(SIM_TOOL));
+        let mut st = FollowState::default();
+        st.prepare(&ws, tool);   // the server does this when follow starts (one-off ~0.1 s)
+        let mut arm = V3::new(230.0, 0.0, 20.0);
+        let mut worst = Duration::ZERO;
+        for k in 0..300 {
+            let a = k as f64 * 0.02;
+            let dot = V3::new(520.0 * a.cos(), 520.0 * a.sin(), 120.0 + 80.0 * (3.0 * a).sin());   // moving, far out of reach
+            let t0 = Instant::now();
+            // The server re-derives the tool offset from noisy joint readings every cycle.
+            let tool = tool + V3::new(0.01, -0.01, 0.01) * (k % 7) as f64;
+            let s = follow_step(Some(dot), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, &p, &ws, tool).unwrap();
+            worst = worst.max(t0.elapsed());
+            if let Some(c) = s.command_robot { arm = c.into(); st.sp = Some(arm) }
+        }
+        eprintln!("far moving dot: worst follow_step {:.3} ms", worst.as_secs_f64() * 1e3);
+        assert!(worst < Duration::from_millis(1), "follow_step took {:.1} ms", worst.as_secs_f64() * 1e3);
+    }
+
+    /// A dot passing under the tool flips the side the arm holds on; the
+    /// goal may swing round, but the streamed point must not jump
+    /// (old: bearing flipped 180 deg in one tick, goal moved 126 mm).
+    #[test]
+    fn follow_turns_smoothly_when_the_dot_passes_under_the_tool() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let p = FollowParams { distance_mm: 40.0, ..FollowParams::default() };
+        let dot = |k: usize| V3::new(180.0 + 60.0 * (k as f64 * FOLLOW_DT).min(2.0), 0.0, 20.0);   // 180 -> 300 along x, through the tool
+        let ((_, _), sps) = run_follow_sp(dot, V3::new(220.0, 0.0, 20.0), &id, &id, false, &p, 400);
+        let jump = sps.windows(2).map(|w| (w[1] - w[0]).norm()).fold(0.0, f64::max);
+        eprintln!("dot under the tool: biggest setpoint step {jump:.2} mm/tick");
+        // 400 mm/s cap at 65 Hz = 6.2 mm/tick.
+        assert!(jump < p.max_speed_mm_s * FOLLOW_DT + 0.5, "setpoint jumped {jump:.1} mm in one tick");
+    }
+
+
 
 
 
