@@ -366,6 +366,9 @@ impl Worker {
             let homing = self.homing;
             self.set(|s| s.homing = homing);
             if published.elapsed() >= PUBLISH_EVERY { publish(&self.state, "arm", &*self.state.arm.status.lock()); published = Instant::now(); }
+            // A servo cycle is ~10 ms; one over 40 ms freezes the arm for that long (a reach-table rebuild did, 150 ms).
+            let took = started.elapsed();
+            if took > Duration::from_millis(40) && matches!(self.mode, Mode::Following { .. }) { tracing::warn!(ms = took.as_millis() as u64, "arm: slow servo cycle"); }
             let tick = if matches!(self.mode, Mode::Following { .. }) { SERVO_TICK } else { TICK };
             std::thread::sleep(tick.saturating_sub(started.elapsed()));
         }

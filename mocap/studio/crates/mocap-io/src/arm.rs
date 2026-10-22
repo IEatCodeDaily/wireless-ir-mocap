@@ -813,7 +813,7 @@ impl Drift {
 /// ponytail: assumes a radial tool offset (|tool.y| small); a sideways tool
 /// would need a bearing axis in the table.
 #[derive(Debug, Clone)]
-pub struct ReachTable { z0: f64, rows: Vec<Option<(f64, f64)>>, j1: (f64, f64), ws: [u64; 7], tool: V3 }
+pub struct ReachTable { z0: f64, rows: Vec<Option<(f64, f64)>>, j1: (f64, f64), ws: [u64; 7] }
 
 impl ReachTable {
     const DZ: f64 = 1.0;
@@ -823,11 +823,14 @@ impl ReachTable {
         let l = ws.joint_limits;
         [ws.floor_z_mm, ws.no_go_r_mm, ws.no_go_z_mm, l[0][0], l[0][1], l[1][0] + 1000.0 * l[2][0], l[1][1] + 1000.0 * l[2][1] + ws.elbow_inset_deg].map(f64::to_bits)
     }
-    /// Still valid for this envelope and tool? The tool offset is re-derived
-    /// from noisy joint readings every cycle, so it is compared with a
-    /// tolerance: an exact compare rebuilt the table (~0.1 s) every cycle on
-    /// the real arm (loop fell to 6 Hz).
-    fn fits(&self, ws: &Workspace, tool: V3) -> bool { self.ws == Self::ws_key(ws) && (self.tool - tool).norm() < 2.0 }
+    /// Still valid for this envelope? Only the envelope is checked. The tool
+    /// offset is fixed for a session (a tool swap means a new follow, and
+    /// `prepare` builds a fresh table then), but the server re-derives it
+    /// from each pose reading, and that wobbles about 3 mm on the real arm.
+    /// Keying on it rebuilt the table (~150 ms) every few cycles: the arm
+    /// froze ~150 ms three times a second (exact compare: the loop fell to
+    /// 6 Hz, a 2 mm tolerance still froze).
+    fn fits(&self, ws: &Workspace) -> bool { self.ws == Self::ws_key(ws) }
 
     pub fn build(ws: &Workspace, tool: V3) -> Self {
         let z0 = ws.floor_z_mm.floor();
@@ -837,7 +840,7 @@ impl ReachTable {
             Some((*ok.first()?, *ok.last()?))
         }).collect();
         let m = LIMIT_MARGIN_DEG;
-        Self { z0, rows, j1: (ws.joint_limits[0][0] + m, ws.joint_limits[0][1] - m), ws: Self::ws_key(ws), tool }
+        Self { z0, rows, j1: (ws.joint_limits[0][0] + m, ws.joint_limits[0][1] - m), ws: Self::ws_key(ws) }
     }
 
     /// The closest reachable point to `p` in (r, z), its bearing kept
@@ -890,7 +893,7 @@ impl FollowState {
     /// follow starts. `follow_step` rebuilds it itself if the envelope or
     /// the tool changes.
     pub fn prepare(&mut self, ws: &Workspace, tool: V3) {
-        if !self.reach.as_ref().is_some_and(|r| r.fits(ws, tool)) { self.reach = Some(ReachTable::build(ws, tool)) }
+        if !self.reach.as_ref().is_some_and(|r| r.fits(ws)) { self.reach = Some(ReachTable::build(ws, tool)) }
     }
 
     /// The followed dot changed: drop its estimate (the arm's own state stays).
@@ -1764,8 +1767,9 @@ mod tests {
             let a = k as f64 * 0.02;
             let dot = V3::new(520.0 * a.cos(), 520.0 * a.sin(), 120.0 + 80.0 * (3.0 * a).sin());   // moving, far out of reach
             let t0 = Instant::now();
-            // The server re-derives the tool offset from noisy joint readings every cycle.
-            let tool = tool + V3::new(0.01, -0.01, 0.01) * (k % 7) as f64;
+            // The server re-derives the tool offset from each pose reading:
+            // live it wobbles about 3 mm (2.9 mm spread over a 10 s follow).
+            let tool = tool + V3::new(1.0, -1.0, 0.5) * ((k % 7) as f64 - 3.0);
             let s = follow_step(Some(dot), arm, FOLLOW_DT, &mut st, &Drift::default(), &id, &p, &ws, tool).unwrap();
             worst = worst.max(t0.elapsed());
             if let Some(c) = s.command_robot { arm = c.into(); st.sp = Some(arm) }
