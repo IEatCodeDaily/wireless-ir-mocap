@@ -113,7 +113,7 @@ impl Arm for SimArm {
 /// Dobot Magician Communication Protocol v1.1.5 over the USB serial port.
 /// Every motion is a *queued* command; the controller reports how far
 /// through the queue it is, which is how `idle`/`stream_to` pace themselves.
-pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, r: f64, speed_pct: f64, lost_step_deg: f64, cp_accel: f64, stall: Stall, sent: std::collections::VecDeque<(u64, [f64; 3])> }
+pub struct Dobot { port: std::io::BufReader<Box<dyn serialport::SerialPort>>, last_queued: u64, seen_index: u64, j4: f64, speed_pct: f64, lost_step_deg: f64, cp_accel: f64, stall: Stall, sent: std::collections::VecDeque<(u64, [f64; 3])> }
 /// Setpoints the follow loop keeps queued ahead of the arm (see `servo`).
 const SERVO_DEPTH: u64 = 3;
 /// The CP planner can hang on a queued point (live: 10 s, the pose frozen
@@ -212,7 +212,7 @@ impl Dobot {
         // call, not a byte per call. (The timeout also bounds writes: 1 ms
         // failed Home with "failed to write whole buffer".)
         let port = std::io::BufReader::with_capacity(256, serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open()?);
-        let mut d = Self { port, last_queued: 0, seen_index: 0, r: 0.0, speed_pct, lost_step_deg, cp_accel, stall: Stall::default(), sent: Default::default() };
+        let mut d = Self { port, last_queued: 0, seen_index: 0, j4: 0.0, speed_pct, lost_step_deg, cp_accel, stall: Stall::default(), sent: Default::default() };
         d.init()?;
         Ok(d)
     }
@@ -260,16 +260,26 @@ impl Dobot {
     }
 }
 
+/// J4 range MOVJ targets stay inside. The controller refused every MOVJ with
+/// J4 at 96.8° and at 138° (alarm 18, "target past a joint limit", bench
+/// 2026-10-22), so the end-tool servo's range is about ±90°, not ±150°.
+pub const J4_SAFE_DEG: f64 = 85.0;
+
+/// The R a MOVJ to `p` carries (Dobot: R = J1 + J4): J4 stays where it is,
+/// pulled back inside ±J4_SAFE_DEG. Holding R itself (the old rule) carried
+/// an out-of-range J4 into every later move.
+pub fn movj_r(p: [f64; 3], j4: f64) -> f64 { p[1].atan2(p[0]).to_degrees() + j4.clamp(-J4_SAFE_DEG, J4_SAFE_DEG) }
+
 impl Arm for Dobot {
     fn pose(&mut self) -> Result<ArmPose> {
         let v = floats(&self.request(GET_POSE, 0, &[])?);
         if v.len() < 8 { bail!("dobot: short pose reply") }
-        self.r = v[3];
+        self.j4 = v[7];
         Ok(ArmPose { xyz: [v[0], v[1], v[2]], joints: [v[4], v[5], v[6], v[7]] })
     }
     fn move_to(&mut self, p: [f64; 3]) -> Result<()> {
         let mut params = vec![MOVJ_XYZ];
-        params.extend(f32s(&[p[0], p[1], p[2], self.r]));
+        params.extend(f32s(&[p[0], p[1], p[2], movj_r(p, self.j4)]));
         self.queued(PTP, &params)
     }
     /// At most two setpoints in flight: enough for CP to blend between them,
@@ -309,7 +319,7 @@ impl Arm for Dobot {
                 GET_POSE => {
                     let v = floats(&payload);
                     if v.len() < 8 { bail!("dobot: short pose reply") }
-                    self.r = v[3];
+                    self.j4 = v[7];
                     pose = Some(ArmPose { xyz: [v[0], v[1], v[2]], joints: [v[4], v[5], v[6], v[7]] });
                 }
                 Q_INDEX => { self.seen_index = u64::from_le_bytes(payload.get(..8).ok_or_else(|| anyhow!("dobot: short queue index"))?.try_into()?); index = true }
@@ -1706,6 +1716,20 @@ mod tests {
         let tiny = sent.windows(2).map(|w| (w[1] - w[0]).norm()).fold(f64::MAX, f64::min);
         eprintln!("smallest CP step sent: {tiny:.3} mm over {} points", sent.len());
         assert!(tiny >= MIN_CP_STEP_MM - 1e-9, "sent a {tiny:.3} mm CP step");
+    }
+
+    /// MOVJ never targets J4 past its range: the arm was left with J4 at
+    /// 96.8° and 138° after follow, and every move from there was refused.
+    #[test]
+    fn movj_keeps_the_wrist_joint_in_range() {
+        for j4 in [0.0, 60.0, 96.8, 138.1, -149.0] {
+            for b in [-80.0_f64, 0.0, 45.0, 80.0] {
+                let p = [250.0 * b.to_radians().cos(), 250.0 * b.to_radians().sin(), 20.0];
+                let target_j4 = movj_r(p, j4) - b;
+                assert!(target_j4.abs() <= J4_SAFE_DEG + 1e-9, "J4 {j4} -> MOVJ at bearing {b} targets J4 {target_j4:.1}");
+                if j4.abs() <= J4_SAFE_DEG { assert!((target_j4 - j4).abs() < 1e-9, "moved an in-range J4") }
+            }
+        }
     }
 
     /// Still dot, hold distance 200, hold point reachable but on the far side
