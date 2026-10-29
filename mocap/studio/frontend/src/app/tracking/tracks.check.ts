@@ -46,6 +46,12 @@ let bodies = ingestBodies({}, { bodies: [body("wand"), body("hat")] }, 1000);
 bodies = ingestBodies(bodies, { bodies: [body("hat")] }, 1033);
 assert.deepEqual(Object.keys(bodies), ["hat"]);
 assert.deepEqual(ingestBodies(bodies, { bodies: [] }, 1066), {});
+// The object trace accumulates per pose and ages out after TRACE_MS.
+let traced = ingestBodies({}, { bodies: [body("hat")] }, 0);
+traced = ingestBodies(traced, { bodies: [body("hat")] }, 33);
+assert.equal(traced.hat.trace.length, 2);
+traced = ingestBodies(traced, { bodies: [body("hat")] }, 33 + 5001);
+assert.equal(traced.hat.trace.length, 1, "points older than TRACE_MS are dropped");
 assert.equal(ingestBodies(bodies, { id: 1 }, 1066), bodies, "payload without bodies keeps the last set");
 
 console.log("tracks OK: contract batch, full-set deletion, body full-set, legacy fallback");

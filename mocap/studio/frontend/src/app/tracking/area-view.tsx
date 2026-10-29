@@ -12,7 +12,7 @@ import { STUDIO_EVENT, type Detection, type StudioEvent } from "@/lib/store";
 import { backproject, cameraCenter, scaleK, throughCamera, type Mat3, type Vec3 } from "@/lib/pinhole";
 import { goodBox, RAMP, sigmaRgb, sigmaT, type VolumeSlice, type VolumeVoxel } from "@/lib/volume";
 import { effectiveIntrinsic } from "@/components/calibration/records";
-import { trackColor, type BodyPose, type Track } from "./tracks";
+import { trackColor, TRACE_MS, type BodyPose, type Track } from "./tracks";
 
 type Extrinsic = NonNullable<SavedCalibration["extrinsics"]>["extrinsics"][number];
 export type RigCamera = { id: number; R: Mat3; t: number[]; center: Vec3; K: Mat3 | null; width: number; height: number };
@@ -273,6 +273,14 @@ function BodyGlyph({ body, focus }: { body: BodyPose; focus: boolean }) {
   return <group ref={ref}><BodyShape points={body.points_mm} name={body.name} focus={focus} /></group>;
 }
 
+/* Where the object has been over the last TRACE_MS: its origin's path, fading with age. */
+function BodyTrace({ body, now }: { body: BodyPose; now: number }) {
+  const points = (body.trace ?? []).filter((point) => now - point.ms <= TRACE_MS);
+  if (points.length < 2) return null;
+  const color = new THREE.Color("#facc15"), dark = color.clone().multiplyScalar(0.15);
+  return <Line points={points.map(({ p }) => m(p))} lineWidth={2.5} vertexColors={points.map(({ ms }) => dark.clone().lerp(color, 1 - (now - ms) / TRACE_MS).toArray() as [number, number, number])} />;
+}
+
 const X_AXIS = new THREE.Vector3(1, 0, 0), ORIGIN = new THREE.Vector3();
 // points_mm is the body's fixed model, re-sent with every pose: compare by value.
 const BodyShape = memo(function BodyShape({ points, name, focus }: { points: Vec3[]; name: string; focus: boolean }) {
@@ -331,8 +339,8 @@ function CameraRig({ view, orbit, points }: { view: View | null; orbit: View; po
   return null;
 }
 
-export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, objectFocus = false, highlight, viewCam, now, volume, slice }: {
-  volume?: { step: number; voxels: VolumeVoxel[] }; slice?: VolumeSlice | null; cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; objectFocus?: boolean; highlight: number | null; viewCam: number | null; now: number;
+export function AreaView({ cams, tracks, bodies, detections, showRays, showVelocity, showTrace = false, objectFocus = false, highlight, viewCam, now, volume, slice }: {
+  volume?: { step: number; voxels: VolumeVoxel[] }; slice?: VolumeSlice | null; cams: RigCamera[]; tracks: Track[]; bodies: BodyPose[]; detections: Detection[]; showRays: boolean; showVelocity: boolean; showTrace?: boolean; objectFocus?: boolean; highlight: number | null; viewCam: number | null; now: number;
 }) {
   /* Frame the rig: orbit around the centre of the camera centres + world
    * origin, backed off so every camera fits in the 50° view. Memoised so a
@@ -371,6 +379,7 @@ export function AreaView({ cams, tracks, bodies, detections, showRays, showVeloc
       {showRays && <Rays cams={cams} detections={detections} now={now} />}
       {tracks.map((track) => <TrackGlyph key={track.id} track={track} highlighted={highlight === track.id} showVelocity={showVelocity} minimal={objectFocus} />)}
       {bodies.map((body) => <BodyGlyph key={body.name} body={body} focus={objectFocus} />)}
+      {showTrace && bodies.map((body) => <BodyTrace key={body.name} body={body} now={now} />)}
       <LivePoses />
       <OrbitControls makeDefault /* target set by CameraRig: a prop would be re-applied every render and undo the fit */ />
       <CameraRig view={view} orbit={layout.orbit} points={layout.points} />

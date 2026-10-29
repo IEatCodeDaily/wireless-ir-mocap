@@ -250,6 +250,7 @@ export default function TrackingPage() {
   const [showRays, setShowRays] = useState(true);
   const [showVolume, setShowVolume] = useState(false);
   const [showVelocity, setShowVelocity] = useState(false);
+  const [showTrace, setShowTrace] = useState(true);
   const [objectFocus, setObjectFocus] = useState(false);
   const [viewCam, setViewCam] = useState<number | null>(null);
   const extrinsics = calibration.data?.extrinsics?.extrinsics ?? [];
@@ -363,11 +364,12 @@ export default function TrackingPage() {
         </p>}
         <div className="relative min-h-0 flex-1">
           {calibration.isPending ? <p className="p-4 text-sm text-muted-foreground">Loading calibration…</p> : calibration.error ? <p className="p-4 text-sm text-destructive">Could not load calibration.</p>
-            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} objectFocus={objectFocus} highlight={focus} viewCam={viewCam} now={now} volume={volume} slice={slice} />}
+            : <AreaView cams={rig} tracks={tracks} bodies={liveBodies} detections={cameras} showRays={showRays} showVelocity={showVelocity} showTrace={showTrace} objectFocus={objectFocus} highlight={focus} viewCam={viewCam} now={now} volume={volume} slice={slice} />}
           {rig.length > 0 && <div className="absolute right-2 top-2 flex items-center gap-3 rounded-lg bg-black/60 px-2 py-1 text-xs text-white" aria-label="3D view options">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showRays} onChange={(event) => setShowRays(event.target.checked)} /> Rays</label>
             <label className="flex items-center gap-1.5" title="Region seen by ≥2 cameras, coloured by expected worst-axis 1σ at 0.3 px centroid noise"><input type="checkbox" checked={showVolume} onChange={(event) => setShowVolume(event.target.checked)} /> Volume</label>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={showVelocity} onChange={(event) => setShowVelocity(event.target.checked)} /> Velocity</label>
+            <label className="flex items-center gap-1.5" title="Path of each object over the last 5 s"><input type="checkbox" checked={showTrace} onChange={(event) => setShowTrace(event.target.checked)} /> Trace</label>
             <label className="flex items-center gap-1.5" title="Markers as small dots; rigid bodies show origin, axes and heading (+X)"><input type="checkbox" checked={objectFocus} onChange={(event) => setObjectFocus(event.target.checked)} /> Objects</label>
             <NativeSelect aria-label="3D viewpoint" className="h-7 text-xs" value={viewCam ?? ""} onChange={(event) => setViewCam(event.target.value === "" ? null : Number(event.target.value))}>
               <option value="">Orbit view</option>
@@ -391,8 +393,12 @@ export default function TrackingPage() {
       <aside className="flex min-h-0 shrink-0 flex-col gap-2 overflow-y-auto pr-2 [scrollbar-gutter:stable]" style={{ width: listWidth }} aria-label="Tracks and camera views">
         <Card className="shrink-0 gap-0 px-2 py-1.5">
           <p className="text-xs font-semibold">Tracks <span className="font-normal text-muted-foreground">{tracks.length || ""}</span></p>
-          {tracks.length ? <table className="w-full text-[11px] tabular-nums" onMouseLeave={() => setHighlight(null)}>
-            <thead className="text-muted-foreground"><tr className="text-left"><th className="font-normal">ID</th><th className="font-normal">State</th><th className="text-right font-normal">Age</th><th className="text-right font-normal">mm/s</th><th className="text-right font-normal">Q</th></tr></thead>
+          {/* Fixed height (drag the corner to resize) and fixed columns: tracks coming and going, or
+            * numbers changing width, must not move the camera tiles below. */}
+          <div className="h-36 min-h-12 resize-y overflow-y-auto">
+          {tracks.length ? <table className="w-full table-fixed text-[11px] tabular-nums" onMouseLeave={() => setHighlight(null)}>
+            <colgroup><col className="w-[22%]" /><col className="w-[30%]" /><col className="w-[16%]" /><col className="w-[18%]" /><col className="w-[14%]" /></colgroup>
+            <thead className="sticky top-0 bg-card text-muted-foreground"><tr className="text-left"><th className="font-normal">ID</th><th className="font-normal">State</th><th className="text-right font-normal">Age</th><th className="text-right font-normal">mm/s</th><th className="text-right font-normal">Q</th></tr></thead>
             <tbody>{tracks.map((track) => <tr key={track.id} tabIndex={0} aria-selected={pinned === track.id}
               className={`cursor-pointer ${focus === track.id ? "bg-muted" : "hover:bg-muted/50"} ${track.state === "tentative" ? "opacity-60" : ""}`}
               onMouseEnter={() => setHighlight(track.id)} onFocus={() => setHighlight(track.id)} onBlur={() => setHighlight(null)}
@@ -404,6 +410,7 @@ export default function TrackingPage() {
               <td className="text-right">{withUnit(track.quality, "", 2)}</td>
             </tr>)}</tbody>
           </table> : <p className="text-[11px] text-muted-foreground">{feeding ? "No 3D tracks yet." : "Start tracking to see 3D tracks."}</p>}
+          </div>
         </Card>
         <ObjectsPanel tracks={tracks} bodies={bodyData.data} now={now} />
         {tiles.length ? tiles.map((node) => <CameraTile key={`${node.node_id}:${node.port}`} node={node} detection={cameras.find((cam) => cam.node_id === node.node_id)} previewSession={previewSession} running={feeding} requestedFps={fps} />)

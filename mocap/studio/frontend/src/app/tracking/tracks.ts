@@ -81,9 +81,11 @@ export function visibleTracks(tracks: Tracks, now: number): Track[] {
  * per name with its arrival time. `bodies` is the server's full set per pose,
  * so a body missing from the newest batch is dropped at once; BODY_DROP_MS only
  * covers pose events that stop arriving altogether. */
-export interface BodyPose { name: string; position: Vec3; rotation: [number, number, number, number]; rms_mm: number; marker_track_ids: (number | null)[]; visible: number; points_mm: Vec3[]; lastMs: number }
+export interface BodyPose { name: string; position: Vec3; rotation: [number, number, number, number]; rms_mm: number; marker_track_ids: (number | null)[]; visible: number; points_mm: Vec3[]; lastMs: number; trace: { p: Vec3; ms: number }[] }
 export type Bodies = Record<string, BodyPose>;
 export const BODY_DROP_MS = 500;
+/* Path drawn behind each object. ponytail: the trace restarts when the body drops out of a batch; keep it across gaps if that reads badly. */
+export const TRACE_MS = 5000;
 
 export function ingestBodies(bodies: Bodies, payload: unknown, now: number): Bodies {
   const items = (payload as { bodies?: unknown })?.bodies;
@@ -93,7 +95,8 @@ export function ingestBodies(bodies: Bodies, payload: unknown, now: number): Bod
     const position = vec(raw?.position);
     const q = raw?.rotation;
     if (typeof raw?.name !== "string" || !position || !Array.isArray(q) || q.length !== 4 || !Array.isArray(raw.points_mm)) continue;
-    next[raw.name] = { ...(raw as unknown as BodyPose), position, lastMs: now };
+    const trace = [...(bodies[raw.name]?.trace ?? []).filter((point) => now - point.ms <= TRACE_MS), { p: position, ms: now }];
+    next[raw.name] = { ...(raw as unknown as BodyPose), position, lastMs: now, trace };
   }
   return next;
 }
