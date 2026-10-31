@@ -224,6 +224,10 @@ mod tests {
         let solved = bundle_extrinsics::solve_bundle(&markers, &ticks, &focal, 0, None).unwrap();
         eprintln!("ticks {} rms {:.2} px notes {:?}", ticks.len(), solved.rms_px, solved.notes);
         for (c, p, e) in &solved.cameras { eprintln!("cam {c}: centre {:?} m, {e:.2} px", p.center().as_slice()); }
+        if let Ok(out) = std::env::var("WAND_TRACE") {   // per-round convergence, for the thesis deck figure
+            let cams: Vec<_> = solved.cameras.iter().map(|(c, p, e)| serde_json::json!({"camera": c, "centre_m": p.center().as_slice(), "rms_px": e})).collect();
+            std::fs::write(out, serde_json::json!({"ticks": ticks.len(), "rms_by_round": solved.rms_by_round, "cameras": cams}).to_string()).unwrap();
+        }
         assert!(ticks.len() >= 20 && solved.rms_px < 2.0);
     }
 }

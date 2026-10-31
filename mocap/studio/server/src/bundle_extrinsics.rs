@@ -23,6 +23,8 @@ pub struct BundleSolution {
     pub cameras: Vec<(u8, Pose, f64)>,
     pub rms_px: f64,
     pub notes: Vec<String>,
+    /// Reprojection RMS (px) after the first guess, then after every refinement round.
+    pub rms_by_round: Vec<f64>,
 }
 
 fn to_pose(r: &Mat3, t: &Vec3) -> Pose {
@@ -223,7 +225,8 @@ pub fn solve_bundle(
     // ponytail: alternating resection/intersection instead of joint LM; converges
     // slower on weak geometry. Switch to joint LM + Schur if RMS stalls on real data.
     let mut points: Vec<Vec<Option<Vec3>>> = vec![vec![None; markers_mm.len()]; ticks.len()];
-    for _round in 0..120 {
+    let mut rms_by_round = Vec::new();
+    for round in 0..120 {
         for (k, tick) in ticks.iter().enumerate() {
             for m in 0..markers_mm.len() {
                 let rays: Vec<_> = tick.iter().filter(|o| o.marker == m)
@@ -234,6 +237,7 @@ pub fn solve_bundle(
                 points[k][m] = Some(x);
             }
         }
+        if round == 0 { rms_by_round.push(reprojection(ticks, focal, &poses, &points).1); }
         for cam in cameras.iter().filter(|c| **c != reference) {
             let Some(pose) = poses.get_mut(cam) else { continue };
             let sights: Vec<_> = ticks.iter().enumerate().flat_map(|(k, tick)| {
@@ -242,8 +246,30 @@ pub fn solve_bundle(
             }).collect();
             refine_camera(pose, &sights, focal[cam]);
         }
+        rms_by_round.push(reprojection(ticks, focal, &poses, &points).1);
     }
-    finish(markers_mm, ticks, focal, origin_tick, baseline_mm, reference, poses, points, notes)
+    let mut solved = finish(markers_mm, ticks, focal, origin_tick, baseline_mm, reference, poses, points, notes)?;
+    solved.rms_by_round = rms_by_round;
+    Ok(solved)
+}
+
+/// Per-camera (sum of squared px, count) and overall RMS px. Similarity-invariant, so valid before scaling.
+fn reprojection(ticks: &[Vec<Obs>], focal: &HashMap<u8, f64>, poses: &HashMap<u8, (Mat3, Vec3)>, points: &[Vec<Option<Vec3>>]) -> (HashMap<u8, (f64, usize)>, f64) {
+    let mut per_cam: HashMap<u8, (f64, usize)> = HashMap::new();
+    for (k, tick) in ticks.iter().enumerate() {
+        for o in tick {
+            let (Some((r, t)), Some(x)) = (poses.get(&o.camera), points[k][o.marker]) else { continue };
+            let p = r * x + t;
+            let f = focal[&o.camera];
+            let e = (f * (p.x / p.z - o.xy[0])).hypot(f * (p.y / p.z - o.xy[1]));
+            let s = per_cam.entry(o.camera).or_default();
+            s.0 += e * e;
+            s.1 += 1;
+        }
+    }
+    let (sum, n) = per_cam.values().fold((0.0, 0), |a, s| (a.0 + s.0, a.1 + s.1));
+    let rms = (sum / n.max(1) as f64).sqrt();
+    (per_cam, rms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,20 +304,7 @@ fn finish(
     for x in points.iter_mut().flatten().flatten() { *x *= scale; }
 
     // Reprojection RMS (similarity-invariant, so measured before re-basing).
-    let mut per_cam: HashMap<u8, (f64, usize)> = HashMap::new();
-    for (k, tick) in ticks.iter().enumerate() {
-        for o in tick {
-            let (Some((r, t)), Some(x)) = (poses.get(&o.camera), points[k][o.marker]) else { continue };
-            let p = r * x + t;
-            let f = focal[&o.camera];
-            let e = (f * (p.x / p.z - o.xy[0])).hypot(f * (p.y / p.z - o.xy[1]));
-            let s = per_cam.entry(o.camera).or_default();
-            s.0 += e * e;
-            s.1 += 1;
-        }
-    }
-    let (sum, n) = per_cam.values().fold((0.0, 0), |a, s| (a.0 + s.0, a.1 + s.1));
-    let rms_px = (sum / n.max(1) as f64).sqrt();
+    let (per_cam, rms_px) = reprojection(ticks, focal, &poses, &points);
     if rms_px > 5.0 { return Err(format!("bundle did not converge: RMS {rms_px:.2} px")); }
 
     // World frame = calibrator pose at origin_tick; "up" = mean camera up.
@@ -309,7 +322,7 @@ fn finish(
         (*c, p, (s / n.max(1) as f64).sqrt())
     }).collect();
     let _ = reference;
-    Ok(BundleSolution { cameras, rms_px, notes })
+    Ok(BundleSolution { cameras, rms_px, notes, rms_by_round: Vec::new() })
 }
 
 /// One camera's detections from one IRP1 packet, already normalized
