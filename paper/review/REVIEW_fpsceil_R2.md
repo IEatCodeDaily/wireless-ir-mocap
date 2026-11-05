@@ -53,3 +53,41 @@ VERDICT: FIX
 - R1-8, R1-9: closed in the paper (units added; own `\textbf{Rate ceiling.}` run-in). N1: `CeilCamLo` floored (39.5). Paper 4 pages, all gates pass.
 - N2: Table VII.1 row renamed "Frame-ready time, rate budget". N3: VTS window stated from `vts_live.json` (`{{CeilVtsWinS}}` s).
 - R1-4 kept open by decision: the user asked to remove the artificial limit, so the tracking dropdown is not bounded again. 35 and 40 are now presets, and an over-ask shows its achieved per-camera rate (slowest camera red below 90 %).
+
+## R2 sign-off (re-verified at `e34b9c6`)
+
+The orchestrator's response above is confirmed against the rebuilt artifacts, not taken on report. The
+VERDICT: FIX at line 50 was issued against `4a355fa` and is superseded by this section.
+
+- **R1-8 CLOSED.** Rebuilt PDF p.3: "all cameras ran at >=39.5 frames/s at 40 frames/s (98.4 % of slots
+  complete, 80 % at 44 frames/s)." All three rates carry the unit.
+- **R1-9 CLOSED.** Own `\textbf{Rate ceiling.}` run-in; the delivery paragraph now ends at "(median
+  arrival spread 9.2 ms across cameras)." The 60-s / four-camera scope reads as its own claim.
+- **N1 CLOSED.** `make_figures.py:488` floors:
+  `f"{math.floor(10 * min(CEIL[40]['per_camera_fps'].values())) / 10:.1f}"`. Re-derived independently --
+  floor -> `39.5`, and `all(x >= 39.5 for x in per_camera_fps)` is `True`. `math` imported at `:6`;
+  `numbers.tex:210` and `figures/stats.json` both `39.5`; gate `CeilCamLo > 39` still passes. The printed
+  `$\geq$` bound is now true, which it was not at `4a355fa`.
+- **N2 CLOSED.** Table VII.1 row is "Frame-ready time, rate budget" in `thesis.pdf` VII.7; the duplicated
+  parenthetical is gone.
+- **N3 CLOSED.** `48_bab_batasan.txt:6` renders "over 15 s each" on p.72, and `CeilVtsWinS` is derived
+  from `vt["window_s"]` at `build.py:80` -- not typed.
+- **Page gate re-run at `e34b9c6`:** `pages=4`, float order OK, `ALL GATES PASS`. The run-in split cost
+  no page.
+- **R1-5 firmware bound verified this round, not assumed:**
+  `firmware/ftm_clocksync/main/live_track.c:801` is `if (target_fps > 1000) target_fps = 1000;`, identical
+  to Studio's `clamp(1, 1000)`.
+- **Style:** the new run-in has no semicolon, two short comma clauses, one parenthetical. `e34b9c6` also
+  trimmed three unrelated sentences the same way -- meaning-preserving, no claim changed.
+
+**R1-4 accepted as closed-by-decision, with one reservation.** Removing the artificial limit was the
+user's instruction, and the visible-degrade path is real (achieved per-camera rate, slowest camera red
+below 90 %). The residual wart is that 90 and 120 remain *presets* -- one click, not a typed custom value
+-- for a VGA mode measured to collapse there. If that ever annoys an operator, the lazy fix is dropping
+those two from the tracking preset list, not restoring a hard bound. Not a blocker, and nothing in the
+paper, thesis or dataset depends on it.
+
+11 of 12 R1 findings closed, 1 closed-by-decision; all three R2 findings closed. Every claim-bearing item
+is re-verified against rebuilt output.
+
+VERDICT: ACCEPT

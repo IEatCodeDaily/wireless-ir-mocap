@@ -81,3 +81,7 @@ test-output/blender-sim/
 # Capture output: large binaries, reproducible by re-running a capture.
 recordings/
 test-output/
+
+# Dobot marker B design iterations (3.3 GB of renders/STEP rounds); the chosen design is opus_r6_tie/
+docs/dobot/marker_B/gpt/
+docs/dobot/marker_B/opus/

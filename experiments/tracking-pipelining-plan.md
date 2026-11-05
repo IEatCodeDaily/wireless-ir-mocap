@@ -70,10 +70,10 @@ Task/core/priority table above; stage budget from prior reports.
 - 3-min soak node 0 (precedent: capture_fail=0, truncated=0, heap flat, PSRAM 8 MB intact).
 - Fleet A/B via `py -3.11 tools/ota_fleet.py --build-id <elf-sha16>` (build_id gate via /health). Responder node included — radio duty cycle cost ~30% on streaming throughput; must re-measure under tracking. Accept: all healthy nodes ≥32 fps sustained, phase error ≤ paced baseline.
 
-### P5 — global-latch (FREX) reliability session (cheap, high value)
-- `shutter_mode: "frex"` (main.rs) = OV5640 frame-exposure mode: atomic row reset + global latch — the user's "expose all → close all → read" sequence. Flaked once ("dropped a camera").
-- Diagnose the drop on the bench: reproduce with `mode frame` capture + solve loop, log per-node FREX trigger ack (0x3B08 readback) and strobe GPIO edges; suspect mode-transition ordering or per-node I2C timing.
-- If it holds: exposure via `camera_set_tracking_exposure` (rows × 25.75 µs) as short as light allows; `capture_us` becomes the latch instant for ALL markers (row correction collapses to identity — keep the no-op and the negative-control test).
+### P5 — FREX global-reset session (CORRECTED: not a global close)
+- Physics (RPi/OpenMV engineering analyses + datasheet §2.2 vs §4.10.2 prose): FREX = **global reset only**; no in-pixel storage node exists, so each row integrates until the readout samples it. Without common illumination: row 479 integrates ~12.3 ms longer than row 0 (brightness ramp), and the marker's effective instant still staggers ~½ t_row per row → **strictly worse than rolling + y×row_period correction** for our continuous-LED rig. The old "capture_us becomes the latch instant for ALL markers" claim is FALSE.
+- FREX only wins if light is common to all rows: short IR pulse fired AT the global reset (strobe_gpio already derives from the shared clock) in a otherwise-dark room — pulse charge then identical per row, ambient gradient negligible. Requires LED driver mod + dark rig; bench-gate the brightness-ramp claim first (one `mode frame` frex shot under room light: expect visible top-dark/bottom-bright gradient).
+- Keep the earlier reliability observation: `shutter_mode: "frex"` flaked once ("dropped a camera"); diagnose only if the pulse-lit FREX route is pursued.
 
 ## Transport preference for the experiment sessions
 

@@ -1,0 +1,161 @@
+<frozen site>:101: RuntimeWarning: Unexpected value in sys.prefix, expected /mnt/e/Projects/wireless-ir-mocap/docs/dobot/marker_B/gpt/.venv, got /mnt/e/Projects/wireless-ir-mocap/docs/dobot/marker_B/opus_r6/../gpt/.venv
+<frozen site>:101: RuntimeWarning: Unexpected value in sys.exec_prefix, expected /mnt/e/Projects/wireless-ir-mocap/docs/dobot/marker_B/gpt/.venv, got /mnt/e/Projects/wireless-ir-mocap/docs/dobot/marker_B/opus_r6/../gpt/.venv
+  printed 28173 mm3 = original plate block 3151 + new features 25022 mm3
+== geometry sanity
+  PASS printed part is one closed solid (watertight=True, bodies 1, vol 28.17 cm3)
+  PASS printed part is a single connected body
+  marker footprint (tool frame): x -96.5..96.5  y -51.1..48.0  z -22.0..110.5
+  PASS footprint <= 200 x 150 mm
+== independent integrity gate (../integrity_gate.py, not edited)
+   PASS one closed solid (watertight True, bodies 1)
+     PASS L1: seat top z 68.25, dome 74.0 -> dome 5.8 mm above seat (3..9)
+     PASS L1: tube wall >= 1.6 mm all round for 8 mm (worst ring fill 100%)
+     PASS L1: bore open on axis for 8 mm (solid 0%)
+     PASS L2: seat top z 98.25, dome 104.0 -> dome 5.8 mm above seat (3..9)
+     PASS L2: tube wall >= 1.6 mm all round for 8 mm (worst ring fill 100%)
+     PASS L2: bore open on axis for 8 mm (solid 0%)
+     PASS L3: seat top z 68.25, dome 74.0 -> dome 5.8 mm above seat (3..9)
+     PASS L3: tube wall >= 1.6 mm all round for 8 mm (worst ring fill 100%)
+     PASS L3: bore open on axis for 8 mm (solid 0%)
+     PASS L4: seat top z 102.25, dome 108.0 -> dome 5.8 mm above seat (3..9)
+     PASS L4: tube wall >= 1.6 mm all round for 8 mm (worst ring fill 100%)
+     PASS L4: bore open on axis for 8 mm (solid 0%)
+     PASS mount: M4 bore on (0,10) open (solid 0%)
+     PASS mount: solid ceiling for the screw head around the bore (fill 100% >= 90)
+     PASS mount: floor bearing under the bracket 327 mm2 >= 200
+     PASS mount: saddle wall at x -11.3 (fill 100% >= 80)
+     PASS mount: saddle wall at x +11.3 (fill 100% >= 80)
+     PASS mount block: plate material missing 0.00 % (<= 10 %; the locating faces below are checked exactly)
+     PASS mount: nothing intrudes into the bracket's seat between the walls (0.00 % <= 0.5)
+     PASS mount: side wall x -11.3 spans the bracket length, full height (fill 100% >= 90)
+     PASS mount: side wall x +11.3 spans the bracket length, full height (fill 100% >= 90)
+   
+   INTEGRITY_OK
+  PASS integrity_gate.py -> INTEGRITY_OK (on ee_marker_B.stl)
+== STEP (B-rep) verification: re-read ee_marker_B.step with OCP, tessellate, gate the tessellation
+  read status OK; schema AP214; solids 1; B-rep faces 99; valid True; volume 28175.2 mm3 (STL 28173.4)
+  PASS ee_marker_B.step: AP214, reads OK, exactly one valid solid
+  PASS STEP is a real B-rep (99 analytic faces), not a triangle soup wrapped in STEP
+  PASS STEP volume within 2 % of the STL (+0.007 %)
+   gate on the STEP tessellation: PASS mount block: plate material missing 0.00 % (<= 10 %; the locating faces below are checked exactly) | INTEGRITY_OK
+  PASS integrity_gate.py on the STEP tessellation -> INTEGRITY_OK
+== R1 mount: universal-plate block under the bracket, M4 screw through the stock thumbscrew hole
+  PASS mount/universal_marker_plate.stl is an unchanged copy of the original plate
+  PASS the ORIGINAL plate block is entirely present: missing 0.000 mm3 of 3151 (0.000 %)
+  new material inside the block envelope: 311.4 mm3, all of it wall extension at |x| >= 10.15 (311.4 mm3)
+  PASS nothing new in the bracket seat between the walls: 0.000 mm3
+  PASS stock thumbscrew identified as one piece of end_effector_mount.stl (x+-6, y 4..16, z -26..-6)
+  PASS printed part inside the bracket (stock thumbscrew removed): max depth 0.000 mm (< 0.3 = touch)
+  PASS printed part: zero points inside the OFFICIAL bracket solid (STEP 2100001)
+  stock thumbscrew: tip z -6.04, knob face z -16.02  -> marker screw tip z -6.00
+  PASS modelled M4x12 tip at the bore floor z -6.0 (real stub resting on the floor = deepest head): tip -6.00
+  PASS thread engagement in the bracket floor 7.17 mm >= 6 (1.5 x M4; stock engages 7.13)
+  PASS head stack: washers 3.63 + head 4.0 below the counterbore ceiling -14.37 -> head bottom -22.00
+  PASS forward extent: marker min y -51.1 >= tool envelope front -57.6 - 20
+== R2 tools: two registrations (opus = this folder, gpt = ../gpt), FULL meshes incl. servo housing,
+   J4 -150..+150 step 5, gripper open & closed; NEW features + screw head/washers + LEDs (the unchanged plate block is exempt)
+   FIXED housing (fixed / full assembly at J4 0) >= 3.0 mm;  MOVING parts (swept) >= 6.0 mm
+     pen      FIXED  opus fixed                  4.12 mm
+     pen      FIXED  gpt full assembly @J4 0     3.82 mm
+     pen      MOVING opus rotating              11.49 mm  (worst J4 150)
+     pen      MOVING gpt below bracket floor    12.74 mm  (worst J4 -145)
+  PASS pen      FIXED housing, worst of both registrations 3.82 mm >= 3.0  (gpt full assembly @J4 0)
+  PASS pen      MOVING parts, worst of both registrations 11.49 mm >= 6.0  (opus rotating, J4 150)
+     suction  FIXED  opus fixed                  4.20 mm
+     suction  FIXED  gpt full assembly @J4 0     4.40 mm
+     suction  MOVING opus rotating              15.04 mm  (worst J4 145)
+     suction  MOVING gpt below bracket floor    21.72 mm  (worst J4 0)
+  PASS suction  FIXED housing, worst of both registrations 4.20 mm >= 3.0  (opus fixed)
+  PASS suction  MOVING parts, worst of both registrations 15.04 mm >= 6.0  (opus rotating, J4 145)
+     (info) gpt gripper_open_ENVELOPE: 0.00 mm (reserve box containing 74 % of the bracket, not CAD)
+     (info) gpt gripper_closed_ENVELOPE: 0.00 mm (reserve box containing 74 % of the bracket, not CAD)
+     gripper  FIXED  opus fixed                  4.20 mm
+     gripper  FIXED  gpt full assembly @J4 0     4.40 mm
+     gripper  MOVING opus rotating              15.07 mm  (worst J4 145)
+     gripper  MOVING opus jaws_closed           28.31 mm  (worst J4 10)
+     gripper  MOVING opus jaws_open             28.32 mm  (worst J4 35)
+     gripper  MOVING gpt below bracket floor    21.72 mm  (worst J4 0)
+  PASS gripper  FIXED housing, worst of both registrations 4.20 mm >= 3.0  (opus fixed)
+  PASS gripper  MOVING parts, worst of both registrations 15.07 mm >= 6.0  (opus rotating, J4 145)
+   M4x12 shank: every registered stub must be reachable with the washer stack range 1.4..3.8 mm (T = -14.37 - z_stub + 12),
+   and the shank must stay >= 3 mm from every non-stub tool surface
+only got 144395/150000 samples!
+  PASS pen      opus: stub underside on the screw axis z -4.84 -> washer stack 2.47 mm (1.4..3.8); shank to non-stub tool surface 7.48 mm (sampled)
+only got 144393/150000 samples!
+  PASS pen      gpt : stub underside on the screw axis z -6.01 -> washer stack 3.64 mm (1.4..3.8); shank to non-stub tool surface 7.55 mm (sampled)
+  PASS suction  opus: stub underside on the screw axis z -5.05 -> washer stack 2.68 mm (1.4..3.8); shank to non-stub tool surface 7.50 mm (sampled)
+     (suction gpt: mesh has NO stub inside the socket -> stub assumed on the measured bore floor z -6.0)
+  PASS suction  gpt : stub underside on the screw axis z -6.00 -> washer stack 3.63 mm (1.4..3.8); shank to non-stub tool surface 7.93 mm (sampled)
+only got 148628/150000 samples!
+  PASS gripper  opus: stub underside on the screw axis z -5.05 -> washer stack 2.68 mm (1.4..3.8); shank to non-stub tool surface 7.59 mm (sampled)
+     (gripper gpt: mesh has NO stub inside the socket -> stub assumed on the measured bore floor z -6.0)
+only got 148148/150000 samples!
+  PASS gripper  gpt : stub underside on the screw axis z -6.00 -> washer stack 3.63 mm (1.4..3.8); shank to non-stub tool surface 7.93 mm (sampled)
+  PASS air-tube reserve (d6 + 6.0) and GP3 cable reserve (d4 + 6.0) are free
+  PASS L1: vertical sight line (d5) never blocked by any tool at any J4 
+  PASS L2: vertical sight line (d5) never blocked by any tool at any J4 
+  PASS L3: vertical sight line (d5) never blocked by any tool at any J4 
+  PASS L4: vertical sight line (d5) never blocked by any tool at any J4 
+== R3 arm: J2 0..85, J3 -10..90 step 5, J2+J3 in [-10,175], wrist level; NEW features vs baseline = bare bracket + plate block
+  378 poses; the BARE bracket itself touches the turntable in 15 of them (stock arm limit, not new)
+  part                   marker min  bare min   (J2, J3 of the marker minimum)
+  forearm                      5.49       nan   (0, 90)   [pinned to bracket]
+  wrist rod (RODL2)           20.50       nan   (0, 25)   [pinned to bracket]
+  rear rod (RODL1)            57.35     31.58   (0, 90)
+  elbow triangle              60.58     93.99   (0, 90)
+  upper arm                   11.88      0.00   (0, 90)
+  turntable                    0.00      0.00   (0, 80)
+  rod clevis at C (fixed)      14.40      0.00   (0, 90)
+  base (any J1)               12.40     -2.29   (45, 90)
+  table z=0                  -19.06    -23.08   (85, 90)
+  PASS zero NEW collisions: wherever the bare bracket is clear the marker keeps >= 5.0 mm to every arm part, and never reaches lower than the bare wrist (table) (0 violations)
+  PASS forearm clearance 5.49 mm >= 5.0 over all 378 poses
+  PASS wrist rod (RODL2) clearance 20.50 mm >= 5.0 over all 378 poses
+  PASS rear rod (RODL1) clearance 57.35 mm >= 5.0 over all 378 poses
+  PASS elbow triangle clearance 60.58 mm >= 5.0 over all 378 poses
+  PASS upper arm clearance 11.88 mm >= 5.0 over all 378 poses
+  PASS rod clevis at C (fixed) clearance 14.40 mm >= 5.0 over all 378 poses
+  PASS base (any J1) clearance 12.40 mm >= 5.0 over all 378 poses
+== R4 LEDs
+  PASS margin with any 1 LED hidden 26.2 mm >= 25 (per hidden LED: [27.1, 27.1, 26.2, 27.1])
+  PASS min LED spacing 75.3 mm >= 65
+     L1-L2:   75.3 mm
+     L1-L3:  204.9 mm
+     L1-L4:  142.2 mm
+     L2-L3:  169.4 mm
+     L2-L4:  116.0 mm
+     L3-L4:   79.4 mm
+  LED heights above the bracket top (z 35.8): [38.2, 68.2, 38.2, 72.2] mm
+  non-coplanarity: smallest singular value 31.1 mm (0 = coplanar)
+  PASS LEDs not coplanar
+  PASS L1 [92.0, -46.6, 74.0] faces up: clear line of sight straight up
+  PASS L2 [73.0, 19.8, 104.0] faces up: clear line of sight straight up
+  PASS L3 [-92.0, 43.5, 74.0] faces up: clear line of sight straight up
+  PASS L4 [-40.0, -6.0, 108.0] faces up: clear line of sight straight up
+== R5 mass / stiffness / print
+  PASS printed mass 34.9 g (100 % infill) <= 40 g;  + 6 g allowance (4 LEDs, wire, M4x12 + washers) = 40.9 g
+  bar section: A 41.4 mm2, I_vert 203 mm4, I_lat 141 mm4, J 133 mm4; tube I 286 mm4
+  L1: bar  96.0 mm, dome  87.8 mm above the bar axis; compliance vert/perp/along 483.2/5939.4/1444.2 um/N -> 1 gf tip deflection 58.27 um, f1    26 Hz
+  L2: bar  59.3 mm, dome 117.8 mm above the bar axis; compliance vert/perp/along 114.1/6320.4/1927.2 um/N -> 1 gf tip deflection 62.00 um, f1    23 Hz
+  L3: bar  85.2 mm, dome  87.8 mm above the bar axis; compliance vert/perp/along 338.7/5171.3/1308.7 um/N -> 1 gf tip deflection 50.73 um, f1    28 Hz
+  L4: bar  29.1 mm, dome 121.8 mm above the bar axis; compliance vert/perp/along 13.5/3585.0/1348.2 um/N -> 1 gf tip deflection 35.17 um, f1    31 Hz
+  (beam estimate above assumes tubes standing on bed-level bars; round 6 has raised arms on piers -> use FE)
+  voxel FE (0.75 mm hex8, 87435 voxels, block envelope clamped, 0.35 g per LED): modes [np.float64(51.1), np.float64(55.1), np.float64(70.1)] Hz, mode-1 peak at [np.float64(96.4), np.float64(-49.9), np.float64(68.6)]
+  PASS first natural frequency (voxel FE) 51.1 Hz >= 40 Hz
+  PASS tip deflection under 1 gf (worst LED L2) 62.00 um <= 0.1 mm (estimate)
+  wrap: walls x +-10.15..16.0, top at y 6: -4.97 / -4.97 (plate rail top -7.17); limited by the forearm cheeks (5 mm)
+  PASS wrap: side walls extended above the plate rail top (z -7.17) where the forearm sweep allows
+  wrap: saddle walls bear on both bracket side faces over y -1.5..20.8; free yaw about the screw before
+        a wall touches = atan(0.15 / 11.4) = 0.75 deg (screw alone: friction only, no stop)
+  PASS wrap: saddle walls on both sides stop yaw about the screw within 1.1 deg
+  overhangs not on the bed: 1605.6 mm2 in 1307 faces; every one is a horizontal ceiling bridged between walls:
+     ceiling z  -15.17:    96 probes, longest shortest-span   2.20 mm
+     ceiling z  -14.37:   252 probes, longest shortest-span  14.31 mm
+     ceiling z   54.00:  2389 probes, longest shortest-span    inf mm
+     ceiling z   57.00:   804 probes, longest shortest-span   4.25 mm
+  plate-block ceilings (stock-proven, the user has printed this plate): worst bridge 14.31 mm (counterbore d15 ceiling)
+  NEW-feature ceilings: worst bridge inf mm
+  supports: ALLOWED by the user (round 6); bridge report above is informational
+
+MARKER_B_OK
+rc=0

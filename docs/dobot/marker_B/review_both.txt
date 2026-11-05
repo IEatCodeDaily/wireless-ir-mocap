@@ -1,0 +1,18 @@
+
+== opus: watertight True, bodies 1, printed 20.6 g, bounds [[-98.5, -64.5, -18.2], [98.5, 21.0, 30.8]], footprint 197 x 86 x 49 mm
+  pen      opus-fixed 4.2 | opus-rotating 9.7 | gpt-upper 3.7 | gpt-lower 8.7
+  suction  opus-fixed 3.8 | opus-rotating 13.1 | gpt-upper 4.0 | gpt-lower 13.0
+  gripper  opus-fixed 3.8 | opus-rotating 13.1 | opus-jaws_open 32.1 | opus-jaws_closed 32.1 | gpt-upper 4.0 | gpt-lower 13.1
+  WORST tool clearance 3.74 mm (pen/gpt-upper)  -> PASS (>= 3)
+  LEDs [[56.0, 12.0, 6.43], [94.0, -60.0, 36.43], [-56.0, -31.0, 6.43], [-94.0, -11.0, 36.43]]
+  identifiability margin (1 hidden) 33.2 mm (>16), min spacing 52.4 (>=50), non-coplanarity 24.4 mm, max forward reach y -60
+  LED straight-up sight line blocked: never
+
+== gpt: watertight True, bodies 1, printed 24.1 g, bounds [[-93.7, -55.1, -18.2], [93.1, 45.7, 19.8]], footprint 187 x 101 x 38 mm
+  pen      opus-fixed 4.2 | opus-rotating 9.8 | gpt-upper 3.7 | gpt-lower 8.7
+  suction  opus-fixed 3.8 | opus-rotating 13.1 | gpt-upper 4.0 | gpt-lower 13.0
+  gripper  opus-fixed 3.8 | opus-rotating 13.1 | opus-jaws_open 32.1 | opus-jaws_closed 32.1 | gpt-upper 4.0 | gpt-lower 13.1
+  WORST tool clearance 3.71 mm (pen/gpt-upper)  -> PASS (>= 3)
+  LEDs [[88, -50, -4.17], [70, 14, 25.83], [-88, 40, -4.17], [-70, 3, 25.83]]
+  identifiability margin (1 hidden) 22.0 mm (>16), min spacing 50.9 (>=50), non-coplanarity 28.0 mm, max forward reach y -50
+  LED straight-up sight line blocked: never
