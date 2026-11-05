@@ -765,10 +765,14 @@ pub struct FollowParams {
     pub stiffness: f64,
     /// Aim this far ahead along the target's (faded) velocity, s. 0 = none.
     pub lead_s: f64,
+    /// Rest band, mm, per channel (xy, z): once the followed point is within
+    /// it of the goal and nearly still, it stops chasing the dot's noise and
+    /// holds until the goal is twice this far away. 0 = always chase.
+    pub deadband_mm: f64,
 }
 
 impl Default for FollowParams {
-    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 3000.0, drift_gain: 0.1, stiffness: 10.0, lead_s: 0.1 } }
+    fn default() -> Self { Self { distance_mm: 60.0, max_speed_mm_s: 400.0, max_accel_mm_s2: 3000.0, drift_gain: 0.1, stiffness: 10.0, lead_s: 0.1, deadband_mm: 2.0 } }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -873,6 +877,8 @@ pub struct FollowState {
     /// spring-damper's state, streamed to the arm as CP points.
     p: Option<V3>,
     v: V3,
+    /// Resting inside the deadband, per channel (xy, z).
+    rest: [bool; 2],
     clock: f64,
     /// The follow envelope as radius bands per height, built on the first
     /// cycle (and again if the envelope or tool changes): the reach clamp is
@@ -947,7 +953,7 @@ fn fade_noise(v: V3) -> V3 {
     V3::new(v.x * fxy, v.y * fxy, v.z * fz)
 }
 impl Default for FollowState {
-    fn default() -> Self { Self { dir: V3::x(), sp: None, p: None, v: V3::zeros(), clock: 0.0, reach: None, est: None } }
+    fn default() -> Self { Self { dir: V3::x(), sp: None, p: None, v: V3::zeros(), rest: [false; 2], clock: 0.0, reach: None, est: None } }
 }
 
 /// Follow's control period at the Dobot's servo rate (~65 Hz measured); the
@@ -1013,11 +1019,22 @@ pub fn follow_step(fix: Option<V3>, robot_xyz: V3, dt: f64, st: &mut FollowState
     let part = |x: V3, z: bool| if z { V3::new(0.0, 0.0, x.z) } else { V3::new(x.x, x.y, 0.0) };
     let mut v = st.v;
     let mut next = base;
-    for z in [false, true] {
-        let a = cap(part((goal - base) * (w * w) - v * (2.0 * w), z), amax);
+    // Deadband with 2x hysteresis: a still dot's fix noise would otherwise
+    // keep the arm creeping at a few mm/s, the Dobot planner's stutter band.
+    // At rest the error reads zero, so the spring only bleeds the velocity
+    // off (no jump when it wakes). Entry also needs the point nearly still
+    // (< REST_V), so a moving or settling arm never parks short.
+    const REST_V: f64 = 5.0;
+    let db = p.deadband_mm.max(0.0);
+    for (i, z) in [false, true].into_iter().enumerate() {
+        let e = part(goal - base, z);
+        if !(st.rest[i] && e.norm() < 2.0 * db) { st.rest[i] = false }
+        let e_used = if st.rest[i] { V3::zeros() } else { e };
+        let a = cap(e_used * (w * w) - part(v, z) * (2.0 * w), amax);
         let nv = cap(part(v, z) + a * dt, vmax);
         if z { v.z = nv.z } else { v.x = nv.x; v.y = nv.y }
         next += nv * dt;
+        if db > 0.0 && e.norm() < db && nv.norm() < REST_V { st.rest[i] = true }
     }
     // Never leave the envelope: project, and drop the velocity into the wall.
     // Outside it (after a manual move to the edge, or a hair past the floor):
@@ -1356,7 +1373,9 @@ mod tests {
     #[test]
     fn follow_converges_smoothly_without_overshoot() {
         let id = cal(Matrix3::identity(), V3::zeros());
-        let p = FollowParams::default();
+        // The spring law alone: with the deadband on, the point rests up to
+        // ~1 mm short by design (follow_deadband_rests_... bounds that).
+        let p = FollowParams { deadband_mm: 0.0, ..FollowParams::default() };
         let start = V3::new(230.0, -60.0, 0.0);
         let target = V3::new(230.0, 60.0 + p.distance_mm, 0.0); // hold point (230, 60, 0): 120 mm away
         let ((path, _), sps) = run_follow_sp(|_| target, start, &id, &id, false, &p, 300);
@@ -1719,6 +1738,39 @@ mod tests {
         let tiny = sent.windows(2).map(|w| (w[1] - w[0]).norm()).fold(f64::MAX, f64::min);
         eprintln!("smallest CP step sent: {tiny:.3} mm over {} points", sent.len());
         assert!(tiny >= MIN_CP_STEP_MM - 1e-9, "sent a {tiny:.3} mm CP step");
+    }
+
+    /// A still dot with live-like fix noise: the deadband stops the arm
+    /// re-commanding noise (fewer CP points, less motion), while a moving dot
+    /// is tracked the same with or without it.
+    #[test]
+    fn follow_deadband_rests_on_a_still_dot_but_not_a_moving_one() {
+        let id = cal(Matrix3::identity(), V3::zeros());
+        let mut seed = 99u64;
+        let mut g = || { let mut s = 0.0; for _ in 0..12 { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s += (seed >> 11) as f64 / (1u64 << 53) as f64; } s - 6.0 };
+        let noise: Vec<V3> = (0..1200).map(|_| V3::new(g(), g(), g()) * 0.15).collect();
+        let still = |db: f64| {
+            let p = FollowParams { distance_mm: 0.0, deadband_mm: db, ..FollowParams::default() };
+            let ((path, _), sps) = run_follow_sp(|k| V3::new(250.0, 0.0, 0.0) + noise[k], V3::new(250.0, 0.0, 0.0), &id, &id, false, &p, 1200);
+            let tail = &sps[300..];
+            let sent = tail.windows(2).filter(|w| (w[1] - w[0]).norm() > 1e-9).count();
+            let travel: f64 = path[300..].windows(2).map(|w| (w[1] - w[0]).norm()).sum();
+            (sent, travel, (path.last().unwrap() - V3::new(250.0, 0.0, 0.0)).norm())
+        };
+        let ((s0, t0, _), (s2, t2, off2)) = (still(0.0), still(2.0));
+        eprintln!("still dot, 0.15 mm noise: CP points {s0} -> {s2}, arm travel {t0:.1} -> {t2:.1} mm, rest offset {off2:.2} mm");
+        assert!(s2 * 3 < s0.max(1), "deadband barely cut the commands: {s0} -> {s2}");
+        assert!(t2 * 3.0 < t0, "deadband barely cut the motion: {t0:.1} -> {t2:.1} mm");
+        assert!(off2 < 2.0, "rested {off2:.2} mm off a still dot");
+        let moving = |db: f64| {
+            let p = FollowParams { distance_mm: 0.0, deadband_mm: db, ..FollowParams::default() };
+            let dot = |k: usize| V3::new(250.0, 40.0 * (k as f64 * FOLLOW_DT * 2.0 * std::f64::consts::PI * 0.4).sin(), 0.0);
+            let (path, _) = run_follow(dot, V3::new(250.0, 0.0, 0.0), &id, &id, false, &p, 600);
+            (200..600).map(|k| (path[k] - dot(k)).norm()).fold(0.0, f64::max)
+        };
+        let (m0, m2) = (moving(0.0), moving(2.0));
+        eprintln!("moving dot (80 mm, 0.4 Hz): worst error {m0:.1} -> {m2:.1} mm");
+        assert!(m2 < m0 + 1.0, "the deadband hurt a moving dot: {m0:.1} -> {m2:.1} mm");
     }
 
     /// MOVJ never targets J4 past its range: the arm was left with J4 at

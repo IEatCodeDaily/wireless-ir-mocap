@@ -102,11 +102,12 @@ impl Default for ArmConfig {
 impl ArmConfig {
     fn validate(&self) -> Result<(), String> {
         let (f, w, t) = (&self.follow, &self.workspace, &self.trust);
-        let nums = [f.distance_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.stiffness, f.lead_s, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, self.cp_accel_mm_s2, t.residual_mm, t.lost_step_deg];
+        let nums = [f.distance_mm, f.deadband_mm, f.max_speed_mm_s, f.max_accel_mm_s2, f.stiffness, f.lead_s, f.drift_gain, w.floor_z_mm, w.no_go_r_mm, w.no_go_z_mm, self.speed_pct, self.cp_accel_mm_s2, t.residual_mm, t.lost_step_deg];
         if nums.iter().chain(w.joint_limits.iter().flatten()).any(|v| !v.is_finite()) { return Err("config values must be finite".into()) }
         if !(0.0..=1.0).contains(&f.drift_gain) { return Err("drift gain must be 0..1".into()) }
         if !(0.0..=300.0).contains(&f.distance_mm) || !(1.0..=1000.0).contains(&f.max_speed_mm_s) || !(100.0..=10000.0).contains(&f.max_accel_mm_s2) { return Err("hold distance 0..300 mm, speed 1..1000 mm/s, accel 100..10000 mm/s²".into()) }
         if !(1.0..=50.0).contains(&f.stiffness) || !(0.0..=0.5).contains(&f.lead_s) { return Err("stiffness 1..50 /s, lead 0..0.5 s".into()) }
+        if !(0.0..=10.0).contains(&f.deadband_mm) { return Err("deadband 0..10 mm".into()) }
         // Per-arm joint limits may only tighten the manual's.
         for (k, ([lo, hi], [mlo, mhi])) in w.joint_limits.iter().zip(arm::JOINT_LIMITS).enumerate() {
             if lo >= hi || *lo < mlo || *hi > mhi { return Err(format!("J{} limits must lie inside {mlo}…{mhi}° and not be inverted", k + 1)) }
