@@ -654,6 +654,11 @@ impl Worker {
                                 let since = *closer_since.get_or_insert_with(Instant::now);
                                 if since.elapsed() >= SWITCH_HOLD { *closer_since = None; best } else { Some(c) }
                             }
+                            // The followed dot dropped out: coast on it rather than
+                            // jump to whatever is nearest (a 1-2 frame dropout used
+                            // to hop to a stray dot ~130 mm off and back, resetting
+                            // the estimator: a jolt each time, ~12/min on Nov 5).
+                            (None, _) if *had_target && seen_at.elapsed() < COAST => None,
                             (_, b) => b,
                         }
                     }
@@ -1029,6 +1034,11 @@ mod tests {
         // having to vanish first.
         std::thread::sleep(SWITCH_HOLD);
         assert_eq!(tick(&far), Some(2), "kept the old dot although another is far nearer");
+        // The followed dot drops out for a frame while a stray dot is visible:
+        // coast on it, don't hop to the stray (a jolt per hop on the real arm).
+        let stray = [(3, at(V3::new(0.0, 130.0, 0.0)))];
+        assert_ne!(tick(&stray), Some(3), "hopped to a stray dot on a one-frame dropout");
+        assert_eq!(tick(&[(2, at(V3::new(0.0, -10.0, 0.0))), stray[0]]), Some(2), "lost the dot after it came back");
     }
 
     /// Moves: reachable ones run (robot or world frame); unreachable ones are
